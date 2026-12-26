@@ -5,7 +5,7 @@ import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core"
 import type { ImageContent, ServiceTier, Transport } from "@earendil-works/pi-ai";
 import { appendRotatingLog, getAgentLogPath, getDaemonLogPath } from "../../config.js";
 import type { AgentSessionMessageReceipt, AgentSessionMessageSafetyStatus } from "../../core/agent-messages.js";
-import type { AgentSessionEvent } from "../../core/agent-session.js";
+import type { AgentSessionEvent, UserPythonResult } from "../../core/agent-session.js";
 import type { AgentSessionRuntimeConfig } from "../../core/agent-session-config.js";
 import type { AgentAutonomousStatus } from "../../core/autonomous.js";
 import type { BashResult } from "../../core/bash-executor.js";
@@ -1474,6 +1474,33 @@ export class DaemonAgentConnection implements AgentConnection {
 			await this.requestOk({ type: "abort_bash", activeSessionId: this.activeSessionId });
 		} catch (error) {
 			if (isUnknownDaemonCommandError(error, "abort_bash")) {
+				throw new Error("the daemon is running an older build; restart the daemon and try again");
+			}
+			throw error;
+		}
+	}
+
+	async runUserPython(code: string, options?: { silent?: boolean; runId?: string }): Promise<UserPythonResult> {
+		if (!this.client.supportsServerCapability("user_python_exec")) {
+			throw new Error("the daemon does not support execute_python; restart the daemon and try again");
+		}
+		return this.requestData<UserPythonResult>(
+			{
+				type: "execute_python",
+				activeSessionId: this.activeSessionId,
+				code,
+				silent: options?.silent,
+				runId: options?.runId,
+			},
+			DAEMON_LONG_RUNNING_REQUEST_TIMEOUT_MS,
+		);
+	}
+
+	async abortUserPython(): Promise<void> {
+		try {
+			await this.requestOk({ type: "abort_python", activeSessionId: this.activeSessionId });
+		} catch (error) {
+			if (isUnknownDaemonCommandError(error, "abort_python")) {
 				throw new Error("the daemon is running an older build; restart the daemon and try again");
 			}
 			throw error;

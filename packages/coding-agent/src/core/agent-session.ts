@@ -181,7 +181,7 @@ import {
 	validateGoalObjective,
 } from "./goals.js";
 import { resolveImageModelOverride } from "./image-model-routing.js";
-import type { HostRequestHandlers, KernelSentAgentMessage } from "./kernel/index.js";
+import type { ExecuteResult, HostRequestHandlers, KernelAttachment, KernelSentAgentMessage } from "./kernel/index.js";
 import { type RestoreResult, snapshotPathIn } from "./kernel/state-snapshot.js";
 import type { AcpMcpServerConfig } from "./mcp/acp-mcp-types.js";
 import type { McpManager } from "./mcp/mcp-manager.js";
@@ -411,6 +411,17 @@ type RlmChildStableSnapshot = Omit<RlmChildAgentSnapshot, "lastActivityAt" | "ac
 
 export type CompactionReason = "manual" | "threshold" | "overflow" | "requested";
 
+export interface UserPythonResult {
+	stdout: string;
+	stderr: string;
+	result?: string;
+	status: "ok" | "error" | "aborted";
+	error?: ExecuteResult["error"];
+	attachments?: KernelAttachment[];
+	backgroundOutput?: string;
+	durationMs: number;
+}
+
 export type AgentSessionEvent =
 	| AgentEvent
 	| {
@@ -483,6 +494,14 @@ export type AgentSessionEvent =
 			transient?: boolean;
 			runId?: string;
 	  }
+	| {
+			type: "user_python_start";
+			code: string;
+			runId?: string;
+			silent: boolean;
+	  }
+	| { type: "user_python_output"; chunk: string; name: "stdout" | "stderr"; runId?: string }
+	| { type: "user_python_end"; result: UserPythonResult; runId?: string }
 	| { type: "refine_complete"; result: RefinementResult }
 	| { type: "refine_failed"; error: string };
 
@@ -1648,6 +1667,7 @@ export class AgentSession {
 	private _harnessDigestPending = false;
 
 	private _bashAbortControllers = new Set<AbortController>();
+	private _userPythonAbortControllers = new Set<AbortController>();
 	private _userBashRunning = false;
 	private _userBashAbortRequested = false;
 	private _pendingBashMessages: BashExecutionMessage[] = [];
@@ -14201,6 +14221,74 @@ export class AgentSession {
 		} finally {
 			this._bashAbortControllers.delete(abortController);
 			this._notifySessionInputCheckpointChange();
+		}
+	}
+
+	/**
+	 * Execute Python directly in the session's persistent IPython kernel without
+	 * adding the code or its output to the model prompt context or starting an LLM turn.
+	 * Non-silent runs emit user_python_start, user_python_output, and user_python_end
+	 * session events so every attached client can render the cell.
+	 */
+	async runUserPython(
+		code: string,
+		opts?: { silent?: boolean; runId?: string; signal?: AbortSignal },
+	): Promise<UserPythonResult> {
+		const silent = opts?.silent ?? false;
+		const runId = opts?.runId;
+		const abortController = new AbortController();
+		const signal = opts?.signal ? AbortSignal.any([opts.signal, abortController.signal]) : abortController.signal;
+		this._userPythonAbortControllers.add(abortController);
+		if (!silent) this._emit({ type: "user_python_start", code, runId, silent });
+		const startedAt = Date.now();
+		try {
+			const provisioner = this._ipythonKernelProvisioner;
+			if (!provisioner) {
+				throw new Error("The Python kernel is not available in this session");
+			}
+			const manager = await provisioner.ensure(undefined, signal);
+			const r = await manager.execute(code, {
+				internal: false,
+				signal,
+				onStream: silent
+					? undefined
+					: (chunk, name) => this._emit({ type: "user_python_output", chunk, name, runId }),
+			});
+			const result: UserPythonResult = {
+				stdout: r.stdout,
+				stderr: r.stderr,
+				result: r.result,
+				status: r.status,
+				error: r.error,
+				attachments: r.attachments,
+				backgroundOutput: r.backgroundOutput,
+				durationMs: r.durationMs,
+			};
+			if (!silent) this._emit({ type: "user_python_end", result, runId });
+			return result;
+		} catch (error) {
+			const result: UserPythonResult = {
+				stdout: "",
+				stderr: "",
+				status: signal.aborted ? "aborted" : "error",
+				error: {
+					ename: error instanceof Error ? error.name : "Error",
+					evalue: error instanceof Error ? error.message : String(error),
+					traceback: [],
+				},
+				durationMs: Date.now() - startedAt,
+			};
+			if (!silent) this._emit({ type: "user_python_end", result, runId });
+			return result;
+		} finally {
+			this._userPythonAbortControllers.delete(abortController);
+			this._notifySessionInputCheckpointChange();
+		}
+	}
+
+	abortUserPython(): void {
+		for (const controller of this._userPythonAbortControllers) {
+			controller.abort();
 		}
 	}
 

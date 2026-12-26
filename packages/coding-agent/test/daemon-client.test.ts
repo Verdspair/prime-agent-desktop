@@ -246,7 +246,41 @@ describe("DaemonClient", () => {
 			activeSessionId: "active-1",
 			childId: "child-1",
 		});
-		await vi.waitFor(() => expect(socket.writes).toHaveLength(1));
+		expect(socket.writes).toHaveLength(1);
+		client.close();
+		await expect(request).rejects.toThrow("closed before the operation completed");
+	});
+
+	it("does not send execute_python to a daemon without user_python_exec", async () => {
+		const client = new DaemonClient("/tmp/prime-agent.sock");
+		const connect = client.connect();
+		const socket = netMock.sockets[0]!;
+		socket.emit("connect");
+		await connect;
+		emitHello(socket, DAEMON_PROTOCOL_VERSION, [], DAEMON_SCHEMA_REVISION);
+
+		await expect(
+			client.request({ type: "execute_python", activeSessionId: "active-1", code: "1 + 1" }),
+		).rejects.toThrow("does not support user_python_exec");
+		expect(socket.writes).toEqual([]);
+		client.close();
+	});
+
+	it("sends execute_python to a daemon advertising user_python_exec", async () => {
+		const client = new DaemonClient("/tmp/prime-agent.sock");
+		const connect = client.connect();
+		const socket = netMock.sockets[0]!;
+		socket.emit("connect");
+		await connect;
+		emitHello(socket, DAEMON_PROTOCOL_VERSION, ["user_python_exec"], DAEMON_SCHEMA_REVISION);
+
+		const request = client.request({
+			type: "execute_python",
+			activeSessionId: "active-1",
+			code: "1 + 1",
+			silent: true,
+		});
+		expect(socket.writes).toHaveLength(1);
 		client.close();
 		await expect(request).rejects.toThrow("closed before the operation completed");
 	});
@@ -331,7 +365,7 @@ describe("DaemonClient", () => {
 			message: "hello",
 			admissionId: "a-1",
 		});
-		await vi.waitFor(() => expect(socket.writes).toHaveLength(1));
+		expect(socket.writes).toHaveLength(1);
 		client.close();
 		await expect(request).rejects.toThrow("closed before the operation completed");
 	});

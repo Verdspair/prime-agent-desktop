@@ -4772,6 +4772,25 @@ export class AgentDaemon {
 				return success(command.id, "abort_bash");
 			}
 
+			case "execute_python": {
+				const state = this.getSessionState(command.activeSessionId);
+				try {
+					const result = await state.runtime.session.runUserPython(command.code, {
+						silent: command.silent,
+						runId: command.runId,
+					});
+					return success(command.id, "execute_python", result);
+				} finally {
+					this.scheduleRosterFlush();
+				}
+			}
+
+			case "abort_python": {
+				const state = this.getSessionState(command.activeSessionId);
+				state.runtime.session.abortUserPython();
+				return success(command.id, "abort_python");
+			}
+
 			case "cancel_rlm_child": {
 				const state = this.getSessionState(command.activeSessionId);
 				const cancelled = state.runtime.session.cancelRlmChildRun(command.childId);

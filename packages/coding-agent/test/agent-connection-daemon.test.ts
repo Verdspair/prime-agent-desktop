@@ -447,6 +447,15 @@ class FakeDaemonClient {
 					success: true,
 					data: { cancelled: command.childId === "child-1" },
 				};
+			case "execute_python":
+				return {
+					type: "response",
+					command: command.type,
+					success: true,
+					data: { stdout: command.silent ? "" : "2", stderr: "", status: "ok", durationMs: 1 },
+				};
+			case "abort_python":
+				return { type: "response", command: command.type, success: true };
 			case "execute_bash":
 				if (command.command === "stale-daemon") {
 					return {
@@ -4151,5 +4160,25 @@ describe("DaemonAgentConnection deferred session events", () => {
 		stale.serverCapabilities.add("abort_and_send_queued");
 		await expect(send(stale)).resolves.toBeUndefined();
 		expect(stale.requests.map(({ type }) => type)).toEqual(["abort_and_send_queued", "abort"]);
+	});
+
+	it("runs and aborts user Python through the daemon only when user_python_exec is advertised", async () => {
+		const capable = new FakeDaemonClient();
+		capable.serverCapabilities.add("user_python_exec");
+		const connection = new DaemonAgentConnection(asDaemonClient(capable), "active-1");
+		const result = await connection.runUserPython("1 + 1", { silent: true, runId: "run-1" });
+		expect(result.stdout).toBe("");
+		expect(result.status).toBe("ok");
+		await expect(connection.abortUserPython()).resolves.toBeUndefined();
+		expect(capable.requests).toEqual([
+			{ type: "execute_python", activeSessionId: "active-1", code: "1 + 1", silent: true, runId: "run-1" },
+			{ type: "abort_python", activeSessionId: "active-1" },
+		]);
+		expect(capable.requestTimeouts[0]).toBe(24 * 60 * 60 * 1000);
+
+		const older = new FakeDaemonClient();
+		const olderConnection = new DaemonAgentConnection(asDaemonClient(older), "active-1");
+		await expect(olderConnection.runUserPython("1 + 1")).rejects.toThrow("does not support execute_python");
+		expect(older.requests).toEqual([]);
 	});
 });

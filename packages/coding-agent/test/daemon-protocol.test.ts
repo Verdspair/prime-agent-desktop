@@ -276,4 +276,19 @@ describe("daemon protocol helpers", () => {
 		expect(isSessionSummary({ id: "worker-1", sessionId: "session-1", cwd: "/repo" })).toBe(true);
 		expect(isSessionSummary({ id: "worker-1", sessionId: "session-1" })).toBe(false);
 	});
+
+	describe("execute_python protocol compatibility", () => {
+		it("advertises user_python_exec and classifies commands on the session plane", () => {
+			expect(DAEMON_DEFAULT_SERVER_CAPABILITIES).toContain("user_python_exec");
+			expect(DAEMON_COMMAND_COMPATIBILITY.execute_python).toEqual({
+				minProtocol: 7,
+				minSchemaRevision: 31,
+				capability: "user_python_exec",
+			});
+			expect(isSessionPlaneDaemonCommand("execute_python")).toBe(true);
+			expect(isSessionPlaneDaemonCommand("abort_python")).toBe(true);
+			expect(DAEMON_COMMAND_TYPES.has("execute_python")).toBe(true);
+			expect(WORKER_DAEMON_COMMAND_TYPES.has("execute_python")).toBe(true);
+		});
+	});
 });

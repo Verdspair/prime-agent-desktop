@@ -1,6 +1,7 @@
 import type { AgentEvent, AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, ImageContent, Model, ServiceTier, TextContent, Transport, Usage } from "@earendil-works/pi-ai";
 import type { AgentSessionMessageReceipt, AgentSessionMessageSafetyStatus } from "../../core/agent-messages.js";
+import type { UserPythonResult } from "../../core/agent-session.js";
 import type { AuthSourceToken } from "../../core/auth-storage.js";
 import type { AgentAutonomousStatus } from "../../core/autonomous.js";
 import type { BashResult } from "../../core/bash-executor.js";
@@ -626,6 +627,9 @@ export type AgentConnectionSessionEvent =
 	| { type: "goal_update"; goal: GoalState }
 	| { type: "bash_start"; command: string; excludeFromContext: boolean; transient?: boolean; runId?: string }
 	| { type: "bash_output"; chunk: string }
+	| { type: "user_python_start"; code: string; runId?: string; silent: boolean }
+	| { type: "user_python_output"; chunk: string; name: "stdout" | "stderr"; runId?: string }
+	| { type: "user_python_end"; result: UserPythonResult; runId?: string }
 	| {
 			type: "bash_end";
 			exitCode: number | undefined;
@@ -767,6 +771,8 @@ export interface AgentConnection {
 	executeBash(command: string, options?: AgentConnectionExecuteBashOptions): Promise<void>;
 	executeBashAndWait(command: string): Promise<BashResult>;
 	abortBash(): Promise<void>;
+	runUserPython(code: string, options?: { silent?: boolean; runId?: string }): Promise<UserPythonResult>;
+	abortUserPython(): Promise<void>;
 
 	setModel(provider: string, modelId: string): Promise<AgentConnectionModel>;
 	cycleModel(direction?: "forward" | "backward"): Promise<AgentConnectionModelCycleResult | undefined>;
