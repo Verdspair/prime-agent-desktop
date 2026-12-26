@@ -1,139 +1,257 @@
-<p align="center">
-  <a href="https://primeintellect.ai">
-    <picture>
-      <source media="(prefers-color-scheme: light)" srcset="https://github.com/user-attachments/assets/40c36e38-c5bd-4c5a-9cb3-f7b902cd155d">
-      <source media="(prefers-color-scheme: dark)" srcset="https://github.com/user-attachments/assets/6414bc9b-126b-41ca-9307-9e982430cde8">
-      <img alt="Prime Intellect" src="https://github.com/user-attachments/assets/6414bc9b-126b-41ca-9307-9e982430cde8" width="312" style="max-width: 100%;">
-    </picture>
-  </a>
-</p>
+# Prime Agent Desktop
 
-<h3 align="center">
-Prime Agent: A Self-Improving RLM Harness
-</h3>
+**Version 0.9.9** | Native GPU desktop client for [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent)
 
-<p align="center">
-  <a href="packages/coding-agent/docs/index.md">Documentation</a> &bull;
-  <a href="https://github.com/PrimeIntellect-ai/verifiers">Verifiers</a> &bull;
-  <a href="https://github.com/PrimeIntellect-ai/prime-rl">PRIME-RL</a>
-</p>
+Prime Agent Desktop is a native, GPU-rendered desktop client built on top of the official Prime Agent TypeScript monorepo (version-aligned with Prime Agent `0.9.9`). The interface is written in **Rust + GPUI**: no Electron, no Chromium process tree, and no WebView2 runtime. It talks to the official Prime Agent TypeScript runtime over a local Windows Named Pipe bridge, so your sessions, subagents, model tools, and Python variables belong to the real Prime Agent daemon and its persistent IPython kernel.
 
-<p align="center">
-  <a href="https://github.com/PrimeIntellect-ai/prime-agent/actions/workflows/ci.yml">
-    <img src="https://github.com/PrimeIntellect-ai/prime-agent/actions/workflows/ci.yml/badge.svg" alt="CI" />
-  </a>
-  <a href="https://github.com/PrimeIntellect-ai/prime-agent/actions/workflows/build-binaries.yml">
-    <img src="https://github.com/PrimeIntellect-ai/prime-agent/actions/workflows/build-binaries.yml/badge.svg" alt="Build Binaries" />
-  </a>
-  <a href="https://arxiv.org/abs/2608.23552">
-    <img src="https://img.shields.io/badge/arXiv-2608.23552-b31b1b.svg" alt="arXiv" />
-  </a>
-</p>
+---
 
-<p align="center">
-  <a href="https://trendshift.io/repositories/104249?utm_source=repository-badge&amp;utm_medium=badge&amp;utm_campaign=badge-repository-104249" target="_blank" rel="noopener noreferrer">
-    <img src="https://trendshift.io/api/badge/repositories/104249" alt="PrimeIntellect-ai%2Fprime-agent | Trendshift" width="250" height="55" />
-  </a>
-</p>
+## Overview & Features
 
-Prime Agent is an open-source coding and research agent for general and long-running work. It is designed around two core abstractions:
+### Native GPU window and custom chrome
 
-- The **[Recursive Language Model (RLM)](https://www.primeintellect.ai/blog/rlm)** treats context as variables (*prompt-as-a-variable*) and tools like recursive subagents as function calls (*programmatic tool /sub-agent calling*) inside a persistent REPL.
-- The **[Continual Harness](https://arxiv.org/abs/2605.09998)** stores supplemental prompts, memories, skill descriptions, and reusable subagent specifications as durable state that Prime Agent can refine through small, evidence-backed updates, local to the session by default.
+- **Rust + GPUI rendering**: rendered directly through GPUI on the GPU, with no DOM layout pass and no browser runtime dependency.
+- **Native window chrome**: self-drawn title bar with minimize, maximize / restore, and close buttons. Dragging the blank title-bar area moves the window, and maximize / restore redraws immediately with no white flash or unpainted border.
+- **Typography**: bundled **Maple Mono NF CN** (Regular, SemiBold, Bold, Italic) is the default font, with full Nerd Font glyph coverage for file, branch, tool, and agent icons.
 
-## Install
+### Agents as first-class citizens
 
-Install the latest stable release on macOS or Linux:
+Prime Agent spawns child agents through `rlm.spawn(...)`. Prime Agent Desktop treats that family tree as primary navigation rather than burying subagents inside tool output:
 
-```bash
-curl --proto '=https' --proto-redir '=https' -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh
+- **Project-grouped sidebar with topology tree**: the sidebar groups sessions by project and renders parent, child, and sibling spawn relationships as a live tree. Virtualized rendering keeps the tree responsive with 1000+ sessions and deeply nested hierarchies.
+- **Precise context menu**: right-clicking a tree row opens its context menu exactly at the mouse position, with automatic edge flipping near window boundaries.
+- **Configurable click behavior**: single-click behavior is configurable in Settings. The default replaces the main conversation pane binding. You can switch it to **Focus only** (reveal the agent without rebinding the main pane) or **New split** (open it in a new pane). Holding `Ctrl` or `Shift` temporarily overrides the configured default per click.
+- **Flow-preserving cards**:
+  - **Agent Message cards**: clicking the card body expands or collapses the full message in place, keeping scroll position and conversation flow. Only the dedicated jump button rebinds the current pane to that agent.
+  - **Spawn cards**: clicking a Spawn card directly focuses the spawned child agent's live session so you can watch or continue its work immediately.
+
+### IPython as the foundation and `/py` direct execution
+
+Prime Agent runs its tools, skills, and subagent orchestration in a persistent IPython kernel. Prime Agent Desktop exposes that kernel directly:
+
+- **Rich Python cells**: syntax-highlighted code cells with streaming stdout / stderr, expression results, formatted tracebacks, and diffs.
+- **Python `/py` direct kernel execution**: `/py <code>` sends code straight to the current agent's real, persistent IPython namespace through `AgentSession.runUserPython` (`execute_python` / `user_python_exec`). It never goes through an LLM prompt, never triggers a model turn, and never pollutes model context. Your variables, imports, helper functions, and `rlm` identity are the exact ones the agent itself uses.
+
+### Debugger-grade Inspect panel
+
+The **Inspect** panel is a live debugger for the target agent's Python namespace:
+
+- **Pin / Watch pinning**: pin or watch important variables at the top of the panel so they stay visible as the namespace changes.
+- **Double-click inline edit**: double-click a variable value to edit it inline; the edit runs as a Python assignment in the target kernel.
+- **Delete confirmation**: deleting a variable requires a second confirmation step before it is removed from kernel state.
+- **Mini Eval**: a bottom input bar evaluates expressions silently (`silent = true`) to inspect types, shapes, slices, or helper state without emitting chat cells.
+- **Target Agent Lock**: locking the Inspect target keeps it bound to the chosen agent even when keyboard focus or the main conversation pane moves to another agent.
+- **Rich previews**: pandas DataFrames render as scrollable table grids, PNG / image values render inline, and rich objects render an HTML preview.
+- **Dirty change markers**: variables whose values changed since the last refresh are highlighted with a **Dirty** indicator so kernel mutations stand out immediately.
+
+### Chat inline image gallery and Lightbox modal
+
+The TUI can only print an `[image]` placeholder for image output. Prime Agent Desktop renders images inline:
+
+- **Compact gallery**: multiple images in a message or tool result sit side by side in a compact gallery labeled with their file names.
+- **Lightbox modal**: clicking an image opens a centered modal viewer.
+  - Mouse wheel zooms centered on the cursor position.
+  - Click-and-drag pans around large images.
+  - Double-click toggles between **1:1 native size** and **Fit to viewport**.
+  - A bottom toolbar provides zoom in / out, 1:1, fit, and reset controls, alongside keyboard shortcuts (`+` / `=` zoom in, `-` zoom out, `0` fit, `1` 1:1, `Escape` close).
+
+### Tiling Pane UX and presets
+
+Three layout presets reorganize the workspace around your current task:
+
+| Preset | Shortcut | Layout intent |
+| --- | --- | --- |
+| **Focus** | `Alt+1` | Primary conversation plus trace ledger for deep reading |
+| **Command** | `Alt+2` | Multi-agent supervision: parent, child sessions, and topology graph side by side |
+| **Debug** | `Alt+3` | Conversation plus Python Inspect and kernel tooling |
+
+- **Conversation slots vs tool slots**: conversation slots rebind to whichever agent you select. Tool slots use tabs (**Inspect / Trace / Graph**) so debugger and topology views keep their state and do not disappear when you switch agents.
+- **Pane lock and zoom**: lock a pane to pin its target agent or tool binding, and zoom a pane to temporarily maximize its leaf without losing the surrounding layout.
+
+### Themes
+
+Themes are loaded from external JSON files (`assets/themes/*.json`) so colors can be edited or extended without recompiling:
+
+- **Default**: `Neutral Graphite`.
+- **Bundled alternatives**: `Warm Slate` and `Cool Abyss`.
+- **Optional artistic themes**: `Trans Aurora` and `Trans Kawaii`. These themes support background gradients, diagonal ribbon bands, soft aurora glow shapes, translucent cards, and blue-pink gradient accent bars.
+
+Use `Ctrl+Shift+T` to cycle loaded themes or `Ctrl+,` to open Settings.
+
+---
+
+## Architecture
+
+Prime Agent Desktop keeps the official TypeScript runtime and Python kernel authoritative. The Rust client never reimplements agent state machines; it renders state and sends commands through the bridge:
+
+```text
++---------------------------+        Windows Named Pipe         +------------------------------+
+|  GPUI native client       |     NDJSON JSON-RPC 2.0 framing    |  TS `prime-agent-gui-host`   |
+|  (Rust + gpui-kit)        | <-------------------------------> |  (packages/gui-host)         |
+|  - Sidebar & tree         |   requests / responses / events   |  - GUI protocol & routing    |
+|  - Tiling panes & cards   |                                   |  - Event fan-out to sockets  |
+|  - Inspect & Lightbox     |                                   |                              |
++---------------------------+                                   +--------------+---------------+
+                                                                               |
+                                                                               | `DaemonClient` /
+                                                                               | `DaemonAgentConnection`
+                                                                               v
++---------------------------+     NDJSON over daemon socket     +------------------------------+
+|  Persistent IPython       | <-------------------------------> |  Prime Agent Daemon          |
+|  kernel of target Agent   |     session events & results      |  (official 0.9.9 runtime)    |
+|  - namespace & variables  |                                   |  - sessions, subagents, auth |
+|  - `runUserPython` exec   |                                   |  - compaction, resume        |
++---------------------------+                                   +--------------+---------------+
+                                                                               |
+                                                                               | kernel RPC
+                                                                               v
+                                                              (target Agent's IPython kernel)
 ```
 
-## Why Prime Agent
+- **NDJSON JSON-RPC over Windows Named Pipe**: the GPUI client and `prime-agent-gui-host` exchange newline-delimited JSON-RPC requests, responses, and streaming notifications.
+- **Official daemon bindings**: `gui-host` connects through Prime Agent's `DaemonClient` and `DaemonAgentConnection`, receiving streamed messages, tool calls, subagent lifecycle events, and image attachments.
+- **Direct kernel path**: `/py` and Inspect evaluations run through the daemon's user-Python execution path on the target session's existing IPython kernel, sharing namespace and `rlm` context without starting an LLM turn.
 
-Prime Agent combines a persistent Python control environment with durable harness state, so useful working context and reusable operating patterns can outlive a single chat window.
+---
 
-- **Everything is programmatic:** a persistent Python REPL is the built-in model tool; file operations, shell commands, tool use, subagents, and context management happen through code.
-- **Subagents are built in:** `rlm.spawn(...)` spawns real child agents for parallel or background work and returns their results programmatically.
-- **The harness can improve:** `/refine` reviews the current trajectory and can apply small, evidence-backed updates to supplemental harness state. It never rewrites the immutable base system prompt, and recorded snapshots support rollback.
-- **Skills are executable:** skills are importable Python packages, and the built-in skill creator can turn recurring workflows into project or personal skills.
-- **Sessions run in the background:** daemon-backed agents keep running when the terminal disconnects and can be reattached later.
-- **Agents communicate directly:** running agents can exchange messages and orchestrate one another without routing everything through the user.
-- **Long tasks keep moving:** automatic compaction, persistent goals, heartbeats, schedules, autonomous mode, and retained subagents preserve progress across turns and terminal sessions.
+## Data isolation
 
-## Getting Started
+Prime Agent Desktop is designed to run **alongside** your existing Prime Agent CLI / TUI sessions without hijacking or shutting them down:
 
-Start Prime Agent from the repository or directory you want it to work in:
+- **Dedicated daemon endpoint**: Desktop connects to its own daemon socket `\\.\pipe\prime-agent-desktop-daemon` rather than attaching to the default CLI daemon pipe.
+- **Dedicated GUI bridge pipe**: the release launcher binds `prime-agent-gui-host` and the Rust client to `\\.\pipe\prime-agent-gui-desktop`.
+- **Dedicated Python kernel environment**: Desktop points `PRIME_AGENT_KERNEL_PYTHON` at its own isolated kernel venv interpreter (with `prime-agent-runtime` and `dill` installed), separate from the CLI's managed `kernel-venv`.
 
-```bash
-cd /path/to/project
-prime-agent
+Because daemon pipe, bridge pipe, and kernel Python are all distinct, launching or closing Prime Agent Desktop does not kill, restart, or evict sessions running in the Prime Agent CLI or TUI. Global settings and saved transcripts still live under `~/.prime/agent/` unless configured otherwise.
+
+---
+
+## Installation & Usage
+
+### System requirements
+
+- **OS**: Windows 10 (1809+) or Windows 11, x64, with a DirectX 11 capable GPU and current graphics drivers.
+- **Runtime prerequisites**: the release bundle includes the prebuilt Rust binary, bundled `gui-host` bridge script, `assets/` (fonts, themes, layouts, icon, slash-command metadata), and the launcher scripts. You still need:
+  - **Node.js 24** (or compatible Node 22+ runtime; Node 24 recommended) on `PATH` to run `prime-agent-gui-host`.
+  - A Python environment with `prime-agent-runtime` and `dill` for the Desktop kernel (or an existing Prime Agent `0.9.9` checkout to provision it).
+
+### Quick start from the release zip
+
+1. Download `prime-agent-desktop-0.9.9-win-x64.zip` from GitHub Releases.
+2. Extract it to a folder such as `C:\Tools\prime-agent-desktop`. Keep `assets/`, `prime-agent-gui-host.mjs`, and the `.cmd` scripts together in that folder.
+3. Double-click **`start-prime-agent-desktop.cmd`**.
+
+The launcher starts `prime-agent-gui-host` on `\\.\pipe\prime-agent-gui-desktop` (starting or attaching to the Desktop daemon on `\\.\pipe\prime-agent-desktop-daemon` with the isolated kernel Python), then launches `prime-agent-desktop.exe` with the bundle folder as the working directory so relative `assets/fonts` and `assets/themes` paths resolve correctly.
+
+> If you move or pin a shortcut to the bundle, set **Start in** to the extracted bundle root. Fonts, themes, and `interaction_prefs` / `gui_prefs.json` are resolved relative to the working directory.
+
+### Configuration reference
+
+| Setting / environment variable | Purpose |
+| --- | --- |
+| `PRIME_AGENT_KERNEL_PYTHON` | Path to the `python.exe` of the dedicated Desktop kernel venv (must have `prime-agent-runtime` and `dill`). |
+| `PA_GUI_PIPE` | Overrides the GUI bridge Named Pipe. Desktop default: `\\.\pipe\prime-agent-gui-desktop`. |
+| Desktop daemon socket | `\\.\pipe\prime-agent-desktop-daemon` (kept separate from the CLI daemon socket). |
+| `PA_DAEMON_CLI_ENTRY` / `PA_CLI_ENTRY` | Optional explicit path to Prime Agent `cli.js` used by the bridge. |
+| `PA_GUI_REQUEST_TIMEOUT_MS` | Bridge request timeout in milliseconds (default `60000`). |
+
+---
+
+## Building from Source
+
+### Toolchain requirements and why they are pinned
+
+- **Node 24** and `npm` with **npm workspaces**: the TypeScript side is built inside the official Prime Agent monorepo. Workspace packages (`@earendil-works/pi-coding-agent`, `@earendil-works/pi-agent-core`, and `prime-agent-gui-host`) resolve each other through workspace links, and `esbuild` bundles the bridge from workspace sources.
+- **Rust `nightly-2026-10-31`** (with `rust-src`): GPUI and `gpui-kit` depend on unstable Rust features and exact crate/toolchain expectations (including Cargo metadata and std internals). Building on stable Rust or an unpinned newer nightly fails or produces subtle layout/rendering breakages, so the release pins `nightly-2026-10-31`.
+- **Visual Studio 2022 Build Tools** with the **Desktop development with C++** workload (MSVC linker and Windows SDK), including `rc.exe` so `winresource` can embed `assets/icon.ico` and file version metadata into the `.exe`.
+
+### Steps
+
+1. Check out the official Prime Agent monorepo at version `0.9.9` (branch / tag matching Desktop `0.9.9`, which includes the `user_python_exec` / `runUserPython` daemon support and the `prime-agent-gui-host` package under `packages/gui-host`).
+
+2. Install workspace dependencies and build the TypeScript packages with Node 24:
+
+```powershell
+npm install
+npm run build --workspace=packages/coding-agent
+npm run build --workspace=packages/gui-host
 ```
 
-On first launch, run `/login` to choose a subscription or API-key provider. Prime Agent works in the current directory and can run commands and modify files there. Use a disposable clone, clean worktree, or another checkpoint you can inspect and restore.
+3. Install the pinned Rust toolchain:
 
-> [!WARNING]
-> Prime Agent executes model-generated Python and project commands with your user permissions. Its worker and kernel processes improve lifecycle isolation and recovery; they are **not** a security sandbox. Review changes and use trusted repositories, instructions, skills, and extensions only. Run untrusted code or instructions in an external sandbox or restricted environment.
-
-Useful commands:
-
-```bash
-prime-agent agents                   # Browse running, idle, and saved sessions
-prime-agent attach <agent>           # Reattach to a running session
-prime-agent --resume [path|id]       # Browse sessions or resume one directly
-prime-agent status                   # Inspect background service state
-prime-agent doctor [--fix]           # Inspect or repair background services
-prime-agent update [--force]         # Update Prime Agent
-prime-agent shutdown [--force]       # Stop every agent, worker, and background service
+```powershell
+rustup toolchain install nightly-2026-10-31 --component rust-src
 ```
 
-## Built for Long-Running Work
-Prime Agent is built for long-running work, especially for evaluations in research. These features are available in the TUI, and when run autonomously.
+4. Build the native Rust client and assemble the portable release bundle from `packages/desktop`:
 
-- **Continual Harness:** `/refine` can persist focused, reviewable lessons as supplemental prompts, memories, reusable skill descriptions, or subagent specifications, with recorded refinement history. It does not replace packaging and reviewing new executable skills.
-- **Direct agent-to-agent communication:** running agents and retained subagents can discover one another, exchange messages, and steer active work.
-- **Daemon-backed continuity:** active sessions, Python REPL state, schedules, and subagents keep running when the terminal detaches and can be reattached later.
-- **Heartbeats and schedules:** `/heartbeat`, `rlm_heartbeat`, and `prime-agent schedule` can re-enter a session periodically or at a specific time.
-- **Persistent goals:** `/goal` keeps an objective and its progress active across turns until it is completed, paused, or cleared.
-- **Bounded autonomous mode:** `/autonomous` continues within configured turn, token, and time budgets and can run user-defined quality gates. A passed gate checks only what that gate verifies; reaching a limit does not imply task success.
+```powershell
+cd packages/desktop
+npm run build
+node scripts/pack-portable.mjs
+```
 
-## Documentation
+The portable archive `prime-agent-desktop-0.9.9-win-x64.zip` is written with `prime-agent-desktop.exe`, `assets/`, the self-contained `prime-agent-gui-host.mjs` bridge, and the bundled TypeScript `runtime/` and `node_modules/` payload. All bridge imports use relative paths, so the extracted folder works from any directory.
 
-- [Quickstart](packages/coding-agent/docs/quickstart.md) — install, authenticate, and run a first session
-- [Usage and CLI reference](packages/coding-agent/docs/usage.md) — commands, sessions, autonomous limits, and output modes
-- [Long-running and background agents](packages/coding-agent/docs/long-running-agents.md) — detach and reattach, goals, heartbeats, and schedules
-- [RLM programming model](packages/coding-agent/docs/rlm.md) — the persistent Python REPL, subagents, skills, and the trust model
-- [JSON mode](packages/coding-agent/docs/json.md) and [RPC mode](packages/coding-agent/docs/rpc.md) — headless automation and integrations
-- [Skills](packages/coding-agent/docs/skills.md) — install and create reusable capabilities
-- [Provider setup](packages/coding-agent/docs/providers.md) — subscription and API-key providers
-- [Architecture overview](packages/coding-agent/docs/architecture.md) — daemon, worker, kernel, and persistence boundaries
-- [Development](packages/coding-agent/docs/development.md) — build and run from source
+---
 
-## Contributing
+## Keyboard Shortcuts
 
-Start with a GitHub Discussion for [general questions](https://github.com/PrimeIntellect-ai/prime-agent/discussions/categories/general), [bug reports](https://github.com/PrimeIntellect-ai/prime-agent/discussions/categories/bug-reports), and [feature requests](https://github.com/PrimeIntellect-ai/prime-agent/discussions/categories/feature-requests). Maintainers promote accepted work into Issues, and pull requests are reviewed from maintainers and vouched contributors.
+| Shortcut | Action |
+| --- | --- |
+| `Alt+1` / `Alt+2` / `Alt+3` | Apply **Focus** / **Command** / **Debug** layout preset |
+| `Alt+/` | Toggle the left agent sidebar |
+| `Ctrl+,` | Open or close Settings (themes, fonts, click behavior) |
+| `Ctrl+Shift+T` | Cycle loaded JSON themes |
+| `Ctrl` / `Shift` (hold while clicking sidebar row) | Temporarily override configured click behavior (new split / focus override) |
+| Double-click variable in Inspect | Edit the variable value inline |
+| `+` or `=` (Lightbox) | Zoom in |
+| `-` (Lightbox) | Zoom out |
+| `0` (Lightbox) | Fit image to viewport |
+| `1` or double-click (Lightbox) | Toggle 1:1 native size vs fit |
+| `Escape` | Close the active modal or image Lightbox |
 
-Read the [contribution guidelines](CONTRIBUTING.md) for the full process. Report security vulnerabilities privately by following the [security policy](SECURITY.md).
+Mouse actions: drag pane headers or splitters to rearrange or resize, use the lock toggle on a pane header to lock its target, and use zoom on a pane header to maximize or restore it.
 
-## Acknowledgements
+---
 
-Our agent and TUI is built on top of [`pi`](https://github.com/earendil-works/pi). We thank the authors of `pi` for their valuable work.
+## Built-in Slash Commands
+
+| Command | Usage | Description |
+| --- | --- | --- |
+| `/py` | `/py <code>` | Execute Python directly in the current agent's persistent IPython kernel. No LLM prompt and no model context mutation. |
+| `/layout` | `/layout [focus\|command\|debug]` | Switch tiling layout preset. |
+| `/agent` | `/agent [name]` | Focus or open a specific agent in a conversation slot. |
+| `/model` | `/model [search]` | Open the model selector or filter models. |
+| `/effort` | `/effort [level]` | Set the thinking / reasoning effort level. |
+| `/fast` | `/fast` | Toggle OpenAI Fast mode. |
+| `/tier` | `/tier [default\|flex\|priority\|auto]` | Show or set model service tier. |
+| `/settings` | `/settings` | Open the Settings modal. |
+
+Standard Prime Agent session commands exposed by the connected daemon (such as `/compact`, `/clear`, and `/fork`, where supported by the bridge) follow official Prime Agent behavior. Slash command metadata is loaded from `assets/slash_commands.json`.
+
+---
+
+## Known Limitations & Roadmap
+
+### Known limitations in 0.9.9
+
+- **Windows x64 only**: this release packages Windows x64 with Windows Named Pipes. macOS and Linux builds are not included.
+- **Bridge launch via launcher script**: `start-prime-agent-desktop.cmd` is required for the default experience because it coordinates bridge and Desktop daemon startup, pipes, and `PRIME_AGENT_KERNEL_PYTHON`. Starting the bridge automatically inside the Rust process is still on the roadmap.
+- **Kernel environment setup**: direct `/py` and Inspect mutation require a kernel interpreter with `prime-agent-runtime` and `dill` provided through `PRIME_AGENT_KERNEL_PYTHON`.
+- **Shared global settings directory**: auth, model catalog, and saved transcripts under `~/.prime/agent/` are shared with the official installation; runtime isolation comes from separate daemon and bridge pipes.
+
+### Roadmap
+
+- Auto-spawn and lifecycle supervision of `prime-agent-gui-host` and its isolated daemon directly from the Rust process, with pipe discovery handshakes.
+- Signed Windows installer (MSI or Inno Setup) in addition to the portable zip.
+- Notebook-style `/py` input history (`Up` / `Down`) and pinning evaluated cells into chat.
+- One-click review and apply of kernel `edit` diffs, plus per-child `git` worktree isolation controls.
+- Cross-platform GPUI packages for macOS and Linux with Unix domain socket transport.
+- Workspace trust policies and per-agent tool sandbox controls in the UI.
+
+---
 
 ## License
 
-Prime Agent is fully open source and released under the [MIT License](LICENSE).
-
-## Citation
-
-If you use this codebase in your research, please cite Prime Agent:
-
-```bibtex
-@article{karten2026prime,
-  title={Prime Agent: A Self-Improving RLM Harness},
-  author={Karten, Seth and Zhang, Alex L. and Thomas, Kevin and Müller, Sebastian and Bakouch, Elie and Auras, Daniel and Senghaas, Mika and Obeid, Fares and Dunas, Konstantin and Hagemann, Johannes and Jaghouar, Sami},
-  journal={arXiv preprint arXiv:2608.23552},
-  year={2026}
-}
-```
-
-Available at [https://arxiv.org/abs/2608.23552](https://arxiv.org/abs/2608.23552).
+MIT License. Upstream Prime Agent is Copyright (c) 2025 Mario Zechner and Copyright (c) 2026 Prime Intellect, licensed under the MIT License. Third-party fonts (Maple Mono NF CN) and bundled icon assets remain under their respective licenses.
