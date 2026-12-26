@@ -1,0 +1,1263 @@
+import { existsSync, realpathSync } from "node:fs";
+import { join as joinPath } from "node:path";
+import { dirname, resolve as resolvePath } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { ImageContent } from "@earendil-works/pi-ai";
+import {
+	collectDaemonClientEnv,
+	collectDaemonLaunchEnv,
+} from "../../coding-agent/src/modes/daemon/daemon-protocol.js";
+import type { SessionSummary } from "../../coding-agent/src/modes/daemon/daemon-session-list.js";
+import { DaemonClient } from "../../coding-agent/src/modes/daemon/daemon-client.js";
+import { defaultDaemonSocketPath } from "../../coding-agent/src/modes/daemon/daemon-socket.js";
+import { ensureInteractiveDaemonRunning } from "../../coding-agent/src/cli/daemon-launch.js";
+import { DaemonAgentConnection } from "../../coding-agent/src/modes/agent-connection/daemon-agent-connection.js";
+import type {
+	AgentConnectionEvent,
+	AgentConnectionExtensionUiResponse,
+	AgentConnectionSnapshot,
+	AgentConnectionState,
+	AgentConnectionModel,
+} from "../../coding-agent/src/modes/agent-connection/types.js";
+import { getAgentDir } from "../../coding-agent/src/config.js";
+import { SessionManager } from "../../coding-agent/src/core/session-manager.js";
+import { findExactModelReferenceMatch } from "../../coding-agent/src/core/model-resolver.js";
+import {
+	BUILTIN_SLASH_COMMANDS,
+	parseRefineCommandOptions,
+	resolveBuiltinSlashCommandName,
+} from "../../coding-agent/src/core/slash-commands.js";
+import {
+	BridgeError,
+	type ExtensionUiResponseParams,
+	type InspectAssignParams,
+	type InspectDeleteParams,
+	type InspectEvalParams,
+	type InspectListParams,
+	isRecord,
+	type PythonExecParams,
+	type PythonExecResult,
+	requireString,
+	type RpcEvent,
+	type RpcEventSink,
+} from "./protocol.js";
+import {
+	buildInspectDetailCode,
+	buildInspectListCode,
+	DirectReplKernel,
+} from "./kernel-runner.js";
+
+/** Structural subset of DaemonClient used by the bridge (allows mock injection). */
+export interface BridgeDaemonClient {
+	readonly isConnected: boolean;
+	connect(timeoutMs?: number): Promise<void>;
+	close(): void;
+	request(command: Record<string, unknown> & { type: string }, timeoutMs?: number): Promise<{ success: boolean; data?: unknown; error?: string }>;
+	waitForHello(timeoutMs?: number): Promise<unknown>;
+	onClose(listener: (error: Error) => void): () => void;
+	onMessage?(listener: (message: unknown) => void): () => void;
+	enableAutoReconnect?(options: { recoverDaemon: () => Promise<void>; timeoutMs?: number }): void;
+}
+
+/** Structural subset of DaemonAgentConnection used by the bridge. */
+export interface BridgeSessionConnection {
+	subscribe(listener: (event: AgentConnectionEvent) => void | Promise<void>): () => void;
+	getState(): Promise<AgentConnectionState>;
+	getInitialSnapshot(): Promise<AgentConnectionSnapshot>;
+	flushBufferedSessionEvents?(): Promise<void>;
+	getMessages?(): Promise<unknown>;
+	getCommands?(): Promise<unknown>;
+	listSavedSessions?(scope: "current" | "all"): Promise<unknown>;
+	getSessionStats?(): Promise<unknown>;
+	getModelCatalog?(): Promise<{ models: AgentConnectionModel[]; configuredProviders: string[] }>;
+	getAvailableModels?(): Promise<AgentConnectionModel[]>;
+	prompt(message: string, options?: { images?: ImageContent[]; streamingBehavior?: "steer" | "followUp"; queueIfBusy?: boolean }): Promise<void>;
+	abort(): Promise<void>;
+	abortCompaction?(): Promise<void>;
+	abortBash?(): Promise<void>;
+	watchSession(activeSessionId: string): Promise<{
+		subscribe(listener: (event: AgentConnectionEvent) => void | Promise<void>): () => void;
+		close(): Promise<void>;
+	} | undefined>;
+	newSession(options?: { parentSession?: string }): Promise<{ cancelled: boolean }>;
+	switchSession(sessionPath: string, options?: { cwdOverride?: string }): Promise<{ cancelled: boolean }>;
+	fork(entryId: string, options?: { position?: "before" | "at" }): Promise<{ cancelled: boolean; selectedText?: string }>;
+	compact(customInstructions?: string): Promise<unknown>;
+	setModel(provider: string, modelId: string): Promise<AgentConnectionModel>;
+	setThinkingLevel(level: ThinkingLevel): Promise<void>;
+	cycleModel?(direction?: "forward" | "backward"): Promise<unknown>;
+	cycleThinkingLevel?(): Promise<ThinkingLevel | undefined>;
+	setServiceTier?(serviceTier: "default" | "flex" | "priority" | "auto"): Promise<void>;
+	setSessionName(name: string): Promise<void>;
+	renameSavedSession(sessionPath: string, name: string): Promise<void>;
+	exportToHtml(outputPath?: string): Promise<string>;
+	exportToJsonl(outputPath?: string): Promise<string>;
+	reload(): Promise<void>;
+	importFromJsonl(inputPath: string, cwdOverride?: string): Promise<{ cancelled: boolean }>;
+	refine(options?: { instructions?: string; rollbackId?: string; global?: boolean }): Promise<unknown>;
+	startSideQuestion(id: string, question: string): Promise<void>;
+	respondToExtensionUiRequest(requestId: string, response: AgentConnectionExtensionUiResponse): Promise<void>;
+	setRlmMaxDepth(maxDepth: number, options?: { global?: boolean }): Promise<unknown>;
+	dispose(): Promise<void>;
+}
+
+export interface DaemonBridgeDeps {
+	createClient: (socketPath: string) => BridgeDaemonClient;
+	ensureDaemon: (socketPath: string, spawnCwd?: string) => Promise<void>;
+	attach: (client: BridgeDaemonClient, activeSessionId: string) => Promise<BridgeSessionConnection>;
+	createKernel: (options: { pythonPath?: string; cwd?: string; pythonPathEnv?: string }) => DirectReplKernel;
+}
+
+interface WatchedSession {
+	connectionId: string;
+	sessionId: string;
+	unsubscribe: () => void;
+	close?: () => Promise<void>;
+}
+
+interface SessionEntry {
+	key: string;
+	connection: BridgeSessionConnection;
+	unsubscribe: () => void;
+	activeSessionId?: string;
+	sessionId?: string;
+	cwd?: string;
+	sessionFile?: string;
+	model?: AgentConnectionModel;
+	kernel?: DirectReplKernel;
+	lastNamespaceSnapshot?: Record<string, { type: string; reprPreview: string }>;
+	daemonPythonSupported?: boolean;
+}
+
+const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+function canonicalPath(p: string): string {
+	try {
+		return realpathSync.native(p);
+	} catch {
+		return resolvePath(p);
+	}
+}
+
+function parseModelRef(model: string): { provider?: string; modelId: string } {
+	const slash = model.indexOf("/");
+	if (slash > 0) {
+		return { provider: model.slice(0, slash), modelId: model.slice(slash + 1) };
+	}
+	return { modelId: model };
+}
+
+function unwrapDaemonData(response: { success: boolean; data?: unknown; error?: string }): unknown {
+	if (!response.success) {
+		throw new BridgeError("daemon_error", response.error ?? "Daemon command failed");
+	}
+	return response.data;
+}
+
+export interface RawCodeRun {
+	stdout: string;
+	stderr: string;
+	resultRepr?: string;
+	images?: { mimeType: string; dataBase64: string; path?: string }[];
+	durationMs: number;
+	error?: string;
+	kernelSource: "daemon" | "fallback-isolated";
+}
+
+export class DaemonBridge {
+	private emitEvent: RpcEventSink = () => {};
+	private readonly deps: DaemonBridgeDeps;
+	private socketPath: string = process.env.PA_DAEMON_SOCKET || defaultDaemonSocketPath();
+	private client: BridgeDaemonClient | undefined;
+	private primary: SessionEntry | undefined;
+	private readonly sessions = new Map<string, SessionEntry>();
+	private readonly watchers = new Map<string, WatchedSession>();
+	private primaryCwd = process.cwd();
+	private connectPromise: Promise<unknown> | undefined;
+	private daemonReady = false;
+	private kernelPreludeReady = new WeakSet<DirectReplKernel>();
+
+	constructor(deps?: Partial<DaemonBridgeDeps>) {
+		this.deps = {
+			createClient: deps?.createClient ?? ((socketPath) => new DaemonClient(socketPath) as unknown as BridgeDaemonClient),
+			ensureDaemon: deps?.ensureDaemon ?? ((socketPath, spawnCwd) => ensureInteractiveDaemonRunning(socketPath, spawnCwd)),
+			attach:
+				deps?.attach ??
+				((client, activeSessionId) =>
+					DaemonAgentConnection.attach(client as never, activeSessionId, {
+						closeClientOnDispose: false,
+						deferSessionEvents: true,
+						sendClientEnv: true,
+						supportsExtensionUi: true,
+							recoverDaemon: () => this.ensureDaemon(),
+					}) as Promise<unknown> as Promise<BridgeSessionConnection>),
+			createKernel: deps?.createKernel ?? ((options) => new DirectReplKernel(options)),
+		};
+	}
+
+	setEventSink(sink: RpcEventSink): void {
+		this.emitEvent = sink;
+	}
+
+	private push(event: string, data: unknown, sessionId?: string): void {
+		try {
+			this.emitEvent(sessionId !== undefined ? { event, sessionId, data } : { event, data });
+		} catch {
+			// Never let a failed event sink break backend state handling.
+		}
+	}
+
+	private ensureDaemonInFlight: Promise<void> | undefined;
+
+	private ensureDaemon(spawnCwd?: string): Promise<void> {
+		if (this.ensureDaemonInFlight) return this.ensureDaemonInFlight;
+		const prevArgv1 = process.argv[1];
+		const prevExecArgv = process.execArgv;
+		if (!process.env.PA_DAEMON_USE_CURRENT_ENTRY) {
+			const cliEntry = process.env.PA_DAEMON_CLI_ENTRY || this.resolveBundledCliEntry();
+			if (cliEntry) {
+				process.argv[1] = cliEntry;
+				process.execArgv = [];
+			}
+		}
+		this.ensureDaemonInFlight = this.deps.ensureDaemon(this.socketPath, spawnCwd).finally(() => {
+			this.ensureDaemonInFlight = undefined;
+			process.argv[1] = prevArgv1 as string;
+			process.execArgv = prevExecArgv;
+		});
+		return this.ensureDaemonInFlight;
+	}
+
+	private resolveBundledCliEntry(): string | undefined {
+		const here = dirname(fileURLToPath(import.meta.url));
+		const candidates = [
+			process.env.PA_CLI_ENTRY,
+			process.env.PA_DAEMON_CLI_ENTRY,
+			resolvePath(here, "../../coding-agent/dist/cli.js"),
+			resolvePath(here, "../../coding-agent/dist/bundle/cli.js"),
+			resolvePath(here, "../node_modules/@earendil-works/pi-coding-agent/dist/cli.js"),
+		].filter((c): c is string => Boolean(c));
+		for (const candidate of candidates) {
+			if (existsSync(candidate)) return candidate;
+		}
+		return undefined;
+	}
+
+	async handleRequest(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+		switch (method) {
+			case "daemon.start":
+			case "daemon.connect":
+				return this.daemonConnect(params);
+			case "daemon.raw":
+				return this.daemonRaw(params);
+			case "daemon.roster":
+				return this.daemonRoster(params);
+			case "sessions.list":
+				return this.sessionsList();
+			case "sessions.saved":
+				return this.savedSessions();
+			case "session.open":
+				return this.sessionOpen(params);
+			case "session.new":
+				return this.sessionNew(params);
+			case "session.fork":
+				return this.sessionFork(params);
+			case "session.compact": {
+				const entry = this.requireEntry(params.sessionId);
+				return entry.connection.compact(params.instructions === undefined ? undefined : String(params.instructions));
+			}
+			case "session.rename": {
+				const name = requireString(params.name, "name");
+				const sessionPath = params.sessionPath !== undefined ? String(params.sessionPath) : undefined;
+				if (sessionPath) {
+					const entry = this.primary;
+					if (entry) {
+						await entry.connection.renameSavedSession(sessionPath, name);
+					} else {
+						await this.ensureDaemon();
+						const client = await this.ensureClient();
+						unwrapDaemonData(await client.request({ type: "rename_saved_session", sessionPath, name }));
+					}
+					return { renamed: true, sessionPath, name };
+				}
+				const entry = this.requireEntry(params.sessionId);
+				await entry.connection.setSessionName(name);
+				return { renamed: true, name };
+			}
+			case "session.watch":
+				return this.sessionWatch(params);
+			case "session.unwatch":
+				return this.sessionUnwatch(params);
+			case "prompt.send":
+				return this.promptSend(params);
+			case "agent.abort": {
+				const entry = this.requireEntry(params.sessionId);
+				await entry.connection.abort();
+				return { aborted: true };
+			}
+			case "model.set":
+				return this.modelSet(params);
+			case "thinking.set":
+				return this.thinkingSet(params);
+			case "models.list":
+				return this.modelsList();
+			case "slash.execute":
+				return this.slashExecute(params);
+			case "python.exec":
+				return this.pythonExec(params);
+			case "inspect.list":
+				return this.inspectList(params);
+			case "inspect.eval":
+				return this.inspectEval(params);
+			case "inspect.assign":
+				return this.inspectAssign(params);
+			case "inspect.delete":
+				return this.inspectDelete(params);
+			case "extension_ui.respond":
+				return this.extensionUiRespond(params);
+			case "session.getState":
+				return this.requireEntry(params.sessionId).connection.getState();
+			case "session.getSnapshot":
+				return this.requireEntry(params.sessionId).connection.getInitialSnapshot();
+			case "session.getMessages": {
+				const conn = this.requireEntry(params.sessionId).connection;
+				return conn.getMessages ? conn.getMessages() : [];
+			}
+			default:
+				// Generic raw passthrough: daemon.<commandType> forwards directly to client.request.
+				if (method.startsWith("daemon.") && method.length > "daemon.".length) {
+					const cmdType = method.slice("daemon.".length);
+					return this.daemonRaw({ ...params, type: cmdType });
+				}
+				throw new BridgeError("method_not_found", `Unknown method: ${method}`);
+		}
+	}
+
+	private async ensureClient(): Promise<BridgeDaemonClient> {
+		if (this.client?.isConnected) return this.client;
+		if (this.client) {
+			try { this.client.close(); } catch { /* ignore */ }
+		}
+		const client = this.deps.createClient(this.socketPath);
+		client.onClose(() => {
+			this.daemonReady = false;
+			this.push("daemon.disconnected", { socketPath: this.socketPath });
+		});
+		await client.connect(15_000);
+		client.enableAutoReconnect?.({ recoverDaemon: () => this.ensureDaemon(), timeoutMs: 30_000 });
+		this.client = client;
+		return client;
+	}
+
+	private async daemonConnect(params: Record<string, unknown>): Promise<unknown> {
+		if (this.connectPromise) return this.connectPromise;
+		this.connectPromise = this.doDaemonConnect(params).finally(() => {
+			this.connectPromise = undefined;
+		});
+		return this.connectPromise;
+	}
+
+	private async doDaemonConnect(params: Record<string, unknown>): Promise<unknown> {
+		const cwd = typeof params.cwd === "string" ? params.cwd : process.cwd();
+		const sessionPath = typeof params.sessionPath === "string" ? params.sessionPath : undefined;
+		const activeSessionId = typeof params.activeSessionId === "string" ? params.activeSessionId : undefined;
+		this.primaryCwd = cwd;
+		if (typeof params.socketPath === "string" && params.socketPath) {
+			this.socketPath = params.socketPath;
+		}
+		await this.ensureDaemon(cwd);
+		const client = await this.ensureClient();
+
+		let summary: SessionSummary | undefined;
+		let targetActiveSessionId = activeSessionId;
+		if (sessionPath) {
+			const active = await this.listActiveSummaries(client);
+			const canon = canonicalPath(sessionPath);
+			summary = active.find((s) => s.sessionFile && canonicalPath(s.sessionFile) === canon && s.activeSessionId);
+			if (summary) {
+				targetActiveSessionId = summary.activeSessionId;
+			} else {
+				const created = unwrapDaemonData(
+					await client.request({
+						type: "create",
+						sessionPath: canon,
+						config: { cwd, agentDir: getAgentDir(), executionMode: "interactive" },
+						env: collectDaemonClientEnv(),
+						launchEnv: collectDaemonLaunchEnv(),
+						lifecycle: "resident",
+					}, 60_000),
+				) as SessionSummary;
+				summary = created;
+				targetActiveSessionId = created.activeSessionId;
+			}
+		} else if (!targetActiveSessionId) {
+			const active = await this.listActiveSummaries(client);
+			summary = active.find((s) => s.cwd === cwd && s.runtimeKind !== "subagent") ?? active.find((s) => s.runtimeKind !== "subagent");
+			if (summary?.activeSessionId) {
+				targetActiveSessionId = summary.activeSessionId;
+			} else {
+				const created = unwrapDaemonData(
+					await client.request({
+						type: "create",
+						config: { cwd, agentDir: getAgentDir(), executionMode: "interactive" },
+						env: collectDaemonClientEnv(),
+						launchEnv: collectDaemonLaunchEnv(),
+						lifecycle: "resident",
+					}, 60_000),
+				) as SessionSummary;
+				summary = created;
+				targetActiveSessionId = created.activeSessionId;
+			}
+		}
+
+		if (!targetActiveSessionId) {
+			throw new BridgeError("daemon_error", "No activeSessionId available to attach");
+		}
+
+		// Reuse an existing primary connection when attaching to the same activeSessionId.
+		if (this.primary && this.primary.activeSessionId === targetActiveSessionId) {
+			await this.initialSync(this.primary);
+			this.daemonReady = true;
+			const state = await this.primary.connection.getState();
+			this.push("daemon.ready", { activeSessionId: state.activeSessionId, cwd: state.cwd, socketPath: this.socketPath }, state.activeSessionId);
+			return { state, reused: true };
+		}
+
+		if (this.primary) {
+			this.primary.unsubscribe();
+			await this.primary.connection.dispose();
+			this.sessions.delete(this.primary.key);
+			this.primary = undefined;
+		}
+
+		const connection = await this.deps.attach(client, targetActiveSessionId);
+		const entry = this.registerSessionEntry(connection, targetActiveSessionId);
+		this.primary = entry;
+		await this.initialSync(entry);
+		this.daemonReady = true;
+		const state = await entry.connection.getState();
+		this.push("daemon.ready", { activeSessionId: state.activeSessionId, cwd: state.cwd, socketPath: this.socketPath }, state.activeSessionId);
+		return { state, reused: false };
+	}
+
+	private async initialSync(entry: SessionEntry): Promise<void> {
+		await entry.connection.getInitialSnapshot();
+		await entry.connection.flushBufferedSessionEvents?.();
+		const state = await entry.connection.getState();
+		this.updateEntryMetadata(entry, state);
+	}
+
+	private updateEntryMetadata(entry: SessionEntry, state: AgentConnectionState): void {
+		entry.activeSessionId = state.activeSessionId ?? entry.activeSessionId;
+		entry.sessionId = state.sessionId;
+		entry.cwd = state.cwd;
+		entry.sessionFile = state.sessionFile;
+		entry.model = state.model;
+	}
+
+	private registerSessionEntry(connection: BridgeSessionConnection, activeSessionId: string): SessionEntry {
+		const key = activeSessionId;
+		const existing = this.sessions.get(key);
+		if (existing) {
+			existing.connection = connection;
+		}
+		const entry: SessionEntry = existing ?? { key, connection, unsubscribe: () => {} };
+		entry.connection = connection;
+		entry.activeSessionId = activeSessionId;
+		const unsubscribe = connection.subscribe((event) => this.onSessionConnectionEvent(entry, event, activeSessionId));
+		entry.unsubscribe = () => {
+			try { unsubscribe(); } catch { /* ignore */ }
+		};
+		this.sessions.set(key, entry);
+		return entry;
+	}
+
+	private onSessionConnectionEvent(entry: SessionEntry, event: AgentConnectionEvent, fallbackSessionId: string): void {
+		const sid = entry.activeSessionId ?? fallbackSessionId;
+		if (event.type === "session_replaced" || event.type === "session_resynced") {
+			// Keep activeSessionId in sync from state when provided.
+			const st = event.type === "session_replaced" ? event.state : event.snapshot.state;
+			if (st?.activeSessionId) entry.activeSessionId = st.activeSessionId;
+			this.push("session.replaced", event, st?.activeSessionId ?? sid);
+			return;
+		}
+		if (event.type === "extension_ui_request") {
+			this.push("extension_ui_request", { ...event.request, sessionId: sid }, sid);
+			return;
+		}
+		if (event.type === "closed") {
+			this.push("session.closed", { error: event.error, activeSessionId: sid }, sid);
+			return;
+		}
+		this.push("session.event", { activeSessionId: sid, ...event }, sid);
+	}
+
+	private async daemonRaw(params: Record<string, unknown>): Promise<unknown> {
+		const nested = isRecord(params.command) ? params.command : undefined;
+		const rawSource = nested ?? params;
+		const commandType = requireString(rawSource.type ?? params.type, "type");
+		await this.ensureDaemon(this.primaryCwd);
+		const client = await this.ensureClient();
+		const command: Record<string, unknown> = { ...rawSource, type: commandType };
+		const globalCommands = new Set([
+			"list", "create", "list_saved_sessions", "delete_saved_session", "rename_saved_session",
+			"roster_subscribe", "roster_unsubscribe", "shutdown", "restart", "prepare_update_restart", "list_agent_peers",
+		]);
+		if (!globalCommands.has(commandType) && command.activeSessionId === undefined && this.primary?.activeSessionId) {
+			command.activeSessionId = this.primary.activeSessionId;
+		}
+		const timeoutMs = typeof params.timeoutMs === "number"
+			? params.timeoutMs
+			: typeof command.timeoutMs === "number"
+				? (command.timeoutMs as number)
+				: commandType === "prompt_and_wait" || commandType === "wait_for_headless_completion"
+					? -1
+					: 60_000;
+		delete command.timeoutMs;
+		const res = timeoutMs < 0
+			? await client.request(command as { type: string })
+			: await client.request(command as { type: string }, timeoutMs);
+		return unwrapDaemonData(res);
+	}
+
+	private rosterClientUnsub?: () => void;
+
+	private async daemonRoster(params: Record<string, unknown>): Promise<unknown> {
+		await this.ensureDaemon(this.primaryCwd);
+		const client = await this.ensureClient();
+		const action = typeof params.action === "string" ? params.action : "subscribe";
+		if (action === "subscribe") {
+			const res = await client.request({ type: "roster_subscribe" });
+			unwrapDaemonData(res);
+			if (!this.rosterClientUnsub) {
+				const rawClient = client as unknown as { onMessage?: (listener: (msg: unknown) => void) => () => void };
+				if (rawClient.onMessage) {
+					this.rosterClientUnsub = rawClient.onMessage((msg: unknown) => {
+						if (isRecord(msg) && (msg.type === "event" || msg.type === "roster_update")) {
+							const inner = isRecord(msg.event) ? msg.event : msg;
+							if (isRecord(inner) && inner.type === "roster_update") {
+								this.push("roster.update", inner.data ?? inner, this.primary?.activeSessionId);
+							}
+						}
+					});
+				}
+			}
+			return { subscribed: true, result: res.data };
+		}
+		const res = await client.request({ type: "roster_unsubscribe" });
+		unwrapDaemonData(res);
+		if (this.rosterClientUnsub) {
+			this.rosterClientUnsub();
+			this.rosterClientUnsub = undefined;
+		}
+		return { subscribed: false, result: res.data };
+	}
+
+	private async listActiveSummaries(client: BridgeDaemonClient): Promise<SessionSummary[]> {
+		const data = unwrapDaemonData(await client.request({ type: "list" }, 30_000));
+		if (isRecord(data) && Array.isArray(data.sessions)) {
+			return data.sessions.filter(isRecord).map((s) => s as unknown as SessionSummary);
+		}
+		return [];
+	}
+
+	private async savedSessions(): Promise<unknown> {
+		await this.ensureDaemon(this.primaryCwd);
+		const client = await this.ensureClient();
+		const activeSessionId = this.primary?.activeSessionId;
+		const res = await client.request({ type: "list_saved_sessions", ...(activeSessionId ? { activeSessionId } : {}), scope: "all" });
+		return unwrapDaemonData(res);
+	}
+
+	private async sessionsList(): Promise<unknown> {
+		await this.ensureDaemon(this.primaryCwd);
+		const client = await this.ensureClient();
+		const active = await this.listActiveSummaries(client);
+		return {
+			activeSessionId: this.primary?.activeSessionId,
+			sessions: active.map((s) => ({
+				id: s.id,
+				sessionId: s.sessionId,
+				activeSessionId: s.activeSessionId,
+				parentSessionId: s.parentSessionId,
+				parentActiveSessionId: s.parentActiveSessionId,
+				parentSessionPath: s.parentSessionPath,
+				sessionFile: s.sessionFile,
+				sessionName: s.sessionName,
+				name: s.sessionName,
+				cwd: s.cwd,
+				model: s.model,
+				thinkingLevel: s.thinkingLevel,
+				lifecycle: s.lifecycle,
+				activity: s.activity,
+				runtimeKind: s.runtimeKind,
+				rlmDepth: s.rlmDepth,
+				isStreaming: s.isStreaming,
+				isCompacting: s.isCompacting,
+				isRunningTools: s.isRunningTools,
+				messageCount: s.messageCount,
+				firstMessage: s.firstMessage,
+				created: s.created,
+				modified: s.modified,
+				summary: s.summary,
+				workerState: s.workerState,
+			})),
+		};
+	}
+
+	private requireEntry(sessionId?: unknown): SessionEntry {
+		if (!this.primary) {
+			throw new BridgeError("not_connected", "Daemon is not connected yet. Call daemon.start or daemon.connect first.");
+		}
+		if (sessionId === undefined || sessionId === null || sessionId === "") {
+			return this.primary;
+		}
+		const sid = String(sessionId);
+		const byActive = this.sessions.get(sid);
+		if (byActive) return byActive;
+		for (const entry of this.sessions.values()) {
+			if (entry.sessionId === sid || entry.sessionFile === sid || entry.activeSessionId === sid) return entry;
+		}
+		if (this.primary.activeSessionId === sid || this.primary.sessionId === sid) return this.primary;
+		throw new BridgeError("session_not_found", `Session is not attached in gui-host: ${sid}. Use session.open or session.watch first.`);
+	}
+
+	private async sessionOpen(params: Record<string, unknown>): Promise<unknown> {
+		const sessionPath = requireString(params.sessionPath, "sessionPath");
+		await this.ensureDaemon(this.primaryCwd);
+		const client = await this.ensureClient();
+		// Check if already active in daemon.
+		const active = await this.listActiveSummaries(client);
+		const canon = canonicalPath(sessionPath);
+		let summary = active.find((s) => s.sessionFile && canonicalPath(s.sessionFile) === canon);
+		const summaryActiveId = summary?.activeSessionId;
+		if (summaryActiveId && this.primary?.activeSessionId === summaryActiveId) {
+			return { state: await this.primary.connection.getState(), activeSessionId: summaryActiveId, openedInPlace: true };
+		}
+		// Open in a separate attached connection so other sessions stay alive.
+		let targetActiveId = summary?.activeSessionId;
+		if (!targetActiveId) {
+			summary = unwrapDaemonData(
+				await client.request({
+					type: "create",
+					sessionPath: canon,
+					config: { cwd: summary?.cwd ?? this.primaryCwd, agentDir: getAgentDir(), executionMode: "interactive" },
+					env: collectDaemonClientEnv(),
+					launchEnv: collectDaemonLaunchEnv(),
+					lifecycle: "resident",
+				}, 60_000),
+			) as SessionSummary;
+			targetActiveId = summary.activeSessionId;
+		}
+		if (!targetActiveId) throw new BridgeError("daemon_error", "Could not resolve activeSessionId for session.open");
+		// If attached elsewhere, open its connection; optionally promote to primary.
+		const existing = this.sessions.get(targetActiveId);
+		if (existing) {
+			const state = await existing.connection.getState();
+			return { state, activeSessionId: targetActiveId };
+		}
+		const connection = await this.deps.attach(client, targetActiveId);
+		const entry = this.registerSessionEntry(connection, targetActiveId);
+		await this.initialSync(entry);
+		if (params.setPrimary !== false) {
+			// Replace primary binding without disposing other session's daemon runtime.
+			const oldPrimary = this.primary;
+			this.primary = entry;
+			if (oldPrimary && oldPrimary !== entry) {
+				oldPrimary.unsubscribe();
+				await oldPrimary.connection.dispose();
+				this.sessions.delete(oldPrimary.key);
+			}
+		}
+		const state = await entry.connection.getState();
+		return { state, activeSessionId: state.activeSessionId ?? targetActiveId };
+	}
+
+	private async sessionNew(params: Record<string, unknown>): Promise<unknown> {
+		const cwd = typeof params.cwd === "string" && params.cwd ? params.cwd : this.primaryCwd;
+		const modelRef = typeof params.model === "string" ? params.model : undefined;
+		const thinking = typeof params.thinkingLevel === "string" ? params.thinkingLevel : undefined;
+		await this.ensureDaemon(cwd);
+		const client = await this.ensureClient();
+		const created = unwrapDaemonData(
+			await client.request({
+				type: "create",
+				config: {
+					cwd,
+					agentDir: getAgentDir(),
+					executionMode: "interactive",
+					...(modelRef ? { model: modelRef } : {}),
+					...(thinking ? { thinking } : {}),
+				},
+				env: collectDaemonClientEnv(),
+				launchEnv: collectDaemonLaunchEnv(),
+				lifecycle: "resident",
+			}, 60_000),
+		) as SessionSummary;
+		if (!created.activeSessionId) throw new BridgeError("daemon_error", "session.new returned no activeSessionId");
+		const existing = this.sessions.get(created.activeSessionId);
+		if (existing && params.setPrimary === false) {
+			return { state: await existing.connection.getState(), activeSessionId: created.activeSessionId };
+		}
+		const connection = await this.deps.attach(client, created.activeSessionId);
+		const entry = this.registerSessionEntry(connection, created.activeSessionId);
+		await this.initialSync(entry);
+		if (modelRef && !params.modelApplied) {
+			// Ensure model set if daemon create did not resolve model spec string.
+			try {
+				await this.applyModel(entry, modelRef);
+			} catch {
+				// Keep going if create already applied or model catalog needs refresh.
+			}
+		}
+		if (thinking) await entry.connection.setThinkingLevel(this.parseThinking(thinking));
+		if (params.setPrimary !== false) {
+			const oldPrimary = this.primary;
+			this.primary = entry;
+			if (oldPrimary && oldPrimary !== entry) {
+				oldPrimary.unsubscribe();
+				await oldPrimary.connection.dispose();
+				this.sessions.delete(oldPrimary.key);
+			}
+		}
+		const state = await entry.connection.getState();
+		return { state, activeSessionId: state.activeSessionId ?? created.activeSessionId };
+	}
+
+	private async sessionFork(params: Record<string, unknown>): Promise<unknown> {
+		const sessionPath = typeof params.sessionPath === "string" && params.sessionPath ? params.sessionPath : undefined;
+		const cwdParam = typeof params.cwd === "string" && params.cwd ? params.cwd : undefined;
+		if (!sessionPath && !params.entryId) {
+			throw new BridgeError("invalid_params", "session.fork requires sessionPath or entryId");
+		}
+		await this.ensureDaemon(this.primaryCwd);
+		// Case A: fork a live attached session at a specific entryId via AgentConnection.fork.
+		if (params.entryId) {
+			const entry = this.requireEntry(params.sessionId);
+			const entryId = requireString(params.entryId, "entryId");
+			const result = await entry.connection.fork(entryId, params.position === "before" ? { position: "before" } : undefined);
+			return result;
+		}
+		// Case B: fork a saved session file into a new session file, then open it.
+		const sessionDir = params.sessionDir ? String(params.sessionDir) : undefined;
+		const targetCwd = cwdParam ?? (() => {
+			const mgr = SessionManager.open(sessionPath!);
+			return mgr.getCwd();
+		})();
+		const forked = SessionManager.forkFrom(sessionPath!, targetCwd, sessionDir);
+		const forkedPath = forked.getSessionFile();
+		const opened = await this.sessionOpen({ sessionPath: forkedPath });
+		return { ...(isRecord(opened) ? opened : { result: opened }), forkedFrom: sessionPath, sessionPath: forkedPath };
+	}
+
+	private async sessionWatch(params: Record<string, unknown>): Promise<unknown> {
+		const sessionId = requireString(params.sessionId, "sessionId");
+		const key = `watch:${sessionId}`;
+		const prev = this.watchers.get(key);
+		if (prev) {
+			return { watching: true, sessionId, alreadyWatching: true };
+		}
+		if (!this.primary) throw new BridgeError("not_connected", "Connect to daemon before watching sessions");
+		const watcher = await this.primary.connection.watchSession(sessionId);
+		if (!watcher) throw new BridgeError("session_not_found", `Cannot watch session ${sessionId}`);
+		const unsubscribe = watcher.subscribe((event: AgentConnectionEvent) => {
+			if (event.type === "extension_ui_request") {
+				this.push("extension_ui_request", { ...event.request, sessionId, watched: true }, sessionId);
+			} else {
+				this.push("session.event", { activeSessionId: sessionId, ...event, watched: true }, sessionId);
+			}
+		});
+		this.watchers.set(key, {
+			connectionId: key,
+			sessionId,
+			unsubscribe: () => {
+				try { unsubscribe(); } catch { /* ignore */ }
+			},
+			close: watcher.close,
+		});
+		return { watching: true, sessionId };
+	}
+
+	private async sessionUnwatch(params: Record<string, unknown>): Promise<unknown> {
+		const sessionId = requireString(params.sessionId, "sessionId");
+		const key = `watch:${sessionId}`;
+		const w = this.watchers.get(key);
+		if (w) {
+			w.unsubscribe();
+			if (w.close) await w.close();
+			this.watchers.delete(key);
+		}
+		return { watching: false, sessionId };
+	}
+
+	private parseImages(params: Record<string, unknown>): ImageContent[] | undefined {
+		if (!Array.isArray(params.images) || params.images.length === 0) return undefined;
+		const images: ImageContent[] = [];
+		for (const item of params.images) {
+			if (!isRecord(item)) continue;
+			const mimeType = String(item.mimeType ?? "image/png");
+			const data = String(item.dataBase64 ?? item.data ?? "");
+			if (data) images.push({ type: "image", mimeType, data } as ImageContent);
+		}
+		return images.length > 0 ? images : undefined;
+	}
+
+	private async promptSend(params: Record<string, unknown>): Promise<unknown> {
+		const text = requireString(params.text, "text");
+		const images = this.parseImages(params);
+		const entry = this.requireEntry(params.sessionId);
+		const opts: { images?: ImageContent[]; streamingBehavior?: "steer" | "followUp"; queueIfBusy?: boolean } = {};
+		if (images) opts.images = images;
+		if (params.streamingBehavior === "steer" || params.streamingBehavior === "followUp") {
+			opts.streamingBehavior = params.streamingBehavior;
+		}
+		if (typeof params.queueIfBusy === "boolean") opts.queueIfBusy = params.queueIfBusy;
+		await entry.connection.prompt(text, opts);
+		return { sent: true, sessionId: entry.activeSessionId };
+	}
+
+	private async applyModel(entry: SessionEntry, modelRef: string): Promise<AgentConnectionModel> {
+		const catalog = entry.connection.getModelCatalog ? await entry.connection.getModelCatalog() : undefined;
+		const models = catalog?.models ?? (entry.connection.getAvailableModels ? await entry.connection.getAvailableModels() : []);
+		const matched = findExactModelReferenceMatch(modelRef, models);
+		if (matched) {
+			return entry.connection.setModel(matched.provider, matched.id);
+		}
+		const { provider, modelId } = parseModelRef(modelRef);
+		if (!provider) {
+			throw new BridgeError("model_not_found", `Cannot resolve model reference "${modelRef}" to a provider/model`);
+		}
+		return entry.connection.setModel(provider, modelId);
+	}
+
+	private async modelSet(params: Record<string, unknown>): Promise<unknown> {
+		const modelRef = requireString(params.model ?? params.modelId, "model");
+		const entry = this.requireEntry(params.sessionId);
+		const model = await this.applyModel(entry, modelRef);
+		return { model };
+	}
+
+	private parseThinking(level: string): ThinkingLevel {
+		const normalized = level.toLowerCase() as ThinkingLevel;
+		if (!VALID_THINKING_LEVELS.includes(normalized)) {
+			throw new BridgeError("invalid_params", `Invalid thinking level "${level}". Supported: ${VALID_THINKING_LEVELS.join(", ")}`);
+		}
+		return normalized;
+	}
+
+	private async thinkingSet(params: Record<string, unknown>): Promise<unknown> {
+		const level = requireString(params.level ?? params.thinkingLevel, "level");
+		const entry = this.requireEntry(params.sessionId);
+		await entry.connection.setThinkingLevel(this.parseThinking(level));
+		return { thinkingLevel: level.toLowerCase() };
+	}
+
+	private async modelsList(): Promise<unknown> {
+		const entry = this.requireEntry(undefined);
+		if (entry.connection.getModelCatalog) return entry.connection.getModelCatalog();
+		if (entry.connection.getAvailableModels) return { models: await entry.connection.getAvailableModels() };
+		return { models: [] };
+	}
+
+	private async slashExecute(params: Record<string, unknown>): Promise<unknown> {
+		const rawCommand = requireString(params.command, "command").trim();
+		const cleanInput = rawCommand.startsWith("/") ? rawCommand : `/${rawCommand}`;
+		const spaceIdx = cleanInput.search(/\s/);
+		const rawName = spaceIdx === -1 ? cleanInput.slice(1) : cleanInput.slice(1, spaceIdx);
+		const inlineArgs = spaceIdx === -1 ? "" : cleanInput.slice(spaceIdx).trim();
+		const argsStr = params.args !== undefined ? (typeof params.args === "string" ? params.args : JSON.stringify(params.args)) : inlineArgs;
+		const name = resolveBuiltinSlashCommandName(rawName);
+		const entry = this.requireEntry(params.sessionId);
+
+		// Session-owned commands that the runtime natively executes via prompt.
+		if (name === "goal" || name === "autonomous") {
+			await entry.connection.prompt(`/${name}${argsStr ? ` ${argsStr}` : ""}`);
+			return { handled: "prompt", command: name, sent: `/${name}${argsStr ? ` ${argsStr}` : ""}` };
+		}
+
+		switch (name) {
+			case "compact":
+				return { handled: "rpc", command: name, result: await entry.connection.compact(argsStr || undefined) };
+			case "refine": {
+				if (entry.connection.refine) {
+					const opts = parseRefineCommandOptions(argsStr);
+					return { handled: "rpc", command: name, result: await entry.connection.refine(opts) };
+				}
+				await entry.connection.prompt(`/refine${argsStr ? ` ${argsStr}` : ""}`);
+				return { handled: "prompt", command: name };
+			}
+			case "model": {
+				if (!argsStr) {
+					return { handled: "rpc", command: name, result: await this.modelsList() };
+				}
+				return { handled: "rpc", command: name, result: await this.modelSet({ model: argsStr, sessionId: params.sessionId }) };
+			}
+			case "effort":
+			case "thinking": {
+				if (!argsStr) {
+					const st = await entry.connection.getState();
+					return { handled: "rpc", command: "effort", result: { thinkingLevel: st.thinkingLevel, available: st.availableThinkingLevels } };
+				}
+				return { handled: "rpc", command: name, result: await this.thinkingSet({ level: argsStr, sessionId: params.sessionId }) };
+			}
+			case "new":
+			case "clear":
+				return { handled: "rpc", command: "new", result: await entry.connection.newSession() };
+			case "fork":
+				if (!argsStr && !params.entryId) throw new BridgeError("invalid_params", "/fork requires an entry id or session path");
+				if (argsStr && argsStr.endsWith(".jsonl")) {
+					return { handled: "rpc", command: "fork", result: await this.sessionFork({ sessionPath: argsStr }) };
+				}
+				return { handled: "rpc", command: "fork", result: await entry.connection.fork(argsStr) };
+			case "resume": {
+				if (!argsStr) return { handled: "rpc", command: "resume", result: await this.sessionsList() };
+				return { handled: "rpc", command: "resume", result: await this.sessionOpen({ sessionPath: argsStr }) };
+			}
+			case "name":
+			case "rename":
+				if (!argsStr) return { handled: "rpc", command: "name", result: { name: (await entry.connection.getState()).sessionName } };
+				await entry.connection.setSessionName(argsStr);
+				return { handled: "rpc", command: "name", result: { name: argsStr } };
+			case "export": {
+				if (argsStr.endsWith(".jsonl")) {
+					return { handled: "rpc", command: "export", result: { path: await entry.connection.exportToJsonl(argsStr) } };
+				}
+				return { handled: "rpc", command: "export", result: { path: await entry.connection.exportToHtml(argsStr || undefined) } };
+			}
+			case "import":
+				return { handled: "rpc", command: "import", result: await entry.connection.importFromJsonl(argsStr) };
+			case "reload":
+				await entry.connection.reload();
+				return { handled: "rpc", command: "reload", result: { reloaded: true } };
+			case "session":
+			case "context":
+			case "usage":
+				return {
+					handled: "rpc",
+					command: name,
+					result: {
+						state: await entry.connection.getState(),
+						...(entry.connection.getSessionStats ? { stats: await entry.connection.getSessionStats() } : {}),
+					},
+				};
+			case "rlm-max-depth": {
+				const tokens = argsStr.split(/\s+/).filter(Boolean);
+				const depth = Number(tokens[0]);
+				if (!Number.isInteger(depth)) throw new BridgeError("invalid_params", "/rlm-max-depth requires an integer");
+				return { handled: "rpc", command: name, result: await entry.connection.setRlmMaxDepth(depth, { global: tokens.includes("--global") }) };
+			}
+			case "btw":
+			case "side": {
+				if (!argsStr) throw new BridgeError("invalid_params", "/btw requires a question");
+				await entry.connection.startSideQuestion(`side-${Date.now()}`, argsStr);
+				return { handled: "rpc", command: "btw", started: true };
+			}
+			case "tier":
+				if (!entry.connection.setServiceTier || !argsStr) {
+					throw new BridgeError("unsupported_command", `Slash command /${name} cannot be executed headlessly with current arguments`);
+				}
+				await entry.connection.setServiceTier(argsStr as "default" | "flex" | "priority" | "auto");
+				return { handled: "rpc", command: "tier", result: { serviceTier: argsStr } };
+			default: {
+				// Check if it is an extension/prompt/skill command returned by getCommands.
+				const commands = entry.connection.getCommands ? ((await entry.connection.getCommands()) as { name: string }[]) : [];
+				const isExtensionCmd = Array.isArray(commands) && commands.some((c) => c.name === rawName || c.name === name);
+				if (isExtensionCmd) {
+					await entry.connection.prompt(`/${name}${argsStr ? ` ${argsStr}` : ""}`);
+					return { handled: "prompt", command: name };
+				}
+				// UI-only commands (settings, theme, scoped-models, share, copy, quit, etc.):
+				throw new BridgeError("unsupported_command", `Slash command /${name} is UI-only or not supported over the bridge`);
+			}
+		}
+	}
+
+	private readonly kernelHydrated = new WeakSet<DirectReplKernel>();
+
+	private getKernelFor(entry: SessionEntry): DirectReplKernel {
+		if (!entry.kernel) {
+			entry.kernel = this.deps.createKernel({ cwd: entry.cwd ?? this.primaryCwd });
+		}
+		return entry.kernel;
+	}
+
+	private async ensureFallbackKernelReady(entry: SessionEntry): Promise<DirectReplKernel> {
+		const kernel = this.getKernelFor(entry);
+		await kernel.start();
+		if (!this.kernelHydrated.has(kernel)) {
+			this.kernelHydrated.add(kernel);
+			const artifactDir = entry.sessionFile
+				? joinPath(dirname(entry.sessionFile), "..", "session-artifacts", entry.sessionId ?? "")
+				: undefined;
+			const snapPath = artifactDir ? joinPath(artifactDir, "kernel-state.dill") : undefined;
+			if (snapPath && existsSync(snapPath)) {
+				try {
+					await kernel.restore(snapPath);
+				} catch {
+					// Best-effort namespace hydration from last persisted snapshot.
+				}
+			}
+		}
+		return kernel;
+	}
+
+
+	private normalizeDaemonExecuteResult(data: unknown, durationMs: number): Omit<RawCodeRun, "kernelSource"> {
+		let rec: Record<string, unknown> = isRecord(data) ? data : {};
+		// Allow daemon to wrap ExecuteResult under result or execution key.
+		if (isRecord(rec.result) && ("stdout" in rec.result || "status" in rec.result)) {
+			rec = rec.result;
+		} else if (isRecord(rec.execution)) {
+			rec = rec.execution;
+		}
+		const stdout = typeof rec.stdout === "string" ? rec.stdout : "";
+		const stderr = typeof rec.stderr === "string" ? rec.stderr : "";
+		const resultRepr =
+			typeof rec.result === "string" ? rec.result : typeof rec.resultRepr === "string" ? rec.resultRepr : undefined;
+		let error: string | undefined;
+		if (typeof rec.error === "string") {
+			error = rec.error;
+		} else if (isRecord(rec.error)) {
+			const tb = Array.isArray(rec.error.traceback)
+				? rec.error.traceback.filter((x): x is string => typeof x === "string").join("\n")
+				: "";
+			const ename = typeof rec.error.ename === "string" ? rec.error.ename : "Error";
+			const evalue = typeof rec.error.evalue === "string" ? rec.error.evalue : "";
+			error = tb || `${ename}: ${evalue}`;
+		} else if (rec.status === "error" || rec.status === "aborted") {
+			error = rec.status === "aborted" ? "Aborted" : "Python execution failed";
+		}
+		const images: { mimeType: string; dataBase64: string; path?: string }[] = [];
+		if (Array.isArray(rec.attachments)) {
+			for (const a of rec.attachments) {
+				if (!isRecord(a)) continue;
+				const b64 = typeof a.data === "string" ? a.data : typeof a.dataBase64 === "string" ? a.dataBase64 : undefined;
+				if (b64 && typeof a.mimeType === "string") {
+					images.push({
+						mimeType: a.mimeType,
+						dataBase64: b64,
+						...(typeof a.path === "string" ? { path: a.path } : {}),
+					});
+				}
+			}
+		}
+		return {
+			stdout,
+			stderr,
+			...(resultRepr !== undefined ? { resultRepr } : {}),
+			...(images.length > 0 ? { images } : {}),
+			durationMs: typeof rec.durationMs === "number" ? rec.durationMs : durationMs,
+			...(error !== undefined ? { error } : {}),
+		};
+	}
+
+	private isUnknownCommandFailure(response: { success: boolean; error?: string }): boolean {
+		if (response.success) return false;
+		return DaemonBridge.isUnsupportedDaemonCommandMessage(response.error ?? "");
+	}
+
+	private static isUnsupportedDaemonCommandMessage(msg: string): boolean {
+		return /unknown\s+(daemon\s+)?command|unrecognized\s+command|unsupported\s+(command|type)|command\s+(type\s+)?not\s+(supported|recognized)|not\s+support.*execute_python|execute_python.*not\s+support/i.test(msg);
+	}
+
+	/**
+	 * Execute Python code with priority on the target agent's real kernel via
+	 * daemon command `execute_python`. Falls back to an isolated gui-host rlm.repl
+	 * kernel only when the daemon does not implement `execute_python`.
+	 */
+	private async runCode(
+		entry: SessionEntry,
+		code: string,
+		timeoutMs = 60_000,
+		silent = false,
+	): Promise<RawCodeRun> {
+		if (entry.daemonPythonSupported !== false) {
+			const client = await this.ensureClient();
+			if (!entry.activeSessionId) {
+				throw new BridgeError("session_not_found", "Target session has no activeSessionId");
+			}
+			const startedAt = Date.now();
+			try {
+				const response = await client.request(
+					{
+						type: "execute_python",
+						activeSessionId: entry.activeSessionId,
+						code,
+						silent: true,
+					},
+					timeoutMs,
+				);
+				if (response.success) {
+					entry.daemonPythonSupported = true;
+					const norm = this.normalizeDaemonExecuteResult(response.data, Date.now() - startedAt);
+					return {
+						...norm,
+						kernelSource: "daemon",
+					};
+				}
+				if (this.isUnknownCommandFailure(response)) {
+					entry.daemonPythonSupported = false;
+					this.push("python.kernel_source_changed", { kernelSource: "fallback-isolated" }, entry.activeSessionId);
+				} else {
+					throw new BridgeError("daemon_error", response.error ?? "execute_python failed");
+				}
+			} catch (error) {
+				// Only fall back on unknown-command rejections (or capability errors), not execution bugs.
+				if (error instanceof BridgeError && error.code === "daemon_error" && !DaemonBridge.isUnsupportedDaemonCommandMessage(error.message)) {
+					throw error;
+				}
+				const msg = error instanceof Error ? error.message : String(error);
+				if (
+					(isRecord(error) && typeof error.name === "string" && /CapabilityUnavailable/.test(error.name)) ||
+					DaemonBridge.isUnsupportedDaemonCommandMessage(msg)
+				) {
+					entry.daemonPythonSupported = false;
+					this.push("python.kernel_source_changed", { kernelSource: "fallback-isolated" }, entry.activeSessionId);
+				} else {
+					throw error;
+				}
+			}
+		}
+		const kernel = await this.ensureFallbackKernelReady(entry);
+		const res = await kernel.execute(code, timeoutMs);
+		return {
+			stdout: res.stdout,
+			stderr: res.stderr,
+			...(res.resultRepr !== undefined && !silent ? { resultRepr: res.resultRepr } : {}),
+			...(res.images.length > 0 ? { images: res.images } : {}),
+			durationMs: res.durationMs,
+			...(res.error ? { error: res.error } : {}),
+			kernelSource: "fallback-isolated",
+		};
+	}
+
+	private extractJsonFromRun(run: { stdout: string; resultRepr?: string; error?: string; kernelSource: string }): unknown {
+		if (run.error) {
+			return { error: run.error, kernelSource: run.kernelSource };
+		}
+		const match = run.stdout.match(/__PA_JSON_BEGIN__([\s\S]*?)__PA_JSON_END__/);
+		if (match && match[1] !== undefined) {
+			return JSON.parse(match[1]);
+		}
+		throw new BridgeError("python_error", `Missing JSON markers in kernel output: ${run.stdout.slice(0, 300)}`);
+	}
+
+	private async pythonExec(params: Record<string, unknown>): Promise<PythonExecResult & { kernelSource: string }> {
+		const code = requireString(params.code, "code");
+		const entry = this.requireEntry(params.sessionId);
+		const run = await this.runCode(
+			entry,
+			code,
+			typeof params.timeoutMs === "number" ? params.timeoutMs : 60_000,
+			params.silent === true,
+		);
+		return {
+			stdout: run.stdout,
+			stderr: run.stderr,
+			...(run.resultRepr !== undefined ? { result: run.resultRepr, resultRepr: run.resultRepr } : {}),
+			...(run.images && run.images.length > 0 ? { images: run.images.map(({ mimeType, dataBase64, path }) => ({ mimeType, dataBase64, ...(path ? { path } : {}) })) } : {}),
+			durationMs: run.durationMs,
+			...(run.error ? { error: run.error } : {}),
+			kernelSource: run.kernelSource,
+		};
+	}
+
+	private async inspectList(params: Record<string, unknown>): Promise<unknown> {
+		const entry = this.requireEntry((params as InspectListParams).sessionId);
+		const run = await this.runCode(entry, buildInspectListCode(), 30_000, true);
+		if (run.error) return { variables: [], error: run.error, kernelSource: run.kernelSource };
+		const raw = this.extractJsonFromRun(run);
+		const list = Array.isArray(raw)
+			? (raw as { name: string; type: string; reprPreview: string; shape?: string; kind?: string }[])
+			: [];
+		const prev = entry.lastNamespaceSnapshot ?? {};
+		const next: Record<string, { type: string; reprPreview: string }> = {};
+		const enriched = list.map((item) => {
+			next[item.name] = { type: item.type, reprPreview: item.reprPreview };
+			const old = prev[item.name];
+			return {
+				...item,
+				added: !old,
+				modified: Boolean(old && (old.type !== item.type || old.reprPreview !== item.reprPreview)),
+			};
+		});
+		entry.lastNamespaceSnapshot = next;
+		return { variables: enriched, kernelSource: run.kernelSource };
+	}
+
+	private async inspectEval(params: Record<string, unknown>): Promise<unknown> {
+		const p = params as InspectEvalParams;
+		const entry = this.requireEntry(p.sessionId);
+		const expr = p.expr ?? p.name;
+		if (!expr) throw new BridgeError("invalid_params", "inspect.eval requires expr or name");
+		const run = await this.runCode(entry, buildInspectDetailCode(expr), 30_000, true);
+		if (run.error) return { error: run.error, kernelSource: run.kernelSource };
+		const raw = this.extractJsonFromRun(run);
+		return isRecord(raw) ? { ...raw, kernelSource: run.kernelSource } : { value: raw, kernelSource: run.kernelSource };
+	}
+
+	private async inspectAssign(params: Record<string, unknown>): Promise<unknown> {
+		const p = params as InspectAssignParams;
+		const entry = this.requireEntry(p.sessionId);
+		const name = p.name ? requireString(p.name, "name") : undefined;
+		if (!name && !p.code) throw new BridgeError("invalid_params", "inspect.assign requires name (with value) or code");
+		if (name && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+			throw new BridgeError("invalid_params", "name must be a valid Python identifier");
+		}
+		const code = p.code
+			? p.code
+			: `${name} = __import__("json").loads(${JSON.stringify(JSON.stringify(p.value ?? null))})`;
+		const run = await this.runCode(entry, code, 30_000, true);
+		return { ok: !run.error, ...(run.error ? { error: run.error } : {}), name, kernelSource: run.kernelSource };
+	}
+
+	private async inspectDelete(params: Record<string, unknown>): Promise<unknown> {
+		const p = params as InspectDeleteParams;
+		const entry = this.requireEntry(p.sessionId);
+		const name = requireString(p.name, "name");
+		if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+			throw new BridgeError("invalid_params", "name must be a valid Python identifier");
+		}
+		const run = await this.runCode(entry, `globals().pop(${JSON.stringify(name)}, None)`, 15_000, true);
+		return { ok: !run.error, ...(run.error ? { error: run.error } : {}), name, kernelSource: run.kernelSource };
+	}
+
+	private async extensionUiRespond(params: Record<string, unknown>): Promise<unknown> {
+		const p = params as unknown as Record<string, unknown>;
+		const requestId = requireString(p.requestId, "requestId");
+		let response: AgentConnectionExtensionUiResponse;
+		if (p.cancelled === true) response = { cancelled: true };
+		else if (typeof p.confirmed === "boolean") response = { confirmed: p.confirmed };
+		else if (typeof p.value === "string") response = { value: p.value };
+		else response = { cancelled: true };
+
+		try {
+			const entry = this.requireEntry(typeof p.sessionId === "string" ? p.sessionId : undefined);
+			await entry.connection.respondToExtensionUiRequest(requestId, response);
+			return { responded: true, requestId };
+		} catch (error) {
+			// Extension UI replies must never crash the host; report failure gracefully.
+			return { responded: false, requestId, error: error instanceof Error ? error.message : String(error) };
+		}
+	}
+
+	async dispose(): Promise<void> {
+		for (const w of this.watchers.values()) {
+			w.unsubscribe();
+			if (w.close) await w.close().catch(() => undefined);
+		}
+		this.watchers.clear();
+		for (const entry of this.sessions.values()) {
+			entry.unsubscribe();
+			if (entry.kernel) await entry.kernel.shutdown();
+			await entry.connection.dispose().catch(() => undefined);
+		}
+		this.sessions.clear();
+		this.primary = undefined;
+		if (this.client) {
+			this.client.close();
+			this.client = undefined;
+		}
+	}
+}
