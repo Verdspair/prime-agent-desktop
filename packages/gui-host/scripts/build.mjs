@@ -1,6 +1,6 @@
 import * as esbuild from "esbuild";
-import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { existsSync, symlinkSync, mkdirSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -39,3 +39,17 @@ await esbuild.build({
 	},
 });
 console.log(`[gui-host] built ${outFile}`);
+
+// In development, link "<outDir>/runtime" -> packages/coding-agent so "./runtime/dist/..." resolves
+// identically to the portable release layout (where runtime/dist is copied physically).
+const outDir = dirname(outFile);
+const runtimeLink = resolve(outDir, "runtime");
+const repoCaDir = resolve(pkgDir, "../coding-agent");
+if (!existsSync(resolve(runtimeLink, "dist"))) {
+	try {
+		mkdirSync(outDir, { recursive: true });
+		symlinkSync(repoCaDir, runtimeLink, "junction");
+	} catch (err) {
+		console.warn("[gui-host] could not create runtime junction (only needed for non-portable dev runs):", String(err));
+	}
+}
