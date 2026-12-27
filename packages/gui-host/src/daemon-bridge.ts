@@ -22,6 +22,7 @@ import type {
 } from "../../coding-agent/src/modes/agent-connection/types.js";
 import { getAgentDir } from "../../coding-agent/src/config.js";
 import { SessionManager } from "../../coding-agent/src/core/session-manager.js";
+import { HubRpcManager } from "./session-daemon-hub.js";
 import { findExactModelReferenceMatch } from "../../coding-agent/src/core/model-resolver.js";
 import {
 	BUILTIN_SLASH_COMMANDS,
@@ -117,6 +118,7 @@ export interface DaemonBridgeDeps {
 interface WatchedSession {
 	connectionId: string;
 	sessionId: string;
+	targetSessionId?: string;
 	unsubscribe: () => void;
 	close?: () => Promise<void>;
 }
@@ -125,6 +127,14 @@ interface SessionEntry {
 	key: string;
 	connection: BridgeSessionConnection;
 	unsubscribe: () => void;
+	active: boolean;
+	/** Monotonic id of the currently active subscription; stale callbacks bail out. */
+	subscriptionId: number;
+	/** Event sequences already forwarded for this session (cross-stream dedup). */
+	seenEventSequences: Set<number>;
+	/** Last exact event signature forwarded recently (fallback when sequence missing). */
+	lastEventSignature?: string;
+	lastEventSignatureAtMs?: number;
 	activeSessionId?: string;
 	sessionId?: string;
 	cwd?: string;
@@ -136,6 +146,15 @@ interface SessionEntry {
 }
 
 const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+export function resolveStreamingBehavior(params: Record<string, unknown>): "steer" | "followUp" {
+	if (params.streamingBehavior === "steer" || params.streamingBehavior === "followUp") {
+		return params.streamingBehavior;
+	}
+	if (params.mode === "steer") return "steer";
+	if (params.mode === "followUp" || params.mode === "queue") return "followUp";
+	return "steer";
+}
 
 function canonicalPath(p: string): string {
 	try {
@@ -177,10 +196,13 @@ export class DaemonBridge {
 	private client: BridgeDaemonClient | undefined;
 	private primary: SessionEntry | undefined;
 	private readonly sessions = new Map<string, SessionEntry>();
+	private readonly sessionAliases = new Map<string, SessionEntry>();
 	private readonly watchers = new Map<string, WatchedSession>();
+	private nextSubscriptionId = 1;
 	private primaryCwd = process.cwd();
 	private connectPromise: Promise<unknown> | undefined;
 	private daemonReady = false;
+	private readonly hub: HubRpcManager;
 	private kernelPreludeReady = new WeakSet<DirectReplKernel>();
 
 	constructor(deps?: Partial<DaemonBridgeDeps>) {
@@ -199,6 +221,66 @@ export class DaemonBridge {
 					}) as Promise<unknown> as Promise<BridgeSessionConnection>),
 			createKernel: deps?.createKernel ?? ((options) => new DirectReplKernel(options)),
 		};
+		this.hub = new HubRpcManager({
+			getSocketPath: () => this.socketPath,
+			setSocketPath: (sp) => { this.socketPath = sp; },
+			getPrimaryCwd: () => this.primaryCwd,
+			setPrimaryCwd: (cwd) => { this.primaryCwd = cwd; },
+			getPrimaryActiveSessionId: () => this.primary?.activeSessionId,
+			clearPrimaryIf: (ids) => {
+				if (!this.primary) return;
+				const keys = new Set(ids.filter((v): v is string => typeof v === "string" && v.length > 0));
+				if (!keys.size) return;
+				if ((this.primary.activeSessionId && keys.has(this.primary.activeSessionId)) || (this.primary.sessionId && keys.has(this.primary.sessionId)) || keys.has(this.primary.key)) {
+					const old = this.primary;
+					this.primary = undefined;
+					this.retirePrimaryBinding(old);
+				}
+			},
+			ensureDaemon: () => this.ensureDaemon(this.primaryCwd),
+			ensureClient: () => this.ensureClient(),
+			closeAllConnectionsForSwitch: () => this.closeAllConnectionsForSwitch(),
+			detachEntryForDeletion: (entry) => {
+				const real = [...new Set(this.sessions.values())].find((s) => s === entry || s.key === entry.key);
+				if (real) {
+					if (this.primary === real) this.primary = undefined;
+					this.retirePrimaryBinding(real);
+					if (real.kernel) void real.kernel.shutdown().catch(() => undefined);
+				}
+			},
+			entriesSnapshot: () => [...new Set(this.sessions.values())],
+			watchersCloseForSession: (...ids) => this.closeWatchersForSession(...ids),
+			listActiveSummaries: async (client) => (await this.listActiveSummaries(client)) as unknown as Record<string, unknown>[],
+			push: (event, data, sessionId) => this.push(event, data, sessionId),
+		});
+		void this.hub.startupPreferredDaemon().catch(() => undefined);
+	}
+
+	private closeAllConnectionsForSwitch(): void {
+		if (this.rosterClientUnsub) {
+			try { this.rosterClientUnsub(); } catch { /* ignore */ }
+			this.rosterClientUnsub = undefined;
+		}
+		for (const w of this.watchers.values()) {
+			w.unsubscribe();
+			if (w.close) void w.close().catch(() => undefined);
+		}
+		this.watchers.clear();
+		for (const entry of [...new Set(this.sessions.values())]) {
+			entry.active = false;
+			entry.subscriptionId = 0;
+			try { entry.unsubscribe(); } catch { /* ignore */ }
+			void entry.connection.dispose().catch(() => undefined);
+		}
+		this.sessions.clear();
+		this.sessionAliases.clear();
+		this.primary = undefined;
+		this.daemonReady = false;
+		if (this.client) {
+			const c = this.client;
+			this.client = undefined;
+			try { c.close(); } catch { /* ignore */ }
+		}
 	}
 
 	setEventSink(sink: RpcEventSink): void {
@@ -250,6 +332,15 @@ export class DaemonBridge {
 	}
 
 	async handleRequest(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+		if (
+			method === "daemons.list" || method === "daemons.connect" || method === "daemons.connections" ||
+			method === "session.delete_saved" || method === "session.export" || method === "session.stats_detail" ||
+			method === "sessions.list" || method === "sessions.saved" ||
+			method === "settings.get" || method === "settings.set" ||
+			method === "desktop.prefs.get" || method === "desktop.prefs.set"
+		) {
+			return this.hub.handle(method, params);
+		}
 		switch (method) {
 			case "daemon.start":
 			case "daemon.connect":
@@ -295,6 +386,8 @@ export class DaemonBridge {
 			case "session.unwatch":
 				return this.sessionUnwatch(params);
 			case "prompt.send":
+			case "session.prompt":
+			case "prompt":
 				return this.promptSend(params);
 			case "agent.abort": {
 				const entry = this.requireEntry(params.sessionId);
@@ -349,7 +442,13 @@ export class DaemonBridge {
 		}
 	}
 
+	private clientSocketPath: string | undefined;
+
 	private async ensureClient(): Promise<BridgeDaemonClient> {
+		if (this.client && this.clientSocketPath !== undefined && this.clientSocketPath !== this.socketPath) {
+			try { this.client.close(); } catch { /* ignore */ }
+			this.client = undefined;
+		}
 		if (this.client?.isConnected) return this.client;
 		if (this.client) {
 			try { this.client.close(); } catch { /* ignore */ }
@@ -362,6 +461,7 @@ export class DaemonBridge {
 		await client.connect(15_000);
 		client.enableAutoReconnect?.({ recoverDaemon: () => this.ensureDaemon(), timeoutMs: 30_000 });
 		this.client = client;
+		this.clientSocketPath = this.socketPath;
 		return client;
 	}
 
@@ -431,19 +531,34 @@ export class DaemonBridge {
 		}
 
 		// Reuse an existing primary connection when attaching to the same activeSessionId.
-		if (this.primary && this.primary.activeSessionId === targetActiveSessionId) {
+		if (this.primary && (this.primary.activeSessionId === targetActiveSessionId || this.primary.key === targetActiveSessionId)) {
+			this.closeWatchersForSession(targetActiveSessionId, this.primary.sessionId);
 			await this.initialSync(this.primary);
 			this.daemonReady = true;
 			const state = await this.primary.connection.getState();
+			this.updateEntryMetadata(this.primary, state);
+			this.push("daemon.ready", { activeSessionId: state.activeSessionId, cwd: state.cwd, socketPath: this.socketPath }, state.activeSessionId);
+			return { state, reused: true };
+		}
+		// If a non-primary attached entry already streams this session, promote it instead
+		// of attaching a second connection and duplicating every delta.
+		const alreadyAttached = this.findEntryByAnySessionId(targetActiveSessionId);
+		if (alreadyAttached && alreadyAttached !== this.primary) {
+			const oldPrimary = this.primary;
+			this.primary = alreadyAttached;
+			if (oldPrimary) this.retirePrimaryBinding(oldPrimary);
+			await this.initialSync(alreadyAttached);
+			this.daemonReady = true;
+			const state = await alreadyAttached.connection.getState();
+			this.updateEntryMetadata(alreadyAttached, state);
 			this.push("daemon.ready", { activeSessionId: state.activeSessionId, cwd: state.cwd, socketPath: this.socketPath }, state.activeSessionId);
 			return { state, reused: true };
 		}
 
 		if (this.primary) {
-			this.primary.unsubscribe();
-			await this.primary.connection.dispose();
-			this.sessions.delete(this.primary.key);
+			const oldPrimary = this.primary;
 			this.primary = undefined;
+			this.retirePrimaryBinding(oldPrimary);
 		}
 
 		const connection = await this.deps.attach(client, targetActiveSessionId);
@@ -457,43 +572,105 @@ export class DaemonBridge {
 	}
 
 	private async initialSync(entry: SessionEntry): Promise<void> {
-		await entry.connection.getInitialSnapshot();
+		// Only the primary attached connection has deferSessionEvents=true, so flush its
+		// deferred events once. Never subscribe a second connection to the same session.
 		await entry.connection.flushBufferedSessionEvents?.();
+		await entry.connection.getInitialSnapshot();
 		const state = await entry.connection.getState();
 		this.updateEntryMetadata(entry, state);
+		this.closeWatchersForSession(entry.activeSessionId, entry.sessionId, entry.key);
 	}
 
 	private updateEntryMetadata(entry: SessionEntry, state: AgentConnectionState): void {
-		entry.activeSessionId = state.activeSessionId ?? entry.activeSessionId;
-		entry.sessionId = state.sessionId;
-		entry.cwd = state.cwd;
-		entry.sessionFile = state.sessionFile;
-		entry.model = state.model;
+		if (state.activeSessionId) entry.activeSessionId = state.activeSessionId;
+		if (state.sessionId) entry.sessionId = state.sessionId;
+		if (state.cwd) entry.cwd = state.cwd;
+		if (state.sessionFile) entry.sessionFile = state.sessionFile;
+		if (state.model) entry.model = state.model;
+		this.indexSessionEntryAliases(entry);
+		this.closeWatchersForSession(entry.activeSessionId, entry.sessionId, entry.key);
 	}
 
 	private registerSessionEntry(connection: BridgeSessionConnection, activeSessionId: string): SessionEntry {
 		const key = activeSessionId;
-		const existing = this.sessions.get(key);
-		if (existing) {
-			existing.connection = connection;
+		const existing = this.sessions.get(key) ?? this.findAttachedEntryByActiveId(activeSessionId);
+		// Close any pre-existing watcher subscriptions for this session so a watcher
+		// and an attached primary connection never stream the same session twice.
+		this.closeWatchersForSession(activeSessionId);
+		for (const w of this.watchers.values()) {
+			if (w.targetSessionId && w.targetSessionId === activeSessionId) {
+				w.unsubscribe();
+				if (w.close) void w.close().catch(() => undefined);
+				this.watchers.delete(w.connectionId);
+			}
 		}
-		const entry: SessionEntry = existing ?? { key, connection, unsubscribe: () => {} };
+		if (existing) {
+			// Strict single-subscription invariant: always unsubscribe the previous
+			// connection's listener before subscribing the replacement connection.
+			existing.active = false;
+			try { existing.unsubscribe(); } catch { /* ignore */ }
+			existing.unsubscribe = () => {};
+			if (existing.connection !== connection) {
+				void existing.connection.dispose().catch(() => undefined);
+			}
+		}
+		const entry: SessionEntry = existing ?? {
+			key,
+			connection,
+			unsubscribe: () => {},
+			active: true,
+			subscriptionId: 0,
+			seenEventSequences: new Set<number>(),
+		};
+		entry.key = key;
 		entry.connection = connection;
+		entry.active = true;
 		entry.activeSessionId = activeSessionId;
-		const unsubscribe = connection.subscribe((event) => this.onSessionConnectionEvent(entry, event, activeSessionId));
+		const subscriptionId = ++this.nextSubscriptionId;
+		entry.subscriptionId = subscriptionId;
+		const unsubscribe = connection.subscribe((event) => {
+			if (!entry.active || entry.subscriptionId !== subscriptionId) return;
+			this.onSessionConnectionEvent(entry, event, activeSessionId);
+		});
 		entry.unsubscribe = () => {
 			try { unsubscribe(); } catch { /* ignore */ }
 		};
-		this.sessions.set(key, entry);
+		this.indexSessionEntryAliases(entry);
+		// Register by persisted sessionId too once known.
+		void connection.getState().then((st) => {
+			if (entry.active && entry.subscriptionId === subscriptionId) {
+				this.updateEntryMetadata(entry, st);
+			}
+		}).catch(() => undefined);
 		return entry;
 	}
 
 	private onSessionConnectionEvent(entry: SessionEntry, event: AgentConnectionEvent, fallbackSessionId: string): void {
+		if (!entry.active) return;
+		const inner = event.type === "session_event" && event.event ? event.event : undefined;
+		const rawSeq = inner ? (inner as unknown as Record<string, unknown>).sequence : undefined;
+		if (typeof rawSeq === "number" && Number.isFinite(rawSeq) && rawSeq > 0) {
+			if (entry.seenEventSequences.has(rawSeq)) return;
+			entry.seenEventSequences.add(rawSeq);
+			if (entry.seenEventSequences.size > 4096) {
+				const oldest = entry.seenEventSequences.values().next().value;
+				if (oldest !== undefined) entry.seenEventSequences.delete(oldest);
+			}
+		} else if (inner && inner.type !== "rlm_child_update" && inner.type !== "message_update" && inner.type !== "tool_execution_update") {
+			// Fallback dedup for non-delta lifecycle events without sequence metadata.
+			// Never dedup text_delta/thinking_delta by content: repeated tokens are legitimate.
+			const sig = JSON.stringify(inner);
+			const now = Date.now();
+			if (entry.lastEventSignature === sig && now - (entry.lastEventSignatureAtMs ?? 0) < 1500) return;
+			entry.lastEventSignature = sig;
+			entry.lastEventSignatureAtMs = now;
+		}
 		const sid = entry.activeSessionId ?? fallbackSessionId;
 		if (event.type === "session_replaced" || event.type === "session_resynced") {
-			// Keep activeSessionId in sync from state when provided.
+			// Keep both activeSessionId and persistent sessionId mappings in sync.
 			const st = event.type === "session_replaced" ? event.state : event.snapshot.state;
-			if (st?.activeSessionId) entry.activeSessionId = st.activeSessionId;
+			if (st) this.updateEntryMetadata(entry, st);
+			this.closeWatchersForSession(entry.activeSessionId ?? sid);
 			this.push("session.replaced", event, st?.activeSessionId ?? sid);
 			return;
 		}
@@ -502,10 +679,66 @@ export class DaemonBridge {
 			return;
 		}
 		if (event.type === "closed") {
+			entry.active = false;
 			this.push("session.closed", { error: event.error, activeSessionId: sid }, sid);
 			return;
 		}
 		this.push("session.event", { activeSessionId: sid, ...event }, sid);
+	}
+
+	private indexSessionEntryAliases(entry: SessionEntry): void {
+		this.sessions.set(entry.key, entry);
+		if (entry.activeSessionId) {
+			this.sessions.set(entry.activeSessionId, entry);
+			this.sessionAliases.set(entry.activeSessionId, entry);
+		}
+		if (entry.sessionId) {
+			this.sessionAliases.set(entry.sessionId, entry);
+		}
+	}
+
+	private findEntryByAnySessionId(id: string): SessionEntry | undefined {
+		const direct = this.sessions.get(id) ?? this.sessionAliases.get(id);
+		if (direct?.active) return direct;
+		return Array.from(new Set(this.sessions.values())).find(
+			(e) => e.active && (e.activeSessionId === id || e.sessionId === id || e.key === id),
+		);
+	}
+
+	private isSessionIdMatch(entry: SessionEntry, id: string): boolean {
+		if (entry.activeSessionId === id || entry.sessionId === id || entry.key === id) return true;
+		const viaAlias = this.sessionAliases.get(id);
+		return viaAlias === entry || (!viaAlias && entry.sessionId !== undefined && id === entry.sessionId);
+	}
+
+	private closeWatchersForSession(...ids: (string | undefined)[]): void {
+		const targets = new Set(ids.filter((v): v is string => typeof v === "string" && v.length > 0));
+		if (targets.size === 0) return;
+		for (const [k, w] of this.watchers) {
+			if (targets.has(w.sessionId) || (w.targetSessionId && targets.has(w.targetSessionId))) {
+				w.unsubscribe();
+				if (w.close) void w.close().catch(() => undefined);
+				this.watchers.delete(k);
+			}
+		}
+	}
+
+	private retirePrimaryBinding(entry: SessionEntry): void {
+		entry.active = false;
+		entry.subscriptionId = 0;
+		try { entry.unsubscribe(); } catch { /* ignore */ }
+		entry.unsubscribe = () => {};
+		void entry.connection.dispose().catch(() => undefined);
+		this.removeSessionEntry(entry);
+	}
+
+	private removeSessionEntry(entry: SessionEntry): void {
+		for (const [k, v] of this.sessions) {
+			if (v === entry) this.sessions.delete(k);
+		}
+		for (const [k, v] of this.sessionAliases) {
+			if (v === entry) this.sessionAliases.delete(k);
+		}
 	}
 
 	private async daemonRaw(params: Record<string, unknown>): Promise<unknown> {
@@ -519,8 +752,25 @@ export class DaemonBridge {
 			"list", "create", "list_saved_sessions", "delete_saved_session", "rename_saved_session",
 			"roster_subscribe", "roster_unsubscribe", "shutdown", "restart", "prepare_update_restart", "list_agent_peers",
 		]);
-		if (!globalCommands.has(commandType) && command.activeSessionId === undefined && this.primary?.activeSessionId) {
-			command.activeSessionId = this.primary.activeSessionId;
+		if (!globalCommands.has(commandType) && command.activeSessionId === undefined) {
+			if (typeof command.sessionId === "string" && command.sessionId) {
+				const known = this.findEntryByAnySessionId(command.sessionId);
+				if (known?.activeSessionId) command.activeSessionId = known.activeSessionId;
+			}
+			if (command.activeSessionId === undefined && this.primary?.activeSessionId) {
+				command.activeSessionId = this.primary.activeSessionId;
+			}
+		}
+		if (commandType === "prompt" || commandType === "prompt_and_wait") {
+			command.streamingBehavior = resolveStreamingBehavior(command);
+			if (command.queueIfBusy === undefined) command.queueIfBusy = true;
+			// Never silently drop a prompt sent to a non-primary session id via daemon.raw.
+			if (command.activeSessionId === this.primary?.activeSessionId && typeof command.sessionId === "string" && command.sessionId) {
+				const known = this.findEntryByAnySessionId(command.sessionId);
+				if (known?.activeSessionId && known.activeSessionId !== this.primary?.activeSessionId) {
+					command.activeSessionId = known.activeSessionId;
+				}
+			}
 		}
 		const timeoutMs = typeof params.timeoutMs === "number"
 			? params.timeoutMs
@@ -629,25 +879,60 @@ export class DaemonBridge {
 			return this.primary;
 		}
 		const sid = String(sessionId);
-		const byActive = this.sessions.get(sid);
-		if (byActive) return byActive;
-		for (const entry of this.sessions.values()) {
-			if (entry.sessionId === sid || entry.sessionFile === sid || entry.activeSessionId === sid) return entry;
+		const byAny = this.findEntryByAnySessionId(sid);
+		if (byAny) return byAny;
+		for (const entry of new Set(this.sessions.values())) {
+			if (entry.sessionFile === sid) return entry;
 		}
 		if (this.primary.activeSessionId === sid || this.primary.sessionId === sid) return this.primary;
 		throw new BridgeError("session_not_found", `Session is not attached in gui-host: ${sid}. Use session.open or session.watch first.`);
 	}
 
 	private async sessionOpen(params: Record<string, unknown>): Promise<unknown> {
-		const sessionPath = requireString(params.sessionPath, "sessionPath");
+		const sessionPathParam = typeof params.sessionPath === "string" && params.sessionPath.trim() ? params.sessionPath.trim() : undefined;
+		const activeIdParam = (typeof params.activeSessionId === "string" && params.activeSessionId.trim() ? params.activeSessionId.trim() : undefined)
+			?? (typeof params.sessionId === "string" && params.sessionId.trim() ? params.sessionId.trim() : undefined);
 		await this.ensureDaemon(this.primaryCwd);
 		const client = await this.ensureClient();
 		// Check if already active in daemon.
 		const active = await this.listActiveSummaries(client);
-		const canon = canonicalPath(sessionPath);
-		let summary = active.find((s) => s.sessionFile && canonicalPath(s.sessionFile) === canon);
+		let summary: SessionSummary | undefined;
+		if (activeIdParam) {
+			summary = active.find((s) => s.activeSessionId === activeIdParam || s.sessionId === activeIdParam || s.id === activeIdParam);
+			if (!summary && !sessionPathParam) {
+				throw new BridgeError("session_not_found", `Active session ${activeIdParam} was not found on the connected daemon.`);
+			}
+		}
+		if (!summary && sessionPathParam) {
+			const canonTmp = canonicalPath(sessionPathParam);
+			summary = active.find((s) => s.sessionFile && canonicalPath(s.sessionFile) === canonTmp);
+		}
+		const sessionPath = sessionPathParam ?? summary?.sessionFile ?? "";
+		const canon = sessionPath ? canonicalPath(sessionPath) : "";
+		if (!sessionPath && summary) {
+			// Session is already active on daemon (e.g. RLM subagent with no standalone file path yet): attach directly.
+			const targetActiveId = summary.activeSessionId;
+			if (!targetActiveId) throw new BridgeError("daemon_error", "Active session summary has no activeSessionId");
+			const existing = this.findEntryByAnySessionId(targetActiveId);
+			if (existing) {
+				if (params.setPrimary !== false) {
+					this.primary = existing;
+					
+				}
+				return { state: await existing.connection.getState(), activeSessionId: targetActiveId, reused: true };
+			}
+			const connection = await this.deps.attach(client, targetActiveId);
+			const entry = this.registerSessionEntry(connection, targetActiveId);
+			await this.initialSync(entry);
+			if (params.setPrimary !== false) {
+				this.primary = entry;
+				
+			}
+			return { state: await entry.connection.getState(), activeSessionId: targetActiveId, attached: true };
+		}
 		const summaryActiveId = summary?.activeSessionId;
-		if (summaryActiveId && this.primary?.activeSessionId === summaryActiveId) {
+		if (summaryActiveId && this.primary && (this.primary.activeSessionId === summaryActiveId || this.primary.key === summaryActiveId)) {
+			this.closeWatchersForSession(summaryActiveId, this.primary.sessionId);
 			return { state: await this.primary.connection.getState(), activeSessionId: summaryActiveId, openedInPlace: true };
 		}
 		// Open in a separate attached connection so other sessions stay alive.
@@ -666,26 +951,27 @@ export class DaemonBridge {
 			targetActiveId = summary.activeSessionId;
 		}
 		if (!targetActiveId) throw new BridgeError("daemon_error", "Could not resolve activeSessionId for session.open");
-		// If attached elsewhere, open its connection; optionally promote to primary.
-		const existing = this.sessions.get(targetActiveId);
+		// If already attached (primary or secondary), reuse its single subscription.
+		const existing = this.findEntryByAnySessionId(targetActiveId) ?? this.findEntryByAnySessionId(sessionPath);
 		if (existing) {
+			if (params.setPrimary !== false) {
+				this.primary = existing;
+				
+			}
 			const state = await existing.connection.getState();
-			return { state, activeSessionId: targetActiveId };
+			this.updateEntryMetadata(existing, state);
+			this.closeWatchersForSession(state.activeSessionId, state.sessionId, targetActiveId);
+			return { state, activeSessionId: state.activeSessionId ?? targetActiveId, reused: true };
 		}
 		const connection = await this.deps.attach(client, targetActiveId);
 		const entry = this.registerSessionEntry(connection, targetActiveId);
 		await this.initialSync(entry);
 		if (params.setPrimary !== false) {
-			// Replace primary binding without disposing other session's daemon runtime.
-			const oldPrimary = this.primary;
 			this.primary = entry;
-			if (oldPrimary && oldPrimary !== entry) {
-				oldPrimary.unsubscribe();
-				await oldPrimary.connection.dispose();
-				this.sessions.delete(oldPrimary.key);
-			}
+			
 		}
 		const state = await entry.connection.getState();
+		this.updateEntryMetadata(entry, state);
 		return { state, activeSessionId: state.activeSessionId ?? targetActiveId };
 	}
 
@@ -711,9 +997,15 @@ export class DaemonBridge {
 			}, 60_000),
 		) as SessionSummary;
 		if (!created.activeSessionId) throw new BridgeError("daemon_error", "session.new returned no activeSessionId");
-		const existing = this.sessions.get(created.activeSessionId);
-		if (existing && params.setPrimary === false) {
-			return { state: await existing.connection.getState(), activeSessionId: created.activeSessionId };
+		const existing = this.findEntryByAnySessionId(created.activeSessionId);
+		if (existing) {
+			if (params.setPrimary !== false) {
+				const oldPrimary = this.primary;
+				this.primary = existing;
+				if (oldPrimary && oldPrimary !== existing) this.retirePrimaryBinding(oldPrimary);
+			}
+			this.closeWatchersForSession(created.activeSessionId, existing.sessionId);
+			return { state: await existing.connection.getState(), activeSessionId: created.activeSessionId, reused: true };
 		}
 		const connection = await this.deps.attach(client, created.activeSessionId);
 		const entry = this.registerSessionEntry(connection, created.activeSessionId);
@@ -731,11 +1023,10 @@ export class DaemonBridge {
 			const oldPrimary = this.primary;
 			this.primary = entry;
 			if (oldPrimary && oldPrimary !== entry) {
-				oldPrimary.unsubscribe();
-				await oldPrimary.connection.dispose();
-				this.sessions.delete(oldPrimary.key);
+				this.retirePrimaryBinding(oldPrimary);
 			}
 		}
+		this.closeWatchersForSession(entry.activeSessionId, entry.sessionId, entry.key);
 		const state = await entry.connection.getState();
 		return { state, activeSessionId: state.activeSessionId ?? created.activeSessionId };
 	}
@@ -817,24 +1108,83 @@ export class DaemonBridge {
 
 	private async sessionWatch(params: Record<string, unknown>): Promise<unknown> {
 		const sessionId = requireString(params.sessionId, "sessionId");
+		// Reuse an attached entry if it matches by activeSessionId, persistent sessionId,
+		// map key, or shared alias (e.g. entry.sessionId === sessionId).
+		const existingEntry = this.findEntryByAnySessionId(sessionId);
+		if (existingEntry) {
+			this.closeWatchersForSession(sessionId);
+			return { watching: true, sessionId, reusedPrimary: true };
+		}
 		const key = `watch:${sessionId}`;
 		const prev = this.watchers.get(key);
 		if (prev) {
 			return { watching: true, sessionId, alreadyWatching: true };
 		}
 		if (!this.primary) throw new BridgeError("not_connected", "Connect to daemon before watching sessions");
-		const watcher = await this.primary.connection.watchSession(sessionId);
+		// Resolve persistent sessionId to activeSessionId if needed so watchSession attaches
+		// to the right runtime and dedup comparisons use canonical activeSessionId.
+		let targetActiveId = sessionId;
+		try {
+			const summaries = await this.listActiveSummaries(await this.ensureClient());
+			const match = summaries.find((s) => s.activeSessionId === sessionId || s.sessionId === sessionId);
+			if (match?.activeSessionId) targetActiveId = match.activeSessionId;
+		} catch { /* keep raw sessionId */ }
+		// Re-check after async lookup in case an entry was attached concurrently.
+		const attachedNow = this.findEntryByAnySessionId(sessionId) ?? this.findEntryByAnySessionId(targetActiveId);
+		if (attachedNow) {
+			return { watching: true, sessionId, reusedPrimary: true };
+		}
+		const watcher = await this.primary.connection.watchSession(targetActiveId);
 		if (!watcher) throw new BridgeError("session_not_found", `Cannot watch session ${sessionId}`);
+		const canonicalId = targetActiveId;
+		// Give the watcher its own seen-sequence tracker so cross-connection duplicates drop.
+		let lastSig = "";
+		let lastSigAt = 0;
+		const seenSeq = new Set<number>();
 		const unsubscribe = watcher.subscribe((event: AgentConnectionEvent) => {
+			// If any attached entry now covers this session, skip watcher streaming events
+			// and close the watcher so it cannot resume delivering later.
+			const hasPrimarySub = this.findEntryByAnySessionId(sessionId) ?? this.findEntryByAnySessionId(canonicalId) ??
+				Array.from(new Set(this.sessions.values())).some(
+					(e) => e.active && (e.activeSessionId === sessionId || e.sessionId === sessionId || e.key === canonicalId || (e.sessionId && e.sessionId === sessionId)),
+				);
+			if (hasPrimarySub && event.type !== "extension_ui_request") {
+				const rec = this.watchers.get(key);
+				if (rec) {
+					rec.unsubscribe();
+					if (rec.close) void rec.close().catch(() => undefined);
+					this.watchers.delete(key);
+				}
+				return;
+			}
+			const inner = event.type === "session_event" && event.event ? event.event : undefined;
+			const rawSeq = inner ? (inner as unknown as Record<string, unknown>).sequence : undefined;
+			if (typeof rawSeq === "number" && Number.isFinite(rawSeq) && rawSeq > 0) {
+				if (seenSeq.has(rawSeq)) return;
+				seenSeq.add(rawSeq);
+				if (seenSeq.size > 4096) {
+					const oldest = seenSeq.values().next().value;
+					if (oldest !== undefined) seenSeq.delete(oldest);
+				}
+			} else if (inner && inner.type !== "rlm_child_update" && inner.type !== "message_update" && inner.type !== "tool_execution_update") {
+				const sig = JSON.stringify(inner);
+				const now = Date.now();
+				if (sig === lastSig && now - lastSigAt < 1500) return;
+				lastSig = sig;
+				lastSigAt = now;
+			}
 			if (event.type === "extension_ui_request") {
-				this.push("extension_ui_request", { ...event.request, sessionId, watched: true }, sessionId);
-			} else {
-				this.push("session.event", { activeSessionId: sessionId, ...event, watched: true }, sessionId);
+				this.push("extension_ui_request", { ...event.request, sessionId: canonicalId, watched: true }, canonicalId);
+			} else if (event.type !== "session_resynced" && event.type !== "session_replaced") {
+				// Never emit watched events under a persistent sessionId that differs from activeSessionId:
+				// Rust routes by sessionId, and mismatched ids drop or misroute deltas.
+				this.push("session.event", { ...event, watched: true }, canonicalId);
 			}
 		});
 		this.watchers.set(key, {
 			connectionId: key,
-			sessionId,
+			sessionId: canonicalId,
+			targetSessionId: sessionId,
 			unsubscribe: () => {
 				try { unsubscribe(); } catch { /* ignore */ }
 			},
@@ -867,18 +1217,69 @@ export class DaemonBridge {
 		return images.length > 0 ? images : undefined;
 	}
 
-	private async promptSend(params: Record<string, unknown>): Promise<unknown> {
-		const text = requireString(params.text, "text");
-		const images = this.parseImages(params);
-		const entry = this.requireEntry(params.sessionId);
-		const opts: { images?: ImageContent[]; streamingBehavior?: "steer" | "followUp"; queueIfBusy?: boolean } = {};
-		if (images) opts.images = images;
-		if (params.streamingBehavior === "steer" || params.streamingBehavior === "followUp") {
-			opts.streamingBehavior = params.streamingBehavior;
+	private async resolveEntryForPrompt(params: Record<string, unknown>): Promise<SessionEntry> {
+		const rawSid = params.sessionId ?? params.activeSessionId;
+		try {
+			return this.requireEntry(rawSid);
+		} catch (firstErr) {
+			if (typeof rawSid !== "string" || !rawSid.trim()) throw firstErr;
+			const sid = rawSid.trim();
+			// Try to attach the target session on demand (e.g. subagent or child session not yet opened in GUI).
+			try {
+				await this.ensureDaemon(this.primaryCwd);
+				const client = await this.ensureClient();
+				const summaries = await this.listActiveSummaries(client);
+				const match = summaries.find((s) =>
+					s.activeSessionId === sid || s.sessionId === sid || s.id === sid ||
+					(s as unknown as Record<string, unknown>).childId === sid || (s as unknown as Record<string, unknown>).rlmChildId === sid,
+				);
+				const targetActiveId = match?.activeSessionId || (match?.id && !match?.sessionFile ? match.id : undefined);
+				if (targetActiveId) {
+					const already = this.findEntryByAnySessionId(targetActiveId);
+					if (already) {
+						this.sessionAliases.set(sid, already);
+						return already;
+					}
+					const connection = await this.deps.attach(client, targetActiveId);
+					const entry = this.registerSessionEntry(connection, targetActiveId);
+					if (match?.sessionId) entry.sessionId = match.sessionId;
+					this.indexSessionEntryAliases(entry);
+					this.sessionAliases.set(sid, entry);
+					this.closeWatchersForSession(targetActiveId, entry.sessionId, sid);
+					return entry;
+				}
+			} catch (attachErr) {
+				if (attachErr instanceof BridgeError && attachErr.code === "session_not_found") throw attachErr;
+			}
+			throw new BridgeError(
+				"session_not_found",
+				`Session is not attached in gui-host: ${sid}. Use session.open or session.watch first.`,
+			);
 		}
-		if (typeof params.queueIfBusy === "boolean") opts.queueIfBusy = params.queueIfBusy;
+	}
+
+	private async promptSend(params: Record<string, unknown>): Promise<unknown> {
+		const text = typeof params.text === "string" ? params.text : requireString(params.message, "text");
+		if (!text.trim()) {
+			throw new BridgeError("invalid_params", "prompt text must not be empty");
+		}
+		const images = this.parseImages(params);
+		const entry = await this.resolveEntryForPrompt(params);
+		const mode = resolveStreamingBehavior(params);
+		const opts: { images?: ImageContent[]; streamingBehavior: "steer" | "followUp"; queueIfBusy: boolean } = {
+			streamingBehavior: mode,
+			queueIfBusy: typeof params.queueIfBusy === "boolean" ? params.queueIfBusy : true,
+		};
+		if (images) opts.images = images;
+		const targetId = entry.activeSessionId ?? entry.key;
+		// Propagate admission errors to the caller (never silently drop a rejected prompt).
 		await entry.connection.prompt(text, opts);
-		return { sent: true, sessionId: entry.activeSessionId };
+		return {
+			sent: true,
+			sessionId: targetId,
+			activeSessionId: targetId,
+			streamingBehavior: mode,
+		};
 	}
 
 	private async applyModel(entry: SessionEntry, modelRef: string): Promise<AgentConnectionModel> {
@@ -938,10 +1339,11 @@ export class DaemonBridge {
 		const argsStr = params.args !== undefined ? (typeof params.args === "string" ? params.args : JSON.stringify(params.args)) : inlineArgs;
 		const name = resolveBuiltinSlashCommandName(rawName);
 		const entry = this.requireEntry(params.sessionId);
+		const slashPromptOpts = { streamingBehavior: resolveStreamingBehavior(params), queueIfBusy: true } as const;
 
 		// Session-owned commands that the runtime natively executes via prompt.
 		if (name === "goal" || name === "autonomous") {
-			await entry.connection.prompt(`/${name}${argsStr ? ` ${argsStr}` : ""}`);
+			await entry.connection.prompt(`/${name}${argsStr ? ` ${argsStr}` : ""}`, slashPromptOpts);
 			return { handled: "prompt", command: name, sent: `/${name}${argsStr ? ` ${argsStr}` : ""}` };
 		}
 
@@ -953,7 +1355,7 @@ export class DaemonBridge {
 					const opts = parseRefineCommandOptions(argsStr);
 					return { handled: "rpc", command: name, result: await entry.connection.refine(opts) };
 				}
-				await entry.connection.prompt(`/refine${argsStr ? ` ${argsStr}` : ""}`);
+				await entry.connection.prompt(`/refine${argsStr ? ` ${argsStr}` : ""}`, slashPromptOpts);
 				return { handled: "prompt", command: name };
 			}
 			case "model": {
@@ -1033,7 +1435,7 @@ export class DaemonBridge {
 				const commands = entry.connection.getCommands ? ((await entry.connection.getCommands()) as { name: string }[]) : [];
 				const isExtensionCmd = Array.isArray(commands) && commands.some((c) => c.name === rawName || c.name === name);
 				if (isExtensionCmd) {
-					await entry.connection.prompt(`/${name}${argsStr ? ` ${argsStr}` : ""}`);
+					await entry.connection.prompt(`/${name}${argsStr ? ` ${argsStr}` : ""}`, slashPromptOpts);
 					return { handled: "prompt", command: name };
 				}
 				// UI-only commands (settings, theme, scoped-models, share, copy, quit, etc.):
@@ -1296,8 +1698,13 @@ export class DaemonBridge {
 		await this.ensureDaemon(this.primaryCwd);
 		const client = await this.ensureClient();
 		const sessionPath = typeof params.sessionPath === "string" && params.sessionPath ? params.sessionPath : undefined;
-		const sidParam = typeof params.sessionId === "string" && params.sessionId ? params.sessionId : undefined;
+		const sidParam = (typeof params.activeSessionId === "string" && params.activeSessionId ? params.activeSessionId : undefined)
+			?? (typeof params.sessionId === "string" && params.sessionId ? params.sessionId : undefined);
 		const active = await this.listActiveSummaries(client);
+		if (sidParam && !sessionPath) {
+			const hit = active.find((s) => s.activeSessionId === sidParam || s.sessionId === sidParam || s.id === sidParam);
+			if (hit?.activeSessionId) return hit.activeSessionId;
+		}
 		if (sessionPath) {
 			const canon = canonicalPath(sessionPath);
 			const found = active.find((s) => s.sessionFile && canonicalPath(s.sessionFile) === canon && s.activeSessionId);
@@ -1331,10 +1738,7 @@ export class DaemonBridge {
 	}
 
 	private findAttachedEntryByActiveId(activeSessionId: string): SessionEntry | undefined {
-		for (const entry of this.sessions.values()) {
-			if (entry.activeSessionId === activeSessionId) return entry;
-		}
-		return this.primary?.activeSessionId === activeSessionId ? this.primary : undefined;
+		return this.findEntryByAnySessionId(activeSessionId);
 	}
 
 	private normalizeImageAttachment(raw: unknown): Record<string, unknown> | undefined {
@@ -1475,12 +1879,40 @@ export class DaemonBridge {
 			} catch { /* keep empty stats */ }
 		}
 
-		const contextUsage = (isRecord(state?.contextUsage) ? state?.contextUsage : undefined) ?? (isRecord(stats.contextUsage) ? stats.contextUsage : undefined);
-		const contextTokens = contextUsage && typeof contextUsage.tokens === "number" ? contextUsage.tokens : null;
-		const contextWindow = contextUsage && typeof contextUsage.contextWindow === "number" ? contextUsage.contextWindow : null;
-		const contextPercent = contextTokens !== null && contextUsage && typeof contextUsage.percent === "number"
-			? contextUsage.percent
-			: contextTokens !== null && contextWindow ? (contextTokens / contextWindow) * 100 : null;
+		// Context occupancy is window-scoped and distinct from cumulative session billing tokens.
+		// Merge partial contextUsage from state and get_session_stats without letting null overwrite numbers.
+		const stateCu = isRecord(state?.contextUsage) ? state.contextUsage : undefined;
+		const statsCu = isRecord(stats.contextUsage) ? stats.contextUsage : undefined;
+		const pickNumber = (...vals: unknown[]): number | null => {
+			for (const v of vals) if (typeof v === "number" && Number.isFinite(v)) return v;
+			return null;
+		};
+		const contextTokens = pickNumber(stateCu?.tokens, statsCu?.tokens);
+		const contextWindow = pickNumber(stateCu?.contextWindow, statsCu?.contextWindow);
+		let contextPercent = pickNumber(stateCu?.percent, statsCu?.percent);
+		if (contextPercent === null && contextTokens !== null && contextWindow !== null && contextWindow > 0) {
+			contextPercent = (contextTokens / contextWindow) * 100;
+		}
+		const contextUsage = {
+			tokens: contextTokens,
+			contextWindow,
+			percent: contextPercent,
+		};
+
+		// Pass through full session billing totals and message counters from SessionStats.
+		const rawTokens = isRecord(stats.tokens) ? stats.tokens : {};
+		const inputTokens = pickNumber(rawTokens.input) ?? 0;
+		const outputTokens = pickNumber(rawTokens.output) ?? 0;
+		const cacheReadTokens = pickNumber(rawTokens.cacheRead) ?? 0;
+		const cacheWriteTokens = pickNumber(rawTokens.cacheWrite) ?? 0;
+		const tokens = {
+			input: inputTokens,
+			output: outputTokens,
+			cacheRead: cacheReadTokens,
+			cacheWrite: cacheWriteTokens,
+			total: pickNumber(rawTokens.total) ?? (inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens),
+		};
+		const cost = pickNumber(stats.cost) ?? 0;
 
 		const modelObj = state?.model ?? stats.model;
 		const model = isRecord(modelObj)
@@ -1495,6 +1927,13 @@ export class DaemonBridge {
 			contextTokens,
 			contextWindow,
 			contextPercent,
+			tokens,
+			cost,
+			userMessages: pickNumber(stats.userMessages) ?? 0,
+			assistantMessages: pickNumber(stats.assistantMessages) ?? 0,
+			toolCalls: pickNumber(stats.toolCalls) ?? 0,
+			toolResults: pickNumber(stats.toolResults) ?? 0,
+			totalMessages: pickNumber(stats.totalMessages) ?? 0,
 			isStreaming: Boolean(state?.isStreaming ?? stats.isStreaming ?? false),
 			model: model || null,
 			...(modelId ? { modelId } : {}),
@@ -1504,7 +1943,7 @@ export class DaemonBridge {
 			name: state?.sessionName ?? stats.sessionName ?? stats.name ?? null,
 			sessionName: state?.sessionName ?? stats.sessionName ?? null,
 			isCompacting: Boolean(state?.isCompacting ?? false),
-			contextUsage: contextUsage ?? { tokens: contextTokens, contextWindow, percent: contextPercent },
+			contextUsage,
 		};
 	}
 
@@ -1613,7 +2052,7 @@ export class DaemonBridge {
 		let peerList: unknown[] = [];
 		let peersRawSource: string = "sessions.list";
 		try {
-			const peerCmd: Record<string, unknown> = { type: "list_agent_peers" };
+			const peerCmd: Record<string, unknown> & { type: string } = { type: "list_agent_peers" };
 			if (typeof params.workerToken === "string") peerCmd.workerToken = params.workerToken;
 			const pData = unwrapDaemonData(await client.request(peerCmd, 10_000));
 			if (isRecord(pData) && Array.isArray(pData.peers)) {
@@ -1749,12 +2188,16 @@ export class DaemonBridge {
 			if (w.close) await w.close().catch(() => undefined);
 		}
 		this.watchers.clear();
-		for (const entry of this.sessions.values()) {
+		const uniqueEntries = new Set(this.sessions.values());
+		for (const entry of uniqueEntries) {
+			entry.active = false;
+			entry.subscriptionId = 0;
 			entry.unsubscribe();
 			if (entry.kernel) await entry.kernel.shutdown();
 			await entry.connection.dispose().catch(() => undefined);
 		}
 		this.sessions.clear();
+		this.sessionAliases.clear();
 		this.primary = undefined;
 		if (this.client) {
 			this.client.close();

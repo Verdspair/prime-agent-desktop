@@ -326,7 +326,7 @@ const INSPECT_HELPERS_PY = `
             except Exception: return None
         return None
     def _var_kind(v, mod, typ):
-        if isinstance(v, (bytes, bytearray)) and (v[:8] == b"\x89PNG\r\n\x1a\n" or v[:3] == b"\xff\xd8\xff"):
+        if isinstance(v, (bytes, bytearray)) and (list(v[:4]) == [137, 80, 78, 71] or list(v[:3]) == [255, 216, 255]):
             return "image"
         if "PIL" in mod and "Image" in typ:
             return "image"

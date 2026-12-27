@@ -4,6 +4,7 @@ import { dirname, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DaemonBridge } from "./daemon-bridge.js";
+import { GuiCommandRelay, GuiCommandRelayError } from "./gui-command-relay.js";
 import {
 	BridgeError,
 	isRecord,
@@ -20,11 +21,14 @@ export interface GuiHostServerOptions {
 }
 
 interface ClientConnection {
+	id: string;
 	socket: Socket;
 	decoder: StringDecoder;
 	buffer: string;
 	writeChain: Promise<void>;
 	closed: boolean;
+	isDesktop: boolean;
+	inFlightIds: Set<string>;
 }
 
 export function resolvePipePath(explicit?: string): string {
@@ -49,8 +53,8 @@ export class GuiHostServer {
 	readonly bridge: DaemonBridge;
 	private readonly server: Server;
 	private readonly clients = new Set<ClientConnection>();
-	private readonly inFlightIds = new Set<string>();
 	private readonly defaultTimeoutMs: number;
+	readonly relay = new GuiCommandRelay();
 	private listeningPromise: Promise<void> | undefined;
 	private stopping = false;
 
@@ -90,21 +94,26 @@ export class GuiHostServer {
 	private acceptClient(socket: Socket): void {
 		socket.setNoDelay(true);
 		const client: ClientConnection = {
+			id: `conn-${Math.random().toString(36).slice(2, 10)}`,
 			socket,
 			decoder: new StringDecoder("utf8"),
 			buffer: "",
 			writeChain: Promise.resolve(),
 			closed: false,
+			isDesktop: false,
+			inFlightIds: new Set<string>(),
 		};
 		this.clients.add(client);
+		this.relay.registerConnection(client);
 		socket.on("data", (chunk: Buffer) => {
 			if (client.closed) return;
 			client.buffer += client.decoder.write(chunk);
 			this.drainLines(client);
 		});
 		const cleanup = () => {
+			if (client.closed) return;
 			client.closed = true;
-			client.buffer += client.decoder.end();
+			this.relay.unregisterConnection(client.id);
 			if (client.buffer.trim()) this.drainLines(client, true);
 			this.clients.delete(client);
 		};
@@ -159,7 +168,8 @@ export class GuiHostServer {
 			return;
 		}
 		const req = parsed as unknown as RpcRequest;
-		if (this.inFlightIds.has(req.id)) {
+		// Per-client in-flight tracking prevents collisions between Python and Rust req-N ids.
+		if (client.inFlightIds.has(req.id)) {
 			this.sendResponse(client, {
 				id: req.id,
 				ok: false,
@@ -167,7 +177,8 @@ export class GuiHostServer {
 			});
 			return;
 		}
-		this.inFlightIds.add(req.id);
+		client.inFlightIds.add(req.id);
+		const params = isRecord(req.params) ? req.params : {};
 		const timeoutMs = this.defaultTimeoutMs > 0 ? this.defaultTimeoutMs : 60_000;
 		let timer: NodeJS.Timeout | undefined;
 		const timeoutPromise = new Promise<never>((_, reject) => {
@@ -178,16 +189,45 @@ export class GuiHostServer {
 		});
 
 		try {
-			const work = this.bridge.handleRequest(req.method, isRecord(req.params) ? req.params : {});
+			// 1. Check the agent <-> desktop GUI command relay first.
+			// Relay errors are converted to JSON-RPC error responses directly so their
+			// specific codes (unknown_command, desktop_not_connected, permission_denied) survive.
+			let relayResult: { handled: boolean; result?: unknown };
+			try {
+				relayResult = await Promise.race([this.relay.handleMethod(req.method, params, client), timeoutPromise]);
+			} catch (relayErr) {
+				const re = relayErr as { code?: string; message?: string };
+				this.sendResponse(client, {
+					id: req.id,
+					ok: false,
+					error: {
+						code: re?.code || "gui_relay_error",
+						message: re?.message || String(relayErr),
+					},
+				});
+				return;
+			}
+			if (relayResult.handled) {
+				this.sendResponse(client, { id: req.id, ok: true, result: relayResult.result ?? null });
+				return;
+			}
+			// 2. Fall back to the daemon bridge.
+			const work = this.bridge.handleRequest(req.method, params);
 			// Prevent late rejections after timeout from becoming unhandled rejections.
 			work.catch(() => undefined);
 			const result = await Promise.race([work, timeoutPromise]);
 			this.sendResponse(client, { id: req.id, ok: true, result: result ?? null });
 		} catch (error) {
-			this.sendResponse(client, { id: req.id, ok: false, error: toErrorBody(error) });
+			// Preserve GuiCommandRelayError codes (e.g. desktop_not_connected, permission_denied).
+			if (error instanceof GuiCommandRelayError || (error instanceof Error && error.name === "GuiCommandRelayError")) {
+				const e = error as { code?: string; message?: string };
+				this.sendResponse(client, { id: req.id, ok: false, error: { code: e.code || "gui_relay_error", message: e.message || String(error) } });
+			} else {
+				this.sendResponse(client, { id: req.id, ok: false, error: toErrorBody(error) });
+			}
 		} finally {
 			if (timer) clearTimeout(timer);
-			this.inFlightIds.delete(req.id);
+			client.inFlightIds.delete(req.id);
 		}
 	}
 
@@ -217,6 +257,7 @@ export class GuiHostServer {
 		if (this.stopping) return;
 		this.stopping = true;
 		for (const client of this.clients) {
+			this.relay.unregisterConnection(client.id);
 			client.closed = true;
 			client.socket.destroy();
 		}
