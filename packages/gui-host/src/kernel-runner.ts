@@ -326,11 +326,13 @@ const INSPECT_HELPERS_PY = `
             except Exception: return None
         return None
     def _var_kind(v, mod, typ):
+        if isinstance(v, (bytes, bytearray)) and (v[:8] == b"\x89PNG\r\n\x1a\n" or v[:3] == b"\xff\xd8\xff"):
+            return "image"
         if "PIL" in mod and "Image" in typ:
             return "image"
         if "matplotlib" in mod and "Figure" in typ:
             return "image"
-        if typ == "DataFrame" and ("pandas" in mod or hasattr(v, "iloc")):
+        if (typ == "DataFrame" and ("pandas" in mod or hasattr(v, "iloc"))) or (hasattr(v, "columns") and hasattr(v, "to_dict") and hasattr(v, "itertuples")):
             return "dataframe"
         if isinstance(v, (int, float, bool, str, type(None))):
             return "scalar"
@@ -356,7 +358,21 @@ ${INSPECT_HELPERS_PY}
         _v = _ns[_k]
         _mod = getattr(type(_v), "__module__", "") or ""
         _typ = type(_v).__name__
-        _out.append({"name": _k, "type": f"{_mod}.{_typ}" if _mod and _mod != "builtins" else _typ, "reprPreview": _preview(_v), "shape": _shape(_v), "kind": _var_kind(_v, _mod, _typ)})
+        _type_str = f"{_mod}.{_typ}" if _mod and _mod != "builtins" else _typ
+        _size = None
+        try:
+            if isinstance(_v, (list, tuple, dict, set, str, bytes, bytearray)):
+                _size = len(_v)
+            else:
+                _sh = getattr(_v, "shape", None)
+                if _sh is not None and len(_sh) > 0:
+                    _sz = 1
+                    for _d in _sh:
+                        _sz *= int(_d)
+                    _size = _sz
+        except Exception:
+            _size = None
+        _out.append({"name": _k, "type": _type_str, "typeName": _type_str, "reprPreview": _preview(_v), "shape": _shape(_v), "size": _size, "kind": _var_kind(_v, _mod, _typ)})
     return json.dumps(_out, ensure_ascii=False)
 try:
     print("__PA_JSON_BEGIN__" + __pa_gui_run__() + "__PA_JSON_END__")
@@ -425,5 +441,215 @@ try:
     print("__PA_JSON_BEGIN__" + __pa_gui_run__() + "__PA_JSON_END__")
 finally:
     globals().pop("__pa_gui_run__", None)
+`;
+}
+
+const INSPECT_DETAIL_HELPERS_PY = `
+    import base64, io, json
+    def _size_label(v, kind):
+        try:
+            if kind == "dataframe":
+                sh = getattr(v, "shape", None)
+                if sh is not None and len(sh) >= 2:
+                    return f"{int(sh[0])} x {int(sh[1])}"
+            if kind == "image":
+                sz = getattr(v, "size", None)
+                if isinstance(sz, tuple) and len(sz) >= 2 and isinstance(sz[0], int):
+                    return f"{sz[0]}x{sz[1]} px"
+                bbox = v.getbbox() if hasattr(v, "getbbox") else None
+                if bbox:
+                    return f"{bbox[2]-bbox[0]}x{bbox[3]-bbox[1]} px"
+            sh = getattr(v, "shape", None)
+            if sh is not None:
+                return "x".join(str(x) for x in sh)
+            if isinstance(v, (list, tuple, dict, set)):
+                return f"{len(v)} items"
+            if isinstance(v, (bytes, bytearray, memoryview)):
+                n = len(v)
+                return f"{n} B" if n < 1024 else (f"{n/1024:.1f} KB" if n < 1048576 else f"{n/1048576:.1f} MB")
+            s = repr(v)
+            return f"{len(s)} chars"
+        except Exception:
+            return ""
+
+    def _is_df(v):
+        try:
+            import pandas as _pd
+            if isinstance(v, _pd.DataFrame):
+                return True
+        except Exception:
+            pass
+        return hasattr(v, "columns") and hasattr(v, "to_dict") and hasattr(v, "itertuples")
+
+    def _df_info(v):
+        sh = getattr(v, "shape", None)
+        if sh is not None:
+            try:
+                if len(sh) >= 2:
+                    return int(sh[0]), int(sh[1])
+            except Exception:
+                pass
+        try:
+            return len(v), len(list(v.columns))
+        except Exception:
+            return 0, len(list(getattr(v, "columns", [])))
+
+    def _png_b64_from_obj(v, mod, typ):
+        if isinstance(v, (bytes, bytearray, memoryview)):
+            raw = bytes(v)
+            if raw.startswith(b"\\x89PNG\\r\\n\\x1a\\n"):
+                return "image/png", base64.b64encode(raw).decode("ascii")
+            if raw.startswith(b"\\xff\\xd8\\xff"):
+                return "image/jpeg", base64.b64encode(raw).decode("ascii")
+            return None, None
+        if "matplotlib" in mod or ("Figure" in typ and hasattr(v, "savefig")):
+            buf = io.BytesIO()
+            v.savefig(buf, format="png")
+            return "image/png", base64.b64encode(buf.getvalue()).decode("ascii")
+        if "PIL" in mod or (hasattr(v, "save") and hasattr(v, "mode")):
+            buf = io.BytesIO()
+            fmt = "JPEG" if (getattr(v, "format", None) in ("JPEG", "JPG")) else "PNG"
+            v.save(buf, format=fmt)
+            mime = "image/jpeg" if fmt == "JPEG" else "image/png"
+            return mime, base64.b64encode(buf.getvalue()).decode("ascii")
+        return None, None
+
+    def _is_image(v, mod, typ):
+        if isinstance(v, (bytes, bytearray, memoryview)):
+            raw = bytes(v)
+            return raw.startswith(b"\\x89PNG\\r\\n\\x1a\\n") or raw.startswith(b"\\xff\\xd8\\xff")
+        if "PIL" in mod and "Image" in typ:
+            return True
+        if "matplotlib" in mod and "Figure" in typ:
+            return True
+        if hasattr(v, "save") and (hasattr(v, "mode") or hasattr(v, "savefig")):
+            return True
+        return False
+
+    def _to_str_cell(c):
+        try:
+            if c is None:
+                return ""
+            if isinstance(c, (str, int, float, bool)):
+                return str(c)
+            s = str(c)
+            return s if s else ""
+        except Exception:
+            return "<unprintable>"
+
+    def _inspect_var(name, v):
+        mod = getattr(type(v), "__module__", "") or ""
+        typ = type(v).__name__
+        type_name = f"{mod}.{typ}" if mod and mod != "builtins" else typ
+        try:
+            full_repr = repr(v)
+        except Exception as e:
+            full_repr = f"<repr error: {e}>"
+        if len(full_repr) > 20000:
+            full_repr = full_repr[:20000] + "\\n... [truncated]"
+        is_img = _is_image(v, mod, typ)
+        is_df = (not is_img) and _is_df(v)
+        shape = None
+        sh = getattr(v, "shape", None)
+        if sh is not None:
+            try:
+                shape = "x".join(str(x) for x in sh)
+            except Exception:
+                shape = None
+        elif isinstance(v, (list, tuple, dict, set)):
+            shape = f"len={len(v)}"
+        res = {
+            "name": name,
+            "type": type_name,
+            "typeName": type_name,
+            "repr": full_repr,
+            "reprPreview": full_repr[:400],
+            "isImage": is_img,
+            "isDataFrame": is_df,
+            "isDataframe": is_df,
+            "sizeLabel": _size_label(v, "dataframe" if is_df else ("image" if is_img else "other")),
+            "kind": "image" if is_img else ("dataframe" if is_df else "other"),
+        }
+        if shape is not None:
+            res["shape"] = shape
+        if isinstance(v, (list, tuple, dict, set)):
+            res["size"] = len(v)
+        elif is_df:
+            nr, nc = _df_info(v)
+            res["size"] = nr * nc
+            res["rowCount"] = nr
+            res["colCount"] = nc
+        elif sh is not None:
+            try:
+                import math as _math
+                res["size"] = int(_math.prod(int(x) for x in sh))
+            except Exception:
+                pass
+        if is_img:
+            mime, b64 = _png_b64_from_obj(v, mod, typ)
+            if mime and b64:
+                res["image"] = {"mimeType": mime, "dataBase64": b64}
+                if isinstance(v, (bytes, bytearray, memoryview)):
+                    try:
+                        from PIL import Image as _PILImage
+                        im = _PILImage.open(io.BytesIO(bytes(v)))
+                        res["image"]["mimeType"] = "image/png"
+                        buf = io.BytesIO()
+                        im.save(buf, format="PNG")
+                        res["image"]["dataBase64"] = base64.b64encode(buf.getvalue()).decode("ascii")
+                    except Exception:
+                        pass
+        elif is_df:
+            try:
+                nr, nc = _df_info(v)
+                max_rows = min(nr, 50)
+                max_cols = min(nc, 30)
+                head = v.iloc[:max_rows, :max_cols] if hasattr(v, "iloc") else v.head(max_rows)
+                cols = [str(c) for c in list(head.columns)[:max_cols]]
+                rows = []
+                for r in head.itertuples(index=False, name=None):
+                    rows.append([_to_str_cell(c) for c in list(r)[:max_cols]])
+                res["table"] = {"columns": cols, "rows": rows, "totalRows": nr, "totalCols": nc, "rowCount": len(rows), "colCount": len(cols), "truncated": nr > max_rows or nc > max_cols}
+                # Also keep legacy dataframe alias for older callers
+                res["dataframe"] = res["table"]
+                html_str = v.to_html(max_rows=50, max_cols=30) if hasattr(v, "to_html") else None
+                if html_str:
+                    res["html"] = html_str
+            except Exception as e:
+                res["tableError"] = str(e)
+        else:
+            try:
+                json.dumps(v)
+                res["value"] = v
+            except Exception:
+                res["value"] = full_repr[:2000]
+            if hasattr(v, "_repr_html_"):
+                try:
+                    h = v._repr_html_()
+                    if isinstance(h, str) and h:
+                        res["html"] = h[:50000]
+                except Exception:
+                    pass
+        return res
+`;
+
+export function buildInspectVarDetailCode(name: string): string {
+	const nameLiteral = JSON.stringify(name);
+	return `def __pa_gui_detail__():
+${INSPECT_DETAIL_HELPERS_PY}
+    _ns = dict(globals())
+    _target = ${nameLiteral}
+    if _target in _ns:
+        _v = _ns[_target]
+    else:
+        try:
+            _v = eval(_target, _ns)
+        except Exception as _e:
+            return json.dumps({"error": f"{type(_e).__name__}: {_e}", "name": _target}, ensure_ascii=False)
+    return json.dumps(_inspect_var(_target, _v), ensure_ascii=False)
+try:
+    print("__PA_JSON_BEGIN__" + __pa_gui_detail__() + "__PA_JSON_END__")
+finally:
+    globals().pop("__pa_gui_detail__", None)
 `;
 }

@@ -45,6 +45,7 @@ import {
 import {
 	buildInspectDetailCode,
 	buildInspectListCode,
+	buildInspectVarDetailCode,
 	DirectReplKernel,
 } from "./kernel-runner.js";
 
@@ -55,6 +56,7 @@ export interface BridgeDaemonClient {
 	close(): void;
 	request(command: Record<string, unknown> & { type: string }, timeoutMs?: number): Promise<{ success: boolean; data?: unknown; error?: string }>;
 	waitForHello(timeoutMs?: number): Promise<unknown>;
+	supportsWorkerToken?(): boolean;
 	onClose(listener: (error: Error) => void): () => void;
 	onMessage?(listener: (message: unknown) => void): () => void;
 	enableAutoReconnect?(options: { recoverDaemon: () => Promise<void>; timeoutMs?: number }): void;
@@ -70,6 +72,9 @@ export interface BridgeSessionConnection {
 	getCommands?(): Promise<unknown>;
 	listSavedSessions?(scope: "current" | "all"): Promise<unknown>;
 	getSessionStats?(): Promise<unknown>;
+	getRlmChildSnapshots?(): Promise<unknown>;
+	getSessionHeader?(): Promise<unknown>;
+	getSessionTree?(): Promise<unknown>;
 	getModelCatalog?(): Promise<{ models: AgentConnectionModel[]; configuredProviders: string[] }>;
 	getAvailableModels?(): Promise<AgentConnectionModel[]>;
 	prompt(message: string, options?: { images?: ImageContent[]; streamingBehavior?: "steer" | "followUp"; queueIfBusy?: boolean }): Promise<void>;
@@ -268,7 +273,7 @@ export class DaemonBridge {
 				return entry.connection.compact(params.instructions === undefined ? undefined : String(params.instructions));
 			}
 			case "session.rename": {
-				const name = requireString(params.name, "name");
+				const name = requireString(params.name ?? params.sessionName, "name");
 				const sessionPath = params.sessionPath !== undefined ? String(params.sessionPath) : undefined;
 				if (sessionPath) {
 					const entry = this.primary;
@@ -324,6 +329,16 @@ export class DaemonBridge {
 				const conn = this.requireEntry(params.sessionId).connection;
 				return conn.getMessages ? conn.getMessages() : [];
 			}
+			case "session.history":
+				return this.sessionHistory(params);
+			case "session.stats":
+				return this.sessionStats(params);
+			case "agent.topology":
+				return this.agentTopology(params);
+			case "inspect.detail":
+				return this.inspectDetail(params);
+			case "inspect.refresh":
+				return this.inspectRefresh(params);
 			default:
 				// Generic raw passthrough: daemon.<commandType> forwards directly to client.request.
 				if (method.startsWith("daemon.") && method.length > "daemon.".length) {
@@ -726,29 +741,78 @@ export class DaemonBridge {
 	}
 
 	private async sessionFork(params: Record<string, unknown>): Promise<unknown> {
-		const sessionPath = typeof params.sessionPath === "string" && params.sessionPath ? params.sessionPath : undefined;
+		const sessionPathParam = typeof params.sessionPath === "string" && params.sessionPath ? params.sessionPath : undefined;
 		const cwdParam = typeof params.cwd === "string" && params.cwd ? params.cwd : undefined;
-		if (!sessionPath && !params.entryId) {
-			throw new BridgeError("invalid_params", "session.fork requires sessionPath or entryId");
-		}
+		const entryIdParam = typeof params.entryId === "string" && params.entryId ? params.entryId : undefined;
 		await this.ensureDaemon(this.primaryCwd);
-		// Case A: fork a live attached session at a specific entryId via AgentConnection.fork.
-		if (params.entryId) {
-			const entry = this.requireEntry(params.sessionId);
-			const entryId = requireString(params.entryId, "entryId");
-			const result = await entry.connection.fork(entryId, params.position === "before" ? { position: "before" } : undefined);
-			return result;
+		const client = await this.ensureClient();
+
+		const entry = this.requireEntry(sessionPathParam ? undefined : params.sessionId);
+		const state = await entry.connection.getState().catch(() => undefined);
+		const activeSessionId = entry.activeSessionId ?? state?.activeSessionId;
+		const sessionFile = sessionPathParam ?? entry.sessionFile ?? state?.sessionFile;
+
+		// Case A: explicit entryId -> fork live session at that entry via official AgentConnection.fork.
+		if (entryIdParam && activeSessionId) {
+			const position = params.position === "before" ? "before" : "at";
+			return entry.connection.fork(entryIdParam, { position });
 		}
-		// Case B: fork a saved session file into a new session file, then open it.
-		const sessionDir = params.sessionDir ? String(params.sessionDir) : undefined;
-		const targetCwd = cwdParam ?? (() => {
-			const mgr = SessionManager.open(sessionPath!);
-			return mgr.getCwd();
-		})();
-		const forked = SessionManager.forkFrom(sessionPath!, targetCwd, sessionDir);
-		const forkedPath = forked.getSessionFile();
-		const opened = await this.sessionOpen({ sessionPath: forkedPath });
-		return { ...(isRecord(opened) ? opened : { result: opened }), forkedFrom: sessionPath, sessionPath: forkedPath };
+
+		// Case B: sessionPath without entryId -> fork saved session file into a new session file, then open it.
+		if (sessionPathParam && (!activeSessionId || canonicalPath(sessionPathParam) !== (sessionFile ? canonicalPath(sessionFile) : ""))) {
+			const sessionDir = params.sessionDir ? String(params.sessionDir) : undefined;
+			const targetCwd = cwdParam ?? SessionManager.open(sessionPathParam).getCwd();
+			const forked = SessionManager.forkFrom(sessionPathParam, targetCwd, sessionDir);
+			const forkedPath = forked.getSessionFile();
+			const opened = await this.sessionOpen({ sessionPath: forkedPath });
+			return { ...(isRecord(opened) ? opened : { result: opened }), forkedFrom: sessionPathParam, sessionPath: forkedPath };
+		}
+
+		// Case C: fork current target session at its latest leaf/position (default when no entryId given).
+		// Prefer official navigate_tree to latest leaf when fork needs an entryId:
+		// Actually official fork(entryId) with position "at" branches session at entryId, then replaces runtime session file.
+		let targetEntryId: string | undefined;
+		if (sessionFile) {
+			try {
+				const sm = SessionManager.open(sessionFile);
+				const branch = sm.getBranch();
+				const last = branch[branch.length - 1];
+				if (last && typeof last.id === "string") targetEntryId = last.id;
+			} catch { /* ignore */ }
+		}
+		if (!targetEntryId && activeSessionId) {
+
+		}
+		if (targetEntryId && activeSessionId) {
+			try {
+				const res = await entry.connection.fork(targetEntryId, { position: "at" });
+				const newState = await entry.connection.getState().catch(() => undefined);
+				return { ...res, forkedAtEntryId: targetEntryId, activeSessionId: newState?.activeSessionId ?? activeSessionId, sessionPath: newState?.sessionFile ?? entry.sessionFile };
+			} catch {
+				// Fall through to raw client command / SessionManager fallback.
+			}
+			try {
+				const rawResult = unwrapDaemonData(
+					await client.request({ type: "fork", activeSessionId, entryId: targetEntryId, position: "at" }, 60_000),
+				);
+				const newState = await entry.connection.getState().catch(() => undefined);
+				return {
+					...(isRecord(rawResult) ? rawResult : { result: rawResult }),
+					forkedAtEntryId: targetEntryId,
+					activeSessionId: newState?.activeSessionId ?? activeSessionId,
+					sessionPath: newState?.sessionFile ?? entry.sessionFile,
+				};
+			} catch { /* fall through to file-level fork */ }
+		}
+		if (sessionFile) {
+			const sessionDir = params.sessionDir ? String(params.sessionDir) : undefined;
+			const targetCwd = cwdParam ?? SessionManager.open(sessionFile).getCwd();
+			const forked = SessionManager.forkFrom(sessionFile, targetCwd, sessionDir);
+			const forkedPath = forked.getSessionFile();
+			const opened = await this.sessionOpen({ sessionPath: forkedPath });
+			return { ...(isRecord(opened) ? opened : { result: opened }), forkedFrom: sessionFile, sessionPath: forkedPath };
+		}
+		throw new BridgeError("invalid_params", "session.fork could not resolve an active session or sessionPath to fork");
 	}
 
 	private async sessionWatch(params: Record<string, unknown>): Promise<unknown> {
@@ -832,7 +896,12 @@ export class DaemonBridge {
 	}
 
 	private async modelSet(params: Record<string, unknown>): Promise<unknown> {
-		const modelRef = requireString(params.model ?? params.modelId, "model");
+		let modelRef: string;
+		if (typeof params.provider === "string" && params.provider && typeof (params.id ?? params.modelId) === "string") {
+			modelRef = `${params.provider}/${String(params.id ?? params.modelId)}`;
+		} else {
+			modelRef = requireString(params.model ?? params.modelId, "model");
+		}
 		const entry = this.requireEntry(params.sessionId);
 		const model = await this.applyModel(entry, modelRef);
 		return { model };
@@ -1221,6 +1290,438 @@ export class DaemonBridge {
 		}
 		const run = await this.runCode(entry, `globals().pop(${JSON.stringify(name)}, None)`, 15_000, true);
 		return { ok: !run.error, ...(run.error ? { error: run.error } : {}), name, kernelSource: run.kernelSource };
+	}
+
+	private async resolveTargetActiveSessionId(params: Record<string, unknown>): Promise<string> {
+		await this.ensureDaemon(this.primaryCwd);
+		const client = await this.ensureClient();
+		const sessionPath = typeof params.sessionPath === "string" && params.sessionPath ? params.sessionPath : undefined;
+		const sidParam = typeof params.sessionId === "string" && params.sessionId ? params.sessionId : undefined;
+		const active = await this.listActiveSummaries(client);
+		if (sessionPath) {
+			const canon = canonicalPath(sessionPath);
+			const found = active.find((s) => s.sessionFile && canonicalPath(s.sessionFile) === canon && s.activeSessionId);
+			if (found?.activeSessionId) return found.activeSessionId;
+			const created = unwrapDaemonData(
+				await client.request({
+					type: "create",
+					sessionPath: canon,
+					config: { cwd: this.primaryCwd, agentDir: getAgentDir(), executionMode: "interactive" },
+					env: collectDaemonClientEnv(),
+					launchEnv: collectDaemonLaunchEnv(),
+					lifecycle: "resident",
+				}, 60_000),
+			) as SessionSummary;
+			if (created.activeSessionId) return created.activeSessionId;
+		}
+		if (sidParam) {
+			for (const entry of this.sessions.values()) {
+				if (entry.activeSessionId === sidParam || entry.sessionId === sidParam || entry.sessionFile === sidParam || entry.key === sidParam) {
+					if (entry.activeSessionId) return entry.activeSessionId;
+				}
+			}
+			const found = active.find((s) =>
+				s.activeSessionId === sidParam || s.id === sidParam || s.sessionId === sidParam || s.sessionFile === sidParam,
+			);
+			if (found?.activeSessionId) return found.activeSessionId;
+		}
+		if (this.primary?.activeSessionId) return this.primary.activeSessionId;
+		if (active.length > 0 && active[0]?.activeSessionId) return active[0].activeSessionId;
+		throw new BridgeError("not_connected", "No active session available. Call daemon.start or daemon.connect first.");
+	}
+
+	private findAttachedEntryByActiveId(activeSessionId: string): SessionEntry | undefined {
+		for (const entry of this.sessions.values()) {
+			if (entry.activeSessionId === activeSessionId) return entry;
+		}
+		return this.primary?.activeSessionId === activeSessionId ? this.primary : undefined;
+	}
+
+	private normalizeImageAttachment(raw: unknown): Record<string, unknown> | undefined {
+		if (!isRecord(raw)) return undefined;
+		const dataBase64 = typeof raw.dataBase64 === "string" ? raw.dataBase64
+			: typeof raw.data === "string" ? raw.data
+			: typeof raw.base64 === "string" ? raw.base64 : undefined;
+		const mimeType = typeof raw.mimeType === "string" ? raw.mimeType
+			: typeof raw.mediaType === "string" ? raw.mediaType : "image/png";
+		const out: Record<string, unknown> = { mimeType };
+		if (dataBase64) out.dataBase64 = dataBase64;
+		if (typeof raw.path === "string") out.path = raw.path;
+		if (dataBase64 || typeof raw.path === "string") return out;
+		return undefined;
+	}
+
+	private normalizeHistoryMessage(raw: unknown): Record<string, unknown> {
+		if (!isRecord(raw)) return { role: "unknown", content: raw, value: raw };
+		const details = isRecord(raw.details) ? raw.details : undefined;
+		const content = raw.content;
+		const images: Record<string, unknown>[] = [];
+		const textParts: string[] = [];
+		const thinkingParts: string[] = [];
+		const toolCalls: Record<string, unknown>[] = [];
+
+		if (typeof content === "string") {
+			textParts.push(content);
+		} else if (Array.isArray(content)) {
+			for (const block of content) {
+				if (typeof block === "string") {
+					textParts.push(block);
+				} else if (isRecord(block)) {
+					if (block.type === "text" && typeof block.text === "string") textParts.push(block.text);
+					else if (block.type === "thinking" && typeof block.thinking === "string") thinkingParts.push(block.thinking);
+					else if (block.type === "image" || block.type === "image_url") {
+						const img = this.normalizeImageAttachment(block.type === "image_url" && isRecord(block.image_url) ? { ...block.image_url, data: typeof block.image_url.url === "string" ? block.image_url.url.split(",")[1] : undefined, mimeType: "image/png" } : block);
+						if (img) images.push(img);
+					} else if (block.type === "toolCall" || block.type === "tool_call") {
+						toolCalls.push(block);
+					}
+				}
+			}
+		}
+
+		// Attachments from Python tool details (base64 images) - never drop them.
+		if (details && Array.isArray(details.attachments)) {
+			for (const att of details.attachments) {
+				const img = this.normalizeImageAttachment(att);
+				if (img) images.push(img);
+			}
+		}
+
+		const stdout = details && typeof details.stdout === "string" ? details.stdout : undefined;
+		const stderr = details && typeof details.stderr === "string" ? details.stderr : undefined;
+		const result = details && typeof details.result === "string" ? details.result : undefined;
+		const durationMs = details && typeof details.durationMs === "number" ? details.durationMs : undefined;
+		const diffs = details && Array.isArray(details.diffs) ? details.diffs : undefined;
+		const sentAgentMessages = details && Array.isArray(details.sentAgentMessages)
+			? details.sentAgentMessages
+			: (Array.isArray(raw.sentAgentMessages) ? raw.sentAgentMessages : undefined);
+
+		const role = typeof raw.role === "string" ? raw.role : "unknown";
+		const isAgentMsg = raw.customType === "agent_message" || role === "custom" && isRecord(raw.details) && typeof raw.details.message === "string" && isRecord(raw.details.from);
+
+		return {
+			...raw,
+			...(details !== undefined ? { details } : {}),
+			text: textParts.join("\n"),
+			...(thinkingParts.length > 0 ? { thinking: thinkingParts.join("\n") } : {}),
+			images,
+			...(toolCalls.length > 0 ? { toolCalls } : {}),
+			...(stdout !== undefined ? { stdout } : {}),
+			...(stderr !== undefined ? { stderr } : {}),
+			...(result !== undefined ? { result } : {}),
+			...(durationMs !== undefined ? { durationMs } : {}),
+			...(diffs !== undefined ? { diffs } : {}),
+			...(sentAgentMessages !== undefined ? { sentAgentMessages } : {}),
+			isAgentMessage: Boolean(isAgentMsg),
+		};
+	}
+
+	private async sessionHistory(params: Record<string, unknown>): Promise<unknown> {
+		const activeSessionId = await this.resolveTargetActiveSessionId(params);
+		const client = await this.ensureClient();
+		let rawMessages: unknown[] = [];
+		let usedFallback = false;
+
+		try {
+			const res = await client.request({ type: "get_messages", activeSessionId }, 60_000);
+			const data = unwrapDaemonData(res);
+			rawMessages = isRecord(data) && Array.isArray(data.messages) ? data.messages : Array.isArray(data) ? data : [];
+		} catch (err) {
+			const entry = this.findAttachedEntryByActiveId(activeSessionId);
+			if (!entry?.connection.getMessages) throw err;
+			usedFallback = true;
+			const got = await entry.connection.getMessages();
+			rawMessages = Array.isArray(got) ? got : (isRecord(got) && Array.isArray(got.messages) ? got.messages : []);
+		}
+
+		const normalized = rawMessages.map((m) => this.normalizeHistoryMessage(m));
+		const limit = typeof params.limit === "number" && params.limit > 0 ? Math.floor(params.limit) : undefined;
+		const sliced = limit !== undefined ? normalized.slice(-limit) : normalized;
+		return {
+			messages: sliced,
+			activeSessionId,
+			totalCount: normalized.length,
+			...(limit !== undefined ? { limit } : {}),
+			...(usedFallback ? { source: "connection" } : {}),
+		};
+	}
+
+	private async sessionStats(params: Record<string, unknown>): Promise<unknown> {
+		const activeSessionId = await this.resolveTargetActiveSessionId(params);
+		const client = await this.ensureClient();
+		let stats: Record<string, unknown> = {};
+		try {
+			const sData = unwrapDaemonData(await client.request({ type: "get_session_stats", activeSessionId }, 30_000));
+			if (isRecord(sData)) stats = sData;
+		} catch { /* fall back to connection stats below */ }
+
+		let state: AgentConnectionState | undefined;
+		const entry = this.findAttachedEntryByActiveId(activeSessionId);
+		try {
+			if (entry) {
+				state = await entry.connection.getState();
+			} else {
+				const rawState = unwrapDaemonData(await client.request({ type: "get_connection_state", activeSessionId }, 30_000));
+				if (isRecord(rawState)) state = rawState as unknown as AgentConnectionState;
+			}
+		} catch {
+			// State may be unavailable during compaction/replacement; use stats only.
+		}
+
+		if (Object.keys(stats).length === 0 && entry?.connection.getSessionStats) {
+			try {
+				const sData = await entry.connection.getSessionStats();
+				if (isRecord(sData)) stats = sData;
+			} catch { /* keep empty stats */ }
+		}
+
+		const contextUsage = (isRecord(state?.contextUsage) ? state?.contextUsage : undefined) ?? (isRecord(stats.contextUsage) ? stats.contextUsage : undefined);
+		const contextTokens = contextUsage && typeof contextUsage.tokens === "number" ? contextUsage.tokens : null;
+		const contextWindow = contextUsage && typeof contextUsage.contextWindow === "number" ? contextUsage.contextWindow : null;
+		const contextPercent = contextTokens !== null && contextUsage && typeof contextUsage.percent === "number"
+			? contextUsage.percent
+			: contextTokens !== null && contextWindow ? (contextTokens / contextWindow) * 100 : null;
+
+		const modelObj = state?.model ?? stats.model;
+		const model = isRecord(modelObj)
+			? (typeof modelObj.id === "string" ? (typeof modelObj.provider === "string" ? `${modelObj.provider}/${modelObj.id}` : modelObj.id) : String(modelObj.id ?? ""))
+			: (typeof modelObj === "string" ? modelObj : null);
+		const provider = isRecord(modelObj) && typeof modelObj.provider === "string" ? modelObj.provider : undefined;
+		const modelId = isRecord(modelObj) && typeof modelObj.id === "string" ? modelObj.id : undefined;
+
+		return {
+			...stats,
+			activeSessionId,
+			contextTokens,
+			contextWindow,
+			contextPercent,
+			isStreaming: Boolean(state?.isStreaming ?? stats.isStreaming ?? false),
+			model: model || null,
+			...(modelId ? { modelId } : {}),
+			...(provider ? { provider } : {}),
+			thinkingLevel: state?.thinkingLevel ?? stats.thinkingLevel ?? null,
+			cwd: state?.cwd ?? stats.cwd ?? this.primaryCwd,
+			name: state?.sessionName ?? stats.sessionName ?? stats.name ?? null,
+			sessionName: state?.sessionName ?? stats.sessionName ?? null,
+			isCompacting: Boolean(state?.isCompacting ?? false),
+			contextUsage: contextUsage ?? { tokens: contextTokens, contextWindow, percent: contextPercent },
+		};
+	}
+
+	private async agentTopology(params: Record<string, unknown>): Promise<unknown> {
+		const activeSessionId = await this.resolveTargetActiveSessionId(params);
+		const client = await this.ensureClient();
+
+		let activeSummaries: SessionSummary[] = [];
+		try {
+			activeSummaries = await this.listActiveSummaries(client);
+		} catch { /* tolerate */ }
+
+		let state: AgentConnectionState | undefined;
+		try {
+			const entry = this.findAttachedEntryByActiveId(activeSessionId);
+			if (entry) {
+				state = await entry.connection.getState();
+			} else {
+				const rawState = unwrapDaemonData(await client.request({ type: "get_connection_state", activeSessionId }, 30_000));
+				if (isRecord(rawState)) state = rawState as unknown as AgentConnectionState;
+			}
+		} catch { /* tolerate */ }
+
+		const selfSummary = activeSummaries.find((s) => s.activeSessionId === activeSessionId)
+			?? activeSummaries.find((s) => s.sessionId === state?.sessionId);
+
+		const self: Record<string, unknown> = {
+			activeSessionId,
+			sessionId: state?.sessionId ?? selfSummary?.sessionId ?? selfSummary?.id,
+			id: state?.sessionId ?? selfSummary?.sessionId ?? selfSummary?.id,
+			name: state?.sessionName ?? selfSummary?.sessionName ?? null,
+			sessionName: state?.sessionName ?? selfSummary?.sessionName ?? null,
+			cwd: state?.cwd ?? selfSummary?.cwd ?? this.primaryCwd,
+			sessionFile: state?.sessionFile ?? selfSummary?.sessionFile ?? null,
+			parentSessionId: selfSummary?.parentSessionId ?? null,
+			parentActiveSessionId: selfSummary?.parentActiveSessionId ?? null,
+			parentSessionPath: selfSummary?.parentSessionPath ?? null,
+			runtimeKind: selfSummary?.runtimeKind ?? "top-level",
+			rlmDepth: selfSummary?.rlmDepth ?? 0,
+			isStreaming: Boolean(state?.isStreaming ?? selfSummary?.isStreaming ?? false),
+			thinkingLevel: state?.thinkingLevel ?? selfSummary?.thinkingLevel ?? null,
+			model: state?.model ? `${state.model.provider}/${state.model.id}` : selfSummary?.model ?? null,
+		};
+
+		// Children via get_rlm_children (tolerate unsupported command).
+		let rawChildren: unknown[] = [];
+		try {
+			const chData = unwrapDaemonData(await client.request({ type: "get_rlm_children", activeSessionId }, 15_000));
+			if (isRecord(chData) && Array.isArray(chData.children)) rawChildren = chData.children;
+			else if (Array.isArray(chData)) rawChildren = chData;
+		} catch {
+			const entry = this.findAttachedEntryByActiveId(activeSessionId);
+			if (entry?.connection.getRlmChildSnapshots) {
+				try {
+					const ch = await entry.connection.getRlmChildSnapshots();
+					if (Array.isArray(ch)) rawChildren = ch;
+				} catch { /* tolerate */ }
+			}
+		}
+
+		const children: Record<string, unknown>[] = [];
+		const childKeys = new Set<string>();
+		for (const c of rawChildren) {
+			if (!isRecord(c)) continue;
+			const key = String(c.activeSessionId ?? c.id ?? c.sessionName ?? JSON.stringify(c));
+			if (childKeys.has(key)) continue;
+			childKeys.add(key);
+			children.push({
+				...c,
+				id: c.id ?? c.activeSessionId,
+				sessionId: c.sessionId ?? c.id,
+				activeSessionId: c.activeSessionId ?? (typeof c.id === "string" ? undefined : undefined),
+				name: c.sessionName ?? c.name ?? c.label ?? c.id ?? "child",
+			});
+		}
+		// Also include child sessions from daemon session list (covers passive / non-rlm child runtimes).
+		for (const s of activeSummaries) {
+			if (s.activeSessionId === activeSessionId) continue;
+			const isChild = (s.parentActiveSessionId && s.parentActiveSessionId === activeSessionId) ||
+				(!selfSummary?.sessionId || s.parentSessionId !== selfSummary.sessionId ? false : false) ||
+				(s.runtimeKind === "subagent" && s.parentSessionId && s.parentSessionId === self.sessionId);
+			if (!isChild) continue;
+			const key = String(s.activeSessionId ?? s.id);
+			if (childKeys.has(key)) continue;
+			childKeys.add(key);
+			children.push({
+				id: s.id,
+				sessionId: s.sessionId,
+				activeSessionId: s.activeSessionId,
+				sessionName: s.sessionName,
+				name: s.sessionName ?? s.sessionId ?? s.id,
+				label: s.sessionName ?? s.firstMessage ?? s.id,
+				status: s.isStreaming ? "running" : "idle",
+				model: isRecord(s.model) ? `${String(s.model.provider)}/${String(s.model.id ?? s.model.modelId)}` : s.model,
+				cwd: s.cwd,
+				sessionFile: s.sessionFile,
+				parentSessionId: s.parentSessionId,
+				parentActiveSessionId: s.parentActiveSessionId,
+				rlmDepth: s.rlmDepth,
+				isStreaming: s.isStreaming,
+				runtimeKind: s.runtimeKind,
+			});
+		}
+
+		// Peers via list_agent_peers (supervisor requires workerToken; tolerate auth/unsupported failures).
+		let peerList: unknown[] = [];
+		let peersRawSource: string = "sessions.list";
+		try {
+			const peerCmd: Record<string, unknown> = { type: "list_agent_peers" };
+			if (typeof params.workerToken === "string") peerCmd.workerToken = params.workerToken;
+			const pData = unwrapDaemonData(await client.request(peerCmd, 10_000));
+			if (isRecord(pData) && Array.isArray(pData.peers)) {
+				peerList = pData.peers;
+				peersRawSource = "list_agent_peers";
+			}
+		} catch { /* fall back to active summaries / roster */ }
+
+		const peers: Record<string, unknown>[] = [];
+		const peerIds = new Set<string>();
+		for (const p of peerList) {
+			if (!isRecord(p)) continue;
+			const pActive = typeof p.activeSessionId === "string" ? p.activeSessionId : undefined;
+			const pId = String(pActive ?? p.sessionId ?? p.id ?? "");
+			if (!pId || pActive === activeSessionId || pId === self.sessionId || pId === activeSessionId) continue;
+			if (peerIds.has(pId)) continue;
+			peerIds.add(pId);
+			peers.push({
+				...p,
+				id: p.sessionId ?? pId,
+				name: p.sessionName ?? p.name ?? pId,
+				sessionName: p.sessionName ?? p.name ?? null,
+			});
+		}
+		// Merge sibling/top-level sessions from sessions.list not already included.
+		for (const s of activeSummaries) {
+			if (s.activeSessionId === activeSessionId) continue;
+			const key = String(s.activeSessionId ?? s.sessionId ?? s.id);
+			if (peerIds.has(key)) continue;
+			const sParent = s.parentSessionId ?? s.parentActiveSessionId ?? null;
+			const selfParent = self.parentSessionId ?? self.parentActiveSessionId ?? null;
+			// Peers: siblings under same parent, or other top-level roots when self is top-level.
+			const isSibling = sParent && selfParent && sParent === selfParent;
+			const isTopLevelPeer = !sParent && !selfParent && s.runtimeKind !== "subagent";
+			if (!isSibling && !isTopLevelPeer) continue;
+			peerIds.add(key);
+			peers.push({
+				id: s.sessionId,
+				sessionId: s.sessionId,
+				activeSessionId: s.activeSessionId,
+				sessionName: s.sessionName,
+				name: s.sessionName ?? s.sessionId ?? s.id,
+				cwd: s.cwd,
+				sessionFile: s.sessionFile,
+				parentSessionId: s.parentSessionId ?? null,
+				parentActiveSessionId: s.parentActiveSessionId ?? null,
+				rlmDepth: s.rlmDepth,
+				runtimeKind: s.runtimeKind,
+				isStreaming: s.isStreaming,
+				status: s.isStreaming ? "running" : "idle",
+			});
+		}
+
+		// Parent info.
+		let parent: Record<string, unknown> | null = null;
+		const parentActive = typeof self.parentActiveSessionId === "string" ? self.parentActiveSessionId : undefined;
+		const parentSession = typeof self.parentSessionId === "string" ? self.parentSessionId : undefined;
+		if (parentActive || parentSession) {
+			const ps = activeSummaries.find((s) =>
+				(parentActive && s.activeSessionId === parentActive) || (parentSession && s.sessionId === parentSession),
+			);
+			if (ps) {
+				parent = {
+					id: ps.sessionId ?? ps.id,
+					sessionId: ps.sessionId,
+					activeSessionId: ps.activeSessionId ?? null,
+					sessionName: ps.sessionName ?? null,
+					name: ps.sessionName ?? ps.sessionId,
+					cwd: ps.cwd,
+					sessionFile: ps.sessionFile ?? null,
+					isStreaming: ps.isStreaming,
+					status: ps.isStreaming ? "running" : "idle",
+				};
+			} else {
+				parent = { id: parentSession ?? parentActive, sessionId: parentSession ?? null, activeSessionId: parentActive ?? null, name: null, status: "inactive" };
+			}
+		}
+
+		return { self, children, peers, parent, peersSource: peersRawSource };
+	}
+
+	private async inspectDetail(params: Record<string, unknown>): Promise<unknown> {
+		const name = requireString(params.name ?? params.expr, "name");
+		const entry = this.requireEntry(params.sessionId);
+		const run = await this.runCode(entry, buildInspectVarDetailCode(name), 30_000, true);
+		if (run.error) {
+			return { name, error: run.error, kernelSource: run.kernelSource };
+		}
+		const raw = this.extractJsonFromRun(run);
+		if (!isRecord(raw)) {
+			return { name, repr: String(raw), isImage: false, isDataFrame: false, sizeLabel: "", kernelSource: run.kernelSource };
+		}
+		if (raw.error) {
+			return { name, error: raw.error, isImage: false, isDataFrame: false, sizeLabel: "", kernelSource: run.kernelSource };
+		}
+		return {
+			...raw,
+			name: typeof raw.name === "string" ? raw.name : name,
+			isImage: raw.isImage === true,
+			isDataFrame: raw.isDataFrame === true,
+			sizeLabel: typeof raw.sizeLabel === "string" ? raw.sizeLabel : "",
+			kernelSource: run.kernelSource,
+		};
+	}
+
+	private async inspectRefresh(params: Record<string, unknown>): Promise<unknown> {
+		const listed = await this.inspectList(params);
+		return isRecord(listed) ? { ...listed, refreshed: true } : { variables: [], refreshed: true };
 	}
 
 	private async extensionUiRespond(params: Record<string, unknown>): Promise<unknown> {
