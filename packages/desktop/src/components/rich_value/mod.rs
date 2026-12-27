@@ -1058,28 +1058,34 @@ pub struct StdoutAnalysis {
     pub segments: Vec<OutputSegment>,
 }
 
-/// Analyze `print(...)` / stdout output. Pure dict/list/tuple/set text becomes `structured`;
-/// mixed logs get embedded literal segments; ordinary logs stay 100% raw text segments.
-pub fn analyze_stdout(text: &str) -> StdoutAnalysis {
+/// Split stdout into alternating `Text` and `Rich` (`Structured`) segments in source order.
+///
+/// Every meaningful `{...}` / `[...]` literal span found by `find_literal_spans` becomes its own
+/// independent `RichValue` node, and the plain text between spans becomes `Text` segments.
+/// Concatenating every segment (`Text(s)` -> `s`, `Rich { raw_text, .. }` -> `raw_text`) reproduces
+/// the original `text` byte-for-byte, so nothing is ever rendered twice or silently dropped.
+pub fn split_stdout_segments(text: &str) -> Vec<OutputSegment> {
+    if text.is_empty() {
+        return Vec::new();
+    }
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return StdoutAnalysis { is_pure_structure: false, structured: None, segments: vec![OutputSegment::Text(text.to_string())] };
+        return vec![OutputSegment::Text(text.to_string())];
     }
     if let Some(rv) = RichValue::try_parse_container_literal(trimmed) {
-        return StdoutAnalysis {
-            is_pure_structure: true,
-            structured: Some(rv.clone()),
-            segments: vec![OutputSegment::Rich { raw_text: text.to_string(), value: rv }],
-        };
+        return vec![OutputSegment::Rich { raw_text: text.to_string(), value: rv }];
     }
 
-    let spans = find_literal_spans(text, 16);
+    let spans = find_literal_spans(text, 64);
     let mut accepted: Vec<(usize, usize, RichValue)> = Vec::new();
     for (s, e) in spans {
+        if s < accepted.last().map(|(_, prev_e, _)| *prev_e).unwrap_or(0) {
+            continue;
+        }
         let frag = &text[s..e];
         if let Some(rv) = RichValue::try_parse_container_literal(frag) {
-            // Skip trivial 0/1-element non-dict lists in mixed logs (e.g. `[1]`, `[ok]` never parses,
-            // but `[0]` progress counters should not turn a log into a table).
+            // Skip trivial 0/1-element non-dict lists in mixed logs (e.g. `[1]`, `[ok]`, `[]`)
+            // so progress counters and flag lists stay plain text.
             let meaningful = match rv.kind {
                 RichKind::Dict => !rv.entries.is_empty(),
                 RichKind::List | RichKind::Tuple => rv.items.len() >= 2,
@@ -1093,15 +1099,11 @@ pub fn analyze_stdout(text: &str) -> StdoutAnalysis {
     }
 
     if accepted.is_empty() {
-        return StdoutAnalysis {
-            is_pure_structure: false,
-            structured: None,
-            segments: vec![OutputSegment::Text(text.to_string())],
-        };
+        return vec![OutputSegment::Text(text.to_string())];
     }
 
     let mut segments = Vec::new();
-    let mut cursor = 0;
+    let mut cursor = 0usize;
     for (s, e, rv) in accepted {
         if s > cursor {
             segments.push(OutputSegment::Text(text[cursor..s].to_string()));
@@ -1111,6 +1113,22 @@ pub fn analyze_stdout(text: &str) -> StdoutAnalysis {
     }
     if cursor < text.len() {
         segments.push(OutputSegment::Text(text[cursor..].to_string()));
+    }
+    segments
+}
+
+/// Analyze `print(...)` / stdout output. Pure dict/list/tuple/set text becomes `structured`;
+/// mixed logs and multi-print output get alternating `Text` and `Rich` segments for every literal span.
+pub fn analyze_stdout(text: &str) -> StdoutAnalysis {
+    let segments = split_stdout_segments(text);
+    if segments.len() == 1 {
+        if let OutputSegment::Rich { value, .. } = &segments[0] {
+            return StdoutAnalysis {
+                is_pure_structure: true,
+                structured: Some(value.clone()),
+                segments,
+            };
+        }
     }
     StdoutAnalysis { is_pure_structure: false, structured: None, segments }
 }
@@ -1122,6 +1140,7 @@ pub fn find_literal_spans(text: &str, max_spans: usize) -> Vec<(usize, usize)> {
     let n = bytes.len();
     let mut spans = Vec::new();
     let mut i = 0;
+    let mut last_matched_end: Option<usize> = None;
     while i < n && spans.len() < max_spans {
         debug_assert!(text.is_char_boundary(i));
         let line_start = text[..i].rfind('\n').map(|p| p + 1).unwrap_or(0);
@@ -1132,13 +1151,19 @@ pub fn find_literal_spans(text: &str, max_spans: usize) -> Vec<(usize, usize)> {
             }
             _ => false,
         };
+        let after_literal_only_sep = last_matched_end
+            .filter(|&le| i >= le)
+            .map(|le| text[le..i].chars().all(|c| c.is_whitespace() || c == ','))
+            .unwrap_or(false);
         let allowed_prefix = prefix.is_empty()
             || prefix.ends_with('=')
-            || (prefix.ends_with(':') && prefix_chars_ok);
+            || (prefix.ends_with(':') && prefix_chars_ok)
+            || after_literal_only_sep;
         let ch = bytes[i];
         if (ch == b'{' || ch == b'[') && allowed_prefix {
             if let Some(end) = match_balanced(text, i) {
                 debug_assert!(text.is_char_boundary(i) && text.is_char_boundary(end));
+                last_matched_end = Some(end);
                 spans.push((i, end));
                 i = end;
                 continue;
@@ -2252,6 +2277,71 @@ mod tests {
         assert_eq!(crate::components::rich_value::view::container_summary_text(&RichValue {
             preview: "".into(), ..v.clone()
         }, "dict", 3), "{...}");
+    }
+    #[test]
+    fn stdout_segments_two_prints_interleaved_text_no_duplication() {
+        // Two separate prints of dicts with ordinary text between them.
+        let s = "first print:\n{'a': 1, 'b': 'x'}\nmiddle log 保护\n{'c': [1, 2], 'd': True}\nlast line\n";
+        let a = analyze_stdout(s);
+        assert!(!a.is_pure_structure);
+        assert!(a.structured.is_none());
+        // Text + Rich + Text + Rich + Text = 5 alternating segments
+        assert_eq!(a.segments.len(), 5, "segments: {:?}", a.segments);
+        assert!(matches!(a.segments[0], OutputSegment::Text(ref t) if t == "first print:\n"));
+        assert!(matches!(a.segments[2], OutputSegment::Text(ref t) if t == "\nmiddle log 保护\n"));
+        assert!(matches!(a.segments[4], OutputSegment::Text(ref t) if t == "\nlast line\n"));
+        for (idx, expected_kind) in [(1, RichKind::Dict), (3, RichKind::Dict)] {
+            match &a.segments[idx] {
+                OutputSegment::Rich { raw_text, value } => {
+                    assert_eq!(value.kind, expected_kind);
+                    assert!(s.contains(raw_text.as_str()));
+                    assert!(!raw_text.is_empty());
+                }
+                _ => panic!("expected Rich segment at {}", idx),
+            }
+        }
+
+        // Reconstruct full text from segments -> exact original, never duplicated.
+        let reconstructed: String = a.segments.iter().map(|seg| match seg {
+            OutputSegment::Text(t) => t.clone(),
+            OutputSegment::Rich { raw_text, .. } => raw_text.clone(),
+        }).collect();
+        assert_eq!(reconstructed, s);
+
+        // Two dicts printed back-to-back on separate lines -> Text('\n') + Rich + Rich
+        let two = "{'x': 1}\n{'y': 2}\n";
+        let a2 = analyze_stdout(two);
+        let rich_count = a2.segments.iter().filter(|seg| matches!(seg, OutputSegment::Rich { .. })).count();
+        assert_eq!(rich_count, 2, "two prints must yield two Rich components: {:?}", a2.segments);
+        let rec2: String = a2.segments.iter().map(|seg| match seg {
+            OutputSegment::Text(t) => t.clone(),
+            OutputSegment::Rich { raw_text, .. } => raw_text.clone(),
+        }).collect();
+        assert_eq!(rec2, two);
+
+        // Two dicts separated only by space on the same line (print(d1, d2)).
+        let inline_two = "{'x': 1} {'y': 2}";
+        let a3 = analyze_stdout(inline_two);
+        assert_eq!(a3.segments.iter().filter(|seg| matches!(seg, OutputSegment::Rich { .. })).count(), 2);
+    }
+
+    #[test]
+    fn stdout_segments_utf8_and_plain_text_safety() {
+        for s in [
+            "中{'键': '值🚀'}文{'第二': [1, 2, 3]}尾",
+            "纯中文普通日志输出，没有任何字面量\n第二行",
+            "{'空': []} 后 {'满': {'嵌': True}}",
+            "prefix: {'a': '\\u4e2d\\u6587'}\n",
+        ] {
+            let segs = split_stdout_segments(s);
+            let rec: String = segs.iter().map(|seg| match seg {
+                OutputSegment::Text(t) => t.clone(),
+                OutputSegment::Rich { raw_text, .. } => raw_text.clone(),
+            }).collect();
+            assert_eq!(rec, s, "lossless reconstruction for {:?}", s);
+            let a = analyze_stdout(s);
+            assert!(!a.segments.iter().any(|seg| matches!(seg, OutputSegment::Text(t) if t.contains('\u{fffd}'))));
+        }
     }
 
 }

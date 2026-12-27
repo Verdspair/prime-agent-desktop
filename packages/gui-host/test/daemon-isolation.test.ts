@@ -1,0 +1,185 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+
+const savedEnv = {
+	PA_DAEMON_SOCKET: process.env.PA_DAEMON_SOCKET,
+	PA_DESKTOP_MODE: process.env.PA_DESKTOP_MODE,
+	PA_DESKTOP_AGENT_DIR: process.env.PA_DESKTOP_AGENT_DIR,
+};
+process.env.PA_DAEMON_SOCKET = "\\\\.\\pipe\\pa-gui-host-isolation-test-inert";
+delete process.env.PA_DESKTOP_MODE;
+delete process.env.PA_DESKTOP_AGENT_DIR;
+
+const {
+	desktopAgentDirForSocket,
+	desktopDaemonEnv,
+	filterSessionsForDesktopAgentDir,
+	prepareDesktopAgentHome,
+	resolveDesktopAgentDir,
+	resolveDesktopSessionDir,
+} = await import("../src/daemon-isolation.ts");
+const { DaemonBridge } = await import("../src/daemon-bridge.ts");
+
+function restoreEnv() {
+	for (const [k, v] of Object.entries(savedEnv)) {
+		if (v === undefined) delete process.env[k];
+		else process.env[k] = v;
+	}
+}
+
+test("resolveDesktopAgentDir honors explicit override, desktop socket, desktop mode, and non-desktop fallback", () => {
+	const homeDefault = join(homedir(), ".local", "share", "prime-agent-desktop", "agent-home");
+	assert.equal(resolveDesktopAgentDir({}), "");
+	assert.equal(resolveDesktopAgentDir({ PA_DAEMON_SOCKET: "\\\\.\\pipe\\prime-agent-daemon" }), "");
+	const custom = join(tmpdir(), "custom-desktop-agent");
+	assert.equal(resolveDesktopAgentDir({ PA_DESKTOP_AGENT_DIR: custom, PA_DAEMON_SOCKET: "\\\\.\\pipe\\other" }), custom);
+	assert.equal(resolveDesktopAgentDir({ PA_DAEMON_SOCKET: "\\\\.\\pipe\\prime-agent-desktop-daemon" }), homeDefault);
+	assert.equal(resolveDesktopAgentDir({ PA_DAEMON_SOCKET: "\\\\.\\pipe\\PRIME-AGENT-DESKTOP-x" }), homeDefault);
+	assert.equal(resolveDesktopAgentDir({ PA_DESKTOP_MODE: "1" }), homeDefault);
+});
+
+test("desktopDaemonEnv injects agentDir/sessionDir vars without mutating baseEnv and is a no-op outside desktop mode", () => {
+	const base: NodeJS.ProcessEnv = { PA_DAEMON_SOCKET: "\\\\.\\pipe\\prime-agent-desktop-daemon", KEEP_ME: "1" };
+	const out = desktopDaemonEnv(base);
+	const expectedDir = join(homedir(), ".local", "share", "prime-agent-desktop", "agent-home");
+	assert.equal(out.PRIME_AGENT_CODING_AGENT_DIR, expectedDir);
+	assert.equal(out.PRIME_AGENT_SESSION_DIR, join(expectedDir, "sessions"));
+	assert.equal(out.PA_DESKTOP_AGENT_DIR, expectedDir);
+	assert.equal(out.KEEP_ME, "1");
+	assert.equal(base.PRIME_AGENT_CODING_AGENT_DIR, undefined);
+
+	const nonDesktop = desktopDaemonEnv({ PA_DAEMON_SOCKET: "\\\\.\\pipe\\prime-agent-daemon", PRIME_AGENT_CODING_AGENT_DIR: "host" });
+	assert.equal(nonDesktop.PRIME_AGENT_CODING_AGENT_DIR, "host");
+	assert.equal(resolveDesktopSessionDir({ PA_DAEMON_SOCKET: "\\\\.\\pipe\\prime-agent-daemon" }), "");
+});
+
+test("desktopAgentDirForSocket resolves only desktop sockets", () => {
+	assert.equal(desktopAgentDirForSocket("\\\\.\\pipe\\prime-agent-desktop-daemon", {}), join(homedir(), ".local", "share", "prime-agent-desktop", "agent-home"));
+	assert.equal(desktopAgentDirForSocket("\\\\.\\pipe\\prime-agent-daemon", {}), "");
+});
+
+test("prepareDesktopAgentHome seeds config templates but never copies sessions", () => {
+	const root = mkdtempSync(join(tmpdir(), "pa-desktop-iso-"));
+	const agentDir = join(root, "agent-home");
+	const hostDir = join(root, "host-agent");
+	mkdirSync(join(hostDir, "sessions"), { recursive: true });
+	writeFileSync(join(hostDir, "models.json"), '{"providers":{}}\n');
+	writeFileSync(join(hostDir, "auth.json"), '{"openai":"key"}\n');
+	writeFileSync(join(hostDir, "settings.json"), '{"sessionDir":"C:/host/sessions","theme":"dark"}\n');
+	writeFileSync(join(hostDir, "sessions", "host.jsonl"), '{"host":true}\n');
+
+	const env = { PA_DESKTOP_AGENT_DIR: agentDir };
+	const created = prepareDesktopAgentHome(env, hostDir);
+	assert.equal(created, agentDir);
+	assert.equal(existsSync(join(agentDir, "sessions")), true);
+	assert.equal(existsSync(join(agentDir, "sessions", "host.jsonl")), false);
+	assert.equal(existsSync(join(agentDir, "models.json")), true);
+	assert.equal(existsSync(join(agentDir, "auth.json")), true);
+	const seededSettings = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8"));
+	assert.equal(seededSettings.sessionDir, undefined);
+	assert.equal(seededSettings.theme, "dark");
+
+	// Existing desktop config is never overwritten on subsequent calls
+	writeFileSync(join(agentDir, "models.json"), '{"custom":true}\n');
+	prepareDesktopAgentHome(env, hostDir);
+	assert.equal(JSON.parse(readFileSync(join(agentDir, "models.json"), "utf8")).custom, true);
+});
+
+test("filterSessionsForDesktopAgentDir filters by sessions root, keepKeys, and active no-file runtimes", () => {
+	const agentDir = process.platform === "win32" ? "C:\\desktop-agent" : "/tmp/desktop-agent";
+	const hostFile = process.platform === "win32" ? "C:\\Users\\nkanf\\.prime\\agent\\sessions\\--nkanf--\\host.jsonl" : "/home/nkanf/.prime/agent/sessions/-nkanf-/host.jsonl";
+	const inFile1 = join(agentDir, "sessions", "--work--", "s1.jsonl");
+	const inFile2 = join(agentDir, "sessions", "--other--", "s2.jsonl");
+	const items = [
+		{ id: "host-1", sessionFile: hostFile, path: hostFile, isActive: false },
+		{ id: "host-active-not-kept", sessionFile: hostFile, isActive: true, activeSessionId: "act-host" },
+		{ id: "iso-1", sessionFile: inFile1 },
+		{ id: "iso-2", path: inFile2 },
+		{ id: "runtime-only", activeSessionId: "act-runtime" },
+		{ id: "no-file-inactive" },
+		{ id: "kept-host", sessionFile: hostFile },
+	];
+	const keep = new Set(["kept-host"]);
+	const filtered = filterSessionsForDesktopAgentDir(items, agentDir, keep);
+	const ids = filtered.map((i) => i.id);
+	// Entries with no sessionFile never reference host session files on disk and are kept.
+	assert.deepEqual(ids, ["iso-1", "iso-2", "runtime-only", "no-file-inactive", "kept-host"]);
+	// Non-mutation and non-empty agentDir guard
+	assert.equal(items.length, 7);
+	assert.equal(filterSessionsForDesktopAgentDir(items, ""), items);
+});
+
+test("DaemonBridge.savedSessions / sessionsList use only the current socket in active_daemon scope and filter host sessions", async () => {
+	const agentDir = mkdtempSync(join(tmpdir(), "pa-daemon-bridge-iso-"));
+	process.env.PA_DAEMON_SOCKET = "\\\\.\\pipe\\prime-agent-desktop-daemon";
+	process.env.PA_DESKTOP_AGENT_DIR = agentDir;
+	process.env.PA_DESKTOP_PREFS_PATH = join(agentDir, "prefs.json");
+	writeFileSync(process.env.PA_DESKTOP_PREFS_PATH, JSON.stringify({ sessionFilterScope: "active_daemon" }));
+
+	const hostFile = join(homedir(), ".prime", "agent", "sessions", "--nkanf--", "host.jsonl");
+	const isoFile = join(agentDir, "sessions", "--work--", "iso.jsonl");
+	const requests: any[] = [];
+	const fakeClient = {
+		isConnected: true,
+		connect: async () => {},
+		close: () => {},
+		onClose: () => () => {},
+		enableAutoReconnect: () => {},
+		request: async (cmd: any) => {
+			requests.push(cmd);
+			if (cmd.type === "list_saved_sessions") {
+				return {
+					success: true,
+					data: {
+						sessions: [
+							{ id: "host-1", path: hostFile, cwd: "C:/work", name: "Host old" },
+							{ id: "iso-1", path: isoFile, cwd: "C:/work", name: "Desktop session" },
+							{ id: "runtime-1", name: "Runtime without file" },
+						],
+					},
+				};
+			}
+			if (cmd.type === "list") {
+				return {
+					success: true,
+					data: {
+						sessions: [
+							{ id: "iso-1", sessionId: "iso-1", activeSessionId: "act-iso", sessionFile: isoFile, cwd: "C:/work" },
+							{ id: "host-active", sessionId: "host-active", activeSessionId: "act-host", sessionFile: hostFile, cwd: "C:/work" },
+						],
+					},
+				};
+			}
+			return { success: true, data: {} };
+		},
+	};
+
+	try {
+		const bridge = new DaemonBridge({
+			createClient: () => fakeClient as any,
+			ensureDaemon: async () => {},
+			attach: async () => { throw new Error("not needed"); },
+		});
+		(bridge as any).socketPath = "\\\\.\\pipe\\prime-agent-desktop-daemon";
+		(bridge as any).client = fakeClient;
+		(bridge as any).daemonReady = true;
+
+		const saved: any = await bridge.handleRequest("sessions.saved", { scope: "all" });
+		const savedIds = saved.sessions.map((s: any) => s.id);
+		assert.deepEqual(savedIds, ["iso-1", "runtime-1"]);
+		const listReq = requests.find((r) => r.type === "list_saved_sessions");
+		assert.equal(listReq.scope, "all");
+		assert.equal(listReq.sessionDir, join(agentDir, "sessions"));
+
+		const activeList: any = await bridge.handleRequest("sessions.list", {});
+		// Host active session is not in keepKeys (not opened in GUI sessions map), so it is filtered out.
+		assert.deepEqual(activeList.sessions.map((s: any) => s.id), ["iso-1"]);
+	} finally {
+		restoreEnv();
+		delete process.env.PA_DESKTOP_PREFS_PATH;
+	}
+});

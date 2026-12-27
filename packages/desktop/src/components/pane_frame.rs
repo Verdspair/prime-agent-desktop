@@ -492,7 +492,7 @@ fn render_conversation_header(
         .items_center()
         .gap(px(2.))
         .flex_shrink_0();
-    actions = actions.child(crate::components::verbosity_pill::verbosity_pill(p, app.verbosity, cx))
+    actions = actions.child(crate::components::verbosity_pill::verbosity_pill_for(&props.leaf_id, p, app.verbosity, cx))
         .child(action_btn(
             format!("pane-zoom-{}", props.leaf_id),
             zoom_icon,

@@ -445,12 +445,22 @@ fn spawn_gui_host_child(children: &Arc<Mutex<Vec<Child>>>) -> Result<(), String>
         return Ok(());
     }
     let script = resolve_script_path().ok_or_else(|| "gui-host script not found".to_string())?;
+    // Isolate the desktop daemon's agentDir/sessionDir from CLI/user profiles so
+    // desktop-spawned gui-host children never share sessions with external agents.
+    let desktop_agent_dir = std::path::Path::new(DESKTOP_KERNEL_VENV)
+        .parent()
+        .map(|p| p.join("agent-home"))
+        .unwrap_or_else(|| std::path::PathBuf::from("agent-home"));
     let mut cmd = Command::new("node");
     cmd.arg(&script);
     cmd.env("PA_GUI_PIPE", DESKTOP_PIPE_NAME)
         .env("PA_DAEMON_SOCKET", DESKTOP_DAEMON_SOCKET)
         .env("PRIME_AGENT_KERNEL_PYTHON", DESKTOP_KERNEL_PYTHON)
         .env("PRIME_AGENT_KERNEL_VENV", DESKTOP_KERNEL_VENV)
+        .env("PA_DESKTOP_MODE", "1")
+        .env("PA_DESKTOP_AGENT_DIR", &desktop_agent_dir)
+        .env("PRIME_AGENT_CODING_AGENT_DIR", &desktop_agent_dir)
+        .env("PRIME_AGENT_SESSION_DIR", desktop_agent_dir.join("sessions"))
         .env("PA_CLI_ENTRY", std::env::var("PA_CLI_ENTRY").unwrap_or_else(|_| DEFAULT_CLI_ENTRY.into()))
         .env("PYTHONUTF8", "1")
         .stdout(std::process::Stdio::null())
@@ -2276,11 +2286,11 @@ fn request_stats_for_sid(app: &PrimeAgentApp, sid: &str) {
 }
 
 /// Non-blocking event pump called from `PrimeAgentApp::render` and from the timer in `start_for_app`.
-pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<PrimeAgentApp>) {
+pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<PrimeAgentApp>) -> bool {
     crate::components::code_vars::update_peek_snapshot(app);
     let events = {
-        let Some(ctrl) = app.bridge.as_ref() else { return; };
-        let Some(client) = ctrl.get_client() else { return; };
+        let Some(ctrl) = app.bridge.as_ref() else { return false; };
+        let Some(client) = ctrl.get_client() else { return false; };
         client.poll_events()
     };
 
@@ -3055,6 +3065,7 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
     if changed {
         cx.notify();
     }
+    changed
 }
 
 fn request_sessions_refresh(app: &mut PrimeAgentApp, force: bool) {
@@ -4170,8 +4181,8 @@ pub fn start_for_app(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<PrimeAg
             bg.timer(Duration::from_millis(30)).await;
             let alive = weak.update(async_cx, |app, cx| {
                 crate::bridge_state::sync_app_connection(app, cx);
-                crate::bridge_state::pump_bridge_events(app, cx);
-                if app.sessions.iter().any(|s| s.status == AgentStatus::Running) {
+                let bridge_changed = crate::bridge_state::pump_bridge_events(app, cx);
+                if bridge_changed || app.sessions.iter().any(|s| s.status == AgentStatus::Running) {
                     cx.refresh_windows();
                 }
             });

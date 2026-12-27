@@ -1,28 +1,19 @@
 use crate::icons::icon;
 
-thread_local! {
-    static CONV_SCROLL_HANDLES: std::cell::RefCell<std::collections::HashMap<String, ScrollHandle>> = std::cell::RefCell::new(std::collections::HashMap::new());
-    static CONV_FOLLOW_BOTTOM: std::cell::RefCell<std::collections::HashMap<String, bool>> = std::cell::RefCell::new(std::collections::HashMap::new());
-    static CONV_LAST_LEN: std::cell::RefCell<std::collections::HashMap<String, usize>> = std::cell::RefCell::new(std::collections::HashMap::new());
-    static CONV_JUMP_REQUESTED: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
-}
+use crate::components::pane_local_state as pls;
 
 fn conv_scroll_handle_for(leaf_id: &str) -> ScrollHandle {
-    CONV_SCROLL_HANDLES.with(|m| {
-        m.borrow_mut().entry(leaf_id.to_string()).or_insert_with(ScrollHandle::new).clone()
-    })
+    pls::scroll_handle_for(leaf_id)
 }
 
 /// Compute whether the viewport is currently at (or very near) the bottom of the content.
 
 pub fn debug_scroll_metrics(leaf_id: &str) -> (f32, f32, bool) {
     let h = conv_scroll_handle_for(leaf_id);
-    let fy = CONV_FOLLOW_BOTTOM.with(|m| m.borrow().get(leaf_id).copied().unwrap_or(true));
+    let fy = pls::scroll_follow_bottom(leaf_id);
     (f32::from(h.offset().y), f32::from(h.max_offset().y), fy)
 }
-thread_local! {
-    static CONV_SCROLL_UP_INTENT: std::cell::RefCell<std::collections::HashMap<String, bool>> = std::cell::RefCell::new(std::collections::HashMap::new());
-}
+
 
 fn is_scroll_near_bottom(h: &ScrollHandle) -> bool {
     let off_y = f32::from(h.offset().y);
@@ -227,7 +218,7 @@ impl PrimeAgentApp {
 
 fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usize, cx: &mut Context<PrimeAgentApp>) -> impl IntoElement {
     let p = app.theme().clone();
-    let verbosity = app.verbosity;
+    let verbosity = pls::effective_verbosity_for(leaf_id, app.verbosity);
     if let Some(ld) = app.session_loading.as_ref().filter(|l| l.agent_idx == agent_idx) {
         let empty_or_stream = app.sessions.get(agent_idx).map(|s| s.blocks.is_empty()).unwrap_or(true);
         if empty_or_stream || ld.error.is_some() {
@@ -355,7 +346,7 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
                     result: result.clone(),
                     stdout: stdout.clone(),
                     stderr: stderr.clone(),
-                    expanded: cards::code_cell_is_expanded(&key, app.expanded_blocks.contains(&key) || verbosity.expand_tool_details()),
+                    expanded: cards::code_cell_is_expanded(&key, app.expanded_blocks.contains(&key) || (crate::components::code_display_prefs::code_expanded_by_default() && verbosity.expand_tool_details())),
                     persistent_vars: persistent_vars.clone(),
                 };
                 col = col.child(cards::code_cell_card(&p, &props, cx).into_any_element());
@@ -385,26 +376,24 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
         _ => 24,
     }).sum::<usize>() + s.blocks.len() * 97;
 
-    let prev_sig = CONV_LAST_LEN.with(|m| m.borrow_mut().insert(leaf_id.to_string(), sig_now));
-    let sig_changed = prev_sig.map(|p| p != sig_now).unwrap_or(false);
-    let is_first_mount = prev_sig.is_none();
+    let (sig_changed, is_first_mount) = pls::record_scroll_signature(leaf_id, sig_now);
 
-    let follow_flag_before = CONV_FOLLOW_BOTTOM.with(|m| m.borrow().get(leaf_id).copied().unwrap_or(true));
+    let follow_flag_before = pls::scroll_follow_bottom(leaf_id);
     if (is_first_mount || sig_changed) && (is_first_mount || follow_flag_before) {
         handle.scroll_to_bottom();
         let max_y = f32::from(handle.max_offset().y);
         if max_y > 0.0 {
             handle.set_offset(gpui_kit::point(px(0.), px(-max_y)));
         }
-        CONV_FOLLOW_BOTTOM.with(|m| m.borrow_mut().insert(leaf_id.to_string(), true));
+        pls::set_scroll_follow_bottom(leaf_id, true);
     }
 
-    let jump_req = CONV_JUMP_REQUESTED.with(|m| m.borrow_mut().remove(leaf_id));
+    let jump_req = pls::scroll_jump_requested(leaf_id);
     if jump_req {
         handle.scroll_to_bottom();
         let jmax = f32::from(handle.max_offset().y);
         handle.set_offset(gpui_kit::point(px(0.), px(-jmax)));
-        CONV_FOLLOW_BOTTOM.with(|m| m.borrow_mut().insert(leaf_id.to_string(), true));
+        pls::set_scroll_follow_bottom(leaf_id, true);
     }
 
     // Compute jump button visibility from live scroll offset (bottom is negative offset: off_y + max_y == 0).
@@ -412,10 +401,10 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
     let max_y_after = f32::from(handle.max_offset().y);
     let near_bottom_after = max_y_after <= 1.0 || (off_y + max_y_after).abs() <= 32.0;
     if near_bottom_after {
-        CONV_FOLLOW_BOTTOM.with(|m| m.borrow_mut().insert(leaf_id.to_string(), true));
-        CONV_SCROLL_UP_INTENT.with(|m| m.borrow_mut().insert(leaf_id.to_string(), false));
+        pls::set_scroll_follow_bottom(leaf_id, true);
+        pls::set_scroll_up_intent(leaf_id, false);
     }
-    let up_intent = CONV_SCROLL_UP_INTENT.with(|m| m.borrow().get(leaf_id).copied().unwrap_or(false));
+    let up_intent = pls::scroll_up_intent(leaf_id);
     let show_jump_btn = max_y_after > 32.0 && !near_bottom_after && up_intent;
 
     let lid_scroll = leaf_id.to_string();
@@ -431,13 +420,13 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
         .on_scroll(move |ev: &gpui_kit::ScrollEvent, window, cx| {
             let delta_y = ev.delta.pixel_delta(window.line_height()).y;
             if f32::from(delta_y) > 0.5 {
-                CONV_FOLLOW_BOTTOM.with(|m| m.borrow_mut().insert(lid_scroll.clone(), false));
-                CONV_JUMP_REQUESTED.with(|m| { m.borrow_mut().remove(&lid_scroll); });
-                CONV_SCROLL_UP_INTENT.with(|m| m.borrow_mut().insert(lid_scroll.clone(), true));
+                pls::set_scroll_follow_bottom(&lid_scroll, false);
+                pls::set_scroll_jump_requested(&lid_scroll, false);
+                pls::set_scroll_up_intent(&lid_scroll, true);
                 cx.refresh_windows();
                 window.refresh();
             } else if f32::from(delta_y) < -0.5 {
-                CONV_SCROLL_UP_INTENT.with(|m| m.borrow_mut().insert(lid_scroll.clone(), false));
+                pls::set_scroll_up_intent(&lid_scroll, false);
                 cx.refresh_windows();
                 window.refresh();
             }
@@ -476,8 +465,8 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
                         let max_y = f32::from(h.max_offset().y);
                         h.set_offset(gpui_kit::point(px(0.), px(-max_y)));
                         h.scroll_to_bottom();
-                        CONV_FOLLOW_BOTTOM.with(|m| m.borrow_mut().insert(lid_c.clone(), true));
-                        CONV_SCROLL_UP_INTENT.with(|m| m.borrow_mut().insert(lid_c.clone(), false));
+                        pls::set_scroll_follow_bottom(&lid_c, true);
+                        pls::set_scroll_up_intent(&lid_c, false);
                         cx.refresh_windows();
                         window.refresh();
                         cx.stop_propagation();

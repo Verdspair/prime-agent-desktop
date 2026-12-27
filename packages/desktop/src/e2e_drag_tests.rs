@@ -90,8 +90,11 @@ fn verbosity_pill_dropdown_position_and_select_e2e(cx: &mut TestAppContext) {
     // Select Expanded -> app.verbosity changes to All and menu closes.
     cx.simulate_click(expanded_b.center(), Modifiers::default());
     redraw(&app_entity, cx);
-    let v_after = app_entity.read_with(cx, |a, _| a.verbosity);
-    assert_eq!(v_after, Verbosity::All, "clicking Expanded sets verbosity to All");
+    let v_after = app_entity.read_with(cx, |a, _| {
+        let lid = a.primary_conversation_leaf_id().unwrap_or_default();
+        crate::components::pane_local_state::effective_verbosity_for(&lid, a.verbosity)
+    });
+    assert_eq!(v_after, Verbosity::All, "clicking Expanded sets pane verbosity to All");
     assert!(!is_verbosity_menu_open(), "menu closes after selecting option");
 
     // Re-open and close via Escape.

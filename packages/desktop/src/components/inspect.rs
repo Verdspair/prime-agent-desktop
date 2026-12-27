@@ -1536,7 +1536,7 @@ fn read_selected_detail_var() -> Option<String> {
     INSPECT_SELECTED_DETAIL_VAR.with(|s| s.borrow().clone())
 }
 
-fn set_selected_detail_var(var: Option<String>, agent_idx: Option<usize>) {
+pub(crate) fn set_selected_detail_var(var: Option<String>, agent_idx: Option<usize>) {
     INSPECT_SELECTED_DETAIL_VAR.with(|s| *s.borrow_mut() = var);
     INSPECT_DETAIL_AGENT_IDX.with(|s| *s.borrow_mut() = agent_idx);
 }

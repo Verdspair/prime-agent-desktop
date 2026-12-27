@@ -1,12 +1,11 @@
 //! Windows Named Pipe NDJSON JSON-RPC client for connecting to Prime Agent's TS `gui-host`.
 //!
-//! Uses a single-threaded owner loop with PeekNamedPipe + channel-based write queue so that
-//! blocking ReadFile and WriteFile never contend on the Windows synchronous file-object lock.
+//! Uses overlapped (non-blocking) Named Pipe I/O with event-driven reads (256 KiB buffer,
+//! unlimited drain per wake, zero-loss unbounded event queue) so streaming deltas are never
+//! delayed by PeekNamedPipe polling or small-buffer throughput caps.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::os::windows::io::AsRawHandle;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use serde_json::{json, Value};
@@ -21,143 +20,271 @@ pub enum BridgeEvent {
     Disconnected(String),
 }
 
+struct KernelEvent(*mut core::ffi::c_void);
+impl Drop for KernelEvent {
+    fn drop(&mut self) {
+        unsafe { close_handle_raw(self.0 as isize); }
+    }
+}
+unsafe impl Send for KernelEvent {}
+unsafe impl Sync for KernelEvent {}
+
 pub struct BridgeClient {
     write_tx: mpsc::Sender<Vec<u8>>,
+    write_signal: Arc<KernelEvent>,
     rx: Mutex<mpsc::Receiver<BridgeEvent>>,
     pending: Arc<Mutex<HashMap<String, mpsc::Sender<(bool, Value, Option<String>)>>>>,
     seq: AtomicU64,
+    alive: Arc<AtomicBool>,
 }
 
 
 impl BridgeClient {
     pub fn connect(pipe_name: &str) -> Result<Arc<Self>, String> {
-        use std::os::windows::io::{FromRawHandle, RawHandle};
         use std::ptr;
-        use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL};
+        use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Pipes::{WaitNamedPipeW, PeekNamedPipe};
+        use windows_sys::Win32::System::Pipes::{WaitNamedPipeW, PIPE_READMODE_BYTE};
+
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 
         let mut wide: Vec<u16> = pipe_name.encode_utf16().collect();
         wide.push(0);
         unsafe { let _ = WaitNamedPipeW(wide.as_ptr(), 2000); }
 
-        let handle = unsafe {
-            CreateFileW(wide.as_ptr(), 0xC0000000, 0, ptr::null(), OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0)
+        let handle: isize = unsafe {
+            CreateFileW(wide.as_ptr(), 0xC0000000, 0, ptr::null(), OPEN_EXISTING, FILE_FLAG_OVERLAPPED, 0) as isize
         };
         if handle == INVALID_HANDLE_VALUE {
             let err = std::io::Error::last_os_error();
             return Err(format!("Failed to open named pipe {}: {}", pipe_name, err));
         }
 
-        let raw: RawHandle = handle as *mut std::ffi::c_void;
-        let pipe_file = unsafe { std::fs::File::from_raw_handle(raw) };
+        // Byte read mode (PIPE_NOWAIT intentionally NOT set: overlapped handle uses ERROR_IO_PENDING + event).
+        let mode: u32 = PIPE_READMODE_BYTE;
+        unsafe {
+            let _ = set_named_pipe_handle_state_raw(handle as isize, &mode, ptr::null(), ptr::null());
+        }
+
+        let h_raw = handle as isize;
 
         let (evt_tx, evt_rx) = mpsc::channel::<BridgeEvent>();
         let (write_tx, write_rx) = mpsc::channel::<Vec<u8>>();
         let pending: Arc<Mutex<HashMap<String, mpsc::Sender<(bool, Value, Option<String>)>>>> = Arc::new(Mutex::new(HashMap::new()));
         let pending_reader = pending.clone();
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_io = alive.clone();
+        let write_signal = Arc::new(KernelEvent(unsafe { create_event_w_raw(ptr::null(), 1, 0, ptr::null()) }));
+        let write_signal_io = write_signal.clone();
 
         std::thread::Builder::new()
             .name("pa-bridge-io".into())
             .spawn(move || {
-                // Single-owner IO loop: no cross-thread blocking ReadFile vs WriteFile lock contention
-                let mut read_f = pipe_file;
-                let mut pending_write: Vec<u8> = Vec::new();
-                let mut line_buf: Vec<u8> = Vec::new();
-                loop {
-                    // 1. Drain queued outbound messages and write them while we're NOT inside ReadFile
-                    loop {
-                        if pending_write.is_empty() {
-                            match write_rx.try_recv() {
-                                Ok(buf) if !buf.is_empty() => pending_write = buf,
-                                Ok(_) => continue,
-                                Err(mpsc::TryRecvError::Empty) => break,
-                                Err(mpsc::TryRecvError::Disconnected) => return,
-                            }
-                        }
-                        if !pending_write.is_empty() {
-                            match write_all_nonblocking(&mut read_f, &pending_write) {
-                                Ok(n) if n > 0 => { pending_write.drain(..n); }
-                                Ok(_) => { std::thread::sleep(std::time::Duration::from_millis(3)); break; }
-                                Err(e) => {
-                                    let _ = evt_tx.send(BridgeEvent::Disconnected(format!("write error: {}", e)));
-                                    return;
-                                }
-                            }
-                        }
+                struct PipeHandleGuard(isize);
+                impl Drop for PipeHandleGuard {
+                    fn drop(&mut self) {
+                        unsafe { CloseHandle(self.0); }
                     }
+                }
+                struct EventHandleGuard(isize);
+                impl Drop for EventHandleGuard {
+                    fn drop(&mut self) {
+                        unsafe { CloseHandle(self.0); }
+                    }
+                }
+                let _pipe_guard = PipeHandleGuard(h_raw);
+                // Create manual-reset event for overlapped read completion.
+                let read_ev = unsafe { create_event_w_raw(ptr::null(), 1, 0, ptr::null()) };
+                if read_ev.is_null() {
+                    alive_io.store(false, Ordering::SeqCst);
+                    let _ = evt_tx.send(BridgeEvent::Disconnected("CreateEventW failed".into()));
+                    return;
+                }
+                let _ev_guard = EventHandleGuard(read_ev as isize);
 
-                    // 2. Peek how many bytes are available without blocking
-                    let mut avail: u32 = 0;
-                    let ok = unsafe {
-                        PeekNamedPipe(
-                            read_f.as_raw_handle() as *mut std::ffi::c_void as isize as windows_sys::Win32::Foundation::HANDLE,
-                            std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut avail, std::ptr::null_mut(),
-                        )
-                    };
-                    if ok == 0 {
-                        let _ = evt_tx.send(BridgeEvent::Disconnected("named pipe closed or broken".into()));
-                        return;
-                    }
-                    // Use AsRawHandle properly below via wrapper:
-                    if avail > 0 {
-                        let mut tmp = vec![0u8; (avail as usize).min(65536)];
-                        match std::io::Read::read(&mut read_f, &mut tmp) {
-                            Ok(0) => { let _ = evt_tx.send(BridgeEvent::Disconnected("pipe eof".into())); return; }
-                            Ok(n) => {
-                                line_buf.extend_from_slice(&tmp[..n]);
-                                while let Some(pos) = line_buf.iter().position(|b| *b == b'\n') {
-                                    let raw_line: Vec<u8> = line_buf.drain(..=pos).collect();
-                                    let trimmed = match std::str::from_utf8(&raw_line) { Ok(s) => s.trim(), Err(_) => continue };
-                                    if trimmed.is_empty() { continue; }
-                                    let Ok(v) = serde_json::from_str::<Value>(trimmed) else { continue; };
-                                    if v.get("id").is_some() && (v.get("ok").is_some() || v.get("result").is_some()) {
-                                        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                                        let ok_flag = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
-                                        let result = v.get("result").cloned().unwrap_or(Value::Null);
-                                        let error = v.get("error").map(|e| {
-                                            if let Some(m) = e.get("message").and_then(|m| m.as_str()) { m.to_string() } else { e.to_string() }
-                                        });
-                                        let mut handled = false;
-                                        if let Ok(mut map) = pending_reader.lock() {
-                                            if let Some(sender) = map.remove(&id) {
-                                                let _ = sender.send((ok_flag, result.clone(), error.clone()));
-                                                handled = true;
-                                            }
-                                        }
-                                        if !handled {
-                                            let _ = evt_tx.send(BridgeEvent::Response { id, ok: ok_flag, result, error });
-                                        }
-                                    } else if let Some(ev_name) = v.get("event").and_then(|x| x.as_str()) {
-                                        let session_id = v.get("sessionId").and_then(|x| x.as_str()).map(|s| s.to_string());
-                                        let data = v.get("data").cloned().unwrap_or(Value::Null);
-                                        let _ = evt_tx.send(BridgeEvent::Notification { event: ev_name.to_string(), session_id, data });
-                                    }
-                                }
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                            Err(e) => { let _ = evt_tx.send(BridgeEvent::Disconnected(e.to_string())); return; }
-                        }
-                    } else {
-                        // Nothing to read right now: check if we have pending writes to flush immediately
-                        if pending_write.is_empty() {
-                            match write_rx.recv_timeout(std::time::Duration::from_millis(5)) {
-                                Ok(buf) if !buf.is_empty() => pending_write = buf,
-                                Ok(_) => continue,
-                                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                let mut read_buf = vec![0u8; 256 * 1024];
+                let mut line_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+                let mut out_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+                let mut out_offset = 0usize;
+                let mut read_in_flight = false;
+                let mut read_ov: WinOverlapped = unsafe { core::mem::zeroed() };
+                read_ov.h_event = read_ev;                struct ReadCancelGuard {
+                    h: isize,
+                    ov: *mut WinOverlapped,
+                    in_flight: *const bool,
+                }
+                impl Drop for ReadCancelGuard {
+                    fn drop(&mut self) {
+                        unsafe {
+                            if *self.in_flight {
+                                let _ = CancelIoEx(self.h, self.ov);
+                                let mut dummy: u32 = 0;
+                                let _ = GetOverlappedResult(self.h, self.ov, &mut dummy, 1);
                             }
                         }
                     }
                 }
+                let _read_cancel_guard = ReadCancelGuard {
+                    h: h_raw,
+                    ov: &mut read_ov as *mut WinOverlapped,
+                    in_flight: &read_in_flight as *const bool,
+                };
+
+                loop {
+                    // 1. Pull any queued outbound messages into `out_buf`.
+                    loop {
+                        match write_rx.try_recv() {
+                            Ok(buf) => out_buf.extend_from_slice(&buf),
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                alive_io.store(false, Ordering::SeqCst);
+                                unsafe { let _ = cancel_io_ex_raw(h_raw, ptr::null_mut()); }
+                                return;
+                            }
+                        }
+                    }
+
+                    // 2. Flush outbound bytes via overlapped WriteFile (never blocks inbound streaming).
+                    if out_offset < out_buf.len() {
+                        let remaining = &out_buf[out_offset..];
+                        let chunk_len = remaining.len().min(1024 * 1024) as u32;
+                        let write_ev = unsafe { create_event_w_raw(ptr::null(), 1, 0, ptr::null()) };
+                        if write_ev.is_null() {
+                            alive_io.store(false, Ordering::SeqCst);
+                            let _ = evt_tx.send(BridgeEvent::Disconnected("CreateEventW for write failed".into()));
+                            return;
+                        }
+                        let mut w_ov: WinOverlapped = unsafe { core::mem::zeroed() };
+                        w_ov.h_event = write_ev;
+                        let mut written: u32 = 0;
+                        let ok_w = unsafe {
+                            write_file_raw(h_raw, remaining.as_ptr(), chunk_len, &mut written, &mut w_ov)
+                        };
+                        if ok_w != 0 {
+                            out_offset += written as usize;
+                            unsafe { CloseHandle(write_ev as isize); }
+                        } else {
+                            let err = unsafe { get_last_error_raw() };
+                            if err == ERROR_IO_PENDING {
+                                // Wait briefly for pipe write completion; server drains continuously.
+                                let rc = unsafe { wait_for_single_object_raw(write_ev, 2000) };
+                                let mut got: u32 = 0;
+                                let ok_gw = unsafe { get_overlapped_result_raw(h_raw, &w_ov, &mut got, 1) };
+                                if rc == WAIT_OBJECT_0 && ok_gw != 0 && got > 0 {
+                                    out_offset += got as usize;
+                                    unsafe { CloseHandle(write_ev as isize); }
+                                } else {
+                                    unsafe {
+                                        let _ = cancel_io_ex_raw(h_raw, &mut w_ov);
+                                        let _ = get_overlapped_result_raw(h_raw, &w_ov, &mut got, 1);
+                                        CloseHandle(write_ev as isize);
+                                    }
+                                    alive_io.store(false, Ordering::SeqCst);
+                                    let _ = evt_tx.send(BridgeEvent::Disconnected("pipe write timed out or failed".into()));
+                                    return;
+                                }
+                            } else {
+                                unsafe { CloseHandle(write_ev as isize); }
+                                alive_io.store(false, Ordering::SeqCst);
+                                let _ = evt_tx.send(BridgeEvent::Disconnected(format!("pipe write failed (os error {})", err)));
+                                return;
+                            }
+                        }
+                        if out_offset >= out_buf.len() {
+                            out_buf.clear();
+                            out_offset = 0;
+                        } else if out_offset > 64 * 1024 {
+                            out_buf.drain(..out_offset);
+                            out_offset = 0;
+                        }
+                    }
+
+                    // 3. Drain inbound pipe data via overlapped ReadFile (no PeekNamedPipe size cap).
+                    let mut disconnected: Option<String> = None;
+                    loop {
+                        if read_in_flight {
+                            let mut transferred: u32 = 0;
+                            let ok_g = unsafe { get_overlapped_result_raw(h_raw, &read_ov, &mut transferred, 0) };
+                            if ok_g != 0 {
+                                read_in_flight = false;
+                                if transferred == 0 {
+                                    disconnected = Some("pipe eof".into());
+                                    break;
+                                }
+                                line_buf.extend_from_slice(&read_buf[..transferred as usize]);
+                                process_ndjson_buffer(&mut line_buf, &pending_reader, &evt_tx);
+                            } else {
+                                let err = unsafe { get_last_error_raw() };
+                                if err == ERROR_IO_INCOMPLETE || err == ERROR_NO_DATA {
+                                    break; // Still waiting for bytes; yield to event wait below.
+                                }
+                                if err == ERROR_OPERATION_ABORTED {
+                                    alive_io.store(false, Ordering::SeqCst);
+                                    return;
+                                }
+                                disconnected = Some(format!("pipe read failed (os error {})", err));
+                                break;
+                            }
+                        }
+                        unsafe {
+                            reset_event_raw(read_ev);
+                            core::ptr::write_bytes(&mut read_ov as *mut WinOverlapped, 0, 1);
+                            read_ov.h_event = read_ev;
+                        }
+                        let mut n: u32 = 0;
+                        let ok_r = unsafe {
+                            read_file_raw(h_raw, read_buf.as_mut_ptr(), read_buf.len() as u32, &mut n, &mut read_ov)
+                        };
+                        if ok_r != 0 {
+                            if n == 0 {
+                                disconnected = Some("pipe eof".into());
+                                break;
+                            }
+                            line_buf.extend_from_slice(&read_buf[..n as usize]);
+                            process_ndjson_buffer(&mut line_buf, &pending_reader, &evt_tx);
+                            // Loop immediately to drain everything already buffered in the pipe before waiting.
+                            continue;
+                        }
+                        let err = unsafe { get_last_error_raw() };
+                        if err == ERROR_IO_PENDING {
+                            read_in_flight = true;
+                            break;
+                        }
+                        if err == ERROR_NO_DATA {
+                            break;
+                        }
+                        if err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED || err == ERROR_HANDLE_EOF {
+                            disconnected = Some(format!("pipe closed (os error {})", err));
+                        } else {
+                            disconnected = Some(format!("pipe read error (os error {})", err));
+                        }
+                        break;
+                    }
+                    if let Some(msg) = disconnected {
+                        alive_io.store(false, Ordering::SeqCst);
+                        unsafe { let _ = cancel_io_ex_raw(h_raw, ptr::null_mut()); }
+                        let _ = evt_tx.send(BridgeEvent::Disconnected(msg));
+                        return;
+                    }
+
+                    // 4. Sleep until bytes arrive or a new outbound write is queued (wakes immediately).
+                    let handles = [read_ev, write_signal_io.0];
+                    unsafe { wait_for_multiple_objects_raw(2, handles.as_ptr(), 0, 50); }
+                    unsafe { let _ = reset_event_raw(write_signal_io.0); }
+                }
             })
-            .map_err(|e| format!("spawn io thread: {}", e))?;
+            .map_err(|e| {
+                unsafe { CloseHandle(h_raw); }
+                format!("spawn io thread: {}", e)
+            })?;
 
         Ok(Arc::new(Self {
             write_tx,
             rx: Mutex::new(evt_rx),
             pending,
             seq: AtomicU64::new(1),
+            alive,
+            write_signal,
         }))
     }
 
@@ -192,7 +319,9 @@ impl BridgeClient {
         let msg = json!({ "id": id, "method": method, "params": params });
         let mut line = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
         line.push(b'\n');
-        self.write_tx.send(line).map_err(|e| format!("pipe write channel closed: {}", e))
+        self.write_tx.send(line).map_err(|e| format!("pipe write channel closed: {}", e))?;
+        unsafe { let _ = set_event_raw(self.write_signal.0); }
+        Ok(())
     }
 
     pub fn call_blocking(&self, method: &str, params: Value, timeout: std::time::Duration) -> Result<Value, String> {
@@ -219,12 +348,116 @@ impl BridgeClient {
         out
     }
 
-    pub fn is_connected(&self) -> bool { self.write_tx.send(Vec::new()).is_ok() }
+    pub fn is_connected(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
 }
 
 
-fn write_all_nonblocking(file: &mut std::fs::File, buf: &[u8]) -> std::io::Result<usize> {
-    file.write(buf)
+// Raw kernel32 overlapped I/O bindings (avoids requiring the `Win32_System_IO` cargo feature).
+#[repr(C)]
+struct WinOverlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    h_event: *mut core::ffi::c_void,
+}
+
+const ERROR_IO_PENDING: u32 = 997;
+const ERROR_IO_INCOMPLETE: u32 = 996;
+const ERROR_BROKEN_PIPE: u32 = 109;
+const ERROR_PIPE_NOT_CONNECTED: u32 = 233;
+const ERROR_HANDLE_EOF: u32 = 38;
+const ERROR_NO_DATA: u32 = 232;
+const ERROR_OPERATION_ABORTED: u32 = 995;
+const WAIT_OBJECT_0: u32 = 0;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn ReadFile(hfile: isize, lpbuffer: *mut u8, nnumberofbytestoread: u32, lpnumberofbytesread: *mut u32, lpoverlapped: *mut WinOverlapped) -> i32;
+    fn WriteFile(hfile: isize, lpbuffer: *const u8, nnumberofbytestowrite: u32, lpnumberofbyteswritten: *mut u32, lpoverlapped: *mut WinOverlapped) -> i32;
+    fn GetOverlappedResult(hfile: isize, lpoverlapped: *const WinOverlapped, lpnumberofbytestransferred: *mut u32, bwait: i32) -> i32;
+    fn CancelIoEx(hfile: isize, lpoverlapped: *mut WinOverlapped) -> i32;
+    fn CreateEventW(lpeventattributes: *const core::ffi::c_void, bmanualreset: i32, binitialstate: i32, lpname: *const u16) -> *mut core::ffi::c_void;
+    fn ResetEvent(hevent: *mut core::ffi::c_void) -> i32;
+    fn SetEvent(hevent: *mut core::ffi::c_void) -> i32;
+    fn WaitForMultipleObjects(ncount: u32, lphandles: *const *mut core::ffi::c_void, bwaitall: i32, dwmilliseconds: u32) -> u32;
+    fn SetNamedPipeHandleState(hnamedpipe: isize, lpmode: *const u32, lpmaxcollectioncount: *const u32, lpcollectdataTimeout: *const u32) -> i32;
+    fn WaitForSingleObject(hhandle: *mut core::ffi::c_void, dwmilliseconds: u32) -> u32;
+    fn GetLastError() -> u32;
+}
+
+unsafe fn read_file_raw(h: isize, buf: *mut u8, len: u32, n: *mut u32, ov: *mut WinOverlapped) -> i32 { ReadFile(h, buf, len, n, ov) }
+unsafe fn write_file_raw(h: isize, buf: *const u8, len: u32, n: *mut u32, ov: *mut WinOverlapped) -> i32 { WriteFile(h, buf, len, n, ov) }
+unsafe fn get_overlapped_result_raw(h: isize, ov: *const WinOverlapped, n: *mut u32, wait: i32) -> i32 { GetOverlappedResult(h, ov, n, wait) }
+unsafe fn cancel_io_ex_raw(h: isize, ov: *mut WinOverlapped) -> i32 { CancelIoEx(h, ov) }
+unsafe fn create_event_w_raw(a: *const core::ffi::c_void, manual: i32, init: i32, name: *const u16) -> *mut core::ffi::c_void { CreateEventW(a, manual, init, name) }
+unsafe fn reset_event_raw(ev: *mut core::ffi::c_void) -> i32 { ResetEvent(ev) }
+unsafe fn set_named_pipe_handle_state_raw(h: isize, mode: *const u32, maxc: *const u32, timeout: *const u32) -> i32 { SetNamedPipeHandleState(h, mode, maxc, timeout) }
+unsafe fn wait_for_single_object_raw(h: *mut core::ffi::c_void, ms: u32) -> u32 { WaitForSingleObject(h, ms) }
+unsafe fn set_event_raw(ev: *mut core::ffi::c_void) -> i32 { SetEvent(ev) }
+unsafe fn wait_for_multiple_objects_raw(n: u32, hs: *const *mut core::ffi::c_void, all: i32, ms: u32) -> u32 { WaitForMultipleObjects(n, hs, all, ms) }
+unsafe fn get_last_error_raw() -> u32 { GetLastError() }
+#[link(name = "kernel32")]
+extern "system" { #[link_name = "CloseHandle"] fn close_handle_ffi(h: isize) -> i32; }
+unsafe fn close_handle_raw(h: isize) -> i32 { close_handle_ffi(h) }
+
+/// Drain every complete newline-delimited JSON message from `line_buf` without O(n^2) front-drain churn.
+fn process_ndjson_buffer(
+    line_buf: &mut Vec<u8>,
+    pending: &Arc<Mutex<HashMap<String, mpsc::Sender<(bool, Value, Option<String>)>>>>,
+    evt_tx: &mpsc::Sender<BridgeEvent>,
+) {
+    let mut consumed = 0usize;
+    let mut dispatches: Vec<Value> = Vec::new();
+    {
+        let bytes: &[u8] = line_buf.as_slice();
+        while let Some(rel) = bytes[consumed..].iter().position(|b| *b == b'\n') {
+            let end = consumed + rel;
+            let raw_line = &bytes[consumed..end];
+            consumed = end + 1;
+            if raw_line.iter().all(|b| b.is_ascii_whitespace()) { continue; }
+            if let Ok(v) = serde_json::from_slice::<Value>(raw_line) {
+                dispatches.push(v);
+            }
+        }
+        if consumed > 0 {
+            line_buf.drain(..consumed);
+        }
+    }
+    for v in dispatches {
+        dispatch_json_value(v, pending, evt_tx);
+    }
+}
+
+fn dispatch_json_value(
+    v: Value,
+    pending: &Arc<Mutex<HashMap<String, mpsc::Sender<(bool, Value, Option<String>)>>>>,
+    evt_tx: &mpsc::Sender<BridgeEvent>,
+) {
+    if v.get("id").is_some() && (v.get("ok").is_some() || v.get("result").is_some()) {
+        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let ok_flag = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+        let result = v.get("result").cloned().unwrap_or(Value::Null);
+        let error = v.get("error").map(|e| {
+            if let Some(m) = e.get("message").and_then(|m| m.as_str()) { m.to_string() } else { e.to_string() }
+        });
+        let mut handled = false;
+        if let Ok(mut map) = pending.lock() {
+            if let Some(sender) = map.remove(&id) {
+                let _ = sender.send((ok_flag, result.clone(), error.clone()));
+                handled = true;
+            }
+        }
+        if !handled {
+            let _ = evt_tx.send(BridgeEvent::Response { id, ok: ok_flag, result, error });
+        }
+    } else if let Some(ev_name) = v.get("event").and_then(|x| x.as_str()) {
+        let session_id = v.get("sessionId").and_then(|x| x.as_str()).map(|s| s.to_string());
+        let data = v.get("data").cloned().unwrap_or(Value::Null);
+        let _ = evt_tx.send(BridgeEvent::Notification { event: ev_name.to_string(), session_id, data });
+    }
 }
 
 /// Decode a base64 image attachment into a cached temporary PNG/JPG file and return its path.
@@ -274,5 +507,97 @@ mod tests {
         let b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
         let bytes = decode_base64(b64).expect("valid base64");
         assert_eq!(&bytes[0..4], &[0x89, b'P', b'N', b'G']);
+    }
+
+    #[test]
+    fn ndjson_parser_handles_large_lines_and_arbitrary_chunk_splits_without_loss() {
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = mpsc::channel();
+        // Build 200 large notifications (>1 MiB total) plus a response with pending receiver.
+        let big_text = "子代理回复 alpha beta gamma ".repeat(2000); // multi-byte UTF-8
+        let mut wire = Vec::new();
+        for i in 0..200 {
+            wire.extend_from_slice(format!("{{\"event\":\"session.event\",\"sessionId\":\"s-1\",\"data\":{{\"seq\":{},\"text\":\"{}\"}}}}\n", i, big_text).as_bytes());
+        }
+        let (rtx, rrx) = mpsc::channel();
+        pending.lock().unwrap().insert("req-99".to_string(), rtx);
+        wire.extend_from_slice(b"{\"id\":\"req-99\",\"ok\":true,\"result\":{\"sent\":true}}\n");
+
+        // Feed in irregular small chunks (including mid-UTF8 and mid-token boundaries).
+        let mut buf = Vec::new();
+        let mut pos = 0usize;
+        let mut step = 1usize;
+        while pos < wire.len() {
+            let end = (pos + step).min(wire.len());
+            buf.extend_from_slice(&wire[pos..end]);
+            process_ndjson_buffer(&mut buf, &pending, &tx);
+            pos = end;
+            step = (step * 7 % 4093) + 1;
+        }
+        assert!(buf.is_empty(), "all complete lines consumed");
+        let mut events = 0;
+        for ev in rx.try_iter() {
+            if let BridgeEvent::Notification { event, session_id, data } = ev {
+                assert_eq!(event, "session.event");
+                assert_eq!(session_id.as_deref(), Some("s-1"));
+                assert_eq!(data.get("text").and_then(Value::as_str), Some(big_text.as_str()));
+                events += 1;
+            }
+        }
+        assert_eq!(events, 200, "zero dropped or corrupted notifications");
+        let (ok, val, err) = rrx.try_recv().expect("pending rpc response delivered");
+        assert!(ok && err.is_none());
+        assert_eq!(val.get("sent").and_then(Value::as_bool), Some(true));
+    }
+
+    #[test]
+    fn pipe_client_streams_high_volume_events_without_backpressure_stall() {
+        use std::io::Write;
+        use std::os::windows::io::FromRawHandle;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateNamedPipeW(name: *const u16, open_mode: u32, pipe_mode: u32, max_inst: u32, out_buf: u32, in_buf: u32, default_timeout: u32, sa: *const core::ffi::c_void) -> isize;
+            fn ConnectNamedPipe(h: isize, overlapped: *const core::ffi::c_void) -> i32;
+        }
+        let (raw, pipe_path) = {
+            let mut found = (0isize, String::new());
+            for _ in 0..10u32 {
+                static BC_PIPE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                let seq = BC_PIPE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let path = format!(r"\\.\pipe\pa-bc-test-{}-{}", std::process::id(), seq + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as u64);
+                let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+                let h = unsafe { CreateNamedPipeW(wide.as_ptr(), 0x00000003, 0, 1, 4 * 1024 * 1024, 4 * 1024 * 1024, 0, std::ptr::null()) };
+                if h > 0 { found = (h, path); break; }
+            }
+            found
+        };
+        assert!(raw > 0, "CreateNamedPipeW failed");
+        let p2 = pipe_path.clone();
+        let client_thread = std::thread::spawn(move || BridgeClient::connect(&p2));
+        assert_ne!(unsafe { ConnectNamedPipe(raw, std::ptr::null()) }, 0, "ConnectNamedPipe failed");
+        let client = client_thread.join().unwrap().expect("BridgeClient::connect ok");
+        let mut server = unsafe { std::fs::File::from_raw_handle(raw as *mut std::ffi::c_void) };
+
+        let n_events = 5000usize;
+        let writer = std::thread::spawn(move || {
+            for i in 0..n_events {
+                let line = format!("{{\"event\":\"session.event\",\"sessionId\":\"child\",\"data\":{{\"i\":{},\"delta\":\"token-chunk-xxxxxxxxxxxxxxxxxxxxxxxx\"}}}}\n", i);
+                server.write_all(line.as_bytes()).expect("server pipe write");
+            }
+        });
+        let start = std::time::Instant::now();
+        let mut seen = Vec::new();
+        while seen.len() < n_events && start.elapsed() < std::time::Duration::from_secs(5) {
+            for ev in client.poll_events() {
+                if let BridgeEvent::Notification { data, .. } = ev {
+                    seen.push(data.get("i").and_then(Value::as_u64).unwrap_or(0));
+                }
+            }
+            if seen.len() < n_events { std::thread::sleep(std::time::Duration::from_millis(2)); }
+        }
+        writer.join().unwrap();
+        assert_eq!(seen.len(), n_events, "all 5000 events delivered promptly without loss");
+        assert_eq!(seen[0], 0);
+        assert_eq!(*seen.last().unwrap(), (n_events - 1) as u64);
     }
 }

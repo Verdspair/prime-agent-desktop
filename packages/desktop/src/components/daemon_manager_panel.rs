@@ -69,7 +69,7 @@ pub fn render_daemon_manager_panel(
                     div()
                         .text_size(px(11.5))
                         .text_color(c.accent)
-                        .child("Switching daemon... UI remains responsive while reconnecting."),
+                        .child(crate::i18n::tr("settings.daemons.switching_banner")),
                 )
                 .into_any_element(),
         )
@@ -82,7 +82,7 @@ pub fn render_daemon_manager_panel(
                 .p_2()
                 .text_size(px(11.))
                 .text_color(c.text_muted)
-                .child("Loading daemons via daemons.list...")
+                .child(crate::i18n::tr("settings.daemons.loading_list"))
                 .into_any_element(),
         )
     } else {
@@ -98,7 +98,7 @@ pub fn render_daemon_manager_panel(
                 .p_2()
                 .text_size(px(11.))
                 .text_color(c.text_muted)
-                .child("No daemons reported yet. Click Refresh to run daemons.list."),
+                .child(crate::i18n::tr("settings.daemons.empty_hint")),
         );
     }
 
@@ -145,14 +145,14 @@ pub fn render_daemon_manager_panel(
                             cx.notify();
                         }))
                         .child(icon("refresh", 11., c.text_secondary))
-                        .child("Refresh"),
+                        .child(crate::i18n::tr("common.refresh")),
                 ),
         )
         .child(
             div()
                 .text_size(px(10.5))
                 .text_color(c.text_muted)
-                .child("Connect switches only the GUI bridge to the chosen daemon; other daemons keep running."),
+                .child(crate::i18n::tr("settings.real.multi_daemon_desc")),
         );
 
     if let Some(b) = loading_or_switching_banner {

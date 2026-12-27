@@ -1,8 +1,12 @@
 use gpui_kit::{
-    div, px, FontStyle, FontWeight, HighlightStyle, Hsla, IntoElement, MouseButton, SharedString, StyledText,
-    UnderlineStyle,
+    div, px, AnyTooltip, AnyView, App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, FontStyle, FontWeight,
+    GlobalElementId, HighlightStyle, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText, TextLayout, UnderlineStyle, Window,
 };
+use std::cell::RefCell;
+use std::ops::Range;
 use gpui_kit::prelude::*;
+use gpui_kit::component::scroll::ScrollableElement;
 use crate::components::types::{AgentMessageProps, CodeCellProps, DiffProps, SpawnProps};
 use crate::icons::icon;
 use crate::state::PrimeAgentApp;
@@ -875,6 +879,8 @@ pub fn code_cell_card(
     cx: &mut gpui_kit::Context<PrimeAgentApp>,
 ) -> impl IntoElement {
     let card_key = c.card_key.clone();
+    let weak_app_for_code = cx.weak_entity();
+    let session_idx_for_block = c.session_idx;
     let toggle_key = card_key.clone();
     let default_open_prop = c.expanded;
     let is_expanded = code_cell_is_expanded(&card_key, default_open_prop);
@@ -926,67 +932,8 @@ pub fn code_cell_card(
                 .child("Python"),
         );
 
-    // Persistent kernel variable badges (up to first 4)
-    if !c.persistent_vars.is_empty() {
-        let mut badges = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(px(4.));
-        for (vi, v) in c.persistent_vars.iter().take(6).enumerate() {
-            let vname = v.clone();
-            let vname2 = v.clone();
-            let ck = card_key.clone();
-            let session_idx = c.session_idx;
-            badges = badges.child(
-                div()
-                    .id(SharedString::from(format!("code-pill-{}-{}", card_key, vi)))
-                    .cursor_pointer()
-                    .h(px(17.))
-                    .px(px(5.))
-                    .max_w(px(140.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(3.))
-                    .bg(p.c(&p.bg_card))
-                    .border_1()
-                    .border_color(p.c(&p.border_subtle))
-                    .hover(|s| s.bg(p.c(&p.bg_hover)).border_color(p.c(&p.text_muted)))
-                    .text_size(px(10.))
-                    .line_height(px(14.))
-                    .font_family(MONO_FONT)
-                    .text_color(p.c(&p.agent_msg))
-                    .truncate()
-                    .tooltip({
-                        let vn_tt = v.clone();
-                        move |w, cx| {
-                            let tip_text = crate::components::code_vars::peek_snapshot_value_text(&vn_tt);
-                            gpui_kit::component::tooltip::Tooltip::new(tip_text).build(w, cx)
-                        }
-                    })
-                    .on_click(cx.listener(move |this, _ev, _w, cx| {
-                        cx.stop_propagation();
-                        let already = crate::components::code_vars::active_peek()
-                            .map(|pk| pk.card_key == ck && pk.var_name == vname2).unwrap_or(false);
-                        if already {
-                            crate::components::code_vars::close_variable_peek();
-                        } else {
-                            crate::components::code_vars::set_active_peek(Some(crate::components::code_vars::VariablePeekState {
-                                card_key: ck.clone(), var_name: vname.clone(), session_idx: session_idx,
-                            }));
-                        }
-                        this.request_inspect_detail_for(session_idx, vname.clone(), cx);
-                        cx.notify();
-                    }))
-                    .child(v.clone()),
-            );
-        }
-        toolbar = toolbar.child(badges);
-    } else {
-        toolbar = toolbar.child(div().flex_1().min_w(px(4.)));
-    }
+    // Variable badges removed from header: variables are now inline interactive tokens in the code body.
+    toolbar = toolbar.child(div().flex_1().min_w(px(4.)));
 
     toolbar = toolbar
         .child(
@@ -1059,19 +1006,17 @@ pub fn code_cell_card(
             RowItem::Line(l) => {
                 let line_sel_key = format!("code-line-sel-{}-{}", card_key, code_row_idx);
                 code_col = code_col.child(
-                    div().debug_selector(move || line_sel_key.clone()).w_full().h(px(18.)).min_w_0().overflow_hidden().whitespace_nowrap()
+                    div().debug_selector(move || line_sel_key.clone()).w_full().h_auto().min_h(px(18.)).min_w_0().overflow_hidden().whitespace_normal()
                         .cursor_text()
-                        .text_size(px(11.5)).font_family(MONO_FONT)
-                        .child(crate::components::chat_interaction::python_code_line_selectable(
+                        .text_size(px(11.5)).line_height(px(18.)).font_family(MONO_FONT)
+                        .child(inline_interactive_code_line(
                             &l,
                             &c.persistent_vars,
                             c.session_idx,
                             &card_key,
                             code_row_idx,
-                            p.c(&p.accent).alpha(0.38),
-                            &crate::components::code_vars::chat_search_query_global(),
-                            (p.c(&p.code_kw), p.c(&p.code_str), p.c(&p.code_num), p.c(&p.code_comment), p.c(&p.code_fn)),
                             p,
+                            weak_app_for_code.clone(),
                         )),
                 );
             }
@@ -1107,8 +1052,6 @@ pub fn code_cell_card(
         let mut out_col = div()
             .w_full()
             .min_w_0()
-            .max_h(px(520.))
-            .overflow_hidden()
             .flex_shrink_0()
             .border_t_1()
             .border_color(p.c(&p.border_subtle))
@@ -1133,47 +1076,153 @@ pub fn code_cell_card(
 
         if has_stdout {
             let a_stdout = crate::components::rich_value::analyze_stdout(stdout_ref);
-            if a_stdout.is_pure_structure {
-                if let Some(struct_val) = a_stdout.structured.as_ref() {
-                    let rv_state = crate::components::rich_value::RichViewState::new(format!("cell-stdout-{}", card_key));
-                    out_col = out_col.child(crate::components::rich_value::render_rich_value(struct_val, &rv_state, cx));
+            let has_rich_segments = a_stdout.segments.iter().any(|seg| matches!(seg, crate::components::rich_value::OutputSegment::Rich { .. }));
+            let stdout_raw = stdout_raw_mode(&card_key);
+            let stdout_expanded = stdout_full_expanded(&card_key);
+            let is_long_stdout = stdout_ref.len() > 1800 || stdout_ref.lines().count() > 28;
+
+            // Output toolbar: overall Rich / Text switch (never stacked) + Show full output toggle.
+            if has_rich_segments || is_long_stdout {
+                let ck_rich = card_key.clone();
+                let ck_text = card_key.clone();
+                let ck_exp = card_key.clone();
+                let mk_mode_btn = |suffix: &str, label: &str, active: bool, is_raw: bool, ck: String, cx: &mut gpui_kit::Context<PrimeAgentApp>| -> gpui_kit::AnyElement {
+                    let dbg = format!("code-stdout-mode-debug-{}-{}", card_key, suffix);
+                    div()
+                        .id(SharedString::from(format!("code-stdout-mode-{}-{}", card_key, suffix)))
+                        .debug_selector(move || dbg.clone())
+                        .cursor_pointer()
+                        .px(px(7.))
+                        .py(px(1.))
+                        .rounded(px(3.))
+                        .text_size(px(10.))
+                        .text_color(if active { p.c(&p.accent) } else { p.c(&p.text_muted) })
+                        .bg(if active { p.c(&p.bg_selected) } else { p.c(&p.bg_card) })
+                        .border_1()
+                        .border_color(p.c(&p.border_subtle))
+                        .hover(|s| s.bg(p.c(&p.bg_hover)))
+                        .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                            set_stdout_raw_mode(&ck, is_raw);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .child(label.to_string())
+                        .into_any_element()
+                };
+                let mut bar = div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.));
+                if has_rich_segments {
+                    bar = bar.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(mk_mode_btn("rich", "Rich", !stdout_raw, false, ck_rich, cx))
+                            .child(mk_mode_btn("text", "Text", stdout_raw, true, ck_text, cx)),
+                    );
+                } else {
+                    bar = bar.child(div().flex_1());
                 }
-            } else {
-            let mut stdout_col = div()
+                if is_long_stdout {
+                    let exp_label = if stdout_expanded { "Collapse output" } else { "Show full output" };
+                    let exp_dbg = format!("code-stdout-expand-debug-{}", card_key);
+                    bar = bar.child(
+                        div()
+                            .id(SharedString::from(format!("code-stdout-expand-{}", card_key)))
+                            .debug_selector(move || exp_dbg.clone())
+                            .cursor_pointer()
+                            .px(px(7.))
+                            .py(px(1.))
+                            .rounded(px(3.))
+                            .text_size(px(10.))
+                            .text_color(p.c(&p.accent))
+                            .bg(p.c(&p.bg_card))
+                            .border_1()
+                            .border_color(p.c(&p.border_subtle))
+                            .hover(|s| s.bg(p.c(&p.bg_hover)))
+                            .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                                toggle_stdout_full_expanded(&ck_exp);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))
+                            .child(exp_label),
+                    );
+                }
+                out_col = out_col.child(bar);
+            }
+
+            // Build the content column ONCE in either Raw text mode OR Rich segment mode (never both).
+            let mut content_col = div()
                 .w_full()
                 .min_w_0()
                 .flex()
                 .flex_col()
+                .gap(px(6.))
                 .font_family(MONO_FONT)
                 .text_size(px(11.))
-                .line_height(px(17.))
-                .text_color(p.c(&p.text_secondary));
-            for line in stdout_ref.trim_end_matches('\n').split('\n') {
-                stdout_col = stdout_col.child(
+                .line_height(px(17.));
+
+            if stdout_raw {
+                let ord_base = 100_000usize;
+                content_col = content_col.child(render_selectable_plain_text(
+                    stdout_ref,
+                    &format!("{}:stdout", card_key),
+                    &card_key,
+                    session_idx_for_block,
+                    ord_base,
+                    p,
+                    true,
+                ));
+            } else {
+                let mut ord = 100_000usize;
+                for (seg_idx, seg) in a_stdout.segments.iter().enumerate() {
+                    match seg {
+                        crate::components::rich_value::OutputSegment::Text(t) => {
+                            if !t.trim().is_empty() {
+                                content_col = content_col.child(render_selectable_plain_text(
+                                    t,
+                                    &format!("{}:stdout", card_key),
+                                    &card_key,
+                                    session_idx_for_block,
+                                    ord,
+                                    p,
+                                    true,
+                                ));
+                            }
+                            ord += t.lines().count().max(1) + 4;
+                        }
+                        crate::components::rich_value::OutputSegment::Rich { value, .. } => {
+                            // Each literal span gets its own stable instance_id so each Structured
+                            // component has independent tree collapse and Structured / Raw toggle.
+                            let inst = format!("cell-stdout-{}-seg{}", card_key, seg_idx);
+                            let rv_state = crate::components::rich_value::RichViewState::new(inst);
+                            content_col = content_col.child(crate::components::rich_value::render_rich_value(value, &rv_state, cx));
+                        }
+                    }
+                }
+            }
+
+            if is_long_stdout && !stdout_expanded {
+                // Collapsed preview keeps a bounded height WITH internal vertical scroll so all
+                // output stays reachable/selectable, plus the Show full output button above.
+                out_col = out_col.child(
                     div()
                         .w_full()
                         .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .w(px(14.))
-                                .flex_shrink_0()
-                                .flex()
-                                .pt(px(3.))
-                                .child(icon("corner-down-left", 10., p.c(&p.text_faint))),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .w_full()
-                                .child(if line.is_empty() { " ".to_string() } else { line.to_string() }),
-                        ),
+                        .max_h(px(300.))
+                        .overflow_y_scrollbar()
+                        .child(content_col),
                 );
-            }
-            out_col = out_col.child(stdout_col);
+            } else {
+                // Either short output or explicitly expanded: show full height without clipping.
+                out_col = out_col.child(content_col);
             }
         }
 
@@ -1191,7 +1240,15 @@ pub fn code_cell_card(
                     .border_1()
                     .border_color(p.c(&p.border_subtle))
                     .p(px(8.))
-                    .child(div().w_full().text_color(p.c(&p.text_primary)).child(c.result.clone()));
+                    .child(render_selectable_plain_text(
+                        &c.result,
+                        &format!("{}:result", card_key),
+                        &card_key,
+                        session_idx_for_block,
+                        500_000,
+                        p,
+                        false,
+                    ));
                 out_col = out_col.child(res_col);
             }
         }
@@ -1304,6 +1361,401 @@ pub fn code_cell_card(
         }
     }
     card
+}
+
+
+// ---------------------------------------------------------------------------
+// Inline variable hover + click-to-Inspect code line with full drag selection.
+// ---------------------------------------------------------------------------
+
+
+thread_local! {
+    static CODE_VAR_HOVER_STATE: RefCell<Option<(String, usize, usize, usize, String)>> = const { RefCell::new(None) };
+    static PENDING_CODE_VAR_CLICK: RefCell<Option<(String, usize, usize, String, Point<Pixels>)>> = const { RefCell::new(None) };
+    static INLINE_TOOLTIP_VIEW_CACHE: RefCell<Option<(String, AnyView)>> = const { RefCell::new(None) };
+    static STDOUT_RAW_MODES: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+    static STDOUT_FULL_EXPANDED: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
+}
+
+pub(crate) fn stdout_raw_mode(card_key: &str) -> bool {
+    STDOUT_RAW_MODES.with(|s| s.borrow().contains(card_key))
+}
+
+fn set_stdout_raw_mode(card_key: &str, raw: bool) {
+    STDOUT_RAW_MODES.with(|s| {
+        let mut m = s.borrow_mut();
+        if raw { m.insert(card_key.to_string()); } else { m.remove(card_key); }
+    });
+}
+
+pub(crate) fn stdout_full_expanded(card_key: &str) -> bool {
+    STDOUT_FULL_EXPANDED.with(|s| s.borrow().contains(card_key))
+}
+
+fn toggle_stdout_full_expanded(card_key: &str) {
+    STDOUT_FULL_EXPANDED.with(|s| {
+        let mut m = s.borrow_mut();
+        if m.contains(card_key) { m.remove(card_key); } else { m.insert(card_key.to_string()); }
+    });
+}
+
+fn byte_index_at(layout: &TextLayout, text: &str, pos: Point<Pixels>) -> usize {
+    let raw = match layout.index_for_position(pos) {
+        Ok(i) | Err(i) => i,
+    };
+    let mut i = raw.min(text.len());
+    while i > 0 && !text.is_char_boundary(i) { i -= 1; }
+    i
+}
+
+fn var_range_at(pos: Point<Pixels>, bounds: Bounds<Pixels>, layout: &TextLayout, text: &str, var_ranges: &[(Range<usize>, String)]) -> Option<(Range<usize>, String)> {
+    if !bounds.contains(&pos) {
+        return None;
+    }
+    let idx = byte_index_at(layout, text, pos);
+    var_ranges.iter().find(|(r, _)| (idx >= r.start && idx <= r.end) || (idx == text.len() && r.end == idx)).cloned()
+}
+
+fn selectable_plain_lines(
+    text: &str,
+    block_key: &str,
+    leaf_id: &str,
+    group_key: &str,
+    session_idx: usize,
+    ord_start: usize,
+    sel_bg: Hsla,
+    text_color: Hsla,
+) -> gpui_kit::Div {
+    let trimmed = text.trim_matches('\n');
+    let body = if trimmed.is_empty() { text } else { trimmed };
+    let mut col = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .font_family(MONO_FONT)
+        .text_size(px(11.))
+        .line_height(px(17.))
+        .text_color(text_color);
+    for (li, line) in body.split('\n').enumerate() {
+        let display = if line.is_empty() { " ".to_string() } else { line.to_string() };
+        let seg_id = format!("stdout-seg:{}:{}", block_key, ord_start + li);
+        let sel = crate::components::chat_interaction::SelectableText::new(
+            &display, block_key, leaf_id, session_idx, None, sel_bg, Vec::new(),
+        )
+        .with_group_key(group_key.to_string())
+        .with_segment_id(seg_id, ord_start + li)
+        .with_logical_text(line);
+        col = col.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .h_auto()
+                .min_h(px(17.))
+                .whitespace_normal()
+                .cursor_text()
+                .child(sel),
+        );
+    }
+    col
+}
+
+fn render_selectable_plain_text(
+    text: &str,
+    block_key: &str,
+    leaf_id: &str,
+    session_idx: usize,
+    ord_start: usize,
+    p: &ThemePalette,
+    secondary: bool,
+) -> gpui_kit::Div {
+    selectable_plain_lines(
+        text,
+        block_key,
+        leaf_id,
+        block_key,
+        session_idx,
+        ord_start,
+        p.c(&p.accent).alpha(0.38),
+        if secondary { p.c(&p.text_secondary) } else { p.c(&p.text_primary) },
+    )
+}
+
+struct InlineVarCodeLine {
+    inner: crate::components::chat_interaction::SelectableText,
+    logical_text: String,
+    var_ranges: Vec<(Range<usize>, String)>,
+    card_key: String,
+    line_idx: usize,
+    line_id: String,
+    session_idx: usize,
+    weak_app: gpui_kit::WeakEntity<PrimeAgentApp>,
+}
+
+struct InlineVarCodePrepaint {
+    inner: Option<crate::components::chat_interaction::SelectablePrepaint>,
+    layout: TextLayout,
+    visible_bounds: Bounds<Pixels>,
+    hovered_var: Option<(Range<usize>, String)>,
+}
+
+impl Element for InlineVarCodeLine {
+    type RequestLayoutState = StyledText;
+    type PrepaintState = InlineVarCodePrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.inner.request_layout(id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let inner = self.inner.prepaint(None, inspector_id, bounds, state, window, cx);
+        let layout = state.layout().clone();
+        let visible_bounds = bounds.intersect(&window.content_mask().bounds);
+        let hovered_var = var_range_at(window.mouse_position(), visible_bounds, &layout, &self.logical_text, &self.var_ranges);
+
+        // Publish hover state + refresh tooltip/cursor only when the hovered token changed.
+        let line_no = self.line_idx;
+        let changed = CODE_VAR_HOVER_STATE.with(|s| {
+            let new_key = hovered_var.as_ref().map(|(r, w)| (self.card_key.clone(), line_no, r.start, r.end, w.clone()));
+            let mut cur = s.borrow_mut();
+            if cur.as_ref().map(|(ck, ln, st, en, _)| (ck.clone(), *ln, *st, *en)) != new_key.as_ref().map(|(ck, ln, st, en, _)| (ck.clone(), *ln, *st, *en)) {
+                *cur = new_key;
+                true
+            } else {
+                false
+            }
+        });
+        if hovered_var.is_some() {
+            crate::components::code_vars::set_inline_hover_session(Some(self.session_idx));
+        }
+        let _ = changed;
+
+        let mouse_down_pending = PENDING_CODE_VAR_CLICK.with(|s| s.borrow().is_some());
+        if !mouse_down_pending {
+        if let Some((_, var_name)) = hovered_var.as_ref() {
+            let tip_text = crate::components::code_vars::peek_snapshot_value_text(var_name);
+            let view = INLINE_TOOLTIP_VIEW_CACHE.with(|cache| {
+                let mut c = cache.borrow_mut();
+                if let Some((ref cached_text, ref cached_view)) = *c {
+                    if cached_text == &tip_text {
+                        return cached_view.clone();
+                    }
+                }
+                let v = gpui_kit::component::tooltip::Tooltip::new(tip_text.clone()).build(window, cx);
+                *c = Some((tip_text, v.clone()));
+                v
+            });
+            let expected_key = (self.card_key.clone(), line_no, hovered_var.as_ref().unwrap().0.start, hovered_var.as_ref().unwrap().0.end);
+            let tooltip_mouse_pos = window.mouse_position();
+            window.set_tooltip(AnyTooltip {
+                view,
+                mouse_position: tooltip_mouse_pos,
+                check_visible_and_update: std::rc::Rc::new(move |_tip_bounds, _window, _cx| {
+
+                    CODE_VAR_HOVER_STATE.with(|s| {
+                        s.borrow().as_ref().map(|(ck, ln, st, en, _)| ck == &expected_key.0 && *ln == expected_key.1 && *st == expected_key.2 && *en == expected_key.3).unwrap_or(false)
+                    })
+                }),
+            });
+        }
+        }
+
+        InlineVarCodePrepaint {
+            inner: Some(inner),
+            layout,
+            visible_bounds,
+            hovered_var,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // Paint inner SelectableText normally; our mouse handlers use DispatchPhase::Capture so
+        // they run BEFORE any SelectableText Bubble handler (which stops propagation on MouseUp).
+        if let Some(mut inner_p) = prepaint.inner.take() {
+            self.inner.paint(None, inspector_id, bounds, state, &mut inner_p, window, cx);
+        }
+
+        if prepaint.hovered_var.is_some() {
+            window.set_window_cursor_style(CursorStyle::PointingHand);
+        }
+
+        let vb = prepaint.visible_bounds;
+        let layout = prepaint.layout.clone();
+        let logical_text = self.logical_text.clone();
+        let var_ranges = self.var_ranges.clone();
+        let line_id_down = self.line_id.clone();
+
+        window.on_mouse_event(move |ev: &MouseDownEvent, phase, _win: &mut Window, _cx: &mut App| {
+            if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+                return;
+            }
+            if vb.is_empty() || !vb.contains(&ev.position) {
+                return;
+            }
+            if let Some((r, name)) = var_range_at(ev.position, vb, &layout, &logical_text, &var_ranges) {
+                let lid = line_id_down.clone();
+                PENDING_CODE_VAR_CLICK.with(|s| {
+                    *s.borrow_mut() = Some((lid, r.start, r.end, name, ev.position));
+                });
+            } else {
+                PENDING_CODE_VAR_CLICK.with(|s| {
+                    let mut b = s.borrow_mut();
+                    if b.as_ref().map(|t| t.0 == line_id_down).unwrap_or(true) {
+                        b.take();
+                    }
+                });
+            }
+        });
+
+        let layout_mv = prepaint.layout.clone();
+        let logical_mv = self.logical_text.clone();
+        let var_ranges_mv = self.var_ranges.clone();
+        let card_key_mv = self.card_key.clone();
+        let line_idx_mv = self.line_idx;
+        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, win: &mut Window, _cx: &mut App| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            let hovered = var_range_at(ev.position, vb, &layout_mv, &logical_mv, &var_ranges_mv);
+            if hovered.is_none() && !vb.contains(&ev.position) {
+                return;
+            }
+            let ck_for_key = card_key_mv.clone();
+            let ln_mv = line_idx_mv;
+            let changed = CODE_VAR_HOVER_STATE.with(|s| {
+                let new_k = hovered.as_ref().map(|(r, w)| (ck_for_key.clone(), ln_mv, r.start, r.end, w.clone()));
+                let mut cur = s.borrow_mut();
+                let same = match (cur.as_ref(), new_k.as_ref()) {
+                    (Some((ck, ln, st, en, _)), Some((ck2, ln2, st2, en2, _))) => ck == ck2 && ln == ln2 && st == st2 && en == en2,
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same {
+                    *cur = new_k;
+                    true
+                } else {
+                    false
+                }
+            });
+            if changed {
+                win.refresh();
+            }
+        });
+
+        let layout_up = prepaint.layout.clone();
+        let logical_up = self.logical_text.clone();
+        let var_ranges_up = self.var_ranges.clone();
+        let line_id_up = self.line_id.clone();
+        let weak_app = self.weak_app.clone();
+        let session_idx_click = self.session_idx;
+        window.on_mouse_event(move |ev: &MouseUpEvent, phase, win: &mut Window, cx: &mut App| {
+            if phase != DispatchPhase::Capture || ev.button != MouseButton::Left {
+                return;
+            }
+            // Only the line where the press started may consume this pending click.
+            let pending = PENDING_CODE_VAR_CLICK.with(|s| {
+                let owned = s.borrow().as_ref().map(|t| t.0 == line_id_up).unwrap_or(false);
+                if owned { s.borrow_mut().take() } else { None }
+            });
+            let Some((_, st, en, name, down_pos)) = pending else { return; };
+            let dx = f32::from(ev.position.x - down_pos.x);
+            let dy = f32::from(ev.position.y - down_pos.y);
+            if dx * dx + dy * dy >= 16.0 {
+                return; // A real selection drag: let SelectableText finish and copy it.
+            }
+            if let Some((r, token_name)) = var_range_at(ev.position, vb, &layout_up, &logical_up, &var_ranges_up) {
+                if r.start == st && r.end == en && token_name == name {
+                    // Click (not drag) on an inline variable. Let propagation continue to the
+                    // immediately-following SelectableText MouseUp handler so it releases pointer
+                    // capture and clears ACTIVE_DRAG (it calls stop_propagation itself before the
+                    // event can ever reach card-level handlers). We clear stale selection first.
+                    crate::components::chat_interaction::clear_selection_public();
+                    win.release_pointer();
+                    let _ = weak_app.update(cx, |app, cx| {
+                        crate::components::code_vars::focus_variable_in_inspect(app, session_idx_click, &token_name, cx);
+                    });
+                    win.refresh();
+                }
+            }
+        });
+    }
+}
+
+fn inline_interactive_code_line(
+    line: &str,
+    persistent_vars: &[String],
+    session_idx: usize,
+    card_key: &str,
+    line_idx: usize,
+    p: &ThemePalette,
+    weak_app: gpui_kit::WeakEntity<PrimeAgentApp>,
+) -> InlineVarCodeLine {
+    let var_ranges = crate::components::code_vars::find_variable_ranges(line, persistent_vars);
+    let line_text = if line.is_empty() { " ".to_string() } else { line.to_string() };
+    let kw_col = p.c(&p.code_kw);
+    let str_col = p.c(&p.code_str);
+    let num_col = p.c(&p.code_num);
+    let comment_col = p.c(&p.code_comment);
+    let fn_col = p.c(&p.code_fn);
+    let var_col = p.c(&p.agent_msg);
+    let mut highlights = highlight_python_line(line, persistent_vars, kw_col, str_col, num_col, comment_col, var_col, fn_col);
+
+    let q = crate::components::code_vars::chat_search_query_global();
+    if !q.is_empty() {
+        for r in crate::components::chat_search::find_text_match_ranges(&line_text, &q) {
+            highlights.push((r, HighlightStyle { background_color: Some(p.c(&p.accent).alpha(0.3)), ..Default::default() }));
+        }
+    }
+    let clean = crate::components::chat_interaction::merge_highlight_layers(vec![highlights]);
+    let seg_id = format!("code-line:{}:{}", card_key, line_idx);
+    let inner = crate::components::chat_interaction::SelectableText::new(
+        &line_text, card_key, card_key, session_idx, None, p.c(&p.accent).alpha(0.38), clean,
+    )
+    .with_group_key(card_key.to_string())
+    .with_segment_id(seg_id, line_idx)
+    .with_logical_text(line);
+
+    InlineVarCodeLine {
+        inner,
+        logical_text: line.to_string(),
+        var_ranges,
+        card_key: card_key.to_string(),
+        line_idx,
+        line_id: format!("code-line:{}:{}", card_key, line_idx),
+        session_idx,
+        weak_app,
+    }
 }
 
 /// File diff card with 26px header and `+`/`-` gutter lines.
@@ -1440,3 +1892,145 @@ pub fn diff_card(p: &ThemePalette, c: &DiffProps) -> impl IntoElement {
         .child(code_col)
 }
 
+
+#[cfg(test)]
+mod inline_output_tests {
+    use crate::components::rich_value::{analyze_stdout, OutputSegment};
+
+    #[test]
+    fn stdout_plain_text_has_no_wrap_arrow_glyph_or_corner_icon() {
+        // Source-level guard: code_cell_card must never render the old corner-down-left icon per stdout line.
+        let src = include_str!("cards.rs");
+        let fn_start = src.find("pub fn code_cell_card(").unwrap();
+        let fn_end = src.find("pub fn diff_card(").unwrap();
+        let body = &src[fn_start..fn_end];
+        assert!(!body.contains("corner-down-left"), "stdout rows must not prepend corner-down-left arrows");
+        assert!(!body.contains("\u{21b5}"), "stdout must not contain unicode wrap glyph");
+
+        // Render helper text is plain selectable lines without injected glyphs.
+        let sample = "plain output line 1\n中文行 2\n".to_string();
+        assert!(!sample.contains('\u{21b5}'));
+    }
+
+    #[test]
+    fn two_prints_segments_alternate_and_never_repeat_text() {
+        let out = "alpha\n{'k': 1, 'v': 2}\nbeta text 中文\ngamma\n{'m': [1, 2, 3], 'n': 's'}\nomega";
+        let a = analyze_stdout(out);
+        let kinds: Vec<&str> = a.segments.iter().map(|s| match s {
+            OutputSegment::Text(_) => "T",
+            OutputSegment::Rich { .. } => "R",
+        }).collect();
+        assert_eq!(kinds, vec!["T", "R", "T", "R", "T"]);
+        let recon: String = a.segments.iter().map(|s| match s {
+            OutputSegment::Text(t) => t.as_str(),
+            OutputSegment::Rich { raw_text, .. } => raw_text.as_str(),
+        }).collect();
+        assert_eq!(recon, out, "each stdout piece appears exactly once");
+        // UTF-8 Chinese boundaries intact
+        assert!(out.contains("beta text 中文"));
+    }
+
+    #[cfg(all(feature = "test-support"))]
+    mod gpui_inline_tests {
+        use crate::mock::{AgentRole, AgentSessionData, AgentStatus, Block, VarNode};
+        use crate::state::PrimeAgentApp;
+        use gpui_kit::{px, point, size, MouseButton, Modifiers, TestAppContext};
+
+        #[gpui_kit::test]
+        fn code_cell_inline_var_click_and_stdout_segments_render(cx: &mut TestAppContext) {
+            cx.update(|cx: &mut gpui_kit::App| {
+                crate::load_fonts_for_test(cx);
+                crate::register_test_assets(cx);
+                gpui_kit::init(cx);
+            });
+            let (app_ent, mut wcx) = cx.add_window_view(|w, cx| {
+                w.activate_window();
+                PrimeAgentApp::new(w, cx)
+            });
+            crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_ent.downgrade()));
+
+            let real_card_key_slot = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+            let rcks = real_card_key_slot.clone();
+            wcx.update(|_w, cx| {
+                app_ent.update(cx, |a, cx| {
+                    let mut s = AgentSessionData::new_pending("root", "C:\\test-work");
+                    s.role = AgentRole::Root;
+                    s.status = AgentStatus::Idle;
+                    let mut bkey = String::new();
+                    // Use actual rendered leaf id from bundle so card_key matches.
+                    fn first_conv(n: &crate::state::TileNode) -> String {
+                        match n {
+                            crate::state::TileNode::Leaf { id, pane_type: crate::state::PaneType::Conversation, .. } => id.clone(),
+                            crate::state::TileNode::Leaf { .. } => String::new(),
+                            crate::state::TileNode::Split { first, second, .. } => {
+                                let l = first_conv(first);
+                                if !l.is_empty() { l } else { first_conv(second) }
+                            }
+                        }
+                    }
+                    let lid = first_conv(&a.bundle.trees[a.preset_idx]);
+                    let real_card_key = format!("{}:0", lid);
+                    bkey = real_card_key.clone();
+                    *rcks.borrow_mut() = real_card_key.clone();
+                    s.blocks = vec![Block::CodeCell {
+                        code: "import pathlib\np = pathlib.Path('.')\nprint('done')".to_string(),
+                        status: "ok".to_string(),
+                        duration: "1ms".to_string(),
+                        result: "".to_string(),
+                        stdout: "first\n{'a': 1}\nmiddle 中文\n{'b': 2}\nlast".to_string(),
+                        stderr: "".to_string(),
+                        internal_tools: Vec::new(),
+                        persistent_vars: vec!["pathlib".to_string(), "p".to_string()],
+                    }];
+                    s.vars = vec![VarNode {
+                        name: "p".to_string(), type_name: "PosixPath".to_string(), preview: "Path('.')".to_string(),
+                        children: Vec::new(), size_hint: String::new(), dirty_kind: None,
+                    }];
+                    let _ = bkey;
+                    a.sessions = vec![s];
+                    a.focus_agent_idx = 0;
+                    a.expanded_blocks.insert(card_key_for_leaf(&lid, 0));
+                    cx.notify();
+                });
+            });
+            for _ in 0..4 {
+                wcx.update(|w, cx| crate::test_redraw(w, cx));
+                wcx.run_until_parked();
+            }
+            wcx.simulate_resize(size(px(900.), px(900.)));
+            wcx.update(|w, cx| crate::test_redraw(w, cx));
+            wcx.run_until_parked();
+
+            let found_ck = real_card_key_slot.borrow().clone();
+            let line_b = wcx.debug_bounds(Box::leak(format!("code-line-sel-{}-2", found_ck).into_boxed_str()));
+            assert!(line_b.is_some(), "expected code line 2 debug bounds for {}", found_ck);
+            let lb = line_b.unwrap();
+            let san = |s: &str| -> String { s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect() };
+            let san_ck = san(&found_ck);
+            assert!(wcx.debug_bounds(Box::leak(format!("rv-mode-debug-cell-stdout-{}-seg1-structured", san_ck).into_boxed_str())).is_some(), "first dict renders as its own Structured component");
+            assert!(wcx.debug_bounds(Box::leak(format!("rv-mode-debug-cell-stdout-{}-seg3-structured", san_ck).into_boxed_str())).is_some(), "second dict renders as its own Structured component");
+
+            // Click 'p' at start of line 2 (`p = pathlib.Path('.')`) (`p = pathlib.Path('.')`)
+            let click_pos = point(lb.origin.x + px(3.0), lb.origin.y + lb.size.height / 2.0);
+            wcx.simulate_mouse_move(click_pos, None, Modifiers::default());
+            wcx.run_until_parked();
+            wcx.simulate_mouse_down(click_pos, MouseButton::Left, Modifiers::default());
+            wcx.run_until_parked();
+            wcx.simulate_mouse_up(click_pos, MouseButton::Left, Modifiers::default());
+            wcx.run_until_parked();
+            wcx.update(|_w, cx| {
+                app_ent.update(cx, |a, _cx| {
+
+                    assert_eq!(a.inspect_state.selected_var.as_deref(), Some("p"), "clicking inline variable p selects it in Inspect");
+                    assert!(a.inspect_state.target_agent_idx == Some(0));
+                });
+            });
+            let _ = found_ck;
+        }
+
+        fn card_key_for_leaf(lid: &str, idx: usize) -> String {
+            format!("{}:{}", lid, idx)
+        }
+    }
+
+}

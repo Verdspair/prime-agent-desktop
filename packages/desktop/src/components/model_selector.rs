@@ -866,12 +866,6 @@ fn select_current_ranked_and_close(cx: &mut App) {
     }
 }
 
-fn find_main_app_entity(_cx: &mut App) -> Option<Entity<PrimeAgentApp>> {
-    POPOVER_APP
-        .with(|p| p.borrow().as_ref().and_then(|w| w.upgrade()))
-        .or_else(|| crate::MAIN_APP.with(|m| m.borrow().as_ref().and_then(|w| w.upgrade())))
-}
-
 
 fn notify_app_redraw(cx: &mut App) {
     // Never re-borrow root `PrimeAgentApp` entity from inside action/mouse listeners (double-lease panic).
@@ -1648,6 +1642,7 @@ fn popover_box_from_parts(
     let panel = div()
         .id("model-selector-popover")
         .debug_selector(|| "model-selector-popover".to_string())
+        .occlude()
         .w(px(width))
         .h(px(MAX_H))
         .rounded(px(7.))
@@ -1660,6 +1655,7 @@ fn popover_box_from_parts(
         .overflow_hidden()
         .track_focus(&panel_fh)
         .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+        .on_scroll(|_ev, _w, cx| cx.stop_propagation())
         .on_action::<InputMoveUp>(cx.listener(|_this, _ev: &InputMoveUp, _w, cx| {
             if handle_selector_key("up", _this, cx) {
                 cx.stop_propagation();
@@ -1733,19 +1729,13 @@ fn popover_box_from_parts(
                 .occlude()
                 .w(px(20000.))
                 .h(px(20000.))
-                .on_mouse_down(MouseButton::Left, |ev, _w, cx| {
-                    let _ = ev;
+                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                    // Never call `root.update(cx, ...)` from a mouse handler: the listener may
+                    // already run inside a PrimeAgentApp lease (double-lease panic).
+                    // `set_model_selector_open(false)` queues `ModelSelectorAction::Closed`,
+                    // which the render pump drains to clear `open_dropdown` safely.
                     set_model_selector_open(false);
                     crate::components::composer::clear_model_dropdown_state();
-                    if let Some(root) = find_main_app_entity(cx) {
-                        let _ = root.update(cx, |this, cx| {
-                            if this.open_dropdown.as_deref() == Some("composer-model") {
-                                this.open_dropdown = None;
-                            }
-                            let _ = drain_model_selector_actions(this, cx);
-                            cx.notify();
-                        });
-                    }
                     cx.stop_propagation();
                     cx.refresh_windows();
                 })
@@ -1763,7 +1753,16 @@ fn popover_box_from_parts(
         .anchor(Anchor::TopLeft)
         .position(point(px(pos_x), px(pos_y)))
         .snap_to_window_with_margin(px(6.))
-        .child(panel);
+        .child(
+            div()
+                .w(px(width))
+                .h(px(MAX_H))
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_ev, _w, cx| cx.stop_propagation())
+                .on_scroll(|_ev, _w, cx| cx.stop_propagation())
+                .child(panel),
+        );
 
     // Tracker records the trigger bounds from the composer textarea's fresh
     // prepaint `input_bounds()` during canvas prepaint (window is available here

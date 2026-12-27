@@ -352,7 +352,7 @@ async function shutdownStaleDaemonIfNotBusy(socketPath: string): Promise<StaleDa
 	return (await shutdownConnectedDaemonAndWait(client, socketPath, 5000, hello)) ? "stopped" : "busy";
 }
 
-async function ensureDaemonRunning(socketPath: string, spawnCwd?: string): Promise<void> {
+async function ensureDaemonRunning(socketPath: string, spawnCwd?: string, launchEnv?: NodeJS.ProcessEnv): Promise<void> {
 	const probeStartedAt = Date.now();
 	let probe = await probeDaemonVersion(socketPath);
 	if (probe.status === "unresponsive") {
@@ -389,7 +389,7 @@ Then retry the original command.`,
 	// a CLI running inside a daemon worker (e.g. a test spawned by the Prime
 	// Agent daemon) would launch the supervisor in worker mode, which listens
 	// on the socket but never sends the daemon_hello handshake.
-	const env = createCliSubprocessEnv();
+	const env = createCliSubprocessEnv(launchEnv ?? process.env);
 	delete env[DAEMON_WORKER_ROLE_ENV];
 	delete env[DAEMON_WORKER_TOKEN_ENV];
 	delete env[DAEMON_WORKER_ACTIVE_SESSION_ID_ENV];
@@ -495,10 +495,10 @@ const ensurePromises = new Map<string, Promise<void>>();
  * main.ts share one probe/spawn; failed attempts are forgotten so a later call
  * retries (and surfaces the real error at its await site).
  */
-export function ensureInteractiveDaemonRunning(socketPath: string, spawnCwd?: string): Promise<void> {
+export function ensureInteractiveDaemonRunning(socketPath: string, spawnCwd?: string, launchEnv?: NodeJS.ProcessEnv): Promise<void> {
 	let promise = ensurePromises.get(socketPath);
 	if (!promise) {
-		promise = ensureDaemonRunning(socketPath, spawnCwd);
+		promise = ensureDaemonRunning(socketPath, spawnCwd, launchEnv);
 		ensurePromises.set(socketPath, promise);
 		const clear = () => {
 			if (ensurePromises.get(socketPath) === promise) {

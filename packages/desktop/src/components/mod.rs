@@ -39,3 +39,7 @@ pub mod rich_value;
 pub mod settings_real;
 pub mod daemon_manager_panel;
 pub mod subagent_runtime;
+pub mod i18n_labels;
+pub mod code_display_prefs;
+pub mod paste_attachments;
+pub mod pane_local_state;

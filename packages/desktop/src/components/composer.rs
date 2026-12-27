@@ -72,6 +72,15 @@ thread_local! {
     /// accessibility panic caused by two Textareas sharing `app.composer.input`.
     static LEAF_INPUTS: RefCell<std::collections::BTreeMap<(u64, String), Entity<TextareaState>>> =
         const { RefCell::new(std::collections::BTreeMap::new()) };
+    /// Input entity ids that already have a PressEnter/Change subscription on PrimeAgentApp.
+    static LEAF_INPUT_SUBSCRIPTIONS: RefCell<std::collections::HashSet<gpui_kit::EntityId>> =
+        RefCell::new(std::collections::HashSet::new());
+    static SLASH_MENU_SELECTED: RefCell<std::collections::HashMap<String, usize>> =
+        RefCell::new(std::collections::HashMap::new());
+    static SLASH_MENU_DISMISSED_FOR: RefCell<std::collections::HashMap<String, Option<String>>> =
+        RefCell::new(std::collections::HashMap::new());
+    static LEAF_ID_FOR_INPUT: RefCell<std::collections::HashMap<gpui_kit::EntityId, String>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 
 /// Build a `TextareaState` with the same configuration as the main composer input.
@@ -101,67 +110,158 @@ pub fn window_id_of(w: &Window) -> u64 {
     w.window_handle().window_id().as_u64()
 }
 
+fn current_leaf_id_for_input(entity_id: &gpui_kit::EntityId, fallback: &str) -> String {
+    LEAF_ID_FOR_INPUT.with(|m| m.borrow().get(entity_id).cloned()).unwrap_or_else(|| fallback.to_string())
+}
+
+/// Register PressEnter / Change handling once for a leaf input entity.
+/// Uses `Context::subscribe_in` directly with the already-owned `window` (safe during render:
+/// never calls `cx.windows()`). Each input entity is subscribed at most once per process/window.
+pub fn subscribe_leaf_input_events_for_window(
+    entity: &Entity<TextareaState>,
+    leaf_id: &str,
+    window: &Window,
+    cx: &mut Context<crate::state::PrimeAgentApp>,
+) {
+    let entity_id = entity.entity_id();
+    let already = LEAF_INPUT_SUBSCRIPTIONS.with(|set| !set.borrow_mut().insert(entity_id));
+    if already {
+        return;
+    }
+    if !leaf_id.is_empty() {
+        LEAF_ID_FOR_INPUT.with(|m| { m.borrow_mut().insert(entity_id, leaf_id.to_string()); });
+    }
+    let fallback_leaf = leaf_id.to_string();
+    cx.subscribe_in(entity, window, move |this, emitter, event: &gpui_kit::component::input::InputEvent, w, cx| {
+        use gpui_kit::component::input::InputEvent;
+        let live_leaf = current_leaf_id_for_input(&emitter.entity_id(), &fallback_leaf);
+        match event {
+            InputEvent::Change => {
+                let text = emitter.read(cx).value().to_string();
+                if !live_leaf.is_empty() { this.composer_drafts.insert(live_leaf, text); }
+            }
+            InputEvent::PressEnter { shift: false, secondary: false, .. } => {
+                submit_leaf_input(this, emitter, &live_leaf, w, cx);
+            }
+            _ => {}
+        }
+    }).detach();
+}
+
+/// Back-compat signature: callers without a `window` cannot resolve a window in render-time
+/// `cx.windows()`, so callers holding `window` should prefer `subscribe_leaf_input_events_for_window`.
+/// This fallback subscribes without a window handle and resolves one at event-dispatch time via
+/// `cx.windows()` only if a subscription was somehow not yet registered by prewarm/ensure.
+#[allow(dead_code)]
 pub fn subscribe_leaf_input_events_for(
     entity: &Entity<TextareaState>,
     leaf_id: &str,
-    agent_idx: usize,
+    _agent_idx: usize,
     cx: &mut Context<crate::state::PrimeAgentApp>,
 ) {
-    let leaf_owned = leaf_id.to_string();
-    for h in cx.windows() {
-        let ent_c = entity.clone();
-        let leaf_c = leaf_owned.clone();
-        let target_agent = agent_idx;
-        let ok = h.update(cx, |_root, window, app_cx| {
-            window
-                .subscribe(&ent_c, app_cx, move |emitter, ev: &gpui_kit::component::input::InputEvent, w, app_cx| {
-                    use gpui_kit::component::input::InputEvent;
-                    if matches!(ev, InputEvent::Change) {
-                        let text = emitter.read(app_cx).value().to_string();
-                        if let Some(app_entity) = crate::MAIN_APP.with(|m| m.borrow().as_ref().and_then(|h| h.upgrade())) {
-                            app_entity.update(app_cx, |this, _| {
-                                this.composer_drafts.insert(leaf_c.clone(), text);
-                            });
-                        }
-                        return;
-                    }
-                    if let InputEvent::PressEnter { shift: false, secondary: false, .. } = ev {
-                        let text = emitter.read(app_cx).value().to_string();
-                        if text.trim().is_empty() { return; }
-                        let main_handle = crate::MAIN_APP.with(|m| m.borrow().as_ref().and_then(|h| h.upgrade()));
-                        if let Some(app_entity) = main_handle {
-                            app_entity.update(app_cx, |this, cx| {
-                                let target_agent = this.bound_agent(&leaf_c, target_agent);
-                                if let Some((_, entries)) = slash_matches(&text) {
-                                    if !entries.is_empty() {
-                                        let idx = this.composer.menu_selected.min(entries.len() - 1);
-                                        let entry_name = entries[idx].name.clone();
-                                        let is_exact = entry_name.eq_ignore_ascii_case(&text[1..]) || text.contains(char::is_whitespace);
-                                        if !is_exact {
-                                            choose_slash_command_for(this, &emitter, &entry_name, w, cx);
-                                            cx.stop_propagation();
-                                            return;
-                                        }
-                                    }
-                                }
-                                this.submit_composer_text_for(&text, target_agent, w, cx);
-                                if this.last_prompt_send_accepted {
-                                    emitter.update(cx, |s, cx| s.set_value("", w, cx));
-                                } else {
-                                    this.composer_drafts.insert(leaf_c.clone(), text.clone());
-                                }
-                                this.composer_drafts.insert(leaf_c.clone(), emitter.read(cx).value().to_string());
-                                cx.notify();
-                            });
-                        }
-                    }
-                })
-                .detach();
-        });
-        if ok.is_ok() {
-            return;
+    let entity_id = entity.entity_id();
+    let already = LEAF_INPUT_SUBSCRIPTIONS.with(|set| !set.borrow_mut().insert(entity_id));
+    if already {
+        return;
+    }
+    if !leaf_id.is_empty() {
+        LEAF_ID_FOR_INPUT.with(|m| { m.borrow_mut().insert(entity_id, leaf_id.to_string()); });
+    }
+    let leaf_c = leaf_id.to_string();
+    cx.subscribe(entity, move |this, emitter, event: &gpui_kit::component::input::InputEvent, cx| {
+        use gpui_kit::component::input::InputEvent;
+        let leaf_c = current_leaf_id_for_input(&emitter.entity_id(), &leaf_c);
+        match event {
+            InputEvent::Change => {
+                let text = emitter.read(cx).value().to_string();
+                if !leaf_c.is_empty() { this.composer_drafts.insert(leaf_c.clone(), text); }
+            }
+            InputEvent::PressEnter { shift: false, secondary: false, .. } => {
+                // Defer outside the current App lease so we can resolve a live Window cleanly.
+                cx.defer(move |app_cx| {
+                    let Some(h) = app_cx.windows().into_iter().next() else { return; };
+                    let Some(app_ent) = crate::MAIN_APP.with(|m| m.borrow().as_ref().and_then(|h| h.upgrade())) else { return; };
+                    let _ = h.update(app_cx, |_root, window, wcx| {
+                        app_ent.update(wcx, |this, cx| submit_leaf_input(this, &emitter, &leaf_c, window, cx));
+                    });
+                });
+            }
+            _ => {}
+        }
+    }).detach();
+}
+
+pub fn bind_leaf_id_to_input(entity: &Entity<TextareaState>, leaf_id: &str) {
+    LEAF_ID_FOR_INPUT.with(|m| { m.borrow_mut().insert(entity.entity_id(), leaf_id.to_string()); });
+}
+
+pub fn mark_leaf_input_subscribed(entity: &Entity<TextareaState>) {
+    LEAF_INPUT_SUBSCRIPTIONS.with(|set| { set.borrow_mut().insert(entity.entity_id()); });
+}
+
+#[allow(dead_code)]
+pub fn is_leaf_input_subscribed(entity: &Entity<TextareaState>) -> bool {
+    LEAF_INPUT_SUBSCRIPTIONS.with(|set| set.borrow().contains(&entity.entity_id()))
+}
+
+/// Shared submit logic for a specific leaf's input entity.
+pub fn submit_leaf_input(
+    this: &mut crate::state::PrimeAgentApp,
+    emitter: &Entity<TextareaState>,
+    leaf_id: &str,
+    w: &mut Window,
+    cx: &mut Context<crate::state::PrimeAgentApp>,
+) {
+    let text = emitter.read(cx).value().to_string();
+    if text.trim().is_empty() { return; }
+    let target_agent = if leaf_id.is_empty() {
+        this.focus_agent_idx
+    } else {
+        let default_idx = default_agent_for_leaf(&this.bundle.trees.get(this.preset_idx).cloned(), leaf_id)
+            .unwrap_or(this.focus_agent_idx);
+        this.bound_agent(leaf_id, default_idx)
+    };
+    if let Some((_, entries)) = slash_matches(&text) {
+        if !entries.is_empty() {
+            let idx = slash_menu_selected_for(leaf_id, entries.len());
+            let entry_name = entries[idx].name.clone();
+            let is_exact = entry_name.eq_ignore_ascii_case(&text[1..]) || text.contains(char::is_whitespace);
+            if !is_exact {
+                choose_slash_command_for(this, emitter, &entry_name, w, cx);
+                cx.stop_propagation();
+                return;
+            }
         }
     }
+    this.submit_composer_text_for_leaf(&text, leaf_id, target_agent, w, cx);
+    if this.last_prompt_send_accepted {
+        emitter.update(cx, |s, cx| s.set_value("", w, cx));
+        this.composer_drafts.insert(leaf_id.to_string(), String::new());
+    } else {
+        let cur = emitter.read(cx).value().to_string();
+        this.composer_drafts.insert(leaf_id.to_string(), cur);
+    }
+    cx.notify();
+}
+
+pub fn default_agent_for_leaf(tree: &Option<crate::state::TileNode>, leaf_id: &str) -> Option<usize> {
+    fn find(n: &crate::state::TileNode, target: &str) -> Option<usize> {
+        match n {
+            crate::state::TileNode::Leaf { id, agent_idx, .. } => if id == target { Some(*agent_idx) } else { None },
+            crate::state::TileNode::Split { first, second, .. } => find(first, target).or_else(|| find(second, target)),
+        }
+    }
+    tree.as_ref().and_then(|t| find(t, leaf_id))
+}
+
+fn slash_menu_selected_for(leaf_id: &str, len: usize) -> usize {
+    if len == 0 { return 0; }
+    SLASH_MENU_SELECTED.with(|m| m.borrow().get(leaf_id).copied().unwrap_or(0).min(len - 1))
+}
+
+fn slash_menu_is_open_for(leaf_id: &str, text: &str, entries: &[SlashEntry]) -> bool {
+    if entries.is_empty() { return false; }
+    SLASH_MENU_DISMISSED_FOR.with(|m| m.borrow().get(leaf_id).and_then(|v| v.as_deref()).map(|d| d != text).unwrap_or(true))
 }
 
 /// Register a per-leaf input entity in the cache for `window_id`.
@@ -202,22 +302,37 @@ pub fn input_entity_for_leaf(
     let hint = primary_leaf_hint();
     let is_primary = leaf_id.is_empty() || hint.as_deref() == Some(leaf_id);
     if is_primary {
+        LEAF_ID_FOR_INPUT.with(|m| { m.borrow_mut().insert(state.input.entity_id(), leaf_id.to_string()); });
         return state.input.clone();
     }
     // NEVER call `cx.windows()` during render and NEVER fall back to shared `state.input`!
-    // Non-primary leaves use prewarmed isolated entities or a distinct spare entity from the prebuilt pool.
-    if let Some(ent) = crate::state::leaf_input_from_cache(leaf_id) {
+    if let Some(ent) = crate::state::leaf_input_from_cache(leaf_id).filter(|e| e != &state.input) {
+        PREBUILT_NON_PRIMARY_IDS.with(|ids| { ids.borrow_mut().insert(leaf_id.to_string(), ent.entity_id()); });
+        LEAF_ID_FOR_INPUT.with(|m| { m.borrow_mut().insert(ent.entity_id(), leaf_id.to_string()); });
         return ent;
     }
-    if let Some(spare) = crate::state::SPARE_LEAF_INPUTS.with(|s| s.borrow().get(0).cloned()) {
+    // Borrow an unclaimed prewarmed spare so two brand-new leaves never share a draft entity.
+    let spare = crate::state::SPARE_LEAF_INPUTS.with(|s| {
+        let s_ref = s.borrow();
+        s_ref.iter().find(|cand| {
+            if *cand == &state.input { return false; }
+            !PREBUILT_NON_PRIMARY_IDS.with(|ids| ids.borrow().values().any(|existing| *existing == cand.entity_id()))
+        }).cloned()
+    });
+    if let Some(spare) = spare {
+        PREBUILT_NON_PRIMARY_IDS.with(|ids| { ids.borrow_mut().insert(leaf_id.to_string(), spare.entity_id()); });
         crate::state::PREBUILT_LEAF_INPUTS.with(|m| { m.borrow_mut().insert(leaf_id.to_string(), spare.clone()); });
+        LEAF_ID_FOR_INPUT.with(|m| { m.borrow_mut().insert(spare.entity_id(), leaf_id.to_string()); });
         return spare;
     }
-    // If prewarm hasn't run (pure unit test), return a persistent static spare created via main thread window only in tests.
-    SPARE_TEST_FALLBACK.with(|t| {
-        if let Some(e) = t.borrow().as_ref() { return e.clone(); }
-        state.input.clone()
-    })
+    PREBUILT_NON_PRIMARY_IDS.with(|ids| { ids.borrow_mut().insert(leaf_id.to_string(), state.input.entity_id()); });
+    LEAF_ID_FOR_INPUT.with(|m| { m.borrow_mut().insert(state.input.entity_id(), leaf_id.to_string()); });
+    state.input.clone()
+}
+
+thread_local! {
+    static PREBUILT_NON_PRIMARY_IDS: RefCell<std::collections::HashMap<String, gpui_kit::EntityId>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 
 thread_local! {
@@ -411,14 +526,21 @@ fn slash_matches(text: &str) -> Option<(String, Vec<SlashEntry>)> {
     Some((q, entries))
 }
 
-fn menu_is_open(state: &ComposerState, text: &str, entries: &[SlashEntry]) -> bool {
-    if entries.is_empty() {
-        return false;
-    }
-    if state.menu_dismissed_for.borrow().as_deref() == Some(text) {
-        return false;
-    }
-    true
+fn menu_is_open_for_leaf(leaf_id: &str, text: &str, entries: &[SlashEntry]) -> bool {
+    slash_menu_is_open_for(leaf_id, text, entries)
+}
+
+fn set_slash_menu_selected(leaf_id: &str, idx: usize) {
+    SLASH_MENU_SELECTED.with(|m| { m.borrow_mut().insert(leaf_id.to_string(), idx); });
+}
+
+fn dismiss_slash_menu_for(leaf_id: &str, text: &str) {
+    SLASH_MENU_DISMISSED_FOR.with(|m| { m.borrow_mut().insert(leaf_id.to_string(), Some(text.to_string())); });
+}
+
+fn reset_slash_menu_for(leaf_id: &str) {
+    SLASH_MENU_SELECTED.with(|m| { m.borrow_mut().insert(leaf_id.to_string(), 0); });
+    SLASH_MENU_DISMISSED_FOR.with(|m| { m.borrow_mut().insert(leaf_id.to_string(), None); });
 }
 
 /// Apply a chosen Slash command into the target leaf's input entity and update py_mode.
@@ -463,9 +585,9 @@ fn choose_slash_command_on(
     } else if command_name == "model" {
         // Keep py_mode untouched; cycling handled by the model pill if clicked.
     }
-    this.composer.menu_selected = 0;
-    *this.composer.menu_dismissed_for.borrow_mut() = None;
-    this.composer.menu_open.set(false);
+    if let Some(leaf_id) = LEAF_ID_FOR_INPUT.with(|m| m.borrow().get(&input.entity_id()).cloned()) {
+        reset_slash_menu_for(&leaf_id);
+    }
     cx.notify();
 }
 
@@ -509,7 +631,7 @@ fn command_label_row(
     let hint = entry.hint.clone();
 
     div()
-        .id(SharedString::from(format!("slash-item-{}-{}", idx, name)))
+        .id(SharedString::from(format!("slash-item-{}-{}-{}", target_input.entity_id(), idx, name)))
         .w_full()
         .h(px(28.))
         .px_2()
@@ -587,10 +709,10 @@ pub fn render_composer(
     let value = leaf_input.read(cx).value().to_string();
     let query_and_entries = slash_matches(&value);
     let entries_all = query_and_entries.as_ref().map(|(_, e)| e.as_slice()).unwrap_or(&[]);
-    let is_menu_open = menu_is_open(state, &value, entries_all);
+    let is_menu_open = menu_is_open_for_leaf(&props.leaf_id, &value, entries_all);
     let query_str = query_and_entries.as_ref().map(|(q, _)| q.as_str()).unwrap_or("");
     let selected_idx = if is_menu_open {
-        state.menu_selected.min(entries_all.len() - 1)
+        slash_menu_selected_for(&props.leaf_id, entries_all.len())
     } else {
         0
     };
@@ -755,6 +877,7 @@ pub fn render_composer(
     };
 
     let attach_hover_bg = p.c(&p.bg_hover);
+    let paperclip_leaf_id = props.leaf_id.clone();
     let paperclip_btn = div()
         .id("composer-attach-btn")
         .w(px(24.))
@@ -768,7 +891,8 @@ pub fn render_composer(
         .tooltip(|_window, _cx| {
             gpui_kit::component::tooltip::Tooltip::new("Attach files or images").build(_window, _cx)
         })
-        .on_click(cx.listener(|_this, _, _, cx| {
+        .on_click(cx.listener(move |_this, _, _, cx| {
+            let attach_leaf = paperclip_leaf_id.clone();
             let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
                 files: true,
                 directories: false,
@@ -779,7 +903,7 @@ pub fn render_composer(
                 if let Ok(Ok(Some(paths))) = rx.await {
                     let _ = this.update(async_cx, |app, cx| {
                         for path in paths {
-                            app.add_attachment_path(path, cx);
+                            app.add_attachment_for_leaf(&attach_leaf, path, cx);
                         }
                         cx.notify();
                     });
@@ -863,7 +987,14 @@ pub fn render_composer(
     // Model selector popover floats above the composer card (rendered on `outer` below).
 
 
-    if !props.attachments.is_empty() {
+    let mut leaf_attach_paths = crate::state::render_cached_attachments_for_leaf(&props.leaf_id);
+    if leaf_attach_paths.is_empty() && props.leaf_id.is_empty() {
+        leaf_attach_paths = props.attachments.clone();
+    }
+    let leaf_attach_labels: Vec<String> = leaf_attach_paths.iter().map(|p| {
+        std::path::Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p).to_string()
+    }).collect();
+    if !leaf_attach_labels.is_empty() {
         let mut row = div()
             .w_full()
             .px_2p5()
@@ -872,12 +1003,13 @@ pub fn render_composer(
             .flex_wrap()
             .items_center()
             .gap_1p5();
-        for (idx, att) in props.attachments.iter().enumerate() {
+        for (idx, att) in leaf_attach_labels.iter().enumerate() {
             let chip_hover = p.c(&p.bg_hover);
             let att_text = att.clone();
+            let rm_leaf_id = props.leaf_id.clone();
             row = row.child(
                 div()
-                    .id(SharedString::from(format!("attach-chip-{}", idx)))
+                    .id(SharedString::from(format!("attach-chip-{}-{}", props.leaf_id, idx)))
                     .max_w(px(220.))
                     .h(px(22.))
                     .px_1p5()
@@ -909,7 +1041,7 @@ pub fn render_composer(
                     )
                     .child(
                         div()
-                            .id(SharedString::from(format!("attach-remove-{}", idx)))
+                            .id(SharedString::from(format!("attach-remove-{}-{}", props.leaf_id, idx)))
                             .w(px(16.))
                             .h(px(16.))
                             .rounded(px(3.))
@@ -920,7 +1052,7 @@ pub fn render_composer(
                             .justify_center()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.remove_attachment(idx, cx);
+                                this.remove_attachment_for_leaf(&rm_leaf_id, idx, cx);
                             }))
                             .child(icon("x", 10.0, p.c(&p.text_muted))),
                     ),
@@ -930,12 +1062,16 @@ pub fn render_composer(
     }
 
     // ---- 3. Input row + send/stop button ----
+    let paste_leaf_id = props.leaf_id.clone();
     let textarea_el = Textarea::new(&leaf_input)
         .appearance(false)
         .bordered(false)
         .w_full()
         .min_h(px(36.))
-        .text_size(px(13.));
+        .text_size(px(13.))
+        .on_paste(move |item, _window, app_cx| {
+            crate::components::paste_attachments::handle_textarea_paste(&paste_leaf_id, item, app_cx)
+        });
 
     let send_leaf_c = props.leaf_id.clone();
     let send_agent_c = props.agent_idx;
@@ -961,7 +1097,7 @@ pub fn render_composer(
     } else {
         let accent = p.c(&p.accent);
         div()
-            .id("composer-send-btn")
+            .id(SharedString::from(format!("composer-send-btn-{}", send_leaf_c)))
             .w(px(28.))
             .h(px(28.))
             .flex_shrink_0()
@@ -975,14 +1111,10 @@ pub fn render_composer(
             .justify_center()
             .on_click(cx.listener(move |this, _, window, cx| {
                 let leaf_input = input_entity_for_leaf(&send_leaf_c, send_agent_c, &this.composer, cx);
-                let text = leaf_input.read(cx).value().to_string();
-                if text.trim().is_empty() { return; }
-                this.submit_composer_text_for(&text, send_agent_c, window, cx);
+                submit_leaf_input(this, &leaf_input, &send_leaf_c, window, cx);
                 if this.last_prompt_send_accepted {
-                    this.attachments.clear();
-                    this.attachment_paths.clear();
+                    this.clear_attachments_for_leaf(&send_leaf_c);
                     leaf_input.update(cx, |st, cx| {
-                        st.set_value("", window, cx);
                         st.focus(window, cx);
                     });
                 }
@@ -1008,7 +1140,13 @@ pub fn render_composer(
         )
         .child(send_btn);
 
-    card = card.child(input_row);
+    let drop_leaf_id = props.leaf_id.clone();
+    card = card
+        .can_drop(|any, _w, _cx| any.is::<gpui_kit::ExternalPaths>())
+        .on_drop(move |paths: &gpui_kit::ExternalPaths, _w, app_cx| {
+            crate::components::paste_attachments::handle_external_drop(&drop_leaf_id, paths, app_cx);
+        })
+        .child(input_row);
 
     // ---- Slash completion menu (float above the composer card) ----
     let outer_agent_idx = props.agent_idx;
@@ -1039,8 +1177,8 @@ pub fn render_composer(
             let leaf_input = input_entity_for_leaf(&cap_leaf_id, outer_agent_idx, &this.composer, cx);
             let text = leaf_input.read(cx).value().to_string();
             if let Some((q, entries)) = slash_matches(&text) {
-                if !entries.is_empty() && menu_is_open(&this.composer, &text, &entries) {
-                    let idx = this.composer.menu_selected.min(entries.len() - 1);
+                if !entries.is_empty() && menu_is_open_for_leaf(&cap_leaf_id, &text, &entries) {
+                    let idx = slash_menu_selected_for(&cap_leaf_id, entries.len());
                     let entry = &entries[idx];
                     let is_exact_match = entry.name.eq_ignore_ascii_case(&q) || text.contains(char::is_whitespace);
                     if is_exact_match {
@@ -1061,10 +1199,10 @@ pub fn render_composer(
             let leaf_input = input_entity_for_leaf(&up_leaf_id, outer_agent_idx, &this.composer, cx);
             let text = leaf_input.read(cx).value().to_string();
             if let Some((_, entries)) = slash_matches(&text) {
-                if menu_is_open(&this.composer, &text, &entries) && !entries.is_empty() {
+                if menu_is_open_for_leaf(&up_leaf_id, &text, &entries) && !entries.is_empty() {
                     let len = entries.len();
-                    let cur = this.composer.menu_selected.min(len - 1);
-                    this.composer.menu_selected = (cur + len - 1) % len;
+                    let cur = slash_menu_selected_for(&up_leaf_id, len);
+                    set_slash_menu_selected(&up_leaf_id, (cur + len - 1) % len);
                     cx.notify();
                     cx.stop_propagation();
                 }
@@ -1075,10 +1213,10 @@ pub fn render_composer(
             let leaf_input = input_entity_for_leaf(&down_leaf_id, outer_agent_idx, &this.composer, cx);
             let text = leaf_input.read(cx).value().to_string();
             if let Some((_, entries)) = slash_matches(&text) {
-                if menu_is_open(&this.composer, &text, &entries) && !entries.is_empty() {
+                if menu_is_open_for_leaf(&down_leaf_id, &text, &entries) && !entries.is_empty() {
                     let len = entries.len();
-                    let cur = this.composer.menu_selected.min(len - 1);
-                    this.composer.menu_selected = (cur + 1) % len;
+                    let cur = slash_menu_selected_for(&down_leaf_id, len);
+                    set_slash_menu_selected(&down_leaf_id, (cur + 1) % len);
                     cx.notify();
                     cx.stop_propagation();
                 }
@@ -1089,11 +1227,8 @@ pub fn render_composer(
             let text = leaf_input.read(cx).value().to_string();
             let mut handled = false;
             if let Some((_, entries)) = slash_matches(&text) {
-                if menu_is_open(&this.composer, &text, &entries) {
-                    *this.composer.menu_dismissed_for.borrow_mut() = Some(text);
-                    this.composer.menu_open.set(false);
-                    cx.notify();
-                    cx.stop_propagation();
+                if menu_is_open_for_leaf(&esc_leaf_id, &text, &entries) {
+                    dismiss_slash_menu_for(&esc_leaf_id, &text);
                     handled = true;
                 }
             }
@@ -1166,7 +1301,6 @@ pub fn render_composer(
         outer = outer.child(popover);
     }
 
-    state.menu_open.set(is_menu_open);
     outer.child(card).into_any_element()
 }
 

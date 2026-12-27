@@ -27,12 +27,30 @@
     "save": "Save",
     "search": "Search",
     "select": "Select",
-    "yes": "Yes"
+    "yes": "Yes",
+    "reset": "Reset",
+    "refresh": "Refresh",
+    "reload": "Reload",
+    "export": "Export",
+    "import": "Import",
+    "edit": "Edit",
+    "connect": "Connect",
+    "disconnect": "Disconnect",
+    "retry": "Retry",
+    "confirm": "Confirm",
+    "enabled": "Enabled",
+    "disabled": "Disabled",
+    "default": "Default",
+    "none": "None"
   },
   "composer": {
     "attach_tip": "Attach files or images",
     "context_details_tip": "Context details",
-    "placeholder": "Message agent...  /  type / for commands"
+    "placeholder": "Message agent...  /  type / for commands",
+    "steer": "Steer",
+    "queue": "Queue",
+    "steer_tip": "Steer the running agent immediately",
+    "queue_tip": "Queue message to run after the current turn"
   },
   "context": {
     "session_usage": "Session usage",
@@ -79,6 +97,19 @@
       "copy_selection": "Copy selection",
       "copy_text": "Copy text",
       "reply_quote": "Reply / quote selection"
+    },
+    "context": {
+      "close": "Close",
+      "select_all": "Select all",
+      "paste": "Paste",
+      "cut": "Cut",
+      "open_session": "Open session",
+      "open_in_new_pane": "Open in new pane",
+      "close_pane": "Close pane",
+      "close_pane_view": "Close pane view",
+      "split_right": "Split right",
+      "split_down": "Split down",
+      "duplicate_session": "Duplicate session"
     }
   },
   "model": {
@@ -160,14 +191,20 @@
   "settings": {
     "agents": {
       "gui_commands": "Agent GUI commands (gui Python module)",
-      "gui_commands_desc": "Allow Python `gui` in the kernel to change layout, theme and widgets."
+      "gui_commands_desc": "Allow Python `gui` in the kernel to change layout, theme and widgets.",
+      "max_depth_desc_connected": "Applied to the daemon for this session (1 to 10).",
+      "max_depth_desc_disconnected": "Connect to the daemon to change spawn depth (1 to 10).",
+      "gui_enabled": "Enabled",
+      "gui_disabled": "Disabled"
     },
     "appearance": {
       "language": "Language",
       "language_desc": "Applies immediately to all windows and is saved to desktop preferences.",
       "language_system": "System default (%{locale})",
       "theme_palette": "Theme palette",
-      "theme_saved_hint": "Theme selection applies immediately and is saved."
+      "theme_saved_hint": "Theme selection applies immediately and is saved.",
+      "theme_palette_trans": "Theme palette (includes Trans themes)",
+      "theme_saved_file_hint": "Theme selection applies immediately and is saved to assets/theme_pref.json."
     },
     "click": {
       "focus_only": "Focus only (keep slots)",
@@ -186,7 +223,11 @@
       "max_depth": "Max spawn depth (RLM)",
       "refresh": "Refresh models",
       "thinking_desc": "Applied directly to the daemon for the focused session.",
-      "thinking_level": "Thinking level"
+      "thinking_level": "Thinking level",
+      "session_overrides": "Focused session overrides (applied to current session only)",
+      "available_session_models": "Available session models",
+      "refresh_session_models": "Refresh session models",
+      "session_thinking_level": "Session thinking level"
     },
     "real": {
       "default_click": "Session click behavior (defaultClickBehavior)",
@@ -195,13 +236,65 @@
       "font_size_desc": "12.0 to 16.0 px in 0.5 px steps; persisted via desktop.prefs.set.",
       "refresh_daemons": "Refresh daemons",
       "reload_settings": "Reload settings.json",
-      "save_failed": "Save failed (reverted): %{error}",
+      "save_failed": "Save failed: %{error}",
       "show_daemon_badge": "Show daemon source labels (showDaemonBadge)",
       "sidebar_metric": "Sidebar right column metric",
       "thinking_default": "Default thinking level (defaultThinkingLevel)",
       "ui_density": "UI density (uiDensity)",
       "ui_density_comfortable": "Comfortable",
-      "ui_density_compact": "Compact"
+      "ui_density_compact": "Compact",
+      "bridge_status": "Bridge connection status",
+      "bridge_label": "Bridge: %{status}",
+      "daemon_connected": "daemon connected",
+      "daemon_disconnected": "daemon disconnected",
+      "socket_label": "Socket: %{socket}",
+      "focused_session_model": "Focused session model: %{model}  |  Thinking level: %{thinking}",
+      "multi_daemon": "Multi-daemon connections",
+      "multi_daemon_desc": "Connect switches only the GUI bridge to the chosen daemon; other daemons keep running.",
+      "session_scope": "Session source filter (sessionFilterScope)",
+      "session_scope_desc": "Choose whether sidebar sessions come only from the active daemon or aggregate all discovered daemons.",
+      "scope_active_only": "Active daemon only",
+      "scope_all_daemons": "All daemons",
+      "scope_all_hint": "All daemons scope enabled: sessions will be aggregated with daemon badges.",
+      "loading_settings_json": "Loading value from settings.json...",
+      "loading_settings_get": "Loading real settings from settings.json via settings.get...",
+      "source_label": "Source: %{source}",
+      "current_value": "Current: %{value}",
+      "load_state_idle": "Idle",
+      "load_state_loading": "Loading...",
+      "load_state_loaded": "Loaded",
+      "load_state_failed": "Load failed",
+      "host_default": "Host (default)",
+      "desktop": "Desktop",
+      "save_failed_reverted": "Save failed (reverted): %{error}",
+      "request_failed": "Request failed",
+      "daemon_bridge_disconnected": "Daemon bridge is not connected",
+      "default_provider": "Default provider (defaultProvider)",
+      "default_provider_desc": "Provider id used for new sessions in settings.json.",
+      "default_model": "Default model (defaultModel)",
+      "default_model_desc": "Default model id written to defaultModel in settings.json.",
+      "thinking_level_default": "Default thinking level (defaultThinkingLevel)",
+      "thinking_level_default_desc": "Thinking level applied to new sessions by default.",
+      "steering_mode": "Steering mode (steeringMode)",
+      "steering_mode_desc": "Controls how Steer messages are delivered while the agent is running.",
+      "followup_mode": "Follow-up mode (followUpMode)",
+      "followup_mode_desc": "Controls how follow-up messages queue (current: %{value}).",
+      "auto_compaction": "Auto compaction (compaction.enabled)",
+      "auto_compaction_desc": "Automatically compact context when approaching the context window limit.",
+      "compaction_reserve": "Compaction reserve tokens (compaction.reserveTokens)",
+      "compaction_reserve_desc": "Token budget reserved for prompt and response before compacting (1024 - 2000000).",
+      "retry_enabled": "Automatic retry (retry.enabled)",
+      "retry_enabled_desc": "Retry failed LLM requests with exponential backoff.",
+      "quiet_startup": "Quiet startup (quietStartup)",
+      "quiet_startup_desc": "Skip verbose startup notices when launching sessions.",
+      "show_images": "Show images in terminal (terminal.showImages)",
+      "show_images_desc": "Render images inline in terminal output via SettingsManager.setShowImages.",
+      "focus_only_short": "Focus only",
+      "replace_main_short": "Replace main pane",
+      "open_split_short": "Open in split",
+      "show_daemon_badge_desc": "Display daemon origin badges on aggregated session rows.",
+      "thinking_default_hint": "Persisted default thinking level (current: %{value}). Focused session is controlled on the Model tab.",
+      "steering_mode_hint": "Controls how steering messages queue (current: %{value})."
     },
     "shortcut": {
       "close_dialog": "Close dialog or menu",
@@ -218,16 +311,30 @@
       "split_right": "Split right",
       "split_right_down": "Split right / down",
       "toggle_sidebar": "Toggle sidebar",
-      "undo_layout": "Undo layout change"
+      "undo_layout": "Undo layout change",
+      "split_pane_right_down": "Split pane right / down",
+      "undo_close_pane": "Undo close pane / restore",
+      "undo_close_only": "Undo close pane",
+      "focus_sidebar_search": "Focus sidebar search",
+      "search_sidebar_sessions": "Search sidebar sessions",
+      "open_command_palette": "Open command palette",
+      "cycle_chat_verbosity": "Cycle chat verbosity",
+      "new_session": "New session",
+      "switch_layout_preset": "Switch layout preset",
+      "toggle_settings": "Toggle Settings",
+      "close_dialog_or_interrupt": "Close dialog/menu or interrupt Agent",
+      "search_conversation": "Search in conversation"
     },
     "shortcuts": {
-      "title": "Keyboard shortcuts"
+      "title": "Keyboard shortcuts",
+      "live_title": "Keyboard shortcuts (live bindings)"
     },
     "sidebar": {
       "click_desc": "Choose what a single click does. Hold Ctrl+click to open beside.",
       "click_label": "Click session in sidebar",
       "metric_desc": "Right column shown next to each session in the sidebar (defaults to context %).",
-      "metric_label": "Sidebar right metric"
+      "metric_label": "Sidebar right metric",
+      "click_desc_full": "Choose what a single click does. Hold Ctrl+click to open beside temporarily; Shift+click to swap main pane."
     },
     "tab": {
       "agents": "Agents",
@@ -238,7 +345,15 @@
       "model": "Model",
       "shortcuts": "Shortcuts"
     },
-    "title": "Settings"
+    "title": "Settings",
+    "daemons": {
+      "switching_banner": "Switching daemon... UI remains responsive while reconnecting.",
+      "loading_list": "Loading daemons via daemons.list...",
+      "empty_hint": "No daemons reported yet. Click Refresh to run daemons.list.",
+      "connect_btn": "Connect",
+      "connect_error": "Connect error: %{error}",
+      "alias_placeholder": "Alias label..."
+    }
   },
   "sidebar": {
     "context_tip": "Status: %{status}  |  Context: %{context}",
@@ -290,7 +405,10 @@
     "status_filter_tip": "Filter: %{status}. Click for next status or to clear",
     "subagents_tip": "%{count} subagents. Click to filter by status",
     "workspaces": "Workspaces",
-    "workspaces_tip": "Workspaces (open, create, clone, recent)"
+    "workspaces_tip": "Workspaces (open, create, clone, recent)",
+    "settings": "Settings",
+    "new_session_short": "New session",
+    "status_connected": "connected"
   },
   "slash": {
     "cmd": {
@@ -446,7 +564,12 @@
   "status": {
     "connected": "Connected",
     "connecting": "Connecting...",
-    "disconnected": "Disconnected"
+    "disconnected": "Disconnected",
+    "idle": "Idle",
+    "loaded": "Loaded",
+    "load_failed": "Load failed",
+    "reachable": "Reachable",
+    "switching": "Switching..."
   },
   "thinking": {
     "collapse_tip": "Collapse thinking",
@@ -506,5 +629,9 @@
     "remove_recent_tip": "Remove from recent list (files and sessions stay intact)",
     "saved_sessions": "Saved sessions (resume by sessionPath)",
     "subtitle": "Switch project cwd context or start a session"
-  }
+  },
+  "settings.appearance.expand_code": "Expand code blocks by default",
+  "settings.appearance.expand_code_desc": "Show full Python code inside tool cards by default. When off (default), cards stay collapsed like the TUI showing only concise output metadata.",
+  "settings.appearance.expand_code_off": "Collapsed by default (TUI)",
+  "settings.appearance.expand_code_on": "Expanded by default"
 }

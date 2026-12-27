@@ -134,6 +134,9 @@ pub struct PrimeAgentApp {
     pub last_vp_h: f32,
     pub attachments: Vec<String>,
     pub attachment_paths: Vec<String>,
+    /// Per-pane attachment file paths, keyed by conversation `leaf_id` so panes do
+    /// not share pasted or picked attachments with each other.
+    pub leaf_attachments: HashMap<String, Vec<String>>,
     pub available_models: Vec<String>,
     pub sidebar_open: bool,
     pub bridge: Option<std::sync::Arc<crate::bridge_state::BridgeController>>,
@@ -201,6 +204,14 @@ pub fn leaf_input_from_cache(leaf_id: &str) -> Option<Entity<TextareaState>> {
     crate::components::composer::cached_leaf_input(leaf_id).filter(|e| Some(e) != primary.as_ref())
 }
 
+fn first_conv_leaf_id_in(n: &crate::state::TileNode) -> Option<String> {
+    match n {
+        crate::state::TileNode::Leaf { id, pane_type: crate::state::PaneType::Conversation, .. } => Some(id.clone()),
+        crate::state::TileNode::Split { first, second, .. } => first_conv_leaf_id_in(first).or_else(|| first_conv_leaf_id_in(second)),
+        _ => None,
+    }
+}
+
 pub fn prewarm_conversation_leaf_inputs(app: &mut PrimeAgentApp, tree: &crate::state::TileNode, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<PrimeAgentApp>) {
     let mut leaves: Vec<(String, usize)> = Vec::new();
     fn collect(n: &crate::state::TileNode, out: &mut Vec<(String, usize)>) {
@@ -211,25 +222,33 @@ pub fn prewarm_conversation_leaf_inputs(app: &mut PrimeAgentApp, tree: &crate::s
         }
     }
     collect(tree, &mut leaves);
-    for (pos, (lid, aidx)) in leaves.iter().enumerate() {
-        if pos == 0 { continue; }
-        let exists = PREBUILT_LEAF_INPUTS.with(|m| m.borrow().contains_key(lid));
-        if exists {
-            if let Some(ent) = PREBUILT_LEAF_INPUTS.with(|m| m.borrow().get(lid).cloned()) {
-                crate::components::composer::register_leaf_input_for_window_id(crate::components::composer::window_id_of(window), lid, &ent);
+    let primary_id = app.primary_conversation_leaf_id().unwrap_or_default();
+    for (_pos, (lid, _aidx)) in leaves.iter().enumerate() {
+        // Primary conversation leaf uses `composer.input` (subscribed via cx.subscribe_in in PrimeAgentApp::new).
+        if lid.is_empty() || (!primary_id.is_empty() && lid == &primary_id) {
+            if !lid.is_empty() {
+                crate::components::composer::set_primary_leaf_hint(Some(primary_id.clone()));
+                app.composer_inputs.remove(lid);
+                crate::components::composer::bind_leaf_id_to_input(&app.composer.input, lid);
             }
+            continue;
         }
-        if !exists {
-            let ent = crate::components::composer::new_leaf_textarea(window, cx);
-            crate::components::composer::subscribe_leaf_input_events_for(&ent, lid, *aidx, cx);
-            PREBUILT_LEAF_INPUTS.with(|m| { m.borrow_mut().insert(lid.clone(), ent.clone()); });
-            crate::components::composer::register_leaf_input_for_window_id(crate::components::composer::window_id_of(window), lid, &ent);
-        }
+        let ent = crate::components::composer::cached_leaf_input(lid)
+            .or_else(|| PREBUILT_LEAF_INPUTS.with(|m| m.borrow().get(lid).cloned()))
+            .or_else(|| app.composer_inputs.get(lid).cloned())
+            .unwrap_or_else(|| crate::components::composer::new_leaf_textarea(window, cx));
+        crate::components::composer::subscribe_leaf_input_events_for_window(&ent, lid, window, cx);
+        PREBUILT_LEAF_INPUTS.with(|m| { m.borrow_mut().insert(lid.clone(), ent.clone()); });
+        app.composer_inputs.insert(lid.clone(), ent.clone());
+        crate::components::composer::register_leaf_input_for_window_id(crate::components::composer::window_id_of(window), lid, &ent);
     }
+    // Keep enough spare entities available for newly split leaves before next prewarm, and ensure
+    // each spare is subscribed so its Enter works even if used immediately during render.
     let cur_spares = SPARE_LEAF_INPUTS.with(|s| s.borrow().len());
     if cur_spares < 4 {
         for _ in cur_spares..4 {
             let spare = crate::components::composer::new_leaf_textarea(window, cx);
+            crate::components::composer::subscribe_leaf_input_events_for_window(&spare, "", window, cx);
             SPARE_LEAF_INPUTS.with(|s| s.borrow_mut().push(spare));
         }
     }
@@ -263,19 +282,20 @@ impl PrimeAgentApp {
         let input_handle = composer_state.input.clone();
         cx.subscribe_in(&input_handle, window, |this, _input, event: &gpui_kit::component::input::InputEvent, window, cx| {
             use gpui_kit::component::input::InputEvent;
-            if let InputEvent::PressEnter { shift: false, .. } = event {
+            if let InputEvent::Change = event {
+                let leaf_id = this.primary_conversation_leaf_id().unwrap_or_default();
                 let text = _input.read(cx).value().to_string();
-                if !text.trim().is_empty() {
-                    this.submit_composer_text(&text, window, cx);
-                    // Only clear input when prompt was actually accepted by the daemon.
-                    if this.last_prompt_send_accepted {
-                        _input.update(cx, |s, cx| {
-                            s.set_value("", window, cx);
-                        });
-                    }
-                }
+                if !leaf_id.is_empty() { this.composer_drafts.insert(leaf_id, text); }
+                return;
+            }
+            if let InputEvent::PressEnter { shift: false, secondary: false, .. } = event {
+                crate::components::composer::submit_leaf_input(this, _input, &this.primary_conversation_leaf_id().unwrap_or_default(), window, cx);
             }
         }).detach();
+        crate::components::composer::mark_leaf_input_subscribed(&composer_state.input);
+        if let Some(plid) = bundle.trees.get(init_preset).and_then(first_conv_leaf_id_in) {
+            crate::components::composer::bind_leaf_id_to_input(&composer_state.input, &plid);
+        }
 
         let init_theme_idx = resolve_initial_theme_idx(&themes);
         let init_theme = &themes[init_theme_idx];
@@ -325,6 +345,7 @@ impl PrimeAgentApp {
             last_vp_h: 0.0,
             attachments: Vec::new(),
             attachment_paths: Vec::new(),
+            leaf_attachments: HashMap::new(),
             available_models: Vec::new(),
             sidebar_open: true,
             bridge: None,
@@ -653,13 +674,14 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
     }
 
     pub fn sync_composer_draft_for_focus(&mut self, _window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) {
-        // Per-leaf TextareaState entities own their own drafts, so switching pane focus must NOT
-        // overwrite composer.input (doing so wiped drafts or clobbered another pane's text).
-        crate::components::composer::set_primary_leaf_hint(self.primary_conversation_leaf_id());
-        let leaf_id = self.active_conversation_leaf_id();
-        if !leaf_id.is_empty() {
+        // Each pane owns a distinct TextareaState entity that holds its own draft. Keep only the
+        // primary-leaf hint synced and record primary's current text under the primary leaf id;
+        // never copy one leaf's text into another leaf's entity or draft key.
+        let primary_id = self.primary_conversation_leaf_id();
+        crate::components::composer::set_primary_leaf_hint(primary_id.clone());
+        if let Some(pid) = primary_id {
             let val = self.composer.input.read(cx).value().to_string();
-            self.composer_drafts.insert(leaf_id, val);
+            self.composer_drafts.insert(pid, val);
         }
     }
 
@@ -700,22 +722,32 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
 
     pub fn ensure_composer_input_for_leaf(&mut self, leaf_id: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) -> Entity<TextareaState> {
         if leaf_id.is_empty() || self.primary_conversation_leaf_id().as_deref() == Some(leaf_id) {
+            crate::components::composer::set_primary_leaf_hint(self.primary_conversation_leaf_id());
+            crate::components::composer::bind_leaf_id_to_input(&self.composer.input, leaf_id);
             return self.composer.input.clone();
         }
-        let wid = window.window_handle().window_id().as_u64();
-        if let Some(existing) = crate::components::composer::cached_leaf_input(leaf_id)
-            .or_else(|| self.composer_inputs.get(leaf_id).cloned())
-        {
-            if existing != self.composer.input {
-                crate::components::composer::register_leaf_input_for_window_id(wid, leaf_id, &existing);
-                self.composer_inputs.entry(leaf_id.to_string()).or_insert_with(|| existing.clone());
-                return existing;
+        let wid = crate::components::composer::window_id_of(window);
+        let existing = self.composer_inputs.get(leaf_id).cloned()
+            .or_else(|| PREBUILT_LEAF_INPUTS.with(|m| m.borrow().get(leaf_id).cloned()))
+            .or_else(|| crate::components::composer::cached_leaf_input(leaf_id))
+            .filter(|e| *e != self.composer.input);
+        let input = match existing {
+            Some(ent) => ent,
+            None => {
+                // Prefer an unclaimed spare from SPARE_LEAF_INPUTS so drafts already typed during render survive.
+                let claimed_ids: std::collections::HashSet<gpui_kit::EntityId> = PREBUILT_LEAF_INPUTS.with(|m| m.borrow().values().map(|e| e.entity_id()).collect());
+                let spare = SPARE_LEAF_INPUTS.with(|s| s.borrow().iter().find(|cand| !claimed_ids.contains(&cand.entity_id())).cloned());
+                match spare {
+                    Some(sp) => sp,
+                    None => crate::components::composer::new_leaf_textarea(window, cx),
+                }
             }
-        }
-        let input = crate::components::composer::new_leaf_textarea(window, cx);
+        };
+        crate::components::composer::bind_leaf_id_to_input(&input, leaf_id);
+        crate::components::composer::subscribe_leaf_input_events_for_window(&input, leaf_id, window, cx);
         self.composer_inputs.insert(leaf_id.to_string(), input.clone());
+        PREBUILT_LEAF_INPUTS.with(|m| { m.borrow_mut().insert(leaf_id.to_string(), input.clone()); });
         crate::components::composer::register_leaf_input_for_window_id(wid, leaf_id, &input);
-        crate::components::composer::subscribe_leaf_input_events_for(&input, leaf_id, self.bound_agent(leaf_id, self.focus_agent_idx), cx);
         input
     }
 
@@ -726,19 +758,63 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         if let Some(existing) = self.composer_inputs.get(leaf_id) {
             return existing.clone();
         }
-        crate::components::composer::cached_leaf_input(leaf_id).unwrap_or_else(|| self.composer.input.clone())
+        if let Some(existing) = PREBUILT_LEAF_INPUTS.with(|m| m.borrow().get(leaf_id).cloned()) {
+            return existing;
+        }
+        crate::components::composer::cached_leaf_input(leaf_id)
+            .filter(|e| *e != self.composer.input)
+            .unwrap_or_else(|| self.composer.input.clone())
     }
 
     pub fn submit_composer_text_for(&mut self, raw: &str, target_idx: usize, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) {
+        let leaf = self.target_leaf_id_for_submission(target_idx, None);
+        self.submit_composer_text_for_leaf(raw, &leaf, target_idx, window, cx);
+    }
+
+    /// Submit text originating from `leaf_id` (the specific pane composer the user submitted from).
+    /// Only this leaf's input entity and draft entry are cleared on acceptance; other panes' drafts
+    /// and the primary input (if this was a secondary pane) are never touched.
+    pub fn submit_composer_text_for_leaf(&mut self, raw: &str, leaf_id: &str, target_idx: usize, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) {
         let prev_target = self.composer_target_agent;
         let prev_mouse = MOUSE_COMPOSER_TARGET.with(|c| { let v = c.get(); c.set(Some(target_idx)); v });
         self.composer_target_agent = Some(target_idx);
-        self.submit_composer_text(raw, window, cx);
+        self.submit_composer_text_internal(raw, Some((leaf_id.to_string(), target_idx)), window, cx);
         self.composer_target_agent = prev_target;
         MOUSE_COMPOSER_TARGET.with(|c| c.set(prev_mouse));
     }
 
+    fn target_leaf_id_for_submission(&self, target_idx: usize, explicit_leaf: Option<&str>) -> String {
+        if let Some(l) = explicit_leaf {
+            if !l.is_empty() { return l.to_string(); }
+        }
+        let primary_id = self.primary_conversation_leaf_id().unwrap_or_default();
+        // Prefer a conversation leaf whose current bound agent equals target_idx.
+        fn collect(n: &crate::state::TileNode, out: &mut Vec<String>) {
+            match n {
+                crate::state::TileNode::Leaf { id, pane_type: crate::state::PaneType::Conversation, .. } => out.push(id.clone()),
+                crate::state::TileNode::Split { first, second, .. } => { collect(first, out); collect(second, out); }
+                _ => {}
+            }
+        }
+        let mut convs = Vec::new();
+        if let Some(t) = self.bundle.trees.get(self.preset_idx) { collect(t, &mut convs); }
+        for lid in &convs {
+            let def_idx = crate::components::composer::default_agent_for_leaf(&self.bundle.trees.get(self.preset_idx).cloned(), lid).unwrap_or(self.focus_agent_idx);
+            if self.bound_agent(lid, def_idx) == target_idx {
+                return lid.clone();
+            }
+        }
+        if target_idx == self.focus_agent_idx && !primary_id.is_empty() {
+            return primary_id;
+        }
+        primary_id
+    }
+
     pub fn submit_composer_text(&mut self, raw: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) {
+        self.submit_composer_text_internal(raw, None, window, cx);
+    }
+
+    fn submit_composer_text_internal(&mut self, raw: &str, origin: Option<(String, usize)>, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) {
         let txt = raw.trim().to_string();
         if txt.is_empty() { return; }
 
@@ -792,7 +868,9 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         use base64::engine::general_purpose::STANDARD;
         let mut prompt_text = txt.clone();
         let mut images: Vec<serde_json::Value> = Vec::new();
-        for p_str in &self.attachment_paths {
+        let att_leaf_id = origin.as_ref().map(|(l, _)| l.as_str()).unwrap_or("");
+        let leaf_attachment_paths = self.attachments_for_leaf(att_leaf_id);
+        for p_str in &leaf_attachment_paths {
             let path = PathBuf::from(p_str);
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
             let mime = match ext.as_str() {
@@ -814,10 +892,19 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
             }
         }
 
-        self.send_prompt_tracked(idx, prompt_text, images, txt, window, cx);
+        let origin_for_send = origin.clone();
+        self.send_prompt_tracked_internal(idx, prompt_text, images, txt, origin_for_send, window, cx);
+        if self.last_prompt_send_accepted {
+            self.clear_attachments_for_leaf(att_leaf_id);
+            cx.notify();
+        }
     }
 
     pub fn send_prompt_tracked(&mut self, idx: usize, prompt_text: String, images: Vec<serde_json::Value>, raw_text: String, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) {
+        self.send_prompt_tracked_internal(idx, prompt_text, images, raw_text, None, window, cx);
+    }
+
+    fn send_prompt_tracked_internal(&mut self, idx: usize, prompt_text: String, images: Vec<serde_json::Value>, raw_text: String, origin: Option<(String, usize)>, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) {
         self.last_prompt_send_accepted = false;
         if !self.is_bridge_connected() {
             self.bridge_state_label = "Not connected to daemon yet".into();
@@ -838,6 +925,11 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
             cx.notify();
             return;
         };
+        // Prompting an agent directly means its session is live for the user: clear any stale wake placeholder.
+        self.clear_session_loading_for_agent(idx);
+        if idx < self.sessions.len() && self.sessions[idx].status != AgentStatus::Running {
+            self.sessions[idx].status = AgentStatus::Running;
+        }
         let mode = crate::components::composer::current_delivery_mode();
         let build_params = move |sid: &str| {
             let mut params = serde_json::json!({
@@ -856,6 +948,11 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
             cx.notify();
             return;
         };
+        for sid in candidates.iter().take(2) {
+            self.session_id_to_index.insert(sid.clone(), idx);
+            b.register_session_index(idx, sid);
+            let _ = client.send_request("session.watch", serde_json::json!({ "sessionId": sid }));
+        }
         match client.send_request_with_channel("prompt.send", build_params(&first_sid)) {
             Ok((_req_id, rx)) => {
                 let block_label = raw_text.clone();
@@ -867,13 +964,11 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
                 if let Some(sid) = self.session_id_for_agent(idx) {
                     self.history_loaded_sids.insert(sid);
                 }
-                self.attachments.clear();
-                self.attachment_paths.clear();
+                let origin_leaf = origin.as_ref().map(|(l, _)| l.clone()).unwrap_or_else(|| self.target_leaf_id_for_submission(idx, None));
+                let origin_leaf_async = origin_leaf.clone();
+                // Clear ONLY the originating leaf's draft/entity; never touch other panes' drafts.
+                self.clear_composer_draft_for_leaf(&origin_leaf, window, cx);
                 self.py_mode = false;
-                self.composer.input.update(cx, |s, c| { s.set_value(String::new(), window, c); });
-                for ent in self.composer_inputs.values() {
-                    ent.update(cx, |s, c| { s.set_value(String::new(), window, c); });
-                }
                 let mode_label = crate::components::composer::delivery_mode_short_label(mode);
                 self.bridge_state_label = format!("Sending ({} mode)...", mode_label);
                 self.bridge_status_color = 0x38bdf8;
@@ -916,8 +1011,17 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
                             }
                         }
 
+                        let resp_sids: Vec<String> = [result.get("activeSessionId"), result.get("sessionId")].into_iter().flatten()
+                            .filter_map(|v| v.as_str().map(|s| s.to_string())).filter(|s| !s.is_empty()).collect();
                         let _ = this.update(async_cx, |app, cx| {
+                            for rs in &resp_sids {
+                                app.session_id_to_index.insert(rs.clone(), idx);
+                            }
+                            if let Some(ctrl) = app.bridge.as_ref() {
+                                for rs in &resp_sids { ctrl.register_session_index(idx, rs); }
+                            }
                             if accepted {
+                                app.clear_session_loading_for_agent(idx);
                                 app.bridge_state_label = format!("Sent ({} mode)", crate::components::composer::delivery_mode_short_label(mode));
                                 app.bridge_status_color = 0x22c55e;
                             } else {
@@ -929,7 +1033,7 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
                                     }
                                     s.status = AgentStatus::Idle;
                                 }
-                                app.restore_failed_prompt_draft(&block_label, cx);
+                                app.restore_failed_prompt_draft(&origin_leaf_async, &block_label, cx);
                                 push_prompt_error_notice(app, idx, &err_text);
                             }
                             cx.notify();
@@ -948,40 +1052,150 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         cx.notify();
     }
 
-    fn restore_failed_prompt_draft(&mut self, draft: &str, cx: &mut gpui_kit::Context<Self>) {
+    fn restore_failed_prompt_draft(&mut self, leaf_id: &str, draft: &str, cx: &mut gpui_kit::Context<Self>) {
         if draft.trim().is_empty() { return; }
-        let mut targets: Vec<gpui_kit::Entity<TextareaState>> = vec![self.composer.input.clone()];
-        for ent in self.composer_inputs.values() {
-            if !targets.iter().any(|t| t.entity_id() == ent.entity_id()) {
-                targets.push(ent.clone());
-            }
-        }
-        for h in cx.windows() {
+        self.composer_drafts.insert(leaf_id.to_string(), draft.to_string());
+        let target = if leaf_id.is_empty() || self.primary_conversation_leaf_id().as_deref() == Some(leaf_id) {
+            self.composer.input.clone()
+        } else {
+            self.composer_inputs.get(leaf_id).cloned()
+                .or_else(|| crate::components::composer::cached_leaf_input(leaf_id))
+                .unwrap_or_else(|| self.composer.input.clone())
+        };
+        if let Some(h) = cx.windows().into_iter().next() {
             let _ = h.update(cx, |_root, window, app_cx| {
-                for ent in &targets {
-                    ent.update(app_cx, |st, c| {
-                        if st.value().trim().is_empty() {
-                            st.set_value(draft.to_string(), window, c);
-                        }
-                    });
-                }
+                target.update(app_cx, |st, c| {
+                    st.set_value(draft.to_string(), window, c);
+                });
             });
         }
     }
 
-    pub fn add_attachment_path(&mut self, path: PathBuf, cx: &mut gpui_kit::Context<Self>) {
+    /// Clear only the composer entity and draft entry belonging to `leaf_id`.
+    pub fn clear_composer_draft_for_leaf(&mut self, leaf_id: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) {
+        self.composer_drafts.remove(leaf_id);
+        let ent = if leaf_id.is_empty() || self.primary_conversation_leaf_id().as_deref() == Some(leaf_id) {
+            self.composer.input.clone()
+        } else {
+            self.composer_inputs.get(leaf_id).cloned()
+                .or_else(|| PREBUILT_LEAF_INPUTS.with(|m| m.borrow().get(leaf_id).cloned()))
+                .unwrap_or_else(|| self.composer.input.clone())
+        };
+        ent.update(cx, |st, c| {
+            st.set_value(String::new(), window, c);
+        });
+    }
+
+    /// Canonical storage key for a leaf's attachment list. The primary conversation
+    /// leaf and `submit_composer_text` (origin = None) both map to `primary_leaf_key`.
+    fn canonical_attachment_key(&self, leaf_id: &str) -> String {
+        if !leaf_id.is_empty() {
+            return leaf_id.to_string();
+        }
+        self.primary_conversation_leaf_id().unwrap_or_default()
+    }
+
+    /// Read attachment paths attached to a specific pane leaf (without mutating).
+    pub fn attachments_for_leaf(&self, leaf_id: &str) -> Vec<String> {
+        let key = self.canonical_attachment_key(leaf_id);
+        if let Some(paths) = self.leaf_attachments.get(&key) {
+            return paths.clone();
+        }
+        // Backward compatibility: if nothing is stored per-leaf yet and this is the
+        // primary leaf, surface legacy global `attachment_paths`.
+        let primary_key = self.primary_conversation_leaf_id().unwrap_or_default();
+        if key == primary_key {
+            return self.attachment_paths.clone();
+        }
+        Vec::new()
+    }
+
+    /// Add a file/image attachment to `leaf_id` only (deduplicated by full path).
+    pub fn add_attachment_for_leaf(&mut self, leaf_id: &str, path: PathBuf, cx: &mut gpui_kit::Context<Self>) {
+        let key = self.canonical_attachment_key(leaf_id);
+        let primary_key = self.primary_conversation_leaf_id().unwrap_or_default();
         let full = path.to_string_lossy().to_string();
-        if self.attachment_paths.contains(&full) { return; }
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or(&full).to_string();
-        self.attachments.push(name);
-        self.attachment_paths.push(full);
+        let is_primary = key == primary_key;
+        let legacy_seed: Vec<String> = if is_primary && self.leaf_attachments.get(&key).map(|v| v.is_empty()).unwrap_or(true) {
+            self.attachment_paths.clone()
+        } else {
+            Vec::new()
+        };
+        {
+            let entry = self.leaf_attachments.entry(key.clone()).or_default();
+            for ex in legacy_seed {
+                if !entry.contains(&ex) { entry.push(ex); }
+            }
+            if !entry.contains(&full) {
+                entry.push(full);
+            }
+        }
+        if is_primary {
+            let merged = self.leaf_attachments.get(&key).cloned().unwrap_or_default();
+            self.attachment_paths = merged.clone();
+            self.attachments = merged.iter().map(|p| {
+                PathBuf::from(p).file_name().and_then(|n| n.to_str()).unwrap_or(p).to_string()
+            }).collect();
+        }
+        let snapshot = self.leaf_attachments.get(&key).cloned().unwrap_or_default();
+        LEAF_ATTACHMENTS_RENDER_CACHE.with(|m| { m.borrow_mut().insert(key.clone(), snapshot); });
         cx.notify();
     }
 
-    pub fn remove_attachment(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
-        if idx < self.attachment_paths.len() { self.attachment_paths.remove(idx); }
-        if idx < self.attachments.len() { self.attachments.remove(idx); }
+    /// Remove attachment at `idx` from `leaf_id` only.
+    pub fn remove_attachment_for_leaf(&mut self, leaf_id: &str, idx: usize, cx: &mut gpui_kit::Context<Self>) {
+        let key = self.canonical_attachment_key(leaf_id);
+        let mut removed = false;
+        if let Some(paths) = self.leaf_attachments.get_mut(&key) {
+            if idx < paths.len() {
+                paths.remove(idx);
+                removed = true;
+            }
+        }
+        if !removed {
+            let current = self.attachments_for_leaf(leaf_id);
+            if idx < current.len() {
+                let mut updated = current;
+                updated.remove(idx);
+                self.leaf_attachments.insert(key.clone(), updated);
+            }
+        }
+        let primary_key = self.primary_conversation_leaf_id().unwrap_or_default();
+        if key == primary_key {
+            let updated = self.leaf_attachments.get(&key).cloned().unwrap_or_default();
+            self.attachment_paths = updated.clone();
+            self.attachments = updated.iter().map(|p| {
+                PathBuf::from(p).file_name().and_then(|n| n.to_str()).unwrap_or(p).to_string()
+            }).collect();
+        }
+        let snapshot = self.leaf_attachments.get(&key).cloned().unwrap_or_default();
+        LEAF_ATTACHMENTS_RENDER_CACHE.with(|m| { m.borrow_mut().insert(key.clone(), snapshot); });
         cx.notify();
+    }
+
+    /// Clear attachments belonging to `leaf_id` only, leaving other panes intact.
+    pub fn clear_attachments_for_leaf(&mut self, leaf_id: &str) {
+        let key = self.canonical_attachment_key(leaf_id);
+        self.leaf_attachments.remove(&key);
+        // Insert an explicit empty list so primary fallback to legacy globals doesn't
+        // resurrect anything.
+        self.leaf_attachments.insert(key.clone(), Vec::new());
+        let primary_key = self.primary_conversation_leaf_id().unwrap_or_default();
+        if key == primary_key {
+            self.attachment_paths.clear();
+            self.attachments.clear();
+        }
+        LEAF_ATTACHMENTS_RENDER_CACHE.with(|m| { m.borrow_mut().insert(key, Vec::new()); });
+    }
+
+    pub fn add_attachment_path(&mut self, path: PathBuf, cx: &mut gpui_kit::Context<Self>) {
+        let leaf = self.primary_conversation_leaf_id().unwrap_or_default();
+        self.add_attachment_for_leaf(&leaf, path, cx);
+    }
+
+    pub fn remove_attachment(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
+        let leaf = self.primary_conversation_leaf_id().unwrap_or_default();
+        self.remove_attachment_for_leaf(&leaf, idx, cx);
     }
 
     pub fn request_models_catalog(&mut self, cx: &mut gpui_kit::Context<Self>) {
@@ -1506,7 +1720,7 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
                     return;
                 };
                 let images: Vec<serde_json::Value> = Vec::new();
-                self.send_prompt_tracked(idx, text.clone(), images, text, window, cx);
+                self.send_prompt_tracked_internal(idx, text.clone(), images, text, None, window, cx);
             }
             SlashAction::RpcMethod { method, mut params } => {
                 if let Some(rest) = method.strip_prefix("daemon.") {
@@ -1806,4 +2020,300 @@ mod group_a_tests {
         let imp = extract_code_assigned_vars("import pandas as pd, os\nfrom math import sqrt as sq");
         assert_eq!(imp, vec!["pd", "os", "sq"]);
     }
+}
+
+
+#[cfg(all(test, feature = "test-support"))]
+mod composer_multi_pane_regression_tests {
+    use super::*;
+    use gpui_kit::component::input::InputEvent;
+    use gpui_kit::{App, TestAppContext};
+
+    fn setup(cx: &mut TestAppContext) {
+        cx.update(|cx: &mut App| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+            crate::bind_global_keys(cx);
+        });
+    }
+
+    struct TestPipeServer {
+        _raw: isize,
+        client: std::sync::Arc<crate::bridge_client::BridgeClient>,
+        received: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TestPipeServer {
+        fn start() -> Self {
+            use std::os::windows::io::FromRawHandle;
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn CreateNamedPipeW(name: *const u16, open_mode: u32, pipe_mode: u32, max_inst: u32, out_buf: u32, in_buf: u32, default_timeout: u32, sa: *const core::ffi::c_void) -> isize;
+                fn ConnectNamedPipe(h: isize, overlapped: *const core::ffi::c_void) -> i32;
+                fn PeekNamedPipe(h: isize, buf: *mut u8, nbuf: u32, bread: *mut u32, avail: *mut u32, bleft: *mut u32) -> i32;
+            }
+            let (raw, path) = {
+                let mut found = (0isize, String::new());
+                for attempt in 0..20u32 {
+                    static PIPE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let seq = PIPE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let path = format!(r"\\.\pipe\pa-st-test-{}-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(), seq + attempt as u64);
+                    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+                    let h = unsafe { CreateNamedPipeW(wide.as_ptr(), 0x00000003, 0, 1, 65536, 65536, 0, std::ptr::null()) };
+                    if h > 0 { found = (h, path); break; }
+                }
+                found
+            };
+            assert!(raw > 0, "CreateNamedPipeW failed");
+            let p2 = path.clone();
+            let jt = std::thread::spawn(move || crate::bridge_client::BridgeClient::connect(&p2));
+            let _ = unsafe { ConnectNamedPipe(raw, std::ptr::null()) };
+            let client = jt.join().unwrap().expect("connect to test pipe");
+            let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let rec_c = received.clone();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_c = stop.clone();
+            let handle = std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let mut f = unsafe { std::fs::File::from_raw_handle(raw as *mut std::ffi::c_void) };
+                let mut buf = Vec::new();
+                while !stop_c.load(std::sync::atomic::Ordering::SeqCst) {
+                    let mut avail: u32 = 0;
+                    unsafe { PeekNamedPipe(raw, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut avail, std::ptr::null_mut()); }
+                    if avail == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        continue;
+                    }
+                    let mut tmp = vec![0u8; avail.min(65536) as usize];
+                    let n: u32 = match f.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(got) => got as u32,
+                    };
+                    buf.extend_from_slice(&tmp[..n as usize]);
+                    while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                        let line: Vec<u8> = buf.drain(..=pos).collect();
+                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&line) {
+                            rec_c.lock().unwrap().push(v.clone());
+                            if v.get("method").and_then(|m| m.as_str()) == Some("prompt.send") {
+                                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                                let resp = format!("{{\"id\":\"{}\",\"ok\":true,\"result\":{{\"sent\":true}}}}\n", id);
+                                let _ = f.write_all(resp.as_bytes());
+                                let _ = f.flush();
+                            }
+                        }
+                    }
+                }
+            });
+            Self { _raw: raw, client, received, stop, handle: Some(handle) }
+        }
+
+        fn attach(&self, app: &mut PrimeAgentApp) {
+            let ctrl = std::sync::Arc::new(crate::bridge_state::BridgeController::new());
+            ctrl.set_state(crate::bridge_state::BridgeConnectionState::Connected);
+            if let Ok(mut slot) = ctrl.client.lock() { *slot = Some(self.client.clone()); }
+            app.bridge = Some(ctrl);
+            app.bridge_connected = true;
+        }
+
+        fn prompt_requests(&self) -> Vec<serde_json::Value> {
+            self.received.lock().unwrap().iter().filter(|v| v.get("method").and_then(|m| m.as_str()) == Some("prompt.send")).cloned().collect()
+        }
+    }
+
+    impl Drop for TestPipeServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            // Server thread polls `stop` every 2ms and exits on its own; no CancelIoEx needed.
+            if let Some(h) = self.handle.take() { let _ = h.join(); }
+        }
+    }
+
+    fn seed_app(app: &mut PrimeAgentApp) {
+        let mut s0 = AgentSessionData::new_pending("root", "C:\\work");
+        let mut s1 = AgentSessionData::new_pending("child-1", "C:\\work");
+        let mut s2 = AgentSessionData::new_pending("child-2", "C:\\work");
+        s0.status = AgentStatus::Idle; s1.status = AgentStatus::Idle; s2.status = AgentStatus::Idle;
+        app.sessions = vec![s0, s1, s2];
+        app.focus_agent_idx = 0;
+        app.session_id_to_index.insert("sid-root".into(), 0);
+        app.session_id_to_index.insert("sid-c1".into(), 1);
+        app.session_id_to_index.insert("sid-c2".into(), 2);
+        if let Some(b) = &app.bridge {
+            b.register_session_index(0, "sid-root");
+            b.register_session_index(1, "sid-c1");
+            b.register_session_index(2, "sid-c2");
+        }
+        app.preset_idx = 0;
+        app.bundle.trees[0] = TileNode::Split {
+            horizontal: true,
+            ratio: 0.5,
+            first: Box::new(TileNode::Leaf { id: "reg-leaf-a".into(), pane_type: PaneType::Conversation, agent_idx: 0 }),
+            second: Box::new(TileNode::Leaf { id: "reg-leaf-b".into(), pane_type: PaneType::Conversation, agent_idx: 1 }),
+        };
+        app.bindings.insert("reg-leaf-a".into(), 0);
+        app.bindings.insert("reg-leaf-b".into(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn clearing_one_leaf_draft_preserves_all_other_leaf_drafts(cx: &mut TestAppContext) {
+        setup(cx);
+        let server = TestPipeServer::start();
+        let (app_ent, cx) = cx.add_window_view(|window, cx| {
+            let mut a = PrimeAgentApp::new(window, cx);
+            a.bridge = None;
+            a
+        });
+        cx.update(|w, app_cx| {
+            app_ent.update(app_cx, |a, cx| {
+                a.bridge = None;
+                seed_app(a);
+                server.attach(a);
+                let eb = a.ensure_composer_input_for_leaf("reg-leaf-b", w, cx);
+                let ea = a.ensure_composer_input_for_leaf("reg-leaf-a", w, cx);
+                assert_eq!(ea, a.composer.input, "reg-leaf-a is primary and uses main input");
+                a.composer.input.update(cx, |s, c| s.set_value("draft in primary A", w, c));
+                eb.update(cx, |s, c| s.set_value("draft in pane B", w, c));
+                a.composer_drafts.insert("reg-leaf-a".into(), "draft in primary A".into());
+                a.composer_drafts.insert("reg-leaf-b".into(), "draft in pane B".into());
+
+                // Focus sync must NOT overwrite leaf B's draft with primary's text.
+                a.sync_composer_draft_for_focus(w, cx);
+                assert_eq!(a.composer_drafts.get("reg-leaf-b").map(String::as_str), Some("draft in pane B"));
+
+                // Clear ONLY B (helper level).
+                a.clear_composer_draft_for_leaf("reg-leaf-b", w, cx);
+                assert_eq!(eb.read(cx).value().to_string(), "");
+                assert_eq!(a.composer.input.read(cx).value().to_string(), "draft in primary A");
+            });
+        });
+
+        // Full submit via submit_composer_text_for_leaf on B must also leave A's draft intact.
+        cx.update(|w, app_cx| {
+            app_ent.update(app_cx, |a, cx| {
+                let eb = a.composer_input_for_leaf("reg-leaf-b");
+                eb.update(cx, |s, c| s.set_value("hello from pane B", w, c));
+                a.submit_composer_text_for_leaf("hello from pane B", "reg-leaf-b", 1, w, cx);
+                assert!(a.last_prompt_send_accepted, "prompt.send accepted for pane B");
+                assert_eq!(a.composer.input.read(cx).value().to_string(), "draft in primary A", "pane A draft survived pane B send");
+                assert_eq!(eb.read(cx).value().to_string(), "", "pane B input cleared on accepted send");
+            });
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let reqs = server.prompt_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["params"]["sessionId"].as_str(), Some("sid-c1"));
+        assert_eq!(reqs[0]["params"]["text"].as_str(), Some("hello from pane B"));
+    }
+
+    #[gpui_kit::test]
+    fn leaf_input_subscription_is_idempotent_and_press_enter_uses_live_binding(cx: &mut TestAppContext) {
+        setup(cx);
+        let server = TestPipeServer::start();
+        let (app_ent, cx) = cx.add_window_view(|window, cx| {
+            let mut a = PrimeAgentApp::new(window, cx);
+            a.bridge = None;
+            a
+        });
+        cx.update(|w, app_cx| {
+            app_ent.update(app_cx, |a, _cx| {
+                let _ = w;
+                seed_app(a);
+                server.attach(a);
+            });
+        });
+        // Prewarm twice during render-like passes; must not double-subscribe.
+        for _ in 0..3 {
+            cx.update(|w, app_cx| {
+                app_ent.update(app_cx, |a, cx| {
+                    let tree = a.bundle.trees[0].clone();
+                    prewarm_conversation_leaf_inputs(a, &tree, w, cx);
+                });
+            });
+            cx.run_until_parked();
+        }
+        cx.update(|w, app_cx| {
+            app_ent.update(app_cx, |a, cx| {
+                let tree = a.bundle.trees[0].clone();
+                prewarm_conversation_leaf_inputs(a, &tree, w, cx);
+                let ent = a.composer_input_for_leaf("reg-leaf-b");
+                assert_ne!(ent, a.composer.input);
+                assert!(crate::components::composer::is_leaf_input_subscribed(&ent));
+                // Re-subscribe explicitly several times: dedup by EntityId must hold.
+                for _ in 0..4 {
+                    crate::components::composer::subscribe_leaf_input_events_for_window(&ent, "reg-leaf-b", w, cx);
+                }
+                // Rebind reg-leaf-b to agent 2 AFTER subscription; Enter must route to live binding (agent 2 / sid-c2).
+                a.bindings.insert("reg-leaf-b".into(), 2);
+                ent.update(cx, |s, c| s.set_value("route to live bound child 2", w, c));
+                ent.update(cx, |_s, c| c.emit(InputEvent::PressEnter { secondary: false, shift: false }));
+            });
+        });
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        cx.run_until_parked();
+        let reqs = server.prompt_requests();
+        assert_eq!(reqs.len(), 1, "exactly one prompt.send emitted per Enter despite multiple subscribe calls, got {}", reqs.len());
+        assert_eq!(reqs[0]["params"]["sessionId"].as_str(), Some("sid-c2"), "prompt went to live bound agent, not prewarm-time agent_idx");
+        assert_eq!(reqs[0]["params"]["text"].as_str(), Some("route to live bound child 2"));
+    }
+}
+
+
+#[cfg(test)]
+mod leaf_attachment_tests {
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn attachments_are_isolated_per_leaf_and_cleared_per_leaf(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext;
+        cx.update(|cx| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+        });
+        let (app_ent, cx) = cx.add_window_view(|window, cx| super::PrimeAgentApp::new(window, cx));
+        cx.update(|_w, app_cx| {
+            app_ent.update(app_cx, |app, cx| {
+                let dir = std::env::temp_dir();
+                let a1 = dir.join("leaf-a-1.png");
+                let a2 = dir.join("leaf-a-2.txt");
+                let b1 = dir.join("leaf-b-1.png");
+                app.add_attachment_for_leaf("leaf-a", a1.clone(), cx);
+                app.add_attachment_for_leaf("leaf-a", a2.clone(), cx);
+                app.add_attachment_for_leaf("leaf-a", a1.clone(), cx); // dedup
+                assert_eq!(app.attachments_for_leaf("leaf-a").len(), 2);
+                assert!(app.attachments_for_leaf("leaf-b").is_empty());
+
+                app.add_attachment_for_leaf("leaf-b", b1.clone(), cx);
+                assert_eq!(app.attachments_for_leaf("leaf-b"), vec![b1.to_string_lossy().to_string()]);
+                assert_eq!(app.attachments_for_leaf("leaf-a").len(), 2);
+
+                // Remove one from leaf-a; leaf-b untouched.
+                app.remove_attachment_for_leaf("leaf-a", 0, cx);
+                assert_eq!(app.attachments_for_leaf("leaf-a"), vec![a2.to_string_lossy().to_string()]);
+                assert_eq!(app.attachments_for_leaf("leaf-b").len(), 1);
+
+                // Clear leaf-a; leaf-b still intact.
+                app.clear_attachments_for_leaf("leaf-a");
+                assert!(app.attachments_for_leaf("leaf-a").is_empty());
+                assert_eq!(app.attachments_for_leaf("leaf-b").len(), 1);
+            });
+        });
+    }
+}
+
+
+thread_local! {
+    static LEAF_ATTACHMENTS_RENDER_CACHE: std::cell::RefCell<HashMap<String, Vec<String>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Render-safe snapshot of a leaf's attachment paths (no entity borrow needed).
+pub fn render_cached_attachments_for_leaf(leaf_id: &str) -> Vec<String> {
+    LEAF_ATTACHMENTS_RENDER_CACHE.with(|m| {
+        let m = m.borrow();
+        m.get(leaf_id).cloned().unwrap_or_default()
+    })
 }

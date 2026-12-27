@@ -5,6 +5,7 @@ import { DaemonClient } from "../../coding-agent/src/modes/daemon/daemon-client.
 import { defaultDaemonSocketPath } from "../../coding-agent/src/modes/daemon/daemon-socket.js";
 import { ensureInteractiveDaemonRunning } from "../../coding-agent/src/cli/daemon-launch.js";
 import { getAgentDir } from "../../coding-agent/src/config.js";
+import { desktopAgentDirForSocket, desktopDaemonEnv, filterSessionsForDesktopAgentDir, prepareDesktopAgentHome } from "./daemon-isolation.js";
 import { loadEntriesFromFileAsync } from "../../coding-agent/src/core/session-manager.js";
 import { exportFromFile } from "../../coding-agent/src/core/export-html/index.js";
 import { BridgeError, isRecord, requireString } from "./protocol.js";
@@ -308,7 +309,11 @@ export class HubRpcManager {
 				}
 			}
 			try {
-				await shortTimeout(ensureInteractiveDaemonRunning(socketPath, this.deps.getPrimaryCwd()), 25_000, `ensure daemon ${socketPath}`);
+				const launchEnv = desktopDaemonEnv(socketPath.toLowerCase().includes("prime-agent-desktop")
+					? { ...process.env, PA_DAEMON_SOCKET: socketPath }
+					: process.env);
+				if (launchEnv.PRIME_AGENT_CODING_AGENT_DIR) prepareDesktopAgentHome(launchEnv);
+				await shortTimeout(ensureInteractiveDaemonRunning(socketPath, this.deps.getPrimaryCwd(), launchEnv), 25_000, `ensure daemon ${socketPath}`);
 			} catch (err) {
 				throw new BridgeError("daemon_unreachable", `Daemon at ${socketPath} is not running and could not be started: ${err instanceof Error ? err.message : String(err)}`);
 			} finally {
@@ -425,7 +430,16 @@ export class HubRpcManager {
 		const label = this.clientLabel(spParam || this.deps.getSocketPath(), prefs);
 		const { client, owned, socketPath } = await this.clientForTargetSocket(spParam);
 		try {
-			const active = await this.deps.listActiveSummaries(client);
+			const activeRaw = await this.deps.listActiveSummaries(client);
+			const isoDir = desktopAgentDirForSocket(socketPath, process.env);
+			const keep = new Set<string>();
+			for (const e of this.deps.entriesSnapshot()) {
+				if (e.key) keep.add(e.key);
+				if (e.activeSessionId) keep.add(e.activeSessionId);
+				if (e.sessionId) keep.add(e.sessionId);
+				if (e.sessionFile) keep.add(e.sessionFile);
+			}
+			const active = isoDir ? filterSessionsForDesktopAgentDir(activeRaw, isoDir, keep) : activeRaw;
 			const currentPrimarySid = this.deps.getPrimaryActiveSessionId();
 			const targetSocket = socketPath;
 			const labelTarget = this.clientLabel(targetSocket, prefs);
@@ -474,11 +488,23 @@ export class HubRpcManager {
 			if (!spParam && primarySid) cmd.activeSessionId = primarySid;
 			else cmd.cwd = this.deps.getPrimaryCwd();
 			if (typeof params.cwd === "string" && params.cwd) cmd.cwd = params.cwd;
+			const isoDir = desktopAgentDirForSocket(socketPath, process.env);
+			if (isoDir) cmd.sessionDir = join(isoDir, "sessions");
 			const res = await client.request(cmd as { type: string }, 25_000);
 			if (!res.success) throw new BridgeError("daemon_error", res.error ?? "list_saved_sessions failed");
 			const list: unknown[] = isRecord(res.data) && Array.isArray(res.data.sessions) ? res.data.sessions : [];
 			const active = await this.deps.listActiveSummaries(client).catch(() => [] as Record<string, unknown>[]);
-			const annotated = list.filter(isRecord).map((item) => {
+			const keep = new Set<string>();
+			for (const e of this.deps.entriesSnapshot()) {
+				if (e.key) keep.add(e.key);
+				if (e.activeSessionId) keep.add(e.activeSessionId);
+				if (e.sessionId) keep.add(e.sessionId);
+				if (e.sessionFile) keep.add(e.sessionFile);
+			}
+			const keptList = isoDir
+				? filterSessionsForDesktopAgentDir(list.filter(isRecord), isoDir, keep)
+				: list.filter(isRecord);
+			const annotated = keptList.map((item) => {
 				const file = typeof item.path === "string" ? item.path : typeof item.sessionFile === "string" ? item.sessionFile : "";
 				const { matched, entry } = this.activeMatchForFile(active, file);
 				const sid = typeof item.id === "string" ? item.id : undefined;

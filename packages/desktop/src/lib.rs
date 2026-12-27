@@ -214,6 +214,39 @@ pub fn bind_global_keys(cx: &mut App) {
     cx.on_action(|_: &OrchCommandPalette, cx| with_main_app(|this, cx| crate::ui_orchestrator::dispatch_named_ui_action(this, "palette", cx), cx));
 }
 
+
+#[cfg(target_os = "windows")]
+fn apply_native_window_branding(window: &gpui_kit::Window) {
+    use raw_window_handle::HasWindowHandle;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Load our embedded icon (resource group id 1) with icons large & small and set on HWND directly.
+    // This overrides any shared "Zed::Window" class icon registered by another GPUI process.
+    static ICON_BIG: AtomicUsize = AtomicUsize::new(0);
+    static ICON_SMALL: AtomicUsize = AtomicUsize::new(0);
+    if let Ok(wh) = HasWindowHandle::window_handle(window) {
+        if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
+            let hwnd = h.hwnd.get() as *mut std::ffi::c_void;
+            unsafe {
+                extern "system" {
+                    fn LoadImageW(hInst: *mut std::ffi::c_void, name: *const u16, typ: u32, cx: i32, cy: i32, fuLoad: u32) -> *mut std::ffi::c_void;
+                    fn SendMessageW(hwnd: *mut std::ffi::c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+                    fn SetWindowTextW(hwnd: *mut std::ffi::c_void, text: *const u16) -> i32;
+                    fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+                }
+                let module = GetModuleHandleW(std::ptr::null());
+                let icon_big = LoadImageW(module, 1 as *const u16, 1, 32, 32, 0x0040 /* LR_SHARED */);
+                let icon_small = LoadImageW(module, 1 as *const u16, 1, 16, 16, 0x0040 /* LR_SHARED */);
+                if !icon_big.is_null() { ICON_BIG.store(icon_big as usize, Ordering::Relaxed); }
+                if !icon_small.is_null() { ICON_SMALL.store(icon_small as usize, Ordering::Relaxed); }
+                if !icon_big.is_null() { SendMessageW(hwnd, 0x0080 /* WM_SETICON */, 1 /* ICON_BIG */, icon_big as isize); }
+                if !icon_small.is_null() { SendMessageW(hwnd, 0x0080 /* WM_SETICON */, 0 /* ICON_SMALL */, icon_small as isize); }
+                let title: Vec<u16> = "Prime Agent Desktop\0".encode_utf16().collect();
+                SetWindowTextW(hwnd, title.as_ptr());
+            }
+        }
+    }
+}
+
 pub fn run_native() {
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("PANIC {:?}: {}", info.location(), info);
@@ -242,6 +275,8 @@ pub fn run_native() {
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, |window, cx| {
+            #[cfg(target_os = "windows")]
+            apply_native_window_branding(window);
             let app_view = cx.new(|cx| state::PrimeAgentApp::new(window, cx));
             MAIN_APP.with(|m| *m.borrow_mut() = Some(app_view.downgrade()));
             cx.new(|cx| gpui_kit::component::Root::new(app_view, window, cx))

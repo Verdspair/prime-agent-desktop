@@ -20,7 +20,7 @@ fn main() {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/icon.ico");
         res.set("ProductName", "Prime Agent Desktop");
-        res.set("FileDescription", "Prime Agent Desktop - Native GPUI Client");
+        res.set("FileDescription", "Prime Agent Desktop");
         res.set("OriginalFilename", "prime-agent-desktop.exe");
         res.set("LegalCopyright", "Copyright (c) Prime Agent contributors");
         if let Err(e) = res.compile() {

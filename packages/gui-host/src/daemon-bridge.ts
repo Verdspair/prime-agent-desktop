@@ -21,8 +21,26 @@ import type {
 	AgentConnectionModel,
 } from "../../coding-agent/src/modes/agent-connection/types.js";
 import { getAgentDir } from "../../coding-agent/src/config.js";
+import { resolveDesktopAgentDir, resolveDesktopSessionDir } from "./desktop-paths.js";
+import {
+	desktopAgentDirForSocket,
+	desktopDaemonEnv,
+	filterSessionsForDesktopAgentDir,
+	prepareDesktopAgentHome,
+	resolveDesktopAgentDir as resolveIsolatedDesktopAgentDir,
+	resolveDesktopSessionDir as resolveIsolatedDesktopSessionDir,
+} from "./daemon-isolation.js";
+import {
+	listProviders,
+	upsertProvider,
+	deleteProvider,
+	upsertModels,
+	deleteModel,
+	fetchRemoteModels,
+	readDesktopSettingsFromDisk,
+} from "./settings-store.js";
 import { SessionManager } from "../../coding-agent/src/core/session-manager.js";
-import { HubRpcManager } from "./session-daemon-hub.js";
+import { HubRpcManager, readDesktopPrefs } from "./session-daemon-hub.js";
 import { findExactModelReferenceMatch } from "../../coding-agent/src/core/model-resolver.js";
 import {
 	BUILTIN_SLASH_COMMANDS,
@@ -71,7 +89,7 @@ export interface BridgeSessionConnection {
 	flushBufferedSessionEvents?(): Promise<void>;
 	getMessages?(): Promise<unknown>;
 	getCommands?(): Promise<unknown>;
-	listSavedSessions?(scope: "current" | "all"): Promise<unknown>;
+	listSavedSessions?(scope: "current" | "all", callbacks?: unknown): Promise<unknown>;
 	getSessionStats?(): Promise<unknown>;
 	getRlmChildSnapshots?(): Promise<unknown>;
 	getSessionHeader?(): Promise<unknown>;
@@ -110,7 +128,7 @@ export interface BridgeSessionConnection {
 
 export interface DaemonBridgeDeps {
 	createClient: (socketPath: string) => BridgeDaemonClient;
-	ensureDaemon: (socketPath: string, spawnCwd?: string) => Promise<void>;
+	ensureDaemon: (socketPath: string, spawnCwd?: string, env?: NodeJS.ProcessEnv) => Promise<void>;
 	attach: (client: BridgeDaemonClient, activeSessionId: string) => Promise<BridgeSessionConnection>;
 	createKernel: (options: { pythonPath?: string; cwd?: string; pythonPathEnv?: string }) => DirectReplKernel;
 }
@@ -208,7 +226,7 @@ export class DaemonBridge {
 	constructor(deps?: Partial<DaemonBridgeDeps>) {
 		this.deps = {
 			createClient: deps?.createClient ?? ((socketPath) => new DaemonClient(socketPath) as unknown as BridgeDaemonClient),
-			ensureDaemon: deps?.ensureDaemon ?? ((socketPath, spawnCwd) => ensureInteractiveDaemonRunning(socketPath, spawnCwd)),
+			ensureDaemon: deps?.ensureDaemon ?? ((socketPath, spawnCwd) => ensureInteractiveDaemonRunning(socketPath, spawnCwd, desktopDaemonEnv(process.env))),
 			attach:
 				deps?.attach ??
 				((client, activeSessionId) =>
@@ -308,7 +326,11 @@ export class DaemonBridge {
 				process.execArgv = [];
 			}
 		}
-		this.ensureDaemonInFlight = this.deps.ensureDaemon(this.socketPath, spawnCwd).finally(() => {
+		const daemonEnv = desktopDaemonEnv(process.env);
+		if (daemonEnv.PRIME_AGENT_CODING_AGENT_DIR) {
+			try { prepareDesktopAgentHome(daemonEnv); } catch { /* best-effort first-run seed */ }
+		}
+		this.ensureDaemonInFlight = this.deps.ensureDaemon(this.socketPath, spawnCwd, daemonEnv).finally(() => {
 			this.ensureDaemonInFlight = undefined;
 			process.argv[1] = prevArgv1 as string;
 			process.execArgv = prevExecArgv;
@@ -336,12 +358,28 @@ export class DaemonBridge {
 			method === "daemons.list" || method === "daemons.connect" || method === "daemons.connections" ||
 			method === "session.delete_saved" || method === "session.export" || method === "session.stats_detail" ||
 			method === "sessions.list" || method === "sessions.saved" ||
-			method === "settings.get" || method === "settings.set" ||
 			method === "desktop.prefs.get" || method === "desktop.prefs.set"
 		) {
 			return this.hub.handle(method, params);
 		}
 		switch (method) {
+			case "settings.get":
+				return this.settingsGetDesktop(params);
+			case "settings.set":
+				return this.settingsSetDesktop(params);
+			case "settings.readModels":
+			case "providers.list":
+				return this.providersListDesktop();
+			case "providers.upsert":
+				return upsertProvider(params, this.settingsStoreHooks());
+			case "providers.delete":
+				return deleteProvider(params, this.settingsStoreHooks());
+			case "providers.fetchRemoteModels":
+				return fetchRemoteModels(params);
+			case "models.upsert":
+				return upsertModels(params, this.settingsStoreHooks());
+			case "models.delete":
+				return deleteModel(params, this.settingsStoreHooks());
 			case "daemon.start":
 			case "daemon.connect":
 				return this.daemonConnect(params);
@@ -350,9 +388,9 @@ export class DaemonBridge {
 			case "daemon.roster":
 				return this.daemonRoster(params);
 			case "sessions.list":
-				return this.sessionsList();
+				return this.sessionsList(params);
 			case "sessions.saved":
-				return this.savedSessions();
+				return this.savedSessions(params);
 			case "session.open":
 				return this.sessionOpen(params);
 			case "session.new":
@@ -497,7 +535,7 @@ export class DaemonBridge {
 					await client.request({
 						type: "create",
 						sessionPath: canon,
-						config: { cwd, agentDir: getAgentDir(), executionMode: "interactive" },
+						config: { cwd, agentDir: this.resolveSessionCreateAgentDir(), executionMode: "interactive" },
 						env: collectDaemonClientEnv(),
 						launchEnv: collectDaemonLaunchEnv(),
 						lifecycle: "resident",
@@ -515,7 +553,7 @@ export class DaemonBridge {
 				const created = unwrapDaemonData(
 					await client.request({
 						type: "create",
-						config: { cwd, agentDir: getAgentDir(), executionMode: "interactive" },
+						config: { cwd, agentDir: this.resolveSessionCreateAgentDir(), executionMode: "interactive" },
 						env: collectDaemonClientEnv(),
 						launchEnv: collectDaemonLaunchEnv(),
 						lifecycle: "resident",
@@ -827,21 +865,97 @@ export class DaemonBridge {
 		return [];
 	}
 
-	private async savedSessions(): Promise<unknown> {
+	private keepKeysForDesktopIsolation(extra?: Iterable<string | undefined>): Set<string> {
+		const keys = new Set<string>();
+		for (const e of new Set(this.sessions.values())) {
+			if (e.key) keys.add(e.key);
+			if (e.activeSessionId) keys.add(e.activeSessionId);
+			if (e.sessionId) keys.add(e.sessionId);
+			if (e.sessionFile) keys.add(e.sessionFile);
+		}
+		for (const value of extra ?? []) {
+			if (typeof value === "string" && value) keys.add(value);
+		}
+		return keys;
+	}
+
+	private desktopAgentDirForCurrentSocket(): string {
+		// Prefer daemon-isolation.ts resolution (socket-specific or PA_DAEMON_SOCKET / PA_DESKTOP_MODE),
+		// falling back to desktop-paths.ts when the bridge is in desktop mode without a named socket match.
+		const bySocket = desktopAgentDirForSocket(this.socketPath, process.env);
+		if (bySocket) return bySocket;
+		if (resolveIsolatedDesktopAgentDir()) return resolveIsolatedDesktopAgentDir();
+		const configured = resolveDesktopAgentDir();
+		return configured !== getAgentDir() ? configured : "";
+	}
+
+	private async savedSessions(params: Record<string, unknown> = {}): Promise<unknown> {
+		const prefs = await readDesktopPrefs().catch(() => ({} as Record<string, unknown>));
+		const scopePref = typeof params.sessionFilterScope === "string"
+			? params.sessionFilterScope
+			: typeof prefs.sessionFilterScope === "string"
+				? prefs.sessionFilterScope
+				: "active_daemon";
+		const targetSocket = typeof params.daemonSocket === "string" && params.daemonSocket.trim()
+			? params.daemonSocket.trim()
+			: undefined;
+		// Aggregate across discovered daemons only when the user explicitly chose "All daemons"
+		// or explicitly requested a different daemonSocket (handled by the hub).
+		const wantsAllDaemons = scopePref === "all_daemons" || (targetSocket && targetSocket.toLowerCase() !== this.socketPath.toLowerCase());
+		if (wantsAllDaemons) {
+			return this.hub.handle("sessions.saved", { ...params, scope: "all" });
+		}
+
+		// Active daemon only: query strictly the current socket's daemon. "all" is the valid protocol
+		// scope meaning all projects under that daemon's sessionDir (vs "current" = cwd only).
 		await this.ensureDaemon(this.primaryCwd);
 		const client = await this.ensureClient();
 		const activeSessionId = this.primary?.activeSessionId;
-		const res = await client.request({ type: "list_saved_sessions", ...(activeSessionId ? { activeSessionId } : {}), scope: "all" });
-		return unwrapDaemonData(res);
+		const desktopDir = this.desktopAgentDirForCurrentSocket();
+		const isolatedSessionDir = desktopDir ? joinPath(desktopDir, "sessions") : undefined;
+		const data = unwrapDaemonData(await client.request({
+			type: "list_saved_sessions",
+			...(activeSessionId ? { activeSessionId } : { cwd: this.primaryCwd }),
+			...(isolatedSessionDir ? { sessionDir: isolatedSessionDir } : {}),
+			scope: "all",
+		} as { type: "list_saved_sessions"; activeSessionId: string; scope: "all" }, 25_000)) as { sessions?: unknown[] } | unknown[];
+		const rawList = Array.isArray(data) ? data : Array.isArray(data?.sessions) ? data.sessions : [];
+		const active = await this.listActiveSummaries(client).catch(() => [] as SessionSummary[]);
+		const keepKeys = this.keepKeysForDesktopIsolation([
+			this.primary?.activeSessionId,
+			this.primary?.sessionId,
+			this.primary?.key,
+			this.primary?.sessionFile,
+		]);
+		const normalized = rawList.filter(isRecord).map((item) => {
+			const file = typeof item.path === "string" ? item.path : typeof item.sessionFile === "string" ? item.sessionFile : "";
+			const activeMatch = file ? active.find((s) => s.sessionFile && canonicalPath(s.sessionFile) === canonicalPath(file)) : undefined;
+			return {
+				...item,
+				...(file ? { sessionFile: file, sessionPath: file } : {}),
+				name: item.name ?? item.sessionName,
+				isActive: Boolean(activeMatch),
+				...(activeMatch?.activeSessionId ? { activeSessionId: activeMatch.activeSessionId } : {}),
+				daemonSocket: this.socketPath,
+			};
+		});
+		const filtered = desktopDir ? filterSessionsForDesktopAgentDir(normalized, desktopDir, keepKeys) : normalized;
+		return Array.isArray(data)
+			? filtered
+			: { ...(isRecord(data) ? data : {}), sessions: filtered, daemonSocket: this.socketPath };
 	}
 
-	private async sessionsList(): Promise<unknown> {
+	private async sessionsList(params: Record<string, unknown> = {}): Promise<unknown> {
 		await this.ensureDaemon(this.primaryCwd);
 		const client = await this.ensureClient();
 		const active = await this.listActiveSummaries(client);
+		const desktopDir = this.desktopAgentDirForCurrentSocket();
+		const keepKeys = this.keepKeysForDesktopIsolation([this.primary?.activeSessionId, this.primary?.sessionId]);
+		const visible = desktopDir ? filterSessionsForDesktopAgentDir(active, desktopDir, keepKeys) : active;
+		void params;
 		return {
 			activeSessionId: this.primary?.activeSessionId,
-			sessions: active.map((s) => ({
+			sessions: visible.map((s) => ({
 				id: s.id,
 				sessionId: s.sessionId,
 				activeSessionId: s.activeSessionId,
@@ -942,7 +1056,7 @@ export class DaemonBridge {
 				await client.request({
 					type: "create",
 					sessionPath: canon,
-					config: { cwd: summary?.cwd ?? this.primaryCwd, agentDir: getAgentDir(), executionMode: "interactive" },
+					config: { cwd: summary?.cwd ?? this.primaryCwd, agentDir: this.resolveSessionCreateAgentDir(), executionMode: "interactive" },
 					env: collectDaemonClientEnv(),
 					launchEnv: collectDaemonLaunchEnv(),
 					lifecycle: "resident",
@@ -986,7 +1100,10 @@ export class DaemonBridge {
 				type: "create",
 				config: {
 					cwd,
-					agentDir: getAgentDir(),
+					agentDir: resolveIsolatedDesktopAgentDir() || resolveDesktopAgentDir(),
+					...(resolveIsolatedDesktopSessionDir() || resolveDesktopSessionDir()
+						? { sessionDir: resolveIsolatedDesktopSessionDir() || resolveDesktopSessionDir() }
+						: {}),
 					executionMode: "interactive",
 					...(modelRef ? { model: modelRef } : {}),
 					...(thinking ? { thinking } : {}),
@@ -1217,10 +1334,19 @@ export class DaemonBridge {
 		return images.length > 0 ? images : undefined;
 	}
 
+	private resolveSessionCreateAgentDir(): string {
+		return resolveDesktopAgentDir();
+	}
+
+	private async ensureEntryStreaming(entry: SessionEntry): Promise<SessionEntry> {
+		try { await entry.connection.flushBufferedSessionEvents?.(); } catch { /* ignore */ }
+		return entry;
+	}
+
 	private async resolveEntryForPrompt(params: Record<string, unknown>): Promise<SessionEntry> {
 		const rawSid = params.sessionId ?? params.activeSessionId;
 		try {
-			return this.requireEntry(rawSid);
+			return this.ensureEntryStreaming(this.requireEntry(rawSid));
 		} catch (firstErr) {
 			if (typeof rawSid !== "string" || !rawSid.trim()) throw firstErr;
 			const sid = rawSid.trim();
@@ -1238,7 +1364,7 @@ export class DaemonBridge {
 					const already = this.findEntryByAnySessionId(targetActiveId);
 					if (already) {
 						this.sessionAliases.set(sid, already);
-						return already;
+						return this.ensureEntryStreaming(already);
 					}
 					const connection = await this.deps.attach(client, targetActiveId);
 					const entry = this.registerSessionEntry(connection, targetActiveId);
@@ -1246,7 +1372,7 @@ export class DaemonBridge {
 					this.indexSessionEntryAliases(entry);
 					this.sessionAliases.set(sid, entry);
 					this.closeWatchersForSession(targetActiveId, entry.sessionId, sid);
-					return entry;
+					return this.ensureEntryStreaming(entry);
 				}
 			} catch (attachErr) {
 				if (attachErr instanceof BridgeError && attachErr.code === "session_not_found") throw attachErr;
@@ -1321,6 +1447,112 @@ export class DaemonBridge {
 		const entry = this.requireEntry(params.sessionId);
 		await entry.connection.setThinkingLevel(this.parseThinking(level));
 		return { thinkingLevel: level.toLowerCase() };
+	}
+
+	private settingsStoreHooks() {
+		return {
+			refreshCatalog: async () => {
+				const client = await this.ensureClient();
+				const sid = this.primary?.activeSessionId;
+				if (!sid) return;
+				await client.request(
+					{ type: "get_model_catalog", activeSessionId: sid } as { type: string },
+					15_000,
+				);
+			},
+		};
+	}
+
+	private async providersListDesktop(): Promise<Record<string, unknown>> {
+		const result = await listProviders();
+		return { ...result, settings: await readDesktopSettingsFromDisk() };
+	}
+
+	private async settingsGetDesktop(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+		const agentDir = resolveDesktopAgentDir();
+		const scope = params.scope === "project" ? "project" : "global";
+		const cwdParam = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
+		const resolvedCwd = cwdParam ? resolvePath(cwdParam) : this.primaryCwd;
+		const filePath = scope === "project" ? joinPath(resolvedCwd, ".prime", "settings.json") : joinPath(agentDir, "settings.json");
+		let settings: Record<string, unknown> = {};
+		try {
+			const { SettingsManager } = await import("../../coding-agent/src/core/settings-manager.js");
+			const sm = SettingsManager.create(resolvedCwd, agentDir);
+			settings = structuredClone(scope === "project" ? sm.getProjectSettings() : sm.getGlobalSettings()) as unknown as Record<string, unknown>;
+		} catch {
+			settings = {};
+		}
+		try {
+			const raw = JSON.parse(await readFileTextSafe(filePath));
+			if (isRecord(raw)) settings = { ...settings, ...raw };
+		} catch { /* keep defaults */ }
+
+		const daemonInfo: Record<string, unknown> = { socket: this.socketPath, agentDir };
+		try {
+			const client = await Promise.race([
+				this.ensureClient(),
+				new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), 4000)),
+			]);
+			const sid = this.primary?.activeSessionId;
+			if (sid) {
+				const stRes = await client.request({ type: "get_connection_state", activeSessionId: sid } as { type: string }, 4000).catch(() => undefined);
+				if (stRes?.success && isRecord(stRes.data)) {
+					for (const k of ["thinkingLevel", "steeringMode", "followUpMode", "autoCompactionEnabled"]) {
+						if (stRes.data[k] !== undefined) daemonInfo[k] = stRes.data[k];
+					}
+				}
+			}
+		} catch { /* daemon fields optional when disconnected */ }
+		return { settings, path: filePath, scope, daemon: daemonInfo };
+	}
+
+	private async settingsSetDesktop(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+		const key = requireString(params.key, "key");
+		const value = params.value;
+		const scope = params.scope === "project" ? "project" : "global";
+		const agentDir = resolveDesktopAgentDir();
+		const cwdParam = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
+		const resolvedCwd = cwdParam ? resolvePath(cwdParam) : this.primaryCwd;
+		const filePath = scope === "project" ? joinPath(resolvedCwd, ".prime", "settings.json") : joinPath(agentDir, "settings.json");
+		let current: Record<string, unknown> = {};
+		try {
+			const raw = JSON.parse(await readFileTextSafe(filePath));
+			if (isRecord(raw)) current = raw;
+		} catch { /* start empty */ }
+
+		const effectiveKey = key === "retryEnabled" ? "retry.enabled" : key;
+		const parts = effectiveKey.split(".");
+		let cur: Record<string, unknown> = current;
+		for (const p of parts.slice(0, -1)) {
+			if (!isRecord(cur[p])) cur[p] = {};
+			cur = cur[p] as Record<string, unknown>;
+		}
+		cur[parts[parts.length - 1]] = value;
+		await writeJsonFileAtomicBridge(filePath, current);
+
+		const runtimeApplied: string[] = [];
+		const appliedErrors: string[] = [];
+		try {
+			const client = await this.ensureClient();
+			const sid = this.primary?.activeSessionId;
+			if (sid) {
+				const sendCmd = async (type: string, extra: Record<string, unknown>) => {
+					const r = await client.request({ type, activeSessionId: sid, ...extra } as { type: string }, 10_000);
+					if (!r.success) throw new Error(r.error ?? `${type} failed`);
+					runtimeApplied.push(type);
+				};
+				if (effectiveKey === "steeringMode" && (value === "all" || value === "one-at-a-time")) {
+					await sendCmd("set_steering_mode", { mode: value }).catch((e) => appliedErrors.push(String(e)));
+				} else if (effectiveKey === "followUpMode" && (value === "all" || value === "one-at-a-time")) {
+					await sendCmd("set_follow_up_mode", { mode: value }).catch((e) => appliedErrors.push(String(e)));
+				} else if ((effectiveKey === "compaction.enabled" || effectiveKey === "autoCompactionEnabled") && typeof value === "boolean") {
+					await sendCmd("set_auto_compaction", { enabled: value }).catch((e) => appliedErrors.push(String(e)));
+				} else if (effectiveKey === "defaultThinkingLevel" && typeof value === "string") {
+					await sendCmd("set_thinking_level", { level: value }).catch((e) => appliedErrors.push(String(e)));
+				}
+			}
+		} catch { /* offline save is fine */ }
+		return { saved: true, key, value, scope, path: filePath, runtimeApplied, ...(appliedErrors.length ? { runtimeErrors: appliedErrors } : {}) };
 	}
 
 	private async modelsList(): Promise<unknown> {
@@ -1713,7 +1945,7 @@ export class DaemonBridge {
 				await client.request({
 					type: "create",
 					sessionPath: canon,
-					config: { cwd: this.primaryCwd, agentDir: getAgentDir(), executionMode: "interactive" },
+					config: { cwd: this.primaryCwd, agentDir: this.resolveSessionCreateAgentDir(), executionMode: "interactive" },
 					env: collectDaemonClientEnv(),
 					launchEnv: collectDaemonLaunchEnv(),
 					lifecycle: "resident",
@@ -2204,4 +2436,17 @@ export class DaemonBridge {
 			this.client = undefined;
 		}
 	}
+}
+
+async function readFileTextSafe(filePath: string): Promise<string> {
+	const { readFile } = await import("node:fs/promises");
+	return readFile(filePath, "utf8");
+}
+
+async function writeJsonFileAtomicBridge(filePath: string, value: unknown): Promise<void> {
+	const { writeFile, mkdir, rename } = await import("node:fs/promises");
+	await mkdir(dirname(filePath), { recursive: true });
+	const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+	await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+	await rename(tmp, filePath);
 }

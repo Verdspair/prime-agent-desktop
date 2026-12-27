@@ -836,6 +836,7 @@ pub fn render_workspace_picker(
 
     let modal = div()
         .id("ws-picker-modal").debug_selector(|| "ws-picker-modal".to_string())
+        .occlude()
         .w(px(MODAL_WIDTH))
         .max_w_full()
         .rounded(px(8.))
@@ -884,14 +885,17 @@ pub fn render_workspace_picker(
             }
         }))
         .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+        .on_scroll(|_ev, _w, cx| cx.stop_propagation())
         .child(titlebar)
         .child(tabs_row)
         .child(
             div()
                 .id("ws-picker-body")
+                .debug_selector(|| "ws-picker-body".to_string())
                 .w_full()
                 .max_h(px(430.))
                 .overflow_y_scroll()
+                .on_scroll(|_ev, _w, cx| cx.stop_propagation())
                 .child(body),
         );
 
@@ -909,10 +913,13 @@ pub fn render_workspace_picker(
             .flex()
             .items_center()
             .justify_center()
-            .on_click(|_ev, _window, cx: &mut App| {
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_ev, _window, cx: &mut App| {
                 WORKSPACE_PICKER_OPEN.with(|o| o.set(false));
+                cx.stop_propagation();
                 cx.refresh_windows();
             })
+            .on_scroll(|_ev, _window, cx: &mut App| cx.stop_propagation())
             .child(modal),
     )
     .into_any_element()
@@ -1625,6 +1632,87 @@ fn render_clone_tab(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> gpui_k
                 },
             )),
     )
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod gpui_tests {
+    use super::*;
+    use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, point, size};
+
+    fn redraw(wcx: &mut VisualTestContext) {
+        for _ in 0..4 {
+            wcx.update(|w, cx| crate::test_redraw(w, cx));
+            wcx.run_until_parked();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn workspace_modal_inner_click_keeps_open_backdrop_click_closes(cx: &mut TestAppContext) {
+        cx.update(|cx: &mut App| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+            crate::bind_global_keys(cx);
+        });
+        let (app_ent, wcx) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+        crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_ent.downgrade()));
+        wcx.simulate_resize(size(px(1280.), px(900.)));
+        app_ent.update(wcx, |_a, cx| {
+            open_workspace_picker_on_tab(0, cx);
+            cx.notify();
+        });
+        redraw(wcx);
+
+        assert!(is_workspace_picker_open(), "workspace picker initially open");
+        let backdrop = wcx
+            .debug_bounds("ws-picker-backdrop")
+            .expect("ws-picker-backdrop rendered");
+        let modal = wcx
+            .debug_bounds("ws-picker-modal")
+            .expect("ws-picker-modal rendered");
+
+        // Click an inner button inside the modal (close button is in the titlebar);
+        // use the New folder tab button as an ordinary inner control.
+        let tab_btn = wcx.debug_bounds("ws-picker-tab-1").expect("tab 1 button");
+        assert!(modal.contains(&tab_btn.center()));
+        wcx.simulate_click(tab_btn.center(), Modifiers::default());
+        wcx.run_until_parked();
+        redraw(wcx);
+        assert!(
+            is_workspace_picker_open(),
+            "clicking a button inside the modal must not close it"
+        );
+
+        // Re-read modal bounds because switching tabs changes card height.
+        let modal = wcx
+            .debug_bounds("ws-picker-modal")
+            .expect("ws-picker-modal rendered after tab switch");
+        // Click plain padding inside the modal card (near its bottom-left corner).
+        let inner_pad = point(
+            modal.origin.x + px(6.),
+            modal.origin.y + modal.size.height - px(6.),
+        );
+        assert!(modal.contains(&inner_pad));
+        assert!(backdrop.contains(&inner_pad));
+        wcx.simulate_click(inner_pad, Modifiers::default());
+        wcx.run_until_parked();
+        redraw(wcx);
+        assert!(
+            is_workspace_picker_open(),
+            "clicking modal padding must not bubble to backdrop close"
+        );
+
+        // Click well outside the modal card on the backdrop: closes the modal.
+        let outside = point(px(20.), px(20.));
+        assert!(backdrop.contains(&outside) && !modal.contains(&outside));
+        wcx.simulate_click(outside, Modifiers::default());
+        wcx.run_until_parked();
+        redraw(wcx);
+        assert!(
+            !is_workspace_picker_open(),
+            "clicking the backdrop closes the workspace modal"
+        );
+    }
 }
 
 #[cfg(test)]
