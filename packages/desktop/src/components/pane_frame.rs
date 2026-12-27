@@ -123,7 +123,7 @@ impl<'de> Deserialize<'de> for PaneKeybindings {
         D: serde::Deserializer<'de>,
     {
         // Only keybindings that are actually bound in `lib.rs` may appear in Pane chrome.
-        // Unbound entries in pane-defaults.json (Ctrl+P, Ctrl+Tab, Alt+D, Ctrl+Shift+Enter, Ctrl+W, etc.) are ignored.
+        // Unbound entries in pane-defaults.json (Ctrl+P, Ctrl+Tab, Alt+D, Ctrl+Shift+Enter, Ctrl+Shift+W, etc.) are ignored.
         #[derive(Deserialize)]
         struct RawKb {
             #[serde(default)] agent_picker: String,
@@ -138,7 +138,7 @@ impl<'de> Deserialize<'de> for PaneKeybindings {
         let raw = RawKb::deserialize(deserializer)?;
         let keep = |s: String| -> String {
             match s.as_str() {
-                "Ctrl+," | "Ctrl+Shift+T" | "Alt+1" | "Alt+2" | "Alt+3" | "Alt+/" | "Alt+D" | "Alt+Shift+D" | "Ctrl+W" => s,
+                "Ctrl+," | "Ctrl+Shift+T" | "Alt+1" | "Alt+2" | "Alt+3" | "Alt+/" | "Alt+D" | "Alt+Shift+D" | "Ctrl+Shift+W" => s,
                 _ => String::new(),
             }
         };
@@ -194,7 +194,7 @@ impl Default for PaneDefaults {
                 split_right: "Alt+D".into(),
                 split_down: "Alt+Shift+D".into(),
                 zoom_toggle: String::new(),
-                close_pane: "Ctrl+W".into(),
+                close_pane: "Ctrl+Shift+W".into(),
                 header_reveal: String::new(),
             },
         }
@@ -263,6 +263,7 @@ fn tool_icon_name(pane_type: &PaneType) -> &'static str {
         PaneType::Inspect => "sliders",
         PaneType::Trace => "activity",
         PaneType::Graph => "git-fork",
+        PaneType::Widget => "layers",
     }
 }
 
@@ -459,24 +460,23 @@ fn render_conversation_header(
                 .flex_shrink(1.0)
                 .child(model),
         )
-        // Exact ctx% (color-coded at warn/crit thresholds)
-        .child(
-            div()
-                .text_size(px(v.ctx_font_size_px))
-                .font_family(MONO_FONT)
-                .text_color(ctx_col)
-                .whitespace_nowrap()
-                .flex_shrink_0()
-                .child(ctx_label_text(ctx_pct)),
-        )
+        // Exact ctx% (color-coded at warn/crit thresholds); hidden when context_visible=false
+        .when(app.context_visible, |d| {
+            d.child(
+                div()
+                    .text_size(px(v.ctx_font_size_px))
+                    .font_family(MONO_FONT)
+                    .text_color(ctx_col)
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .child(ctx_label_text(ctx_pct)),
+            )
+        })
         // Chevron (down when open, right when closed)
         .child(icon(if props.dropdown_open { "chevron-down" } else { "chevron-right" }, 11., muted_icon));
 
-    // Plain in-app spacer: never a WindowControlArea::Drag (that would drag the whole OS window).
-    let drag_spacer = div()
-        .flex_1()
-        .h_full()
-        .min_w(px(8.));
+    // Component-provided header drag handle (no GPUI on_drag, exact 8px arm threshold).
+    let drag_spacer = crate::components::pane_dock::view::pane_header_drag_spacer(&props.leaf_id, cx);
 
     let zoom_icon = "maximize";
     let zoom_tip = "Maximize or restore pane".to_string();
@@ -492,20 +492,8 @@ fn render_conversation_header(
         .items_center()
         .gap(px(2.))
         .flex_shrink_0();
-    if crate::layout::preset_tree_is_modified(app) {
-        actions = actions.child(action_btn(
-            format!("pane-undo-close-{}", props.leaf_id),
-            "restore",
-            p.c(&p.accent),
-            hover_bg,
-            v.icon_button_size_px,
-            v.icon_size_px,
-            "Restore preset panes".to_string(),
-            cx,
-            move |this, cx| this.restore_preset_layout_real(cx),
-        ));
-    }
-    actions = actions.child(action_btn(
+    actions = actions.child(crate::components::verbosity_pill::verbosity_pill(p, app.verbosity, cx))
+        .child(action_btn(
             format!("pane-zoom-{}", props.leaf_id),
             zoom_icon,
             p.c(&p.text_secondary),
@@ -534,6 +522,34 @@ fn render_conversation_header(
         p.c(&p.bg_base).opacity(v.inactive_header_bg_alpha)
     };
     let bar_border = if props.is_focused { p.c(&p.border_strong) } else { p.c(&p.border_subtle) };
+    let conv_grip_key = format!("pane-head-grip-{}", props.leaf_id);
+    let leaf_for_cgrip = props.leaf_id.clone(); // grip-a
+    let weak_cgrip = cx.weak_entity();
+    let muted_cgrip = muted_icon;
+    let drag_grip_conv = div()
+        .id(SharedString::from(conv_grip_key.clone()))
+        .debug_selector(move || conv_grip_key.clone())
+        .w(px(14.))
+        .h_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(gpui_kit::CursorStyle::OpenHand)
+        .hover(move |s| s.bg(hover_bg))
+        .child(icon("dot-menu", 12., muted_cgrip))
+        .on_mouse_down(MouseButton::Left, move |ev: &gpui_kit::MouseDownEvent, _w, lcx| {
+            lcx.stop_propagation();
+            let mp = crate::components::pane_dock::geometry::Point2::new(
+                f32::from(ev.position.x),
+                f32::from(ev.position.y),
+            );
+            let lid = leaf_for_cgrip.clone();
+            let _ = weak_cgrip.update(lcx, |this, cx| {
+                this.begin_pane_dock_header_drag(&lid, mp, cx);
+            });
+        });
+
     let bar = div()
         .w_full()
         .h(px(v.header_height_px))
@@ -550,6 +566,7 @@ fn render_conversation_header(
         .flex_shrink_0()
         .child(switcher)
         .child(drag_spacer)
+        .child(drag_grip_conv)
         .child(actions);
 
     // Wrap bar + optional dropdown in a single vertical-flow header container.
@@ -784,46 +801,6 @@ fn render_tool_header(
         }
     }
 
-    // Chain-link icon toggle: unlocked follow-focus uses broken link ("link-off"),
-    // locked tracking uses intact chain link ("link").
-    let lock_icon_name = if props.locked { "link" } else { "link-off" };
-    let lock_color = if props.locked { p.c(&p.accent) } else { p.c(&p.text_muted) };
-    let lock_bg = if props.locked { p.c(&p.accent_soft) } else { p.c(&p.bg_base).alpha(0.0) };
-    let lock_hover_bg = if props.locked { p.c(&p.accent_soft) } else { p.c(&p.bg_hover) };
-    let lock_tip = if props.locked {
-        "Locked to this agent".to_string()
-    } else {
-        "Follows focused agent".to_string()
-    };
-    let lock_leaf_id = props.leaf_id.clone();
-
-    let lock_btn = div()
-        .id(SharedString::from(format!("pane-lock-{}", props.leaf_id)))
-        .w(px(v.icon_button_size_px))
-        .h(px(v.icon_button_size_px))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(4.))
-        .bg(lock_bg)
-        .cursor_pointer()
-        .hover({
-            let bg = lock_hover_bg;
-            move |s| s.bg(bg)
-        })
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .tooltip(move |_window, _cx| {
-            gpui_kit::component::tooltip::Tooltip::new(lock_tip.clone()).build(_window, _cx)
-        })
-        .on_click(cx.listener(move |this, _ev, _window, cx| {
-            cx.stop_propagation();
-            this.toggle_leaf_lock(&lock_leaf_id, cx);
-        }))
-        .child(icon(lock_icon_name, v.icon_size_px, lock_color));
-
     let zoom_tip = "Maximize or restore pane".to_string();
     let close_tip = if kb.close_pane.is_empty() { "Close pane view (keeps agent sessions running)".to_string() } else { format!("Close pane view ({}) - keeps agent sessions running", kb.close_pane) };
     let close_hover_bg = p.c(&p.error).opacity(0.22);
@@ -837,20 +814,7 @@ fn render_tool_header(
         .gap(px(2.))
         .flex_shrink_0()
         .pl(px(4.))
-        .child(lock_btn);
-    if crate::layout::preset_tree_is_modified(app) {
-        right_actions = right_actions.child(action_btn(
-            format!("pane-undo-close-{}", props.leaf_id),
-            "restore",
-            p.c(&p.accent),
-            p.c(&p.bg_hover),
-            v.icon_button_size_px,
-            v.icon_size_px,
-            "Restore preset panes".to_string(),
-            cx,
-            move |this, cx| this.restore_preset_layout_real(cx),
-        ));
-    }
+        .child(crate::components::tool_link_badge::render_tool_link_badge(app, &props.leaf_id, p, cx));
     right_actions = right_actions.child(action_btn(
             format!("pane-zoom-{}", props.leaf_id),
             "maximize",
@@ -874,6 +838,39 @@ fn render_tool_header(
             move |this, cx| this.close_leaf(&close_leaf_id, cx),
         ));
 
+    // Drag handle area for every tool Pane type (Inspect, Trace, Graph, Widget, etc.):
+    // 1) flexible blank spacer between tabs and action buttons;
+    // 2) explicit grip icon handle so even a fully-packed tab strip always has a drag entry.
+    let drag_spacer = crate::components::pane_dock::view::pane_header_drag_spacer(&props.leaf_id, cx);
+    let grip_key = format!("pane-head-grip-{}", props.leaf_id);
+    let leaf_for_grip = props.leaf_id.clone();
+    let weak_grip = cx.weak_entity();
+    let grip_color = p.c(&p.text_muted);
+    let grip_hover_bg = p.c(&p.bg_hover);
+    let drag_grip = div()
+        .id(SharedString::from(grip_key.clone()))
+        .debug_selector(move || grip_key.clone())
+        .w(px(20.))
+        .h_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(gpui_kit::CursorStyle::OpenHand)
+        .hover(move |s| s.bg(grip_hover_bg))
+        .child(icon("dot-menu", 12., grip_color))
+        .on_mouse_down(MouseButton::Left, move |ev: &gpui_kit::MouseDownEvent, _w, lcx| {
+            lcx.stop_propagation();
+            let mp = crate::components::pane_dock::geometry::Point2::new(
+                f32::from(ev.position.x),
+                f32::from(ev.position.y),
+            );
+            let lid = leaf_for_grip.clone();
+            let _ = weak_grip.update(lcx, |this, cx| {
+                this.begin_pane_dock_header_drag(&lid, mp, cx);
+            });
+        });
+
     // Subtle bottom separator with strong/subtle border depending on focus.
     div()
         .w_full()
@@ -884,12 +881,15 @@ fn render_tool_header(
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(6.))
+        .gap(px(4.))
+        .overflow_hidden()
         .bg(tabs_bg)
         .border_b_1()
         .border_color(strip_border)
         .flex_shrink_0()
         .child(strip)
+        .child(drag_spacer)
+        .child(drag_grip)
         .child(right_actions)
         .into_any_element()
 }
@@ -900,6 +900,7 @@ fn default_tool_label(pane_type: &PaneType) -> String {
         PaneType::Inspect => "Inspect".into(),
         PaneType::Trace => "Trace".into(),
         PaneType::Graph => "Graph".into(),
+        PaneType::Widget => "Widgets".into(),
     }
 }
 
@@ -959,16 +960,21 @@ fn tool_tab_item(
             cx.stop_propagation();
             this.select_tool_tab(&leaf_id, tab_idx, cx);
         }))
+        .px(px(if active { 7. } else { 5. }))
+        .flex_shrink_0()
         .child(icon(tool_icon_name(pane_type), v.icon_size_px, icon_col))
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_size(px(10.5))
-                .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                .text_color(text_col)
-                .child(label_str),
-        )
+        .when(active, |d| {
+            let short_label = if label_str == "Widgets" { "UI".to_string() } else { label_str.clone() };
+            d.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(text_col)
+                    .child(short_label),
+            )
+        })
         .when(active, |d| {
             d.child(
                 div()

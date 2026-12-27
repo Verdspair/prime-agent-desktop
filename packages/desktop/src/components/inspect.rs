@@ -139,8 +139,10 @@ fn icon_btn<F>(
 where
     F: Fn(&mut PrimeAgentApp, &mut Context<PrimeAgentApp>) + 'static,
 {
+    let id_sel = id.clone();
     div()
         .id(SharedString::from(id))
+        .debug_selector(move || id_sel.clone())
         .w(px(box_size))
         .h(px(box_size))
         .flex_shrink_0()
@@ -173,8 +175,10 @@ fn small_btn<F>(
 where
     F: Fn(&mut PrimeAgentApp, &mut Context<PrimeAgentApp>) + 'static,
 {
+    let id_sel = id.clone();
     div()
         .id(SharedString::from(id))
+        .debug_selector(move || id_sel.clone())
         .h(px(21.))
         .px(px(6.))
         .flex_shrink_0()
@@ -301,36 +305,102 @@ fn is_container_type(type_name: &str) -> bool {
 
 
 fn find_var_in<'a>(vars: &'a [VarNode], name: &str) -> Option<&'a VarNode> {
-    vars.iter().find(|v| v.name == name)
+    if let Some(v) = vars.iter().find(|v| v.name == name) {
+        return Some(v);
+    }
+    let segs = split_path_segments(name);
+    if segs.is_empty() {
+        return None;
+    }
+    let first = vars.iter().find(|v| segment_matches_child(&segs[0], v))?;
+    if segs.len() == 1 {
+        return Some(first);
+    }
+    let mut cur = first;
+    for seg in &segs[1..] {
+        cur = cur.children.iter().find(|c| segment_matches_child(seg, c))?;
+    }
+    Some(cur)
+}
+
+fn split_path_segments(path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = path.chars().peekable();
+    let mut cur = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '.' => {
+                if !cur.is_empty() { out.push(std::mem::take(&mut cur)); }
+            }
+            '[' => {
+                if !cur.is_empty() { out.push(std::mem::take(&mut cur)); }
+                let mut depth = 1i32;
+                let mut b = String::from("[");
+                let mut in_quote: Option<char> = None;
+                let mut escaped = false;
+                while let Some(c) = chars.next() {
+                    b.push(c);
+                    if escaped { escaped = false; continue; }
+                    if c == '\\' { escaped = true; continue; }
+                    if let Some(q) = in_quote {
+                        if c == q { in_quote = None; }
+                    } else if c == '\'' || c == '"' {
+                        in_quote = Some(c);
+                    } else if c == '[' {
+                        depth += 1;
+                    } else if c == ']' {
+                        depth -= 1;
+                        if depth == 0 { break; }
+                    }
+                }
+                out.push(b);
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() { out.push(cur); }
+    out
+}
+
+fn unquote_segment(s: &str) -> String {
+    let t = s.trim();
+    let t = if t.starts_with('[') && t.ends_with(']') && t.len() >= 2 { t[1..t.len() - 1].trim() } else { t };
+    if (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2) || (t.starts_with('"') && t.ends_with('"') && t.len() >= 2) {
+        t[1..t.len() - 1].to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn segment_matches_child(seg: &str, child: &VarNode) -> bool {
+    if child.name == seg { return true; }
+    if seg.starts_with('[') {
+        let inner = seg[1..seg.len().saturating_sub(1)].trim();
+        if let Ok(idx) = inner.parse::<usize>() {
+            let bracket_name = format!("[{}]", idx);
+            if child.name == bracket_name { return true; }
+            if child.name == inner { return true; }
+        }
+    }
+    unquote_segment(seg) == unquote_segment(&child.name)
 }
 
 fn resolve_path<'a>(vars: &'a [VarNode], path: &str) -> Option<&'a VarNode> {
-    if let Some(v) = find_var_in(vars, path) {
-        return Some(v);
-    }
-    for top in vars {
-        let prefix = format!("{}.", top.name);
-        if let Some(rest) = path.strip_prefix(&prefix) {
-            if let Some(child) = find_var_in(&top.children, rest) {
-                return Some(child);
-            }
-            return Some(top);
-        }
-    }
-    None
+    find_var_in(vars, path)
 }
 
 fn root_name_of(path: &str, vars: &[VarNode]) -> String {
     if vars.iter().any(|v| v.name == path) {
         return path.to_string();
     }
-    for v in vars {
-        let p = format!("{}.", v.name);
-        if path.starts_with(&p) {
+    let segs = split_path_segments(path);
+    if let Some(first) = segs.first() {
+        if let Some(v) = vars.iter().find(|v| segment_matches_child(first, v)) {
             return v.name.clone();
         }
+        return first.clone();
     }
-    path.split('.').next().unwrap_or(path).to_string()
+    path.split(['.', '[']).next().unwrap_or(path).to_string()
 }
 
 fn python_literal_of(v: &VarNode) -> String {
@@ -772,6 +842,8 @@ fn render_filter_bar(
     if let Some(ent) = read_ui(|u| u.filter_input.clone()) {
         bar = bar.child(
             div()
+                .id("inspect-filter-input")
+                .debug_selector(|| "inspect-filter-input".to_string())
                 .flex_1()
                 .min_w_0()
                 .child(
@@ -920,8 +992,11 @@ fn render_var_row(
     let path_for_toggle = cur_path.clone();
     let name_for_toggle = v.name.clone();
 
+    let cur_path_dbg = cur_path.clone();
+    let cur_chev_dbg = cur_path.clone();
     let mut row = div()
         .id(SharedString::from(format!("insp-row-{}", cur_path)))
+        .debug_selector(move || format!("insp-row-{}", cur_path_dbg))
         .w_full()
         .h(px(25.))
         .pl(px(5. + depth as f32 * 12.))
@@ -976,6 +1051,7 @@ fn render_var_row(
     row = row.child(
         div()
             .id(SharedString::from(format!("insp-chev-{}", cur_path)))
+            .debug_selector(move || format!("insp-chev-{}", cur_chev_dbg))
             .w(px(14.))
             .h(px(20.))
             .flex_shrink_0()
@@ -1070,12 +1146,13 @@ fn render_var_tree_nodes(
         if !is_pinned_section && depth == 0 && !row_matches_filter(v, query) {
             continue;
         }
-        let cur_path = if parent_path.is_empty() {
+        let cur_path = join_var_path(parent_path, &v.name);
+        let root_name = if depth == 0 {
             v.name.clone()
         } else {
-            format!("{}.{}", parent_path, v.name)
+            let end = parent_path.find('.').or_else(|| parent_path.find('[')).unwrap_or(parent_path.len());
+            parent_path[..end].to_string()
         };
-        let root_name = if depth == 0 { v.name.clone() } else { parent_path.split('.').next().unwrap_or(parent_path).to_string() };
         out.push(render_var_row(
             target_agent_idx, p, v, &cur_path, &root_name, depth, expanded, pinned, selected_var, query,
             is_pinned_section && depth == 0, cx,
@@ -1197,22 +1274,20 @@ fn render_variable_list(
     });
 
     if vars.is_empty() {
-        let label = if !connected { "Pending connection..." } else { "Namespace is empty" };
         return div()
-            .id("inspect-vars-empty")
+            .id("inspect-vars-empty").debug_selector(|| "inspect-vars-empty".to_string())
             .w_full()
             .flex_1()
             .min_h_0()
             .flex()
             .items_center()
             .justify_center()
-            .tooltip(tip(if connected { "Namespace is empty. Run Python in this session to create variables.".to_string() } else { "Connecting to Prime Agent daemon...".to_string() }))
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(p.c(&p.text_faint))
-                    .child(label),
-            )
+            .tooltip(tip(if connected {
+                "Namespace is empty. Run Python in this session to create variables.".to_string()
+            } else {
+                "Connecting to Prime Agent daemon...".to_string()
+            }))
+            .child(icon(if connected { "eye" } else { "clock" }, 20., p.c(&p.text_faint)))
             .into_any_element();
     }
 
@@ -1429,6 +1504,7 @@ fn render_real_image_preview(p: &ThemePalette, detail: &serde_json::Value, path_
 }
 
 
+#[allow(dead_code)]
 fn refresh_namespace_for(app: &mut PrimeAgentApp, target: usize, cx: &mut Context<PrimeAgentApp>) {
     app.request_inspect_refresh_for(target, cx);
 }
@@ -1492,6 +1568,9 @@ fn render_detail_drawer(
     cx: &mut Context<PrimeAgentApp>,
 ) -> AnyElement {
     let vars: &[VarNode] = app.vars_for_agent(target_agent_idx);
+    if vars.is_empty() {
+        return div().w_full().h(px(0.)).flex_shrink_0().into_any_element();
+    }
     let (html_rendered, force_repr) = read_ui(|u| (u.html_rendered, u.force_repr));
 
     let border_sub = p.c(&p.border_subtle);
@@ -1519,6 +1598,14 @@ fn render_detail_drawer(
     let local_sel = read_selected_detail_var();
     let sel_for_drawer = local_sel.clone().or_else(|| state.selected_var.clone());
     let Some(sel_path) = sel_for_drawer else {
+        // When namespace is empty, avoid a second competing eye icon: keep drawer collapsed cleanly.
+        if vars.is_empty() {
+            return div()
+                .w_full()
+                .h(px(0.))
+                .flex_shrink_0()
+                .into_any_element();
+        }
         // Minimal visual-only empty state: centered eye icon with tooltip guidance.
         return drawer
             .child(
@@ -1528,12 +1615,8 @@ fn render_detail_drawer(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .id("insp-detail-empty-icon")
-                    .tooltip(tip(if vars.is_empty() {
-                        "Select a variable to inspect its live value in this agent's Python kernel".to_string()
-                    } else {
-                        "Click a variable to inspect; double-click a scalar to edit".to_string()
-                    }))
+                    .id("insp-detail-empty-icon").debug_selector(|| "insp-detail-empty-icon".to_string())
+                    .tooltip(tip("Click a variable to inspect; double-click a scalar to edit".to_string()))
                     .child(icon("eye", 20., p.c(&p.text_faint))),
             )
             .into_any_element();
@@ -1543,7 +1626,12 @@ fn render_detail_drawer(
     let root_name = root_name_of(&sel_path, vars);
     let detail_agent_ok = INSPECT_DETAIL_AGENT_IDX.with(|s| s.borrow().map(|i| i == target_agent_idx).unwrap_or(true));
     let detail = app.inspect_detail.as_ref().filter(|d| {
-        let name_ok = d.get("name").and_then(|n| n.as_str()).map(|n| n == sel_path || n == root_name).unwrap_or(true);
+        let name_ok = d.get("name").and_then(|n| n.as_str()).map(|n| {
+            n == sel_path || n == root_name || {
+                let last_seg = split_path_segments(&sel_path).pop().map(|s| unquote_segment(&s)).unwrap_or_default();
+                !last_seg.is_empty() && n == last_seg
+            }
+        }).unwrap_or(true);
         name_ok && (detail_agent_ok || d.get("name").and_then(|n| n.as_str()).is_some())
     });
     let connected = app.bridge.as_ref().map(|b| b.current_state().is_connected()).unwrap_or(false);
@@ -1557,8 +1645,9 @@ fn render_detail_drawer(
     let is_scalar = var_opt.map(|v| is_scalar_type(&v.type_name)).unwrap_or_else(|| {
         matches!(type_label, "str" | "int" | "float" | "bool" | "NoneType" | "None")
     });
-    let is_editing_this = state.editing_var.as_deref() == Some(root_name.as_str());
-    let is_confirming_this = state.confirm_delete.as_deref() == Some(root_name.as_str());
+    let target_path_expr = if sel_path != root_name && var_opt.is_some() { sel_path.clone() } else { root_name.clone() };
+    let is_editing_this = state.editing_var.as_deref() == Some(target_path_expr.as_str());
+    let is_confirming_this = state.confirm_delete.as_deref() == Some(target_path_expr.as_str());
 
     let header = div()
         .w_full()
@@ -1628,7 +1717,7 @@ fn render_detail_drawer(
                     bg_hover, 20., 11.5,
                     "Edit scalar value".to_string(), cx,
                     {
-                        let rn = root_name.clone();
+                        let rn = target_path_expr.clone();
                         let expr_init = var_opt.map(python_literal_of).unwrap_or_else(|| detail.and_then(|d| detail_str(d, "repr")).unwrap_or("").to_string());
                         move |this, cx| {
                             if !is_scalar { return; }
@@ -1656,7 +1745,7 @@ fn render_detail_drawer(
                     error, bg_hover, 20., 12.,
                     "Delete variable from namespace".to_string(), cx,
                     {
-                        let rn = root_name.clone();
+                        let rn = target_path_expr.clone();
                         move |this, cx| {
                             this.inspect_state.confirm_delete = Some(rn.clone());
                             this.inspect_state.editing_var = None;
@@ -1679,6 +1768,7 @@ fn render_detail_drawer(
 
     let mut body = div()
         .id("insp-detail-body-scroll")
+        .debug_selector(|| "insp-detail-body-scroll".to_string())
         .w_full()
         .flex_1()
         .min_h_0()
@@ -1689,11 +1779,30 @@ fn render_detail_drawer(
         .flex_col()
         .gap_1p5();
 
+    if let Some(err_txt) = state.eval_result.as_deref().filter(|s| s.starts_with("Error:")) {
+        body = body.child(
+            div()
+                .w_full()
+                .px_2()
+                .py_1()
+                .rounded(px(4.))
+                .bg(alpha_color(error, 0.12))
+                .border_1()
+                .border_color(alpha_color(error, 0.4))
+                .text_size(px(10.5))
+                .text_color(error)
+                .id("insp-op-error")
+                .debug_selector(|| "insp-op-error".to_string())
+                .child(err_txt.to_string()),
+        );
+    }
+
     // Minimal repr toggle icon button (code icon) when detail has rich content.
     let has_rich = detail.map(|d| {
         d.get("isImage").and_then(|v| v.as_bool()).unwrap_or(false)
             || d.get("isDataFrame").and_then(|v| v.as_bool()).unwrap_or(false)
             || detail_str(d, "html").is_some()
+            || d.get("richValue").is_some()
     }).unwrap_or(false);
     if has_rich {
         body = body.child(
@@ -1713,8 +1822,8 @@ fn render_detail_drawer(
 
     if is_editing_this {
         let ent = read_ui(|u| u.edit_input.clone());
-        let rn_cancel = root_name.clone();
-        let rn_apply = root_name.clone();
+        let rn_cancel = target_path_expr.clone();
+        let rn_apply = target_path_expr.clone();
         let mut input_line = div()
             .w_full()
             .flex()
@@ -1726,7 +1835,7 @@ fn render_detail_drawer(
                     .font_family(FONT_MONO)
                     .text_size(px(10.5))
                     .text_color(accent)
-                    .child(format!("{} =", root_name)),
+                    .child(format!("{} =", target_path_expr)),
             );
         if let Some(ent) = ent {
             input_line = input_line.child(
@@ -1755,9 +1864,10 @@ fn render_detail_drawer(
                         this.inspect_state.edit_buffer.clone()
                     };
                     if !expr.trim().is_empty() {
+                        // Queue tracked inspect.assign only; bridge response handler refreshes namespace on success
+                        // and preserves editing state + shows error on failure.
+                        this.inspect_state.eval_result = None;
                         this.assign_var(&rn_apply, &expr, cx);
-                        refresh_namespace_for(this, target_agent_idx, cx);
-                        request_inspect_detail_for(this, target_agent_idx, &rn_apply, cx);
                     }
                 },
             )
@@ -1779,8 +1889,8 @@ fn render_detail_drawer(
     }
 
     if is_confirming_this {
-        let rn_del = root_name.clone();
-        let rn_cancel = root_name.clone();
+        let rn_del = target_path_expr.clone();
+        let rn_cancel = target_path_expr.clone();
         body = body.child(
             div()
                 .w_full()
@@ -1814,11 +1924,10 @@ fn render_detail_drawer(
                             text_primary, error, error, error,
                             "Confirm delete from namespace".to_string(), cx,
                             move |this, cx| {
+                                // Queue tracked inspect.delete only; keep UI state until RPC ack so failure
+                                // never clears selection or hides the error.
+                                this.inspect_state.eval_result = None;
                                 this.delete_var(&rn_del, cx);
-                                refresh_namespace_for(this, target_agent_idx, cx);
-                                this.inspect_state.selected_var = None;
-                                set_selected_detail_var(None, None);
-                                this.inspect_state.confirm_delete = None;
                                 cx.notify();
                             },
                         ))
@@ -1881,8 +1990,30 @@ fn render_detail_drawer(
         if let Some(d) = detail {
             let child_vals = d.get("children").and_then(|v| v.as_array())
                 .or_else(|| d.get("items").and_then(|v| v.as_array()));
-            if let Some(items) = child_vals {
-                if !items.is_empty() {
+            if let Some(items) = child_vals.filter(|a| !a.is_empty()) {
+                let type_lbl = detail_str(d, "type").unwrap_or("object");
+                let repr_s = detail_str(d, "repr").unwrap_or("");
+                let mut wrap_obj = serde_json::Map::new();
+                wrap_obj.insert("name".into(), serde_json::json!(sel_path.clone()));
+                wrap_obj.insert("children".into(), serde_json::Value::Array(items.clone()));
+                wrap_obj.insert("type".into(), serde_json::json!(type_lbl));
+                wrap_obj.insert("repr".into(), serde_json::json!(repr_s));
+                let mut rv = crate::components::rich_value::RichValue::from_json_with_root(
+                    &serde_json::Value::Object(wrap_obj),
+                    &sel_path,
+                );
+                if !rv.is_structured() {
+                    if let Some(vv) = d.get("value") {
+                        let cand = crate::components::rich_value::RichValue::from_json_with_root(vv, &sel_path);
+                        if cand.is_structured() { rv = cand; }
+                    }
+                }
+                if rv.is_structured() {
+                    let inst = format!("insp-{}-{}", target_agent_idx, sel_path);
+                    let rv_state = crate::components::rich_value::RichViewState::new(inst);
+                    body = body.child(crate::components::rich_value::render_value_explorer(&rv, &rv_state, cx));
+                    rendered_detail = true;
+                } else {
                     let mut list = div().w_full().flex().flex_col().gap(px(2.)).font_family(FONT_MONO).text_size(px(10.));
                     for it in items.iter().take(200) {
                         let k = it.get("name").and_then(|v| v.as_str())
@@ -1927,22 +2058,43 @@ fn render_detail_drawer(
                 body = body.child(div().text_size(px(10.)).text_color(text_muted).child("Loading from kernel..."));
             } else {
                 if let Some(err) = detail_str(d, "error") {
-                    body = body.child(div().text_size(px(10.)).text_color(error).child(err.to_string()));
+                    body = body.child(div().id("insp-detail-error").debug_selector(|| "insp-detail-error".to_string()).text_size(px(10.)).text_color(error).child(err.to_string()));
                 } else {
-                    body = body.child(
-                        div()
-                            .w_full()
-                            .px_2()
-                            .py_1p5()
-                            .rounded(px(4.))
-                            .bg(bg_code)
-                            .border_1()
-                            .border_color(border_str)
-                            .font_family(FONT_MONO)
-                            .text_size(px(10.5))
-                            .text_color(text_primary)
-                            .child(repr),
-                    );
+                    let mut rv = crate::components::rich_value::RichValue::from_text_repr(&repr);
+                    // Merge rich entries from backend detail children if present (legacy inspect detail)
+
+                    let has_children_items = d.get("children").and_then(|c| c.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
+                    if has_children_items {
+                        let items_json: Vec<serde_json::Value> = d.get("children").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+                        rv = crate::components::rich_value::RichValue::from_json_with_root(
+                            &serde_json::Value::Object(serde_json::Map::from_iter([
+                                ("name".to_string(), serde_json::Value::String(sel_path.clone())),
+                                ("children".to_string(), serde_json::Value::Array(items_json)),
+                                ("type".to_string(), serde_json::Value::String(type_label.to_string())),
+                                ("repr".to_string(), serde_json::Value::String(repr.clone())),
+                            ])),
+                            "$",
+                        );
+                    }
+                    if rv.is_structured() {
+                        let rv_state = crate::components::rich_value::RichViewState::new(format!("insp-{}-{}", target_agent_idx, sel_path));
+                        body = body.child(crate::components::rich_value::render_value_explorer(&rv, &rv_state, cx));
+                    } else {
+                        body = body.child(
+                            div()
+                                .w_full()
+                                .px_2()
+                                .py_1p5()
+                                .rounded(px(4.))
+                                .bg(bg_code)
+                                .border_1()
+                                .border_color(border_str)
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.5))
+                                .text_color(text_primary)
+                                .child(rv.display_raw_text()),
+                        );
+                    }
                 }
             }
         } else if !connected {
@@ -2249,7 +2401,11 @@ pub fn render_inspect_for_agent(
     ensure_inputs(cx);
     let p = app.theme().clone();
     let state = &app.inspect_state;
-    let target_agent_idx = state.target_agent_idx.unwrap_or(agent_idx);
+    let mut target_agent_idx = state.target_agent_idx.unwrap_or(agent_idx);
+    if target_agent_idx >= app.sessions.len() && !app.sessions.is_empty() {
+        target_agent_idx = agent_idx.min(app.sessions.len() - 1);
+    }
+    // Locked target (state.target_agent_idx = Some(t)) never falls back to another pane/agent.
 
     div()
         .w_full()
@@ -2287,4 +2443,44 @@ pub fn render_inspect_panel(
     cx: &mut Context<PrimeAgentApp>,
 ) -> impl gpui_kit::IntoElement {
     render_inspect_for_agent(app, agent_idx, cx)
+}
+/// Build a GPUI Tooltip builder for variable value hints (used by code cell interactive variable spans).
+pub fn tooltip_for_var(text: String) -> impl Fn(&mut gpui_kit::Window, &mut gpui_kit::App) -> gpui_kit::AnyView + 'static {
+    tip(text)
+}
+
+fn join_var_path(parent: &str, child: &str) -> String {
+    if parent.is_empty() { return child.to_string(); }
+    if child.starts_with('[') && child.ends_with(']') {
+        return format!("{}{}", parent, child);
+    }
+    if (child.starts_with('\'') && child.ends_with('\'') && child.len() >= 2)
+        || (child.starts_with('"') && child.ends_with('"') && child.len() >= 2)
+    {
+        return format!("{}[{}]", parent, child);
+    }
+    let is_ident = child.chars().enumerate().all(|(i, c)| {
+        if i == 0 { c.is_alphabetic() || c == '_' } else { c.is_alphanumeric() || c == '_' }
+    }) && !child.is_empty();
+    if is_ident {
+        format!("{}.{}", parent, child)
+    } else {
+        let lit = serde_json::to_string(child).unwrap_or_else(|_| format!("{:?}", child));
+        format!("{}[{}]", parent, lit)
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) fn qa_test_edit_input_entity() -> Option<Entity<InputState>> {
+    read_ui(|u| u.edit_input.clone())
+}
+
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) fn qa_test_filter_input_entity() -> Option<Entity<InputState>> {
+    read_ui(|u| u.filter_input.clone())
+}
+
+#[cfg(all(test, feature = "test-support"))]
+pub(crate) fn qa_test_set_selected_detail(var: Option<String>, agent_idx: Option<usize>) {
+    set_selected_detail_var(var, agent_idx);
 }

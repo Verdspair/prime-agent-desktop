@@ -95,7 +95,10 @@ impl BridgeClient {
                             std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut avail, std::ptr::null_mut(),
                         )
                     };
-                    let _ = ok;
+                    if ok == 0 {
+                        let _ = evt_tx.send(BridgeEvent::Disconnected("named pipe closed or broken".into()));
+                        return;
+                    }
                     // Use AsRawHandle properly below via wrapper:
                     if avail > 0 {
                         let mut tmp = vec![0u8; (avail as usize).min(65536)];
@@ -162,6 +165,27 @@ impl BridgeClient {
         let id = format!("req-{}", self.seq.fetch_add(1, Ordering::Relaxed));
         self.send_with_id(method, params, &id)?;
         Ok(id)
+    }
+
+    /// Send a JSON-RPC request whose response is delivered directly to the returned receiver channel.
+    /// Responses matched by `pending` are removed from the map and never forwarded to `poll_events()`.
+    pub fn send_request_with_channel(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(String, mpsc::Receiver<(bool, Value, Option<String>)>), String> {
+        let id = format!("req-{}", self.seq.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = mpsc::channel();
+        if let Ok(mut map) = self.pending.lock() {
+            map.insert(id.clone(), tx);
+        } else {
+            return Err("pending request map poisoned".into());
+        }
+        if let Err(e) = self.send_with_id(method, params, &id) {
+            if let Ok(mut map) = self.pending.lock() { map.remove(&id); }
+            return Err(e);
+        }
+        Ok((id, rx))
     }
 
     fn send_with_id(&self, method: &str, params: Value, id: &str) -> Result<(), String> {

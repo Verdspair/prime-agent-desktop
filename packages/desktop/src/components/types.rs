@@ -29,6 +29,8 @@ pub enum UiAction {
 
 #[derive(Clone, Debug)]
 pub struct ComposerProps {
+    pub leaf_id: String,
+    pub agent_idx: usize,
     pub model_name: String,
     pub thinking_level: String,        // low | high | xhigh | max
     pub ctx_percent: Option<u32>,      // None when compacted/unknown (show dashed ring, not 0%)

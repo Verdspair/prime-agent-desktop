@@ -17,6 +17,7 @@ pub struct VarNode {
 #[derive(Clone, Debug)]
 pub enum Block {
     UserText { text: String, time: String },
+    Thinking { text: String },
     AssistantText { text: String },
     AgentMessage {
         direction: String, // "in" or "out"
@@ -157,18 +158,41 @@ impl AgentSessionData {
 
 /// Extract a human-readable model label (`id` or `name`, optionally `provider/id`) from a model value.
 pub fn extract_model_label(model: Option<&serde_json::Value>) -> Option<String> {
+    extract_canonical_model(model)
+}
+
+/// Canonical model identifier used consistently across `sessions.list`,
+/// `get_connection_state`, `session.stats`, slash responses, and `select_model`:
+/// always `"<provider>/<id>"` when a provider is known, else the bare id.
+pub fn extract_canonical_model(model: Option<&serde_json::Value>) -> Option<String> {
     let v = model?;
+    let provider = v
+        .get("provider")
+        .or_else(|| v.get("providerId"))
+        .and_then(|p| p.as_str())
+        .map(str::trim)
+        .unwrap_or("");
     if let Some(s) = v.as_str() {
         let s = s.trim();
-        return if s.is_empty() { None } else { Some(s.to_string()) };
+        if s.is_empty() {
+            return None;
+        }
+        return Some(if !provider.is_empty() && !s.contains('/') {
+            format!("{}/{}", provider, s)
+        } else {
+            s.to_string()
+        });
     }
     let id = v.get("id").and_then(|x| x.as_str())
         .or_else(|| v.get("modelId").and_then(|x| x.as_str()))
-        .unwrap_or("");
-    let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        .unwrap_or("")
+        .trim();
+    let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").trim();
     let label = if !id.is_empty() { id } else { name };
     if label.is_empty() {
         None
+    } else if !provider.is_empty() && !label.contains('/') {
+        Some(format!("{}/{}", provider, label))
     } else {
         Some(label.to_string())
     }

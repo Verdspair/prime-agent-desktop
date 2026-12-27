@@ -1,0 +1,1091 @@
+//! Global Command Palette (`Ctrl+K` / `Ctrl+Shift+P`): fuzzy-ranked command, session,
+//! model, slash, theme, and workspace launcher inspired by VS Code and Rex.
+//!
+//! Design notes from research:
+//! - Uses the TUI's fuzzy scoring philosophy (word-boundary bonus, consecutive-run bonus,
+//!   exact-match bonus, gap penalties) adapted from `packages/tui/src/fuzzy.ts` and pi-gui's
+//!   fzf-style alignment so `p` matches `py` before scattered letters.
+//! - Matching characters in the label are highlighted with `accent` and `SEMIBOLD` via
+//!   `StyledText` runs (never inline hex colors), so users see *why* a row ranked.
+//! - Client-only slash commands (e.g. `/settings`, `/model`, `/tree`) must never be forwarded
+//!   raw to the LLM. `builtin_palette_items` therefore surfaces those as `Action` items and
+//!   keeps only session-routed slash commands in `Slash` items.
+
+use std::cell::{Cell, RefCell};
+use std::ops::Range;
+
+use gpui_kit::component::input::{Enter, Escape, Input, InputState, MoveDown, MoveUp};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::{
+    deferred, div, prelude::*, point, px, AnyElement, AnyView, App, Context, Entity, Focusable, FontWeight,
+    HighlightStyle, Hsla, MouseButton, ScrollHandle, SharedString, StyledText, Window,
+};
+
+use crate::icons::icon;
+use crate::state::PrimeAgentApp;
+use crate::theme::ThemePalette;
+
+const PALETTE_WIDTH: f32 = 620.0;
+const INPUT_HEIGHT: f32 = 44.0;
+const ROW_HEIGHT: f32 = 32.0;
+const MAX_VISIBLE_ROWS: usize = 10;
+
+/// Category of a command palette entry. Visualized via a line SVG icon, never a text badge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PaletteItemKind {
+    Action,
+    Session,
+    Model,
+    Slash,
+    Theme,
+    Workspace,
+}
+
+impl PaletteItemKind {
+    fn icon_name(self) -> &'static str {
+        match self {
+            Self::Action => "zap",
+            Self::Session => "message",
+            Self::Model => "cpu",
+            Self::Slash => "code",
+            Self::Theme => "palette",
+            Self::Workspace => "folder",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Action => 0,
+            Self::Session => 1,
+            Self::Model => 2,
+            Self::Slash => 3,
+            Self::Theme => 4,
+            Self::Workspace => 5,
+        }
+    }
+
+    fn from_index(i: usize) -> Self {
+        match i {
+            0 => Self::Action,
+            1 => Self::Session,
+            2 => Self::Model,
+            3 => Self::Slash,
+            4 => Self::Theme,
+            _ => Self::Workspace,
+        }
+    }
+
+    fn tooltip_label(self) -> &'static str {
+        match self {
+            Self::Action => "Filter: Actions",
+            Self::Session => "Filter: Sessions",
+            Self::Model => "Filter: Models",
+            Self::Slash => "Filter: Slash commands",
+            Self::Theme => "Filter: Themes",
+            Self::Workspace => "Filter: Workspaces",
+        }
+    }
+}
+
+/// One selectable entry in the command palette.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteItem {
+    pub id: String,
+    pub label: String,
+    pub hint: String,
+    pub kind: PaletteItemKind,
+    pub payload: String,
+}
+
+thread_local! {
+    static PALETTE_OPEN: Cell<bool> = const { Cell::new(false) };
+    static PENDING_PALETTE_CHOICE: RefCell<Option<PaletteItem>> = const { RefCell::new(None) };
+    static SELECTED_IDX: Cell<usize> = const { Cell::new(0) };
+    static LAST_EXTERNAL_IDX: Cell<usize> = const { Cell::new(usize::MAX) };
+    static LAST_QUERY_SNAPSHOT: RefCell<String> = const { RefCell::new(String::new()) };
+    static KIND_FILTER: Cell<Option<usize>> = const { Cell::new(None) };
+    static PALETTE_SCROLL: RefCell<ScrollHandle> = RefCell::new(ScrollHandle::new());
+    static PREVIOUS_QUERY_LEN: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Whether the command palette overlay is open.
+pub fn command_palette_is_open() -> bool {
+    PALETTE_OPEN.with(|o| o.get())
+}
+
+/// Open or close the command palette. Opening resets selection and scroll to top.
+pub fn set_command_palette_open(open: bool) {
+    let prev = PALETTE_OPEN.with(|o| o.replace(open));
+    if open && !prev {
+        SELECTED_IDX.with(|s| s.set(0));
+        KIND_FILTER.with(|k| k.set(None));
+        PALETTE_SCROLL.with(|s| s.borrow().set_offset(point(px(0.), px(0.))));
+    }
+}
+
+/// Toggle the command palette and notify GPUI so the window redraws immediately.
+pub fn toggle_command_palette(cx: &mut Context<PrimeAgentApp>) {
+    let next = !command_palette_is_open();
+    set_command_palette_open(next);
+    cx.notify();
+}
+
+/// Focus the palette input entity on the next frame without borrowing it during render.
+pub fn focus_command_palette_input(input: &Entity<InputState>, cx: &mut Context<PrimeAgentApp>) {
+    let target = input.clone();
+    let view = cx.entity().downgrade();
+    if let Some(h) = cx.windows().into_iter().next() {
+        let _ = h.update(cx, |_v, window, cx_app| {
+            window.defer(cx_app, move |window, app| {
+                if command_palette_is_open() {
+                    target.update(app, |st, c| st.focus(window, c));
+                }
+                view.update(app, |_this, c| c.notify()).ok();
+            });
+        });
+    }
+}
+
+/// Take the item selected by click or Enter. Returns `None` once consumed.
+pub fn take_pending_palette_choice() -> Option<PaletteItem> {
+    PENDING_PALETTE_CHOICE.with(|p| p.borrow_mut().take())
+}
+
+/// Current keyboard selection index within the filtered list.
+pub fn palette_selected_index() -> usize {
+    SELECTED_IDX.with(|s| s.get())
+}
+
+/// Set the keyboard selection index from the host (e.g. external arrow handling).
+pub fn set_palette_selected_index(idx: usize) {
+    SELECTED_IDX.with(|s| s.set(idx));
+    LAST_EXTERNAL_IDX.with(|l| l.set(idx));
+}
+
+fn enqueue_choice(item: PaletteItem, cx: &mut Context<PrimeAgentApp>) {
+    PENDING_PALETTE_CHOICE.with(|p| *p.borrow_mut() = Some(item));
+    set_command_palette_open(false);
+    cx.notify();
+}
+
+// ---------------------------------------------------------------------------
+// Fuzzy matching (aligned with TUI `fuzzy.ts` scoring conventions)
+// ---------------------------------------------------------------------------
+
+fn is_word_sep(ch: char) -> bool {
+    matches!(ch, ' ' | '-' | '_' | '.' | '/' | '\\' | ':')
+}
+
+/// Score a single query token against a single text field.
+/// Returns `(score, matched_char_indices)` where lower score is better.
+/// Exact and prefix matches win, then word boundaries, then consecutive runs.
+pub fn fuzzy_score_token(query: &str, text: &str) -> Option<(f64, Vec<usize>)> {
+    if query.is_empty() {
+        return Some((0.0, Vec::new()));
+    }
+
+    // 1. Exact match shortcut.
+    if query.eq_ignore_ascii_case(text) {
+        return Some((-1000.0, (0..query.chars().count()).collect()));
+    }
+
+    // 2. Direct substring match gets top priority (VS Code behavior: contiguous > scattered).
+    let q_low = query.to_lowercase();
+    let t_low = text.to_lowercase();
+    if let Some(pos) = t_low.find(&q_low) {
+        // Byte offset to char index
+        let char_start = text[..pos].chars().count();
+        let qlen = q_low.chars().count();
+        let positions: Vec<usize> = (char_start..char_start + qlen).collect();
+        let boundary_bonus = if char_start == 0 {
+            -80.0
+        } else {
+            let prev_char = text[..pos].chars().last().unwrap_or(' ');
+            if is_word_sep(prev_char) || prev_char == '/' || prev_char == '\\' {
+                -60.0
+            } else {
+                -20.0
+            }
+        };
+        let score = -220.0 + boundary_bonus + (char_start as f64 * 0.5) + (text.len() as f64 * 0.15);
+        return Some((score, positions));
+    }
+
+    // 3. Subsequence alignment with DP-lite greedy best boundary + consecutive bonus.
+    // Use character vectors for Unicode-safe matching (Chinese/CJK labels work too).
+    let q_chars: Vec<char> = q_low.chars().collect();
+    let t_chars: Vec<char> = t_low.chars().collect();
+    let t_orig_chars: Vec<char> = text.chars().collect();
+    if q_chars.len() > t_chars.len() || q_chars.is_empty() {
+        return None;
+    }
+
+    // Dynamic programming over (query_idx, text_idx) to find true best alignment.
+    // n_q is usually <= 32; cap work gracefully for pathological input.
+    let nq = q_chars.len();
+    let nt = t_chars.len();
+    const INF: f64 = f64::INFINITY;
+    let mut prev = vec![INF; nt];
+    let mut cur = vec![INF; nt];
+    let mut back: Vec<Vec<usize>> = vec![vec![usize::MAX; nt]; nq];
+
+    // Precompute boundary bonus per text char
+    let mut bonus = vec![0.0f64; nt];
+    for j in 0..nt {
+        let b = if j == 0 {
+            -18.0
+        } else {
+            let prev_c = t_orig_chars[j - 1];
+            let curr_c = t_orig_chars[j];
+            if is_word_sep(prev_c) {
+                -14.0
+            } else if prev_c.is_lowercase() && curr_c.is_uppercase() {
+                -10.0
+            } else {
+                0.0
+            }
+        };
+        bonus[j] = b;
+    }
+
+    for j in 0..nt {
+        if t_chars[j] == q_chars[0] {
+            prev[j] = bonus[j] + (j as f64 * 0.25);
+        }
+    }
+
+    for qi in 1..nq {
+        cur.fill(INF);
+        // Track best j' < j of prev[j'] - penalty for gap
+        let mut best_idx = usize::MAX;
+        let mut best_pen = INF;
+        for j in 0..nt {
+            if j > 0 {
+                // Update running best for non-consecutive transitions from rows < j-1
+                if j >= 2 {
+                    let cand_idx = j - 2;
+                    let cand_pen = prev[cand_idx] + 2.0 * (j - cand_idx - 1) as f64;
+                    if cand_pen < best_pen {
+                        best_pen = cand_pen;
+                        best_idx = cand_idx;
+                    }
+                }
+                // Allow update when j-1 eligible (will be picked via gap=1 case below)
+            }
+            let mut best_for_j = INF;
+            let mut best_from = usize::MAX;
+
+            // Non-consecutive from best_idx
+            if best_for_j > best_pen && best_idx != usize::MAX {
+                best_for_j = best_pen;
+                best_from = best_idx;
+            }
+
+            // Consecutive from j-1
+            if j >= 1 && prev[j - 1] < INF {
+                let consec_score = prev[j - 1] - 5.0 + (j as f64 * 0.08);
+                if consec_score < best_for_j {
+                    best_for_j = consec_score;
+                    best_from = j - 1;
+                }
+            }
+
+            if t_chars[j] == q_chars[qi] && best_for_j < INF {
+                cur[j] = best_for_j + bonus[j] + (j as f64 * 0.1);
+                back[qi][j] = best_from;
+            }
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+
+    let mut best_last = usize::MAX;
+    let mut best_final = INF;
+    for j in 0..nt {
+        if prev[j] < best_final {
+            best_final = prev[j];
+            best_last = j;
+        }
+    }
+    if best_last == usize::MAX || !best_final.is_finite() {
+        return None;
+    }
+    let mut positions = Vec::with_capacity(nq);
+    let mut cur_idx = best_last;
+    for qi in (0..nq).rev() {
+        positions.push(cur_idx);
+        if qi > 0 {
+            let from = back[qi][cur_idx];
+            if from == usize::MAX {
+                return None;
+            }
+            cur_idx = from;
+        }
+    }
+    positions.reverse();
+
+    // Length tie-breaker: shorter field names win (exact concept from pi-gui).
+    Some((best_final + (nt as f64 * 0.35), positions))
+}
+
+/// Multi-field, space-tokenized fuzzy match. All whitespace-separated tokens must match
+/// somewhere across label or hint fields. Label matches score better than hint-only matches.
+fn score_item(query: &str, item: &PaletteItem) -> Option<(f64, Vec<usize>)> {
+    let tokens: Vec<&str> = query.split_whitespace().filter(|t| !t.is_empty()).collect();
+    if tokens.is_empty() {
+        return Some((0.0, Vec::new()));
+    }
+    let mut total = 0.0;
+    let mut positions: Vec<usize> = Vec::new();
+    for token in tokens {
+        let label_hit = fuzzy_score_token(token, &item.label);
+        let hint_hit = if item.hint.is_empty() {
+            None
+        } else {
+            fuzzy_score_token(token, &item.hint).map(|(s, p)| (s + 140.0, p))
+        };
+        let payload_hit = if item.payload.is_empty() {
+            None
+        } else {
+            fuzzy_score_token(token, &item.payload).map(|(s, p)| (s + 260.0, p))
+        };
+        let chosen = [label_hit, hint_hit, payload_hit]
+            .into_iter()
+            .flatten()
+            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        match chosen {
+            Some((s, p)) => {
+                total += s;
+                if p.iter().all(|x| *x < item.label.chars().count()) {
+                    positions.extend(p);
+                }
+            }
+            None => return None,
+        }
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    // Exact/prefix boost when query (without spaces) is a prefix of label without spaces.
+    let compact_q: String = query.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact_label: String = item.label.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact_label.to_lowercase().starts_with(&compact_q.to_lowercase()) {
+        total -= 40.0;
+    }
+    Some((total, positions))
+}
+
+fn rank_items(items: &[PaletteItem], query: &str, kind_filter: Option<usize>) -> Vec<(usize, Vec<usize>)> {
+    let mut scored: Vec<(usize, f64, usize, Vec<usize>)> = Vec::with_capacity(items.len());
+    let has_query = !query.trim().is_empty();
+    for (idx, item) in items.iter().enumerate() {
+        if let Some(kf) = kind_filter {
+            if item.kind.index() != kf {
+                continue;
+            }
+        }
+        if let Some((score, pos)) = score_item(query, item) {
+            scored.push((idx, score, item.kind.index(), pos));
+        }
+    }
+    if has_query {
+        // Sort by score, then preserve original input order (stable MRU ordering from caller).
+        scored.sort_by(|a, b| {
+            a.1.partial_cmp(&b.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+    } else {
+        scored.sort_by_key(|entry| entry.0);
+    }
+    scored.into_iter().map(|(i, _, _, pos)| (i, pos)).collect()
+}
+
+fn highlight_ranges_for_chars(label: &str, positions: &[usize]) -> Vec<Range<usize>> {
+    let mut byte_pos: Vec<usize> = Vec::with_capacity(positions.len());
+    let char_count = label.chars().count();
+    for &p in positions {
+        if p >= char_count {
+            continue;
+        }
+        // Convert char index to byte offset
+        if let Some((byte_off, _)) = label.char_indices().nth(p) {
+            byte_pos.push(byte_off);
+        }
+    }
+    byte_pos.sort_unstable();
+    byte_pos.dedup();
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for start in byte_pos {
+        let ch = label[start..].chars().next().unwrap_or(' ');
+        let end = start + ch.len_utf8();
+        if let Some(last) = out.last_mut() {
+            if last.end == start {
+                last.end = end;
+                continue;
+            }
+        }
+        out.push(start..end);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Built-in catalog builder (optional convenience for main integration)
+// ---------------------------------------------------------------------------
+
+/// Build a rich, truthful default item catalog from live `PrimeAgentApp` fields.
+///
+/// Payload conventions for `PaletteItemKind::Action`:
+/// `new_session`, `open_workspace`, `new_folder_workspace`, `clone_repo`, `open_settings`,
+/// `toggle_sidebar`, `cycle_theme`, `split_right`, `split_down`, `close_pane`, `undo_close_pane`,
+/// `abort_agent`, `fork_session`, `switch_model`, `switch_theme`, `cycle_thinking`.
+///
+/// `PaletteItemKind::Slash` payloads are raw `/cmd` strings safe to route via session prompt
+/// (or host slash dispatcher). Client-only TUI commands are emitted as `Action` items instead.
+pub fn builtin_palette_items(app: &PrimeAgentApp, recent_workspaces: &[String]) -> Vec<PaletteItem> {
+    let mut out: Vec<PaletteItem> = Vec::new();
+
+    let actions: [(&str, &str, &str); 17] = [
+        ("new_session", "New session in current workspace", "Ctrl+N"),
+        ("open_workspace", "Open folder as workspace...", "Workspace"),
+        ("new_folder_workspace", "New project folder and open...", "Workspace"),
+        ("clone_repo", "Clone git repository into workspace...", "Workspace"),
+        ("open_settings", "Open Settings", "Ctrl+,"),
+        ("toggle_sidebar", "Toggle workspace sidebar", "Alt+/"),
+        ("switch_model", "Select model for focused session", app.model_name.as_str()),
+        ("cycle_thinking", "Cycle reasoning effort (thinking level)", app.thinking_level.as_str()),
+        ("abort_agent", "Interrupt current agent turn", "Esc"),
+        ("fork_session", "Fork session from a user message", "/fork"),
+        ("compact_context", "Compact current session context", "/compact"),
+        ("switch_theme", "Switch color theme", "Ctrl+Shift+T"),
+        ("split_right", "Split focused pane horizontally", "Alt+D"),
+        ("split_down", "Split focused pane vertically", "Alt+Shift+D"),
+        ("close_pane", "Close focused pane (detach only, keeps agent alive)", "Ctrl+Shift+W"),
+        ("undo_close_pane", "Undo last pane close", "Ctrl+Alt+Z"),
+        ("clear_palette_filter", "Show all command types", "Esc"),
+    ];
+    for (payload, label, hint) in actions {
+        out.push(PaletteItem {
+            id: format!("action:{}", payload),
+            label: label.to_string(),
+            hint: hint.to_string(),
+            kind: PaletteItemKind::Action,
+            payload: payload.to_string(),
+        });
+    }
+
+    // Session-routed slash commands from official BUILTIN_SLASH_COMMANDS.
+    // Client-only slash commands are already mapped to GUI Actions above, never sent raw to LLM.
+    let session_slashes: [(&str, &str, &str); 16] = [
+        ("compact", "Compact context with optional focus instructions", "session"),
+        ("refine", "Refine continual harness notes, skills, memory", "session"),
+        ("goal", "Set or view persistent goal", "session"),
+        ("autonomous", "Configure autonomous budget and loop", "session"),
+        ("py", "Execute Python directly in the shared IPython kernel", "kernel"),
+        ("effort", "Set reasoning effort level", "thinking"),
+        ("thinking", "Set reasoning effort level (alias)", "thinking"),
+        ("export", "Export session to HTML or JSONL", "session"),
+        ("name", "Set or show session display name", "session"),
+        ("tree", "Navigate session branch tree", "session"),
+        ("clone", "Duplicate session at current position", "session"),
+        ("context", "Show token, cost, and context usage", "session"),
+        ("heartbeat", "Set or view persistent heartbeat schedule", "session"),
+        ("heartbeats", "View and manage heartbeats", "session"),
+        ("btw", "Ask a side question outside the main context", "session"),
+        ("system-prompt", "Show exact system prompt sent to model", "session"),
+    ];
+    for (cmd, desc, tag) in session_slashes {
+        out.push(PaletteItem {
+            id: format!("slash:{}", cmd),
+            label: format!("/{}", cmd),
+            hint: if cmd == "compact" || cmd == "refine" || cmd == "goal" || cmd == "autonomous" {
+                desc.to_string()
+            } else {
+                format!("{} | {}", desc, tag)
+            },
+            kind: PaletteItemKind::Slash,
+            payload: format!("/{}", cmd),
+        });
+    }
+
+    // Active sessions (MRU order supplied by `app.sessions` iteration order).
+    for (idx, s) in app.sessions.iter().enumerate() {
+        let cwd_name = last_path_component(&s.cwd);
+        let mut hint = String::new();
+        if let Some(ctx) = s.ctx_percent {
+            hint.push_str(&format!("{}%", ctx));
+        } else {
+            hint.push_str("--%");
+        }
+        if !cwd_name.is_empty() {
+            hint.push_str(&format!(" | {}", cwd_name));
+        }
+        out.push(PaletteItem {
+            id: format!("session:{}", idx),
+            label: s.name.clone(),
+            hint,
+            kind: PaletteItemKind::Session,
+            payload: format!("{}", idx),
+        });
+    }
+
+    // Models from available_models.
+    for m in &app.available_models {
+        let is_current = m == &app.model_name;
+        out.push(PaletteItem {
+            id: format!("model:{}", m),
+            label: m.clone(),
+            hint: if is_current { "current".to_string() } else { String::new() },
+            kind: PaletteItemKind::Model,
+            payload: m.clone(),
+        });
+    }
+
+    // Themes.
+    for (i, theme) in app.themes.iter().enumerate() {
+        let current = i == app.theme_idx % app.themes.len().max(1);
+        out.push(PaletteItem {
+            id: format!("theme:{}", i),
+            label: theme.name.clone(),
+            hint: if current { "active".to_string() } else { String::new() },
+            kind: PaletteItemKind::Theme,
+            payload: format!("{}", i),
+        });
+    }
+
+    // Recent workspace cwd paths.
+    for path in recent_workspaces {
+        let p = path.trim();
+        if p.is_empty() {
+            continue;
+        }
+        out.push(PaletteItem {
+            id: format!("workspace:{}", p),
+            label: last_path_component(p),
+            hint: p.to_string(),
+            kind: PaletteItemKind::Workspace,
+            payload: p.to_string(),
+        });
+    }
+
+    out
+}
+
+fn last_path_component(path: &str) -> String {
+    let t = path.trim().trim_end_matches(['\\', '/']);
+    if t.is_empty() {
+        return "Workspace".to_string();
+    }
+    t.rsplit(['\\', '/']).next().unwrap_or(t).to_string()
+}
+
+fn tip(label: &str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let s = label.to_string();
+    move |window, cx| Tooltip::new(s.clone()).build(window, cx)
+}
+
+fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
+    c.a = a;
+    c
+}
+
+// ---------------------------------------------------------------------------
+// Main renderer
+// ---------------------------------------------------------------------------
+
+/// Render the VS Code-style top-center floating command palette.
+///
+/// `selected_idx` is synced with the internal keyboard cursor whenever the host changes it;
+/// arrow keys handled inside the overlay update the internal cursor and call `cx.notify()`.
+/// Pressing `Enter` pushes the highlighted item into `PENDING_PALETTE_CHOICE` and closes.
+pub fn render_command_palette(
+    query_input: &Entity<InputState>,
+    items: &[PaletteItem],
+    selected_idx: usize,
+    p: &ThemePalette,
+    cx: &mut Context<PrimeAgentApp>,
+) -> AnyElement {
+    // Sync selection with external index changes, and reset to 0 when query changes.
+    let query = query_input.read(cx).value().to_string();
+    let prev_query = LAST_QUERY_SNAPSHOT.with(|q| q.borrow().clone());
+    if prev_query != query {
+        LAST_QUERY_SNAPSHOT.with(|q| *q.borrow_mut() = query.clone());
+        SELECTED_IDX.with(|s| s.set(0));
+        LAST_EXTERNAL_IDX.with(|l| l.set(0));
+    } else if selected_idx != LAST_EXTERNAL_IDX.with(|l| l.get()) {
+        SELECTED_IDX.with(|s| s.set(selected_idx));
+        LAST_EXTERNAL_IDX.with(|l| l.set(selected_idx));
+    }
+
+    let kind_filter = KIND_FILTER.with(|k| k.get());
+    let ranked = rank_items(items, &query, kind_filter);
+    let total = ranked.len();
+    let cur_sel = SELECTED_IDX.with(|s| s.get());
+    let cur_sel = if total == 0 { 0 } else { cur_sel.min(total - 1) };
+    SELECTED_IDX.with(|s| s.set(cur_sel));
+
+    // Keep selection visible inside the 10-row scroll window using pure ScrollHandle offset math
+    // (avoids calling scroll_to_item during render with stale child indices).
+    if total > 0 {
+        let sh = PALETTE_SCROLL.with(|s| s.borrow().clone());
+        let row_step_px = ROW_HEIGHT;
+        let cur_off_y = sh.offset().y.to_f64() as f32;
+        let top_row = (-cur_off_y / row_step_px).floor().max(0.0) as usize;
+        let visible_rows = MAX_VISIBLE_ROWS.min(total.max(1));
+        let new_off_y: Option<f32> = if cur_sel < top_row {
+            Some(-(cur_sel as f32) * row_step_px)
+        } else if cur_sel >= top_row + visible_rows {
+            Some(-((cur_sel + 1 - visible_rows) as f32) * row_step_px)
+        } else {
+            None
+        };
+        if let Some(y) = new_off_y {
+            sh.set_offset(point(px(0.), px(y)));
+        }
+    }
+
+    let bg_elevated = p.c(&p.bg_elevated);
+    let bg_input = p.c(&p.bg_input);
+    let bg_hover = p.c(&p.bg_hover);
+    let bg_active = p.c(&p.bg_active);
+    let border_subtle = p.c(&p.border_subtle);
+    let border_strong = p.c(&p.border_strong);
+    let text_primary = p.c(&p.text_primary);
+    let text_secondary = p.c(&p.text_secondary);
+    let text_muted = p.c(&p.text_muted);
+    let text_faint = p.c(&p.text_faint);
+    let accent = p.c(&p.accent);
+
+    // Filter pills (icon-only, 6 kind icons + optional All reset via active icon click).
+    let mut filter_bar = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.))
+        .flex_shrink_0();
+
+    for k in 0..6usize {
+        let kind = PaletteItemKind::from_index(k);
+        let active = kind_filter == Some(k);
+        let fg = if active { accent } else { text_faint };
+        let bg = if active { p.c(&p.accent_soft) } else { bg_elevated };
+        let bg_hover = bg_hover;
+        filter_bar = filter_bar.child(
+            div()
+                .id(SharedString::from(format!("palette-kind-filter-{}", k)))
+                .w(px(24.))
+                .h(px(24.))
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(bg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(bg_hover))
+                .tooltip(tip(kind.tooltip_label()))
+                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                    KIND_FILTER.with(|kf| {
+                        let next = if kf.get() == Some(k) { None } else { Some(k) };
+                        kf.set(next);
+                    });
+                    SELECTED_IDX.with(|s| s.set(0));
+                    PALETTE_SCROLL.with(|s| s.borrow().set_offset(point(px(0.), px(0.))));
+                    cx.notify();
+                }))
+                .child(icon(kind.icon_name(), 12., fg)),
+        );
+    }
+
+    // Search input row: 44px height, clean 1px border, no heavy inner input chrome.
+    let input_inner = Input::new(query_input)
+        .w_full()
+        .h(px(INPUT_HEIGHT - 2.))
+        .appearance(true)
+        .bordered(false)
+        .cleanable(true)
+        .bg(bg_input)
+        .text_size(px(13.5))
+        .text_color(text_primary)
+        .prefix(icon("search", 15., text_muted));
+
+    let search_row = div()
+        .id("palette-search-row")
+        .w_full()
+        .h(px(INPUT_HEIGHT))
+        .px(px(12.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .bg(bg_input)
+        .border_b_1()
+        .border_color(border_subtle)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(input_inner),
+        )
+        .child(filter_bar);
+
+    // Results list: at most 10 rows of 32px, direct children of the scroll container so
+    // `ScrollHandle::scroll_to_item` indices match result positions 1:1.
+    let list_height = (total.min(MAX_VISIBLE_ROWS).max(1) as f32) * ROW_HEIGHT + 8.0;
+    let mut results = div()
+        .id("palette-results-scroll")
+        .w_full()
+        .h(px(list_height))
+        .overflow_y_scroll()
+        .track_scroll(&PALETTE_SCROLL.with(|s| s.borrow().clone()))
+        .flex()
+        .flex_col()
+        .p(px(4.))
+        .gap(px(0.));
+
+    if total == 0 {
+        results = results.child(
+            div()
+                .w_full()
+                .h(px(ROW_HEIGHT * 1.5))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.))
+                .text_color(text_muted)
+                .child("No matching commands"),
+        );
+    } else {
+        for (display_idx, (item_idx, positions)) in ranked.iter().enumerate() {
+            let item = &items[*item_idx];
+            let selected = display_idx == cur_sel;
+            let row_bg = if selected { bg_active } else { bg_elevated };
+            let label_color = if selected { text_primary } else { text_secondary };
+            let icon_color = if selected { accent } else { text_muted };
+            let label_str = item.label.clone();
+            let hint_str = item.hint.clone();
+            let item_clone = item.clone();
+            let kind_icon = item.kind.icon_name();
+
+            // Highlight matched characters in accent + semibold.
+            let ranges = highlight_ranges_for_chars(&label_str, positions);
+            let highlights: Vec<(Range<usize>, HighlightStyle)> = ranges
+                .into_iter()
+                .map(|r| {
+                    (
+                        r,
+                        HighlightStyle {
+                            color: Some(accent),
+                            font_weight: Some(FontWeight::SEMIBOLD),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+
+            // Left selected indicator: 2px accent bar via border-left on a wrapper or thin rail div.
+            let row = div()
+                .id(SharedString::from(format!("palette-row-{}", display_idx)))
+                .w_full()
+                .h(px(ROW_HEIGHT))
+                .flex_shrink_0()
+                .px(px(8.))
+                .rounded(px(5.))
+                .bg(row_bg)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(9.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(bg_hover))
+                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                    enqueue_choice(item_clone.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .w(px(3.))
+                        .h(px(14.))
+                        .rounded(px(1.5))
+                        .bg(if selected { accent } else { with_alpha(accent, 0.0) })
+                        .flex_shrink_0(),
+                )
+                .child(icon(kind_icon, 14., icon_color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(12.5))
+                        .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                        .text_color(label_color)
+                        .child(StyledText::new(label_str).with_highlights(highlights)),
+                )
+                .when(!hint_str.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(px(260.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(11.))
+                            .text_color(text_faint)
+                            .child(hint_str),
+                    )
+                })
+                .child(icon("corner-down-left", 11., if selected { accent } else { with_alpha(accent, 0.0) }));
+
+            results = results.child(row);
+        }
+    }
+
+    // Minimal footer: keyboard hints in tiny bordered kbd chips + current result count.
+    let kbd_chip = |text: &str| {
+        div()
+            .h(px(17.))
+            .px(px(4.))
+            .rounded(px(3.))
+            .bg(bg_input)
+            .border_1()
+            .border_color(border_subtle)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(10.))
+            .text_color(text_secondary)
+            .child(text.to_string())
+    };
+
+    let footer = div()
+        .w_full()
+        .h(px(26.))
+        .px(px(12.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .border_t_1()
+        .border_color(border_subtle)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(kbd_chip("Up/Down"))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(text_faint)
+                                .child("Select"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(kbd_chip("Enter"))
+                        .child(icon("corner-down-left", 10., text_faint)),
+                )
+                .child(kbd_chip("Esc")),
+        )
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(text_faint)
+                .child(format!("{}/{}", total, items.len())),
+        );
+
+    let input_fh = query_input.read(cx).focus_handle(cx).clone();
+
+    let card = div()
+        .id("command-palette-card").debug_selector(|| "command-palette-card".to_string())
+        .w(px(PALETTE_WIDTH))
+        .max_w_full()
+        .rounded(px(8.))
+        .bg(bg_elevated)
+        .border_1()
+        .border_color(border_strong)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        
+        .capture_action(cx.listener({
+            let items = items.to_vec();
+            move |this, _: &MoveDown, _window, cx| {
+                cx.stop_propagation();
+                let q = LAST_QUERY_SNAPSHOT.with(|q| q.borrow().clone());
+                let kf = KIND_FILTER.with(|k| k.get());
+                let n = rank_items(&items, &q, kf).len();
+                if n > 0 {
+                    let cur = SELECTED_IDX.with(|s| s.get());
+                    let next = (cur + 1) % n;
+                    SELECTED_IDX.with(|s| s.set(next));
+                    PALETTE_SCROLL.with(|s| s.borrow().scroll_to_item(next));
+                    cx.notify();
+                }
+                let _ = this;
+            }
+        }))
+        .capture_action(cx.listener({
+            let items = items.to_vec();
+            move |this, _: &MoveUp, _window, cx| {
+                cx.stop_propagation();
+                let q = LAST_QUERY_SNAPSHOT.with(|q| q.borrow().clone());
+                let kf = KIND_FILTER.with(|k| k.get());
+                let n = rank_items(&items, &q, kf).len();
+                if n > 0 {
+                    let cur = SELECTED_IDX.with(|s| s.get()).min(n - 1);
+                    let next = (cur + n - 1) % n;
+                    SELECTED_IDX.with(|s| s.set(next));
+                    PALETTE_SCROLL.with(|s| s.borrow().scroll_to_item(next));
+                    cx.notify();
+                }
+                let _ = this;
+            }
+        }))
+        .capture_action(cx.listener({
+            let items = items.to_vec();
+            move |_this, _: &Enter, _window, cx| {
+                let q = LAST_QUERY_SNAPSHOT.with(|q| q.borrow().clone());
+                let kf = KIND_FILTER.with(|k| k.get());
+                let ranked_now = rank_items(&items, &q, kf);
+                let cur = SELECTED_IDX.with(|s| s.get());
+                if let Some((item_idx, _)) = ranked_now.get(cur) {
+                    let chosen = items[*item_idx].clone();
+                    enqueue_choice(chosen, cx);
+                } else {
+                    set_command_palette_open(false);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+        }))
+        .capture_action(cx.listener(|_this, _: &Escape, _window, cx| {
+            if KIND_FILTER.with(|k| k.get()).is_some() {
+                KIND_FILTER.with(|k| k.set(None));
+                SELECTED_IDX.with(|s| s.set(0));
+            } else {
+                set_command_palette_open(false);
+            }
+            cx.stop_propagation();
+            cx.notify();
+        }))
+        .capture_key_down(cx.listener({
+            let items = items.to_vec();
+            move |_this, ev: &gpui_kit::KeyDownEvent, _w, cx| {
+                let ks = &ev.keystroke;
+                // Support VS Code / Emacs-style Ctrl+n / Ctrl+p and PageUp/PageDown.
+                let is_ctrl_n = ks.modifiers.control && ks.key.as_str() == "n";
+                let is_ctrl_p = ks.modifiers.control && ks.key.as_str() == "p";
+                if is_ctrl_n || ks.key.as_str() == "pagedown" {
+                    cx.stop_propagation();
+                    let q = LAST_QUERY_SNAPSHOT.with(|q| q.borrow().clone());
+                    let kf = KIND_FILTER.with(|k| k.get());
+                    let n = rank_items(&items, &q, kf).len();
+                    if n > 0 {
+                        let step = if is_ctrl_n { 1 } else { 8 };
+                        let next = (SELECTED_IDX.with(|s| s.get()) + step).min(n - 1);
+                        SELECTED_IDX.with(|s| s.set(next));
+                        PALETTE_SCROLL.with(|s| s.borrow().scroll_to_item(next));
+                        cx.notify();
+                    }
+                } else if is_ctrl_p || ks.key.as_str() == "pageup" {
+                    cx.stop_propagation();
+                    let q = LAST_QUERY_SNAPSHOT.with(|q| q.borrow().clone());
+                    let kf = KIND_FILTER.with(|k| k.get());
+                    let n = rank_items(&items, &q, kf).len();
+                    if n > 0 {
+                        let step = if is_ctrl_p { 1 } else { 8 };
+                        let cur = SELECTED_IDX.with(|s| s.get()).min(n - 1);
+                        let next = cur.saturating_sub(step);
+                        SELECTED_IDX.with(|s| s.set(next));
+                        PALETTE_SCROLL.with(|s| s.borrow().scroll_to_item(next));
+                        cx.notify();
+                    }
+                }
+            }
+        }))
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+        .child(search_row)
+        .child(results)
+        .child(footer);
+
+    // VS Code / pi-gui placement: horizontally centered, `min(14vh, 120px)` from top.
+    // Use `mt` on a flex container aligned to top-center with ~12% top margin via top offset.
+    let mut scrim = p.c(&p.bg_window);
+    scrim.a = 0.42;
+
+    deferred(
+        div()
+            .id("command-palette-backdrop")
+            .absolute()
+            .left(px(0.))
+            .top(px(0.))
+            .size_full()
+            .bg(scrim)
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(96.))
+            .on_click(|_ev, _window, cx: &mut App| {
+                set_command_palette_open(false);
+                cx.refresh_windows();
+            })
+            .child(card),
+    )
+    .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzzy_substring_beats_scattered_and_matches_unicode() {
+        let exact = fuzzy_score_token("model", "model.set").unwrap().0;
+        let scattered = fuzzy_score_token("model", "m-o-d-e-l picker").unwrap().0;
+        assert!(exact < scattered);
+        assert!(fuzzy_score_token("pale", "Command palette").is_some());
+        assert!(fuzzy_score_token("工作", "切换工作区").is_some());
+        assert!(fuzzy_score_token("xyz", "abc").is_none());
+        // Positions are ascending and valid char indices
+        let (_, pos) = fuzzy_score_token("ct", "compact").unwrap();
+        assert!(!pos.is_empty());
+        assert!(pos.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn ranked_items_filter_by_kind_and_query() {
+        let items = vec![
+            PaletteItem { id: "a".into(), label: "Open Settings".into(), hint: "Ctrl+,".into(), kind: PaletteItemKind::Action, payload: "open_settings".into() },
+            PaletteItem { id: "m".into(), label: "gpt-5".into(), hint: "current".into(), kind: PaletteItemKind::Model, payload: "gpt-5".into() },
+        ];
+        let r1 = rank_items(&items, "set", None);
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].0, 0);
+        let r2 = rank_items(&items, "", Some(PaletteItemKind::Model.index()));
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[0].0, 1);
+    }
+}
+
+pub fn clear_palette_kind_filter(cx: &mut gpui_kit::Context<crate::state::PrimeAgentApp>) {
+    KIND_FILTER.with(|k| k.set(None));
+    SELECTED_IDX.with(|s| s.set(0));
+    cx.notify();
+}

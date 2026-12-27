@@ -1,0 +1,510 @@
+{
+  "activity": {
+    "compacting": "Compacting context...",
+    "esc_to_stop": "Esc to stop",
+    "running_tool": "Running %{tool}...",
+    "thinking": "Thinking...",
+    "waking": "Waking session...",
+    "writing_response": "Writing response..."
+  },
+  "app": {
+    "title": "Prime Agent"
+  },
+  "bridge": {
+    "status_label": "Bridge"
+  },
+  "common": {
+    "apply": "Apply",
+    "cancel": "Cancel",
+    "close": "Close",
+    "copy": "Copy",
+    "delete": "Delete",
+    "loading": "Loading...",
+    "no": "No",
+    "ok": "OK",
+    "open": "Open",
+    "rename": "Rename",
+    "save": "Save",
+    "search": "Search",
+    "select": "Select",
+    "yes": "Yes"
+  },
+  "composer": {
+    "attach_tip": "Attach files or images",
+    "context_details_tip": "Context details",
+    "placeholder": "Message agent...  /  type / for commands"
+  },
+  "context": {
+    "session_usage": "Session usage",
+    "summary_calls": "%{count} tool calls",
+    "summary_full": "%{messages} messages, %{calls} tool calls",
+    "summary_messages": "%{count} messages",
+    "title": "Context",
+    "tokens_only": "%{count} tokens",
+    "tokens_usage": "%{used} / %{total} tokens"
+  },
+  "heartbeat": {
+    "create": "Create heartbeat",
+    "empty": "No heartbeats",
+    "minutes_placeholder": "Minutes (e.g. 5)",
+    "new": "New heartbeat",
+    "placeholder": "Heartbeat instruction or prompt"
+  },
+  "inspect": {
+    "added_latest": "Added in latest cell",
+    "changed": "Changed",
+    "click_hint": "Click a variable to inspect; double-click a scalar to edit",
+    "del_confirm": "del %{name}?",
+    "edit_placeholder": "Python expression for value...",
+    "eval_placeholder": "Evaluate expression...",
+    "filter_vars": "Filter variables",
+    "follow_focus": "Follow main focus",
+    "follow_tip": "Target locked to %{target}. Click to follow main focus again.",
+    "image_failed": "Image decode failed",
+    "loading": "Loading from kernel...",
+    "loading_value": "Loading value from kernel...",
+    "modified_latest": "Modified in latest cell",
+    "more_lazy": "+ %{count} more (lazy load from kernel)",
+    "not_in_snapshot": "Not in current namespace snapshot",
+    "pending": "Pending connection...",
+    "pin": "Pin %{name} to Watch (Pinned top section)",
+    "placeholder": "Filter variables by name or type...",
+    "target_tip": "Select Inspect target Agent. Follow Focus tracks the focused conversation; Lock pins Inspect to one kernel.",
+    "unpin": "Unpin %{name} from Pinned",
+    "vars_count": "%{count} vars"
+  },
+  "menu": {
+    "chat": {
+      "copy_full_text": "Copy full text",
+      "copy_selection": "Copy selection",
+      "copy_text": "Copy text",
+      "reply_quote": "Reply / quote selection"
+    }
+  },
+  "model": {
+    "count": "%{count} models",
+    "search_placeholder": "Search models..."
+  },
+  "palette": {
+    "action": {
+      "abort_agent": "Interrupt current agent turn",
+      "clear_filter": "Show all command types",
+      "clone_repo": "Clone git repository into workspace...",
+      "close_pane": "Close focused pane (detach only, keeps agent alive)",
+      "compact_context": "Compact current session context",
+      "cycle_thinking": "Cycle reasoning effort (thinking level)",
+      "fork_session": "Fork session from a user message",
+      "new_folder_workspace": "New project folder and open...",
+      "new_session": "New session in current workspace",
+      "open_settings": "Open Settings",
+      "open_workspace": "Open folder as workspace...",
+      "split_down": "Split focused pane vertically",
+      "split_right": "Split focused pane horizontally",
+      "switch_model": "Select model for focused session",
+      "switch_theme": "Switch color theme",
+      "toggle_sidebar": "Toggle workspace sidebar",
+      "undo_close_pane": "Undo last pane close"
+    },
+    "empty": "No matching commands",
+    "filter": {
+      "actions": "Filter: Actions",
+      "models": "Filter: Models",
+      "sessions": "Filter: Sessions",
+      "slash": "Filter: Slash commands",
+      "themes": "Filter: Themes",
+      "workspaces": "Filter: Workspaces"
+    },
+    "placeholder": "Search commands, sessions, models...",
+    "select": "Select"
+  },
+  "pane": {
+    "chat": "Chat",
+    "close_keep_running": "Close pane view (keeps the agent session running)",
+    "close_keep_running_multi": "Close pane view (%{shortcut}) - keeps agent sessions running",
+    "close_keep_running_named": "Close pane view (%{shortcut}) - keeps the agent session running",
+    "graph": "Graph",
+    "inspect": "Inspect",
+    "switch_agent": "Switch conversation agent",
+    "switch_agent_tip": "Switch agent for this pane",
+    "switch_to_tab": "Switch to %{label} tab",
+    "trace": "Trace",
+    "ui_short": "UI",
+    "widgets": "Widgets"
+  },
+  "plural": {
+    "vars": {
+      "one": "%{count} variable",
+      "other": "%{count} variables"
+    }
+  },
+  "profiles": {
+    "delete": "Delete profile",
+    "empty": "No saved profiles yet. Arrange panes freely, then save above.",
+    "hint": "Saved layouts keep live Agent slots running.",
+    "name_placeholder": "Profile name...",
+    "panes_count": "%{count} panes",
+    "save_current": "Save current layout as profile",
+    "templates": "Templates",
+    "title": "Layout profiles"
+  },
+  "rename": {
+    "session_placeholder": "Session name...",
+    "title": "Rename session"
+  },
+  "search": {
+    "close_tip": "Close search (Esc)",
+    "next_tip": "Next match (Enter)",
+    "placeholder": "Search in conversation...",
+    "prev_tip": "Previous match (Shift+Enter)"
+  },
+  "settings": {
+    "agents": {
+      "gui_commands": "Agent GUI commands (gui Python module)",
+      "gui_commands_desc": "Allow Python `gui` in the kernel to change layout, theme and widgets."
+    },
+    "appearance": {
+      "language": "Language",
+      "language_desc": "Applies immediately to all windows and is saved to desktop preferences.",
+      "language_system": "System default (%{locale})",
+      "theme_palette": "Theme palette",
+      "theme_saved_hint": "Theme selection applies immediately and is saved."
+    },
+    "click": {
+      "focus_only": "Focus only (keep slots)",
+      "focus_only_desc": "Click changes focus target without rebinding any pane",
+      "open_split": "Open in new split",
+      "open_split_desc": "Click creates a side-by-side split for this session",
+      "replace_main": "Replace main pane",
+      "replace_main_desc": "Click swaps the active conversation slot to this session"
+    },
+    "layout": {
+      "shortcuts": "Layout shortcuts"
+    },
+    "model": {
+      "available": "Available models",
+      "loading": "Loading models from daemon...",
+      "max_depth": "Max spawn depth (RLM)",
+      "refresh": "Refresh models",
+      "thinking_desc": "Applied directly to the daemon for the focused session.",
+      "thinking_level": "Thinking level"
+    },
+    "real": {
+      "default_click": "Session click behavior (defaultClickBehavior)",
+      "desktop_prefs": "Desktop interface preferences",
+      "font_size": "Font size (fontSize)",
+      "font_size_desc": "12.0 to 16.0 px in 0.5 px steps; persisted via desktop.prefs.set.",
+      "refresh_daemons": "Refresh daemons",
+      "reload_settings": "Reload settings.json",
+      "save_failed": "Save failed (reverted): %{error}",
+      "show_daemon_badge": "Show daemon source labels (showDaemonBadge)",
+      "sidebar_metric": "Sidebar right column metric",
+      "thinking_default": "Default thinking level (defaultThinkingLevel)",
+      "ui_density": "UI density (uiDensity)",
+      "ui_density_comfortable": "Comfortable",
+      "ui_density_compact": "Compact"
+    },
+    "shortcut": {
+      "close_dialog": "Close dialog or menu",
+      "close_pane": "Close focused pane",
+      "close_pane_view": "Close pane (view only)",
+      "cycle_theme": "Cycle theme",
+      "newline": "New line",
+      "palette": "Command palette",
+      "presets": "Presets",
+      "restore_panes": "Restore closed panes",
+      "send": "Send message",
+      "settings": "Settings",
+      "split_down": "Split down",
+      "split_right": "Split right",
+      "split_right_down": "Split right / down",
+      "toggle_sidebar": "Toggle sidebar",
+      "undo_layout": "Undo layout change"
+    },
+    "shortcuts": {
+      "title": "Keyboard shortcuts"
+    },
+    "sidebar": {
+      "click_desc": "Choose what a single click does. Hold Ctrl+click to open beside.",
+      "click_label": "Click session in sidebar",
+      "metric_desc": "Right column shown next to each session in the sidebar (defaults to context %).",
+      "metric_label": "Sidebar right metric"
+    },
+    "tab": {
+      "agents": "Agents",
+      "appearance": "Appearance",
+      "daemons": "Daemons",
+      "general": "General",
+      "layout": "Layout",
+      "model": "Model",
+      "shortcuts": "Shortcuts"
+    },
+    "title": "Settings"
+  },
+  "sidebar": {
+    "context_tip": "Status: %{status}  |  Context: %{context}",
+    "cost_age_tip": "Cost: %{cost}  |  Age: %{age}",
+    "filter_placeholder": "Filter sessions...",
+    "header": {
+      "workspace": "Workspace"
+    },
+    "menu": {
+      "clone_repository": "Clone repository",
+      "collapse_all": "Collapse all",
+      "copy_cwd": "Copy working directory",
+      "copy_path": "Copy path",
+      "copy_session_id": "Copy session ID",
+      "copy_session_path": "Copy session path",
+      "fork_session": "Fork session",
+      "hide_from_list": "Hide from list",
+      "new_in_focused_workspace": "New session in focused workspace",
+      "new_in_workspace": "New session in this workspace",
+      "new_sibling": "New sibling session",
+      "new_workspace_folder": "New workspace folder",
+      "open_in_pane": "Open in new pane",
+      "open_session": "Open session",
+      "open_workspace_folder": "Open workspace folder...",
+      "rename": "Rename",
+      "rename_workspace": "Rename workspace label",
+      "search_sessions": "Search sessions (active and saved)"
+    },
+    "metric": {
+      "age": "Age",
+      "age_tip": "Show session age or last activity (for example 2h or 3d)",
+      "context_pct": "Context %",
+      "context_pct_short": "Ctx %",
+      "context_tip": "Show context usage percentage (34% or --%)",
+      "cost": "Cost",
+      "cost_tip": "Show session cost in USD (for example $0.12)",
+      "model": "Model",
+      "model_tip": "Show shortened model name"
+    },
+    "model_tip": "Model: %{model}",
+    "new_session": "New session",
+    "no_sessions": "No sessions yet",
+    "no_visible_sessions": "No visible sessions",
+    "session_row_metric": "Session row metric",
+    "show_hidden": "Show hidden sessions",
+    "show_hidden_count": "Show hidden (%{count})",
+    "show_hidden_short": "Show hidden",
+    "status_filter": "Status filter: %{status}",
+    "status_filter_tip": "Filter: %{status}. Click for next status or to clear",
+    "subagents_tip": "%{count} subagents. Click to filter by status",
+    "workspaces": "Workspaces",
+    "workspaces_tip": "Workspaces (open, create, clone, recent)"
+  },
+  "slash": {
+    "cmd": {
+      "agent": {
+        "description": "Focus or open another agent in a pane"
+      },
+      "autonomous": {
+        "description": "Set or view autonomous mode with an optional budget"
+      },
+      "btw": {
+        "description": "Ask a side question without adding it to the session; replies follow up, esc returns"
+      },
+      "changelog": {
+        "description": "Show changelog entries"
+      },
+      "clear": {
+        "description": "clear"
+      },
+      "clone": {
+        "description": "Duplicate the current session at the current position"
+      },
+      "compact": {
+        "description": "Compact the session context; optional instructions focus the summary"
+      },
+      "context": {
+        "description": "Show token, cost, and context usage for agent and sub-agents"
+      },
+      "copy": {
+        "description": "Copy last agent message to clipboard"
+      },
+      "effort": {
+        "description": "Select reasoning/thinking level (opens selector UI)"
+      },
+      "export": {
+        "description": "Export session (HTML default, or specify path: .html/.jsonl)"
+      },
+      "fast": {
+        "description": "Toggle OpenAI Fast mode"
+      },
+      "fork": {
+        "description": "Create a new fork from a previous user message"
+      },
+      "fullscreen": {
+        "description": "Toggle fullscreen (alternate screen) rendering with scrollable transcript"
+      },
+      "goal": {
+        "description": "Set or view a persistent goal; supports pause, resume, and clear"
+      },
+      "heartbeat": {
+        "description": "Set or view a persistent heartbeat; delivery defaults to steer, use --follow-up to queue; "
+      },
+      "heartbeats": {
+        "description": "View and manage all user and agent heartbeats"
+      },
+      "hotkeys": {
+        "description": "Show all keyboard shortcuts"
+      },
+      "import": {
+        "description": "Import and resume a session from a JSONL file"
+      },
+      "layout": {
+        "description": "Switch tiling layout preset (focus / command / debug)"
+      },
+      "login": {
+        "description": "Configure provider authentication"
+      },
+      "logout": {
+        "description": "Remove provider authentication"
+      },
+      "logs": {
+        "description": "Show where daemon and client logs are saved"
+      },
+      "mcp": {
+        "description": "Browse external services or manage MCP integrations"
+      },
+      "model": {
+        "description": "Select model (opens selector UI)"
+      },
+      "name": {
+        "description": "Set or show the session display name"
+      },
+      "new": {
+        "description": "Start a new session, optionally named and/or with an initial prompt"
+      },
+      "nightly": {
+        "description": "nightly"
+      },
+      "plugins": {
+        "description": "Browse and connect external services"
+      },
+      "py": {
+        "description": "Run Python directly in the persistent kernel (no model call)"
+      },
+      "quit": {
+        "description": "quit"
+      },
+      "refine": {
+        "description": "Refine continual harness prompt notes, skills, subagents, and memory"
+      },
+      "reload": {
+        "description": "Reload keybindings, extensions, skills, prompts, and themes"
+      },
+      "rename": {
+        "description": "rename"
+      },
+      "resume": {
+        "description": "Open the agents view, or resume a session by id or path"
+      },
+      "rlm-max-depth": {
+        "description": "Set/view the per-chat persistent RLM max depth immediately; never interrupts or queues the"
+      },
+      "scoped-models": {
+        "description": "Enable/disable models for Alt+M cycling"
+      },
+      "session": {
+        "description": "Show session info"
+      },
+      "settings": {
+        "description": "Open settings menu"
+      },
+      "share": {
+        "description": "Share session as a secret GitHub gist"
+      },
+      "side": {
+        "description": "side"
+      },
+      "speed": {
+        "description": "Toggle footer readout of model output tok/sec (latest response and session average)"
+      },
+      "system-prompt": {
+        "description": "Show the exact system prompt sent to the model"
+      },
+      "thinking": {
+        "description": "thinking"
+      },
+      "tier": {
+        "description": "Show or set the service tier"
+      },
+      "traces": {
+        "description": "Preview, upload, or configure Prime Agent traces"
+      },
+      "tree": {
+        "description": "Navigate session tree (switch branches)"
+      },
+      "update": {
+        "description": "update"
+      },
+      "usage": {
+        "description": "usage"
+      }
+    }
+  },
+  "status": {
+    "connected": "Connected",
+    "connecting": "Connecting...",
+    "disconnected": "Disconnected"
+  },
+  "thinking": {
+    "collapse_tip": "Collapse thinking",
+    "expand_tip": "Expand thinking",
+    "title": "Thinking"
+  },
+  "toast": {
+    "clone_failed": "git clone failed: %{error}",
+    "clone_target_failed": "Clone target dir failed: %{error}",
+    "cloned_to": "Cloned to %{path}",
+    "cloning": "Cloning %{target}...",
+    "create_folder_failed": "Create folder failed: %{error}",
+    "export_html_failed": "HTML export failed: %{error}",
+    "exported_html": "Exported HTML: %{path}",
+    "fork_failed": "Fork failed: %{error}",
+    "git_run_failed": "Failed to run git: %{error}",
+    "heartbeat_refresh_failed": "Heartbeat refresh failed: %{error}",
+    "open_session_failed": "Open session failed: %{error}",
+    "session_op_failed": "Session operation failed: %{error}",
+    "tree_fetch_failed": "Session tree fetch failed: %{error}",
+    "tree_nav_failed": "Tree navigation failed: %{error}",
+    "workspace_timeout": "Workspace session timed out: %{id}"
+  },
+  "trace": {
+    "copy_code": "Copy code",
+    "empty": "No trace events in this session yet",
+    "filter_all": "Filter: All nodes (click for Python & tools)",
+    "filter_errors": "Filter: Errors only (click to show all)",
+    "filter_placeholder": "Filter trace...",
+    "filter_python": "Filter: Python & tools only (click for errors)",
+    "image": "Image",
+    "lanes_title": "Multi-agent activity lanes (%{count})",
+    "more_lines": "... (%{count} more lines)",
+    "no_code": "(no code text recorded)",
+    "python_cell": "Python cell",
+    "thinking": "Thinking"
+  },
+  "tree": {
+    "branch_summary": "Branch summary",
+    "empty_message": "(empty message)",
+    "fork_from_here": "Fork new branch from here",
+    "jump": "Jump",
+    "loading": "Loading...",
+    "loading_tree": "Loading session tree...",
+    "message_of": "Message %{index} of %{total}"
+  },
+  "workspace": {
+    "clone_hint": "`git clone` runs off the UI thread, then opens the cloned repository.",
+    "close_tip": "Close (Esc)",
+    "current_cwd": "Current cwd",
+    "new_folder_hint": "Creates `parent/name` recursively on disk and opens it as a workspace.",
+    "new_here": "New session here",
+    "no_recent": "No recent project folders yet",
+    "open_folder": "Open folder...",
+    "open_saved_tip": "Open saved session via bridge session.open",
+    "recent": "Recent workspaces",
+    "remove_recent_tip": "Remove from recent list (files and sessions stay intact)",
+    "saved_sessions": "Saved sessions (resume by sessionPath)",
+    "subtitle": "Switch project cwd context or start a session"
+  }
+}

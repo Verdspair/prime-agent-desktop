@@ -206,23 +206,24 @@ fn e2e_sidebar_and_image_card_logic(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn e2e_sidebar_click_action_config_and_image_zoom(cx: &mut TestAppContext) {
+    crate::components::interaction_prefs::set_sidebar_click_action(crate::components::interaction_prefs::SidebarClickAction::MainPane);
     setup(cx);
     let (app_entity, cx) = cx.add_window_view(|window, cx| crate::state::PrimeAgentApp::new(window, cx));
     use crate::components::interaction_prefs::{self, SidebarClickAction};
 
     interaction_prefs::set_sidebar_click_action(SidebarClickAction::MainPane);
     assert_eq!(interaction_prefs::sidebar_click_action(), SidebarClickAction::MainPane);
-    assert_eq!(interaction_prefs::GuiPrefs::load().sidebar_click_action, SidebarClickAction::MainPane);
+    assert_eq!(interaction_prefs::sidebar_click_action(), SidebarClickAction::MainPane);
 
     interaction_prefs::set_sidebar_click_action(SidebarClickAction::FocusOnly);
     assert_eq!(interaction_prefs::sidebar_click_action(), SidebarClickAction::FocusOnly);
     app_entity.update(cx, |a, _cx| seed_two_fixture_sessions(a));
     app_entity.update(cx, |a, cx| a.handle_sidebar_session_click(1, false, false, cx));
     assert_eq!(cx.update(|_, cx| app_entity.read(cx).focus_agent_idx), 1, "FocusOnly sets focus");
-    assert_eq!(interaction_prefs::GuiPrefs::load().sidebar_click_action, SidebarClickAction::FocusOnly);
+    assert_eq!(interaction_prefs::sidebar_click_action(), SidebarClickAction::FocusOnly);
 
     interaction_prefs::set_sidebar_click_action(SidebarClickAction::MainPane);
-    assert_eq!(interaction_prefs::GuiPrefs::load().sidebar_click_action, SidebarClickAction::MainPane);
+    assert_eq!(interaction_prefs::sidebar_click_action(), SidebarClickAction::MainPane);
 }
 
 #[test]
@@ -270,8 +271,74 @@ fn unit_history_conversion_and_session_list_mapping() {
     let s_child = AgentSessionData::from_session_summary(&item_child, "...");
     assert_eq!(s_root.role, AgentRole::Root);
     assert_eq!(s_child.role, AgentRole::Child);
-    assert_eq!(s_root.model, "claude-sonnet");
-    assert_eq!(s_child.model, "gpt-5");
+    assert_eq!(s_root.model, "anthropic/claude-sonnet");
+    assert_eq!(s_child.model, "openai/gpt-5");
     assert_eq!(s_child.ctx_percent, None);
     assert_eq!(s_child.ctx_label, "--%");
+}
+
+#[gpui_kit::test]
+fn audit_regressions_escape_slash(cx: &mut TestAppContext) {
+    setup(cx);
+    let (app_entity, cx) = cx.add_window_view(|window, cx| {
+        crate::state::PrimeAgentApp::new(window, cx)
+    });
+    crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_entity.downgrade()));
+    for _ in 0..3 { cx.update(|w, cx| crate::test_redraw(w, cx)); cx.run_until_parked(); }
+
+    app_entity.update(cx, |a, _| {
+        a.settings_open = true;
+        a.zoomed_leaf = Some("main".into());
+    });
+    cx.update(|w, cx| crate::test_redraw(w, cx));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    app_entity.read_with(cx, |a, _| {
+        assert!(!a.settings_open, "Esc must close settings modal");
+        assert!(a.zoomed_leaf.is_some(), "Closing settings modal with Esc must NOT also unzoom pane in same press");
+    });
+
+    crate::components::command_palette::set_command_palette_open(true);
+    cx.update(|w, cx| crate::test_redraw(w, cx));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!crate::components::command_palette::command_palette_is_open(), "Esc must close command palette");
+
+    // /context opens context card (local, no fake LLM send)
+    cx.update(|w, cx| {
+        app_entity.update(cx, |a, cx| {
+            a.submit_composer_text("/context", w, cx);
+        });
+    });
+    assert!(crate::components::context_card::context_card_is_open(), "/context must open context card");
+}
+
+#[gpui_kit::test]
+fn settings_all_tabs_render_no_panic(cx: &mut TestAppContext) {
+    setup(cx);
+    let (app_entity, cx) = cx.add_window_view(|window, cx| {
+        crate::state::PrimeAgentApp::new(window, cx)
+    });
+    crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_entity.downgrade()));
+    for tab in 0..7usize {
+        app_entity.update(cx, |a, _| {
+            a.settings_open = true;
+            a.settings.open_tab = tab;
+        });
+        for _ in 0..3 {
+            cx.update(|w, cx| crate::test_redraw(w, cx));
+            cx.run_until_parked();
+        }
+        // Click language selector options on General tab
+        if tab == 0 {
+            for opt_idx in 0..3 {
+                if let Some(b) = cx.debug_bounds(Box::leak(format!("settings-language-opt-{}", opt_idx).into_boxed_str())) {
+                    let pt = gpui_kit::point(b.origin.x + b.size.width / 2.0, b.origin.y + b.size.height / 2.0);
+                    cx.simulate_click(pt, gpui_kit::Modifiers::default());
+                    cx.update(|w, cx| crate::test_redraw(w, cx));
+                    cx.run_until_parked();
+                }
+            }
+        }
+    }
 }

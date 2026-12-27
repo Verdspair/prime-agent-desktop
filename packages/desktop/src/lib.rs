@@ -1,10 +1,17 @@
+pub mod split_interaction;
+pub mod tile_ops;
+pub mod agent_gui;
 pub mod protocol;
 pub mod bridge_client;
+pub mod i18n;
+pub mod i18n_gpui;
 pub mod bridge_state;
+pub mod ui_orchestrator;
 mod app;
 mod icons;
 mod mock;
 mod state;
+pub mod workspace_placeholder;
 mod theme;
 mod components;
 mod layout;
@@ -28,9 +35,6 @@ pub fn bundled_assets_vec() -> &'static Vec<(String, String)> {
     static VEC: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
     VEC.get_or_init(|| BUNDLED_ASSETS.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
 }
-
-
-
 
 use gpui_kit::{App, AppContext, Application, WindowOptions, px};
 
@@ -74,18 +78,16 @@ fn load_fonts(cx: &mut App) {
     }
 }
 
-
 use gpui_kit::actions;
-actions!(prime_agent_gui, [
-    ToggleSettings, PresetFocus, PresetCommand, PresetDebug, CycleThemeGlobal,
-    ToggleSidebar, SplitRight, SplitDown, ClosePaneGlobal, UndoCloseGlobal, EscapeGlobal
-]);
+actions!(prime_agent_gui, [ToggleSettings, PresetFocus, PresetCommand, PresetDebug, CycleThemeGlobal,
+    ToggleSidebar, SplitRight, SplitDown, ClosePaneGlobal, UndoCloseGlobal, EscapeGlobal,
+    OrchVerbosity, OrchHeartbeatPanel, OrchModelDropdown, OrchCommandPalette, OrchClosePane]);
 
 thread_local! {
     pub static MAIN_APP: std::cell::RefCell<Option<gpui_kit::WeakEntity<state::PrimeAgentApp>>> = const { std::cell::RefCell::new(None) };
 }
 
-fn with_main_app<F: Fn(&mut state::PrimeAgentApp, &mut gpui_kit::Context<state::PrimeAgentApp>)>(f: F, cx: &mut App) {
+fn with_main_app<F: FnOnce(&mut state::PrimeAgentApp, &mut gpui_kit::Context<state::PrimeAgentApp>)>(f: F, cx: &mut App) {
     let handle = MAIN_APP.with(|m| m.borrow().clone());
     if let Some(h) = handle {
         h.update(cx, |this, cx| f(this, cx)).ok();
@@ -102,21 +104,114 @@ pub fn bind_global_keys(cx: &mut App) {
         gpui_kit::KeyBinding::new("alt-/", ToggleSidebar, None),
         gpui_kit::KeyBinding::new("alt-d", SplitRight, None),
         gpui_kit::KeyBinding::new("alt-shift-d", SplitDown, None),
-        gpui_kit::KeyBinding::new("ctrl-w", ClosePaneGlobal, None),
-        gpui_kit::KeyBinding::new("ctrl-alt-z", UndoCloseGlobal, None),
+        gpui_kit::KeyBinding::new("ctrl-shift-w", ClosePaneGlobal, None),
         gpui_kit::KeyBinding::new("escape", EscapeGlobal, None),
+        gpui_kit::KeyBinding::new("ctrl-alt-z", UndoCloseGlobal, None),
+        gpui_kit::KeyBinding::new("ctrl-o", OrchVerbosity, None),
+        gpui_kit::KeyBinding::new("ctrl-r", OrchHeartbeatPanel, None),
+        gpui_kit::KeyBinding::new("ctrl-l", OrchModelDropdown, None),
+        gpui_kit::KeyBinding::new("ctrl-shift-p", OrchCommandPalette, None),
+        gpui_kit::KeyBinding::new("ctrl-k", OrchCommandPalette, None),
     ]);
     cx.on_action(|_: &ToggleSettings, cx| with_main_app(|this, cx| { this.settings_open = !this.settings_open; cx.notify(); }, cx));
-    cx.on_action(|_: &PresetFocus, cx| with_main_app(|this, cx| this.apply_preset(0, cx), cx));
-    cx.on_action(|_: &PresetCommand, cx| with_main_app(|this, cx| this.apply_preset(1, cx), cx));
-    cx.on_action(|_: &PresetDebug, cx| with_main_app(|this, cx| this.apply_preset(2, cx), cx));
+    cx.on_action(|_: &PresetFocus, cx| {
+        if crate::components::workspace_picker::is_workspace_picker_open() {
+            crate::components::workspace_picker::switch_picker_tab_by_shortcut(0, cx);
+        } else {
+            with_main_app(|this, cx| { crate::agent_gui::execute_gui_command(this, "set_layout_preset", &serde_json::json!({"preset": "focus"}), "human", cx); }, cx);
+        }
+    });
+    cx.on_action(|_: &PresetCommand, cx| {
+        if crate::components::workspace_picker::is_workspace_picker_open() {
+            crate::components::workspace_picker::switch_picker_tab_by_shortcut(1, cx);
+        } else {
+            with_main_app(|this, cx| { crate::agent_gui::execute_gui_command(this, "set_layout_preset", &serde_json::json!({"preset": "command"}), "human", cx); }, cx);
+        }
+    });
+    cx.on_action(|_: &PresetDebug, cx| {
+        if crate::components::workspace_picker::is_workspace_picker_open() {
+            crate::components::workspace_picker::switch_picker_tab_by_shortcut(2, cx);
+        } else {
+            with_main_app(|this, cx| { crate::agent_gui::execute_gui_command(this, "set_layout_preset", &serde_json::json!({"preset": "debug"}), "human", cx); }, cx);
+        }
+    });
     cx.on_action(|_: &CycleThemeGlobal, cx| with_main_app(|this, cx| this.cycle_theme(cx), cx));
     cx.on_action(|_: &ToggleSidebar, cx| with_main_app(|this, cx| this.toggle_sidebar_real(cx), cx));
     cx.on_action(|_: &SplitRight, cx| with_main_app(|this, cx| this.split_focus_pane(true, cx), cx));
     cx.on_action(|_: &SplitDown, cx| with_main_app(|this, cx| this.split_focus_pane(false, cx), cx));
     cx.on_action(|_: &ClosePaneGlobal, cx| with_main_app(|this, cx| this.close_focus_pane_real(cx), cx));
-    cx.on_action(|_: &UndoCloseGlobal, cx| with_main_app(|this, cx| this.restore_preset_layout_real(cx), cx));
-    cx.on_action(|_: &EscapeGlobal, cx| with_main_app(|this, cx| this.handle_escape_real(cx), cx));
+    cx.on_action(|_: &UndoCloseGlobal, cx| with_main_app(|this, cx| this.undo_close_leaf(cx), cx));
+    cx.on_action(|_: &EscapeGlobal, cx: &mut gpui_kit::App| {
+        // Runs in Bubble phase AFTER local element on_key_down / capture handlers.
+        // Only handle Escape if nothing in the local tree stopped propagation.
+        let mut consumed = false;
+        with_main_app(|this, wcx| {
+            // 1. Active pane drag
+            if this.escape_pane_dock(wcx) { consumed = true; return; }
+            // 2. Topmost overlay/modals
+            if crate::components::image_view::OPEN_IMAGE_MODAL.with(|m| m.borrow().is_some()) {
+                crate::components::image_view::close_image_modal(wcx); consumed = true; return;
+            }
+            if crate::components::rename_modal::rename_modal_is_open() {
+                crate::components::rename_modal::close_rename_modal(wcx); consumed = true; return;
+            }
+            if crate::components::command_palette::command_palette_is_open() {
+                crate::components::command_palette::set_command_palette_open(false); consumed = true; return;
+            }
+            if crate::components::session_tree_view::session_tree_view_is_open() {
+                crate::components::session_tree_view::set_session_tree_view_open(false); consumed = true; return;
+            }
+            if crate::components::workspace_picker::is_workspace_picker_open() {
+                crate::components::workspace_picker::set_workspace_picker_open(false, wcx); consumed = true; return;
+            }
+            if crate::components::context_card::context_card_is_open() {
+                crate::components::context_card::set_context_card_open(false); consumed = true; return;
+            }
+            if crate::components::verbosity_pill::is_verbosity_menu_open() {
+                crate::components::verbosity_pill::set_verbosity_menu_open(false); consumed = true; return;
+            }
+            // Chat search bar open -> close it
+            if crate::components::chat_search::active_chat_search_leaf().is_some() {
+                crate::components::chat_search::close_active_chat_search(wcx); consumed = true; return;
+            }
+            if this.settings_open {
+                this.settings_open = false; consumed = true; return;
+            }
+            if this.open_dropdown.is_some() {
+                this.open_dropdown = None;
+                crate::components::composer::clear_model_dropdown_state();
+                consumed = true; return;
+            }
+            if this.sidebar_menu.is_some() {
+                this.sidebar_menu = None; consumed = true; return;
+            }
+            if this.zoomed_leaf.is_some() {
+                this.zoomed_leaf = None; consumed = true; return;
+            }
+            // 3. Clear text selection if any
+            if crate::components::chat_interaction::active_selection_text().is_some() {
+                crate::components::chat_interaction::clear_selection_public();
+                consumed = true; return;
+            }
+            // 4. Running agent -> interrupt (abort) on Escape
+            let idx = this.focus_agent_idx.min(this.sessions.len().saturating_sub(1));
+            let running = this.sessions.get(idx).map(|s| s.status == crate::mock::AgentStatus::Running).unwrap_or(false);
+            if running {
+                this.composer_target_agent = Some(idx);
+                this.abort_current(wcx);
+                this.composer_target_agent = None;
+                consumed = true; return;
+            }
+            wcx.refresh_windows();
+        }, cx);
+        if !consumed {
+            cx.propagate();
+        }
+    });
+    cx.on_action(|_: &OrchVerbosity, cx| with_main_app(|this, cx| crate::ui_orchestrator::dispatch_named_ui_action(this, "verbosity", cx), cx));
+    cx.on_action(|_: &OrchHeartbeatPanel, cx| with_main_app(|this, cx| crate::ui_orchestrator::dispatch_named_ui_action(this, "heartbeat", cx), cx));
+    cx.on_action(|_: &OrchModelDropdown, cx| with_main_app(|this, cx| crate::ui_orchestrator::dispatch_named_ui_action(this, "model_dropdown", cx), cx));
+    cx.on_action(|_: &OrchCommandPalette, cx| with_main_app(|this, cx| crate::ui_orchestrator::dispatch_named_ui_action(this, "palette", cx), cx));
 }
 
 pub fn run_native() {
@@ -130,6 +225,9 @@ pub fn run_native() {
         load_fonts(cx);
         register_external_assets(cx);
         gpui_kit::init(cx);
+        crate::i18n_gpui::init_locale(cx);
+        crate::components::chat_interaction::ensure_chat_interaction_hooks(cx);
+        crate::components::chat_search::ensure_chat_search_hotkeys(cx);
         bind_global_keys(cx);
         gpui_kit::component::theme::Theme::change(gpui_kit::component::theme::ThemeMode::Dark, None, cx);
         let bounds = gpui_kit::Bounds { origin: gpui_kit::point(px(40.), px(40.)), size: gpui_kit::size(px(1360.), px(840.)) };
@@ -153,7 +251,11 @@ pub fn run_native() {
 }
 
 #[cfg(feature = "test-support")]
-pub fn load_fonts_for_test(cx: &mut App) { load_fonts(cx); }
+pub fn load_fonts_for_test(cx: &mut App) {
+    load_fonts(cx);
+    crate::i18n::init();
+    let _ = crate::i18n::set_locale("en");
+}
 
 #[cfg(feature = "test-support")]
 pub fn register_test_assets(cx: &mut App) { register_external_assets(cx); }
@@ -166,3 +268,27 @@ pub fn test_redraw(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
     window.refresh();
     window.draw(cx).clear(cx);
 }
+
+#[cfg(all(test, feature = "test-support"))]
+#[path = "qa_streaming_tests.rs"]
+mod qa_streaming_tests;
+#[path = "qa_spawn_cell_regress_tests.rs"]
+mod qa_spawn_cell_regress_tests;
+
+#[cfg(all(test, feature = "test-support"))]
+#[path = "qa_session_switch_tests.rs"]
+mod qa_session_switch_tests;
+
+#[cfg(all(test, feature = "test-support"))]
+#[path = "qa_chat_full_tests.rs"]
+mod qa_chat_full_tests;
+
+#[cfg(all(test, feature = "test-support"))]
+#[path = "qa_panels_settings_tests.rs"]
+mod qa_panels_settings_tests;
+
+
+
+#[cfg(all(test, feature = "test-support"))]
+#[path = "components/a11y_diag_tests.rs"]
+mod a11y_diag_tests;

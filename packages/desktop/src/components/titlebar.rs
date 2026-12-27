@@ -69,16 +69,16 @@ fn toggle_zoom(_this: &mut PrimeAgentApp, _ev: &gpui_kit::ClickEvent, window: &m
     toggle_zoom_real(window);
 }
 
+thread_local! { pub static MAX_STATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+fn not_windows() -> bool { !cfg!(target_os = "windows") }
+
 /// Render the 36px window title bar.
 ///
 /// Drag behavior: every non-interactive strip on this bar carries an explicit
 /// `WindowControlArea::Drag` hitbox. Buttons and other clickable children do NOT
 /// carry `Drag`, so their hitboxes win and clicks never start window dragging.
-
-thread_local! { pub static MAX_STATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-
-fn not_windows() -> bool { !cfg!(target_os = "windows") }
-
+/// On Windows, HTCAPTION drag strips toggle maximize/restore natively on double-click.
 pub fn render_titlebar(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> AnyElement {
     let is_maximized_now = MAX_STATE.with(|m| m.get());
     let bg = p.c(&p.bg_sidebar);
@@ -112,13 +112,21 @@ pub fn render_titlebar(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> Any
         }))
         .child(icon("panel-left", 14., icon_color));
 
-    // Brand label sitting inside a drag strip.
+    // Brand label sitting inside a drag strip. Native HTCAPTION handles both drag and
+    // double-click maximize/restore via WM_NCLBUTTONDBLCLK -> DefWindowProc.
     let brand_drag = div()
+        .id("titlebar-brand-drag")
+        .debug_selector(|| "titlebar-brand-drag".to_string())
         .h_full()
         .flex()
         .items_center()
         .gap(px(7.))
         .window_control_area(WindowControlArea::Drag)
+        .when(not_windows(), |d| d.on_mouse_down(MouseButton::Left, |_ev, window, _cx| {
+            if _ev.click_count == 2 {
+                window.zoom_window();
+            }
+        }))
         .child(
             div()
                 .text_size(px(12.))
@@ -128,6 +136,24 @@ pub fn render_titlebar(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> Any
                 .child("Prime Agent"),
         );
 
+    let workspace_btn = div()
+        .id("titlebar-workspace")
+        .cursor_pointer()
+        .w(px(28.))
+        .h(px(26.))
+        .ml(px(2.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .hover(move |s| s.bg(hover_bg))
+        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Workspaces and projects").build(w, cx))
+        .on_click(cx.listener(|_this, _ev, _w, cx| {
+            crate::components::workspace_picker::toggle_workspace_picker(cx);
+            cx.notify();
+        }))
+        .child(icon("folder", 14., icon_color));
+
     let left_cluster = div()
         .h_full()
         .flex()
@@ -135,6 +161,7 @@ pub fn render_titlebar(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> Any
         .flex_shrink_0()
         .child(sidebar_btn)
         .child(brand_drag)
+        .child(workspace_btn)
         .child(
             div()
                 .h_full()
@@ -142,17 +169,25 @@ pub fn render_titlebar(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> Any
                 .window_control_area(WindowControlArea::Drag),
         );
 
-    // Middle: clean flexible drag strip. Double-clicking empty space toggles zoom,
-    // matching native Windows title bar conventions.
+    // Middle: clean flexible drag strip. On Windows, WindowControlArea::Drag maps to
+    // HTCAPTION, and gpui_platform_windows handle_nc_mouse_down_msg returns None for
+    // HTCAPTION on WM_NCLBUTTONDBLCLK so DefWindowProcW toggles maximize/restore once.
+    // Keeping a manual click_count == 2 handler here used to fire a second SC_MAXIMIZE /
+    // SC_RESTORE on top of the native one, making the window only flash (maximize then
+    // immediately restore). Non-Windows platforms have no HTCAPTION, so keep manual zoom there.
     let middle_drag = div()
+        .id("titlebar-middle-drag")
+        .debug_selector(|| "titlebar-middle-drag".to_string())
         .flex_1()
         .h_full()
         .min_w(px(24.))
         .window_control_area(WindowControlArea::Drag)
-        .on_mouse_down(MouseButton::Left, |ev, window, _cx| {
-            if ev.click_count == 2 {
-                toggle_zoom_real(window);
-            }
+        .when(not_windows(), |d| {
+            d.on_mouse_down(MouseButton::Left, |ev, window, _cx| {
+                if ev.click_count == 2 {
+                    toggle_zoom_real(window);
+                }
+            })
         });
 
     // Right: window control buttons (40x36 hit targets, adjacent, zero gap).
@@ -223,4 +258,73 @@ let controls = div()
         .child(middle_drag)
         .child(controls)
         .into_any_element()
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod titlebar_e2e_tests {
+    use super::*;
+    use gpui_kit::{point, MouseButton, TestAppContext};
+
+    fn setup(cx: &mut TestAppContext) {
+        cx.update(|cx: &mut gpui_kit::App| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+            crate::bind_global_keys(cx);
+        });
+    }
+
+    fn redraw(cx: &mut gpui_kit::VisualTestContext) {
+        for _ in 0..3 {
+            cx.update(|w, cx| crate::test_redraw(w, cx));
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn titlebar_drag_areas_cover_brand_and_middle_without_double_toggle(cx: &mut TestAppContext) {
+        setup(cx);
+        let (_app_entity, cx) = cx.add_window_view(|window, cx| {
+            PrimeAgentApp::new(window, cx)
+        });
+        redraw(cx);
+
+        let mid = cx.debug_bounds("titlebar-middle-drag").expect("middle drag strip rendered");
+        let brand = cx.debug_bounds("titlebar-brand-drag").expect("brand drag strip rendered");
+        assert!(mid.size.width > px(50.), "middle drag strip should span flexible titlebar space");
+        assert!(brand.size.width > px(10.), "brand drag strip should be rendered");
+
+        // Simulate double-click (click_count 1 then 2) on middle_drag and brand_drag.
+        // On Windows these strips are HTCAPTION (WindowControlArea::Drag) and no longer have a
+        // manual on_mouse_down zoom handler, so dispatching clicks must NOT hit raw HWND / zoom
+        // paths (which unimplemented!() panics on TestWindow if invoked).
+        let mid_pt = point(mid.origin.x + px(20.), mid.origin.y + px(18.));
+        cx.simulate_event(gpui_kit::MouseDownEvent {
+            position: mid_pt, button: MouseButton::Left, modifiers: Default::default(),
+            click_count: 1, first_mouse: false,
+        });
+        cx.simulate_event(gpui_kit::MouseUpEvent {
+            position: mid_pt, button: MouseButton::Left, modifiers: Default::default(), click_count: 1,
+        });
+        cx.simulate_event(gpui_kit::MouseDownEvent {
+            position: mid_pt, button: MouseButton::Left, modifiers: Default::default(),
+            click_count: 2, first_mouse: false,
+        });
+        cx.simulate_event(gpui_kit::MouseUpEvent {
+            position: mid_pt, button: MouseButton::Left, modifiers: Default::default(), click_count: 1,
+        });
+        redraw(cx);
+        assert!(cx.debug_bounds("titlebar-middle-drag").is_some());
+
+        let brand_pt = point(brand.origin.x + px(10.), brand.origin.y + px(18.));
+        cx.simulate_event(gpui_kit::MouseDownEvent {
+            position: brand_pt, button: MouseButton::Left, modifiers: Default::default(),
+            click_count: 2, first_mouse: false,
+        });
+        cx.simulate_event(gpui_kit::MouseUpEvent {
+            position: brand_pt, button: MouseButton::Left, modifiers: Default::default(), click_count: 1,
+        });
+        redraw(cx);
+        assert!(cx.debug_bounds("titlebar-brand-drag").is_some());
+    }
 }

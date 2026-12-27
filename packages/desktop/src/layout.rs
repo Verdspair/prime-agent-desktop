@@ -1,4 +1,36 @@
+use crate::icons::icon;
+
+thread_local! {
+    static CONV_SCROLL_HANDLES: std::cell::RefCell<std::collections::HashMap<String, ScrollHandle>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static CONV_FOLLOW_BOTTOM: std::cell::RefCell<std::collections::HashMap<String, bool>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static CONV_LAST_LEN: std::cell::RefCell<std::collections::HashMap<String, usize>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static CONV_JUMP_REQUESTED: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+fn conv_scroll_handle_for(leaf_id: &str) -> ScrollHandle {
+    CONV_SCROLL_HANDLES.with(|m| {
+        m.borrow_mut().entry(leaf_id.to_string()).or_insert_with(ScrollHandle::new).clone()
+    })
+}
+
+/// Compute whether the viewport is currently at (or very near) the bottom of the content.
+
+pub fn debug_scroll_metrics(leaf_id: &str) -> (f32, f32, bool) {
+    let h = conv_scroll_handle_for(leaf_id);
+    let fy = CONV_FOLLOW_BOTTOM.with(|m| m.borrow().get(leaf_id).copied().unwrap_or(true));
+    (f32::from(h.offset().y), f32::from(h.max_offset().y), fy)
+}
+thread_local! {
+    static CONV_SCROLL_UP_INTENT: std::cell::RefCell<std::collections::HashMap<String, bool>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn is_scroll_near_bottom(h: &ScrollHandle) -> bool {
+    let off_y = f32::from(h.offset().y);
+    let max_y = f32::from(h.max_offset().y);
+    max_y <= 1.0 || (off_y + max_y).abs() <= 32.0
+}
 use std::collections::HashSet;
+use gpui_kit::{ScrollHandle, relative};
 
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{prelude::*, div, px, Context, AnyElement, IntoElement, SharedString, FontWeight};
@@ -8,64 +40,52 @@ use crate::components::types::ComposerProps;
 use crate::mock::{AgentRole, AgentStatus, Block};
 
 pub fn render_node(app: &PrimeAgentApp, node: &TileNode, cx: &mut Context<PrimeAgentApp>) -> AnyElement {
-    match node {
-        TileNode::Split { horizontal, ratio, first, second } => {
-            let r: f32 = (*ratio).clamp(0.1, 0.9) as f32;
-            let aw = (r * 100.0).max(1.0);
-            let bw = ((1.0 - r) * 100.0).max(1.0);
-
-            let a_div = div()
-                .flex_basis(px(0.)).flex_grow(aw).flex_shrink(1.0).min_w_0().min_h_0().overflow_hidden()
-                .when(*horizontal, |d| d.h_full())
-                .when(!*horizontal, |d| d.w_full())
-                .flex().flex_col()
-                .child(render_node(app, first, cx));
-
-            let b_div = div()
-                .flex_basis(px(0.)).flex_grow(bw).flex_shrink(1.0).min_w_0().min_h_0().overflow_hidden()
-                .when(*horizontal, |d| d.h_full())
-                .when(!*horizontal, |d| d.w_full())
-                .flex().flex_col()
-                .child(render_node(app, second, cx));
-
-            div()
-                .when(*horizontal, |d| d.flex().flex_row().h_full().w_full())
-                .when(!*horizontal, |d| d.flex().flex_col().w_full().h_full())
-                .min_w_0().min_h_0().overflow_hidden()
-                .child(a_div)
-                .child(div().when(*horizontal, |d| d.w(px(8.)).h_full()).when(!*horizontal, |d| d.h(px(8.)).w_full()).flex_shrink_0())
-                .child(b_div)
-                .into_any_element()
-        }
-        TileNode::Leaf { id, pane_type, agent_idx } => render_leaf(app, id, pane_type, *agent_idx, cx).into_any_element(),
-    }
+    let p = app.theme().clone();
+    let gap_px = app.pane_dock.gap_px;
+    crate::components::pane_dock::view::render_tree_with_leaf(
+        node,
+        gap_px,
+        &p,
+        cx,
+        &|leaf_node: &TileNode, lcx: &mut Context<PrimeAgentApp>| {
+            if let TileNode::Leaf { id, pane_type, agent_idx } = leaf_node {
+                render_leaf(app, id, pane_type, *agent_idx, lcx).into_any_element()
+            } else {
+                unreachable!()
+            }
+        },
+    )
 }
 
-fn render_leaf(app: &PrimeAgentApp, id: &str, pane_type: &PaneType, default_agent: usize, cx: &mut Context<PrimeAgentApp>) -> impl IntoElement {
+pub(crate) fn render_node_at_path(app: &PrimeAgentApp, node: &TileNode, _current_path: &[usize], cx: &mut Context<PrimeAgentApp>) -> AnyElement {
+    render_node(app, node, cx)
+}
+
+pub(crate) fn render_leaf(app: &PrimeAgentApp, id: &str, pane_type: &PaneType, default_agent: usize, cx: &mut Context<PrimeAgentApp>) -> impl IntoElement {
     let p = app.theme().clone();
     let bound_idx = app.bound_agent(id, default_agent);
     let is_conv = matches!(pane_type, PaneType::Conversation);
 
-    use crate::components::pane_frame::{self, PaneFrameProps, ToolTabItem};
+    use crate::components::pane_frame::{self, PaneFrameProps};
 
-    let mut tool_tabs = Vec::new();
-    if !is_conv {
-        tool_tabs = vec![
-            ToolTabItem { pane_type: PaneType::Inspect, label: "Inspect".into() },
-            ToolTabItem { pane_type: PaneType::Trace, label: "Trace".into() },
-            ToolTabItem { pane_type: PaneType::Graph, label: "Graph".into() },
-        ];
-    }
-    let active_tab = app.leaf_tool_tabs.get(id).copied().unwrap_or(0);
+    let tool_tabs = crate::agent_gui::tool_tabs_for_leaf(app, pane_type);
+    let active_tab = app.leaf_tool_tabs.get(id).copied().unwrap_or_else(|| {
+        tool_tabs.iter().position(|t| t.pane_type == *pane_type).unwrap_or(0)
+    });
     let effective_pt = if !is_conv {
         tool_tabs.get(active_tab).map(|t| t.pane_type.clone()).unwrap_or(pane_type.clone())
     } else { pane_type.clone() };
 
     // Unlocked tool slots follow the focused agent; conversation slots and locked tool slots use their bound agent.
-    let desired_idx = if !is_conv && !app.locked_leaves.contains(id) {
+    let base_idx = if !is_conv && !app.locked_leaves.contains(id) {
         app.focus_agent_idx
     } else {
         bound_idx
+    };
+    let desired_idx = if !is_conv {
+        crate::components::tool_link_badge::resolve_tool_agent(app, id, base_idx)
+    } else {
+        base_idx
     };
     let agent_idx = if app.sessions.is_empty() { desired_idx } else { desired_idx.min(app.sessions.len() - 1) };
     let bound_session = app.sessions.get(agent_idx).or_else(|| app.sessions.first());
@@ -106,7 +126,15 @@ fn render_leaf(app: &PrimeAgentApp, id: &str, pane_type: &PaneType, default_agen
             Some(s) if !s.blocks.is_empty() => {
                 render_conversation_blocks(app, id, effective_agent_idx, cx).into_any_element()
             }
-            _ => render_conversation_empty_state(app).into_any_element(),
+            _ => {
+                if let Some(notice) = crate::components::sidebar::optimistic_saved_open_notice() {
+                    crate::components::session_loading_view::render_session_loading_view(
+                        &notice.name, notice.error.as_deref(), notice.started_at.elapsed().as_secs(), &p,
+                    )
+                } else {
+                    render_conversation_empty_state(app).into_any_element()
+                }
+            }
         };
         let ctx_percent = bound_session.and_then(|s| s.ctx_percent);
         let model_name = bound_session
@@ -119,33 +147,37 @@ fn render_leaf(app: &PrimeAgentApp, id: &str, pane_type: &PaneType, default_agen
             .map(|s| matches!(s.status, AgentStatus::Running))
             .unwrap_or(false);
         let props_c = ComposerProps {
+            leaf_id: id.to_string(),
+            agent_idx: effective_agent_idx,
             model_name,
             thinking_level: app.thinking_level.clone(),
-            ctx_percent,
+            ctx_percent: if app.context_visible { ctx_percent } else { None },
             py_mode: app.py_mode,
             is_running,
             attachments: app.attachments.clone(),
             placeholder: "Message agent...  /  type / for commands".into(),
         };
         crate::components::composer::set_rendering_composer_target(id, effective_agent_idx);
-        let model_open = app.open_dropdown.as_deref() == Some("composer-model")
-            && if crate::components::composer::has_model_dropdown_owner() {
-                crate::components::composer::is_model_dropdown_owner(id)
-            } else {
-                is_focused
-            };
+        // Decouple dropdown open state from background-polled app.open_dropdown to avoid polling flicker.
+        let model_open = crate::components::composer::is_model_dropdown_open_for(id);
         crate::components::composer::sync_composer_render_cache(
             &app.available_models,
             model_open,
         );
         pane = pane
-            .child(div().flex_1().w_full().min_w_0().min_h_0().overflow_hidden().child(stream))
+            .child(
+                div().flex_1().w_full().min_w_0().min_h_0().flex().flex_col().overflow_hidden()
+                    .when(crate::components::chat_search::chat_search_is_open(id), |d| d.child(div().px_2p5().pt(px(8.)).child(crate::components::chat_search::render_chat_search_bar(app, id, &app.sessions.get(effective_agent_idx).map(|s| s.blocks.as_slice()).unwrap_or(&[]), &p, cx))))
+                    .child(div().flex_1().w_full().min_w_0().min_h_0().overflow_hidden().child(stream))
+            )
+            .when_some(crate::components::activity_status::render_activity_status_strip(effective_agent_idx, &p), |d, strip| d.child(strip))
             .child(crate::components::composer::render_composer(&p, &props_c, &app.composer, cx));
     } else {
         let body: AnyElement = match effective_pt {
             PaneType::Inspect => crate::components::inspect::render_inspect_for_agent(app, effective_agent_idx, cx).into_any_element(),
-            PaneType::Trace => render_trace_panel(app, effective_agent_idx, cx),
-            PaneType::Graph => render_graph_panel(app, effective_agent_idx, cx),
+            PaneType::Trace => crate::components::trace_panel::render_trace_panel(app, effective_agent_idx, &p, cx),
+            PaneType::Graph => crate::components::agent_graph_canvas::render_agent_graph_canvas(app, effective_agent_idx, &p, cx),
+            PaneType::Widget => crate::agent_gui::render_widgets_tab_readonly(app, cx),
             PaneType::Conversation => div().into_any_element(),
         };
         pane = pane.child(div().flex_1().w_full().min_h_0().overflow_hidden().child(body));
@@ -194,13 +226,34 @@ impl PrimeAgentApp {
 }
 
 fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usize, cx: &mut Context<PrimeAgentApp>) -> impl IntoElement {
-    let p = app.theme();
+    let p = app.theme().clone();
+    let verbosity = app.verbosity;
+    if let Some(ld) = app.session_loading.as_ref().filter(|l| l.agent_idx == agent_idx) {
+        let empty_or_stream = app.sessions.get(agent_idx).map(|s| s.blocks.is_empty()).unwrap_or(true);
+        if empty_or_stream || ld.error.is_some() {
+            let elapsed = ld.started_at.elapsed().as_secs();
+            return crate::components::session_loading_view::render_session_loading_view(
+                &ld.target_label, ld.error.as_deref(), elapsed, &p,
+            );
+        }
+    }
     let Some(s) = app.sessions.get(agent_idx) else {
+        if let Some(ld) = app.session_loading.as_ref().filter(|l| l.agent_idx == agent_idx) {
+            return crate::components::session_loading_view::render_session_loading_view(
+                &ld.target_label, ld.error.as_deref(), ld.started_at.elapsed().as_secs(), &p,
+            );
+        }
         return render_conversation_empty_state(app).into_any_element();
     };
     let mut col = div().w_full().px_4().py_3p5().flex().flex_col().gap_3p5();
 
     let mut pending_imgs: Vec<gpui_kit::AnyElement> = Vec::new();
+    let cs_query = crate::components::chat_search::active_search_query_for_leaf(leaf_id);
+    let cs_matches = crate::components::chat_search::compute_matches_for_leaf(leaf_id, &s.blocks);
+    let cs_selected_block = crate::components::chat_search::active_selected_match_for_leaf(leaf_id);
+    let _ = (&cs_query, &cs_matches, cs_selected_block);
+
+    let mut seen_spawn_children: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (b_idx, b_ref) in s.blocks.iter().enumerate() {
         let b: &crate::mock::Block = b_ref;
         let key = format!("{}:{}", leaf_id, b_idx);
@@ -209,11 +262,44 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
             col = col.child(div().w_full().flex().flex_row().flex_wrap().gap_2p5().children(imgs).into_any_element());
         }
         match b {
+            Block::Thinking { text } => {
+                if verbosity.show_thinking() {
+                    col = col.child(crate::components::thinking_block::thinking_block(&key, text, verbosity.thinking_default_open(), &p, cx));
+                }
+            }
             Block::UserText { text, .. } => {
-                col = col.child(cards::user_card(p, text.as_str()).into_any_element());
+                let u_btns = div().flex().flex_row().gap_1().items_center()
+                    .child(crate::components::chat_interaction::reply_block_button(&key, text, None, &p, cx))
+                    .child(crate::components::chat_interaction::copy_block_button(&key, text, &p, cx));
+                col = col.child(
+                    div().w_full().flex().flex_col().items_end().gap(px(2.))
+                        .child(u_btns)
+                        .child(cards::user_card_selectable(&p, text.as_str(), &key, agent_idx, cx))
+                );
             }
             Block::AssistantText { text } => {
-                col = col.child(div().w_full().pl_3p5().text_size(px(12.5)).line_height(px(20.)).text_color(p.c(&p.text_secondary)).child(text.clone()).into_any_element());
+                let is_thinking = text.starts_with("[thinking] ");
+                if is_thinking && !verbosity.show_thinking() {
+                    continue;
+                }
+                let a_btns = div().flex().flex_row().gap_1().items_center()
+                    .child(crate::components::chat_interaction::reply_block_button(&key, text, None, &p, cx))
+                    .child(crate::components::chat_interaction::copy_block_button(&key, text, &p, cx));
+                let leaf_ctx = leaf_id.to_string();
+                let key_ctx = key.clone();
+                let text_ctx = text.clone();
+                col = col.child(
+                    div().w_full().pl_3p5().flex().flex_col().gap(px(2.))
+                        .child(div().flex().flex_row().justify_end().child(a_btns))
+                        .child(
+                            div().w_full()
+                                .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |_t, ev: &gpui_kit::MouseDownEvent, _w, cx| {
+                                    crate::components::chat_interaction::open_context_menu_for_block(&leaf_ctx, &key_ctx, &text_ctx, f32::from(ev.position.x), f32::from(ev.position.y), agent_idx, None);
+                                    cx.notify();
+                                }))
+                                .child(crate::components::markdown::render_markdown_with_id(&format!("msg-{}", key), text, None, &p, cx))
+                        )
+                );
             }
             Block::AgentMessage { direction, peer_name, peer_role, peer_agent_idx, label: _, body, delivery, time } => {
                 let props = crate::components::types::AgentMessageProps {
@@ -228,9 +314,27 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
                     delivery: delivery.clone(),
                     time: time.clone(),
                 };
-                col = col.child(cards::agent_message_card(p, &props, cx).into_any_element());
+                col = col.child(cards::agent_message_card(&p, &props, cx).into_any_element());
             }
             Block::Spawn { child_name, child_agent_idx, task, model } => {
+                // Guard against spawn-card flooding from historical transcripts or repeated spawn
+                // blocks: render at most one card per distinct child name (or index) per conversation.
+                let dedup_key = if !child_name.trim().is_empty() {
+                    format!("name:{}", child_name.trim())
+                } else {
+                    format!("idx:{}", child_agent_idx)
+                };
+                if !seen_spawn_children.insert(dedup_key) {
+                    continue;
+                }
+                let spawn_status = app.sessions.get(*child_agent_idx)
+                    .map(|cs| match cs.status {
+                        crate::mock::AgentStatus::Running => "running",
+                        crate::mock::AgentStatus::Idle => "idle",
+                        crate::mock::AgentStatus::Inactive => "inactive",
+                    })
+                    .unwrap_or("unknown");
+                cards::set_spawn_card_status(&key, spawn_status);
                 let props = crate::components::types::SpawnProps {
                     card_key: key.clone(),
                     child_name: child_name.clone(),
@@ -239,10 +343,9 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
                     model: model.clone(),
                     expanded: app.expanded_blocks.contains(&key),
                 };
-                col = col.child(cards::spawn_card(p, &props, cx).into_any_element());
+                col = col.child(cards::spawn_card(&p, &props, cx).into_any_element());
             }
             Block::CodeCell { code, status, duration, result, stdout, stderr, persistent_vars, .. } => {
-                let persistent_vars = persistent_vars.clone();
                 let props = crate::components::types::CodeCellProps {
                     card_key: key.clone(),
                     session_idx: agent_idx,
@@ -252,17 +355,17 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
                     result: result.clone(),
                     stdout: stdout.clone(),
                     stderr: stderr.clone(),
-                    expanded: app.expanded_blocks.contains(&key),
-                    persistent_vars,
+                    expanded: cards::code_cell_is_expanded(&key, app.expanded_blocks.contains(&key) || verbosity.expand_tool_details()),
+                    persistent_vars: persistent_vars.clone(),
                 };
-                col = col.child(cards::code_cell_card(p, &props, cx).into_any_element());
+                col = col.child(cards::code_cell_card(&p, &props, cx).into_any_element());
             }
             Block::ImageCard { path, caption, dimensions } => {
-                pending_imgs.push(crate::components::image_view::image_preview_card(p, &key, path.as_str(), caption.as_str(), dimensions.as_str(), false, cx).into_any_element());
+                pending_imgs.push(crate::components::image_view::image_preview_card(&p, &key, path.as_str(), caption.as_str(), dimensions.as_str(), false, cx).into_any_element());
             }
             Block::DiffCard { file, adds, dels, lines } => {
                 let props = crate::components::types::DiffProps { file: file.clone(), adds: *adds, dels: *dels, lines: lines.clone() };
-                col = col.child(cards::diff_card(p, &props).into_any_element());
+                col = col.child(cards::diff_card(&p, &props).into_any_element());
             }
         }
     }
@@ -270,9 +373,119 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
         col = col.child(div().w_full().flex().flex_row().flex_wrap().gap_2p5().children(pending_imgs).into_any_element());
     }
 
-    div().id(SharedString::from(format!("conv-scroll-{}", leaf_id)))
-        .w_full().h_full().overflow_y_scrollbar()
-        .child(col)
+    crate::components::code_vars::update_peek_snapshot(app);
+    let handle = conv_scroll_handle_for(leaf_id);
+
+    // Content signature to detect new messages / streaming text growth
+    let sig_now: usize = s.blocks.iter().map(|b| match b {
+        Block::AssistantText { text } => text.len(),
+        Block::Thinking { text } => text.len(),
+        Block::CodeCell { code, stdout, stderr, result, .. } => code.len() + stdout.len() + stderr.len() + result.len(),
+        Block::UserText { text, .. } => text.len(),
+        _ => 24,
+    }).sum::<usize>() + s.blocks.len() * 97;
+
+    let prev_sig = CONV_LAST_LEN.with(|m| m.borrow_mut().insert(leaf_id.to_string(), sig_now));
+    let sig_changed = prev_sig.map(|p| p != sig_now).unwrap_or(false);
+    let is_first_mount = prev_sig.is_none();
+
+    let follow_flag_before = CONV_FOLLOW_BOTTOM.with(|m| m.borrow().get(leaf_id).copied().unwrap_or(true));
+    if (is_first_mount || sig_changed) && (is_first_mount || follow_flag_before) {
+        handle.scroll_to_bottom();
+        let max_y = f32::from(handle.max_offset().y);
+        if max_y > 0.0 {
+            handle.set_offset(gpui_kit::point(px(0.), px(-max_y)));
+        }
+        CONV_FOLLOW_BOTTOM.with(|m| m.borrow_mut().insert(leaf_id.to_string(), true));
+    }
+
+    let jump_req = CONV_JUMP_REQUESTED.with(|m| m.borrow_mut().remove(leaf_id));
+    if jump_req {
+        handle.scroll_to_bottom();
+        let jmax = f32::from(handle.max_offset().y);
+        handle.set_offset(gpui_kit::point(px(0.), px(-jmax)));
+        CONV_FOLLOW_BOTTOM.with(|m| m.borrow_mut().insert(leaf_id.to_string(), true));
+    }
+
+    // Compute jump button visibility from live scroll offset (bottom is negative offset: off_y + max_y == 0).
+    let off_y = f32::from(handle.offset().y);
+    let max_y_after = f32::from(handle.max_offset().y);
+    let near_bottom_after = max_y_after <= 1.0 || (off_y + max_y_after).abs() <= 32.0;
+    if near_bottom_after {
+        CONV_FOLLOW_BOTTOM.with(|m| m.borrow_mut().insert(leaf_id.to_string(), true));
+        CONV_SCROLL_UP_INTENT.with(|m| m.borrow_mut().insert(leaf_id.to_string(), false));
+    }
+    let up_intent = CONV_SCROLL_UP_INTENT.with(|m| m.borrow().get(leaf_id).copied().unwrap_or(false));
+    let show_jump_btn = max_y_after > 32.0 && !near_bottom_after && up_intent;
+
+    let lid_scroll = leaf_id.to_string();
+    let scroll_box = div()
+        .id(SharedString::from(format!("conv-scroll-{}", leaf_id)))
+        .debug_selector({
+            let sel = format!("conv-scroll-{}", leaf_id);
+            move || sel.clone()
+        })
+        .w_full().h_full()
+        .overflow_y_scroll()
+        .track_scroll(&handle)
+        .on_scroll(move |ev: &gpui_kit::ScrollEvent, window, cx| {
+            let delta_y = ev.delta.pixel_delta(window.line_height()).y;
+            if f32::from(delta_y) > 0.5 {
+                CONV_FOLLOW_BOTTOM.with(|m| m.borrow_mut().insert(lid_scroll.clone(), false));
+                CONV_JUMP_REQUESTED.with(|m| { m.borrow_mut().remove(&lid_scroll); });
+                CONV_SCROLL_UP_INTENT.with(|m| m.borrow_mut().insert(lid_scroll.clone(), true));
+                cx.refresh_windows();
+                window.refresh();
+            } else if f32::from(delta_y) < -0.5 {
+                CONV_SCROLL_UP_INTENT.with(|m| m.borrow_mut().insert(lid_scroll.clone(), false));
+                cx.refresh_windows();
+                window.refresh();
+            }
+        })
+        .child(col);
+
+    let lid_btn = leaf_id.to_string();
+    let jump_sel = format!("jump-bottom-{}", leaf_id);
+    let p_hover = p.clone();
+    div()
+        .w_full().h_full().relative()
+        .child(scroll_box)
+        .child(
+            gpui_kit::component::scroll::Scrollbar::vertical(&handle)
+                .mode(gpui_kit::component::scroll::ScrollbarMode::Always)
+        )
+        .when(show_jump_btn, |d| {
+            let lid_c = lid_btn.clone();
+            let jump_sel_c = jump_sel.clone();
+            d.child(
+                div()
+                    .absolute()
+                    .bottom(px(14.))
+                    .right(px(24.))
+                    .id(SharedString::from(format!("jump-bottom-{}", lid_btn)))
+                    .debug_selector(move || jump_sel_c.clone())
+                    .cursor_pointer()
+                    .h(px(28.)).px(px(10.)).rounded_full()
+                    .bg(p.c(&p.bg_elevated))
+                    .border_1().border_color(p.c(&p.accent))
+                    .shadow_md()
+                    .flex().flex_row().items_center().justify_center().gap(px(4.))
+                    .hover(move |s| s.bg(p_hover.c(&p_hover.bg_hover)))
+                    .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |_this, _, window, cx| {
+                        let h = conv_scroll_handle_for(&lid_c);
+                        let max_y = f32::from(h.max_offset().y);
+                        h.set_offset(gpui_kit::point(px(0.), px(-max_y)));
+                        h.scroll_to_bottom();
+                        CONV_FOLLOW_BOTTOM.with(|m| m.borrow_mut().insert(lid_c.clone(), true));
+                        CONV_SCROLL_UP_INTENT.with(|m| m.borrow_mut().insert(lid_c.clone(), false));
+                        cx.refresh_windows();
+                        window.refresh();
+                        cx.stop_propagation();
+                    }))
+                    .child(icon("chevron-down", 12., p.c(&p.accent)))
+                    .child(div().text_size(px(11.)).line_height(px(14.)).text_color(p.c(&p.accent)).child("Bottom"))
+            )
+        })
         .into_any_element()
 }
 
@@ -720,7 +933,7 @@ pub fn collect_conversation_leaves(node: &TileNode, out: &mut Vec<(String, usize
 }
 
 /// Render the fixed 24px connection status row pinned to the bottom of the sidebar column.
-pub fn render_bridge_status_bar(app: &PrimeAgentApp) -> impl IntoElement {
+pub fn render_bridge_status_bar(app: &PrimeAgentApp, cx: &mut Context<PrimeAgentApp>) -> impl IntoElement {
     let p = app.theme();
     let (label, dot_color) = if app.bridge_connected {
         ("connected", 0x34d399)
@@ -732,6 +945,7 @@ pub fn render_bridge_status_bar(app: &PrimeAgentApp) -> impl IntoElement {
             ("pending", 0x94a3b8)
         }
     };
+let settings_hover_bg = p.c(&p.bg_hover);
     div()
         .id("bridge-status-bar")
         .w_full()
@@ -751,6 +965,26 @@ pub fn render_bridge_status_bar(app: &PrimeAgentApp) -> impl IntoElement {
                 .text_size(px(10.))
                 .text_color(p.c(&p.text_muted))
                 .child(label)
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .id("sidebar-settings-btn")
+                .cursor_pointer()
+                .h(px(20.))
+                .px_2()
+                .rounded(px(4.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .hover(move |s| s.bg(settings_hover_bg))
+                .on_click(cx.listener(|this, _ev, _w, cx| {
+                    this.settings_open = !this.settings_open;
+                    cx.notify();
+                }))
+                .child(icon("sliders", 12., p.c(&p.text_secondary)))
+                .child(div().text_size(px(10.5)).text_color(p.c(&p.text_secondary)).child("Settings"))
         )
 }
 
@@ -809,30 +1043,52 @@ impl PrimeAgentApp {
     }
 
     pub fn handle_escape_real(&mut self, cx: &mut Context<Self>) {
-        let mut handled = false;
-        if crate::components::image_view::OPEN_IMAGE_MODAL.with(|m| m.borrow().is_some()) {
-            crate::components::image_view::close_image_modal(cx);
-            return;
-        }
-        if self.settings_open {
-            self.settings_open = false;
-            handled = true;
-        }
-        if self.open_dropdown.is_some() {
-            self.open_dropdown = None;
-            crate::components::composer::clear_model_dropdown_state();
-            handled = true;
-        }
-        if self.sidebar_menu.is_some() {
-            self.sidebar_menu = None;
-            handled = true;
-        }
-        if self.zoomed_leaf.is_some() && !self.settings_open {
-            self.zoomed_leaf = None;
-            handled = true;
-        }
-        if handled { cx.notify(); }
+    if self.escape_pane_dock(cx) {
+        return;
     }
+    // Close topmost modal/overlay only, never close several unrelated things at once.
+    if crate::components::image_view::OPEN_IMAGE_MODAL.with(|m| m.borrow().is_some()) {
+        crate::components::image_view::close_image_modal(cx);
+        return;
+    }
+    if crate::components::rename_modal::rename_modal_is_open() {
+        crate::components::rename_modal::close_rename_modal(cx);
+        cx.stop_propagation();
+        cx.refresh_windows();
+        return;
+    }
+    if crate::components::command_palette::command_palette_is_open() {
+        crate::components::command_palette::set_command_palette_open(false);
+        cx.refresh_windows();
+        return;
+    }
+    if crate::components::verbosity_pill::is_verbosity_menu_open() {
+        crate::components::verbosity_pill::set_verbosity_menu_open(false);
+        cx.refresh_windows();
+        return;
+    }
+    if self.settings_open {
+        self.settings_open = false;
+        cx.notify();
+        return;
+    }
+    if self.open_dropdown.is_some() {
+        self.open_dropdown = None;
+        crate::components::composer::clear_model_dropdown_state();
+        cx.notify();
+        return;
+    }
+    if self.sidebar_menu.is_some() {
+        self.sidebar_menu = None;
+        cx.notify();
+        return;
+    }
+    if self.zoomed_leaf.is_some() {
+        self.zoomed_leaf = None;
+        cx.notify();
+        return;
+    }
+}
 }
 
 thread_local! {
@@ -855,3 +1111,5 @@ pub fn preset_tree_is_modified(app: &PrimeAgentApp) -> bool {
     });
     init.get(app.preset_idx).map(|orig| format!("{:?}", orig) != format!("{:?}", app.bundle.trees[app.preset_idx])).unwrap_or(false)
 }
+
+

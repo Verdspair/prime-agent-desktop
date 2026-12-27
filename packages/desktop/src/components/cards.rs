@@ -78,6 +78,69 @@ pub fn user_card(p: &ThemePalette, text: &str) -> impl IntoElement {
         )
 }
 
+/// Selectable variant of `user_card` used in conversation flow for cross-line drag selection.
+pub fn user_card_selectable(
+    p: &ThemePalette,
+    text: &str,
+    block_key: &str,
+    agent_idx: usize,
+    cx: &mut gpui_kit::Context<PrimeAgentApp>,
+) -> gpui_kit::AnyElement {
+    use crate::components::chat_interaction::SelectableText;
+    let sel_bg = p.c(&p.accent).alpha(0.38);
+    let seg = SelectableText::new(
+        if text.is_empty() { " " } else { text },
+        block_key,
+        block_key,
+        agent_idx,
+        None,
+        sel_bg,
+        Vec::new(),
+    )
+    .with_group_key(block_key.to_string())
+    .with_segment_id(format!("user-seg-{}", block_key), 0);
+    div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .rounded(px(4.))
+        .bg(p.c(&p.bg_card))
+        .py(px(8.))
+        .px(px(12.))
+        .flex()
+        .flex_row()
+        .gap(px(12.))
+        .child(
+            div()
+                .w(px(p.accent_bar_width()))
+                .self_stretch()
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(p.accent_bar_or(p.c(&p.border_strong))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .w_full()
+                .text_size(px(12.5))
+                .line_height(px(20.))
+                .text_color(p.c(&p.text_primary))
+                .cursor_text()
+                .on_mouse_down(gpui_kit::MouseButton::Right, {
+                    let key_ctx = block_key.to_string();
+                    let text_ctx = text.to_string();
+                    move |ev: &gpui_kit::MouseDownEvent, _w, cx| {
+                        crate::components::chat_interaction::open_context_menu_for_block(&key_ctx, &key_ctx, &text_ctx, f32::from(ev.position.x), f32::from(ev.position.y), agent_idx, None);
+                        cx.stop_propagation();
+                    }
+                })
+                .child(seg),
+        )
+        .into_any_element()
+}
+
+
 /// First-class inter-agent message card. Clicking the body toggles in place.
 pub fn agent_message_card(
     p: &ThemePalette,
@@ -296,130 +359,272 @@ pub fn agent_message_card(
         .child(content)
 }
 
-/// Independent agent spawn card (distinct from message styling).
+thread_local! {
+    static SPAWN_STATUS_OVERRIDES: std::cell::RefCell<std::collections::HashMap<String, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+pub(crate) fn set_spawn_card_status(card_key: &str, status: &str) {
+    SPAWN_STATUS_OVERRIDES.with(|m| {
+        m.borrow_mut().insert(card_key.to_string(), status.to_string());
+    });
+}
+
+fn spawn_card_status_for(card_key: &str) -> &'static str {
+    SPAWN_STATUS_OVERRIDES.with(|m| {
+        let b = m.borrow();
+        match b.get(card_key).map(String::as_str) {
+            Some("running") => "running",
+            Some("idle") => "idle",
+            Some("inactive") => "inactive",
+            _ => "idle",
+        }
+    })
+}
+
+/// Pure helper: collapse task whitespace and truncate safely on UTF-8 boundaries for the one-line preview.
+pub(crate) fn spawn_task_preview(task: &str, max_chars: usize) -> String {
+    crate::components::rich_value::summarize_preview(task, max_chars)
+}
+
+/// Deduplicate Spawn blocks by child identity (child_name trimmed, fallback child_agent_idx).
+/// Used by tests and mirrors the conversation render guard.
+pub(crate) fn dedup_spawn_identities<'a>(items: &'a [(String, usize)]) -> Vec<usize> {
+    let mut seen = std::collections::HashSet::new();
+    let mut keep = Vec::new();
+    for (i, (name, idx)) in items.iter().enumerate() {
+        let k = if !name.trim().is_empty() { format!("name:{}", name.trim()) } else { format!("idx:{}", idx) };
+        if seen.insert(k) {
+            keep.push(i);
+        }
+    }
+    keep
+}
+
+/// Independent agent spawn card: child name, one-line task summary, live status badge,
+/// expand chevron (model details), and explicit Open / Beside buttons with unique IDs.
 pub fn spawn_card(
     p: &ThemePalette,
     c: &SpawnProps,
     cx: &mut gpui_kit::Context<PrimeAgentApp>,
 ) -> impl IntoElement {
     let card_key = c.card_key.clone();
-    let _toggle_key = card_key.clone();
     let child_idx = c.child_agent_idx;
+    let valid_child = child_idx != usize::MAX;
 
-    let focus_btn = jump_icon_btn(
-        format!("{}-jump", card_key),
+    let status = spawn_card_status_for(&card_key);
+    let (status_label, status_col, status_dot_col) = match status {
+        "running" => ("Running", p.c(&p.running), p.c(&p.running)),
+        "inactive" => ("Inactive", p.c(&p.text_faint), p.c(&p.text_faint)),
+        _ => ("Idle", p.c(&p.text_muted), p.c(&p.idle)),
+    };
+
+    let is_open = c.expanded;
+    let toggle_key = card_key.clone();
+    let toggle_btn = div()
+        .id(SharedString::from(format!("{}-toggle", card_key)))
+        .w(px(24.))
+        .h(px(24.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .cursor_pointer()
+        .hover(|s| s.bg(p.c(&p.bg_hover)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| { cx.stop_propagation(); })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.toggle_block(&toggle_key, cx);
+        }))
+        .child(icon(if is_open { "chevron-down" } else { "chevron-right" }, 13., p.c(&p.text_muted)));
+
+    let open_btn = jump_icon_btn(
+        format!("{}-open", card_key),
         "arrow-up-right",
         p.c(&p.text_secondary),
         p.c(&p.bg_hover),
     )
+    .debug_selector({
+        let d = format!("{}-open-debug", card_key);
+        move || d.clone()
+    })
     .on_click(cx.listener(move |this, _, _, cx| {
         cx.stop_propagation();
-        if child_idx < this.sessions.len() { this.open_session_in_main_pane(child_idx, cx); }
+        if child_idx < this.sessions.len() && child_idx != usize::MAX {
+            this.open_session_in_main_pane(child_idx, cx);
+        }
     }));
 
-    let jump_arrow_icon = "arrow-up-right";
+    let beside_btn = jump_icon_btn(
+        format!("{}-beside", card_key),
+        "split-right",
+        p.c(&p.text_secondary),
+        p.c(&p.bg_hover),
+    )
+    .debug_selector({
+        let d = format!("{}-beside-debug", card_key);
+        move || d.clone()
+    })
+    .on_click(cx.listener(move |this, _, _, cx| {
+        cx.stop_propagation();
+        if child_idx < this.sessions.len() && child_idx != usize::MAX {
+            this.open_agent_beside(child_idx, cx);
+        }
+    }));
+
+    let display_name = if c.child_name.trim().is_empty() { "child agent" } else { c.child_name.trim() };
+    let task_preview = spawn_task_preview(&c.task, 140);
+
+    let header_row = div()
+        .w_full()
+        .min_w_0()
+        .px(px(12.))
+        .py(px(8.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.))
+        .child(
+            div()
+                .w(px(26.))
+                .h(px(26.))
+                .flex_shrink_0()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(p.c(&p.border_subtle))
+                .bg(p.c(&p.bg_base))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon("git-fork", 13., p.c(&p.agent_msg))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .max_w(px(260.))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .line_height(px(18.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.c(&p.text_primary))
+                                .child(display_name.to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(p.c(&p.bg_elevated))
+                                .border_1()
+                                .border_color(p.c(&p.border_subtle))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(status_dot_col))
+                                .child(div().text_size(px(9.5)).line_height(px(12.)).text_color(status_col).child(status_label)),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .text_color(p.c(&p.text_muted))
+                        .child(if task_preview.is_empty() { "Spawned sub-agent session".to_string() } else { task_preview }),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .when(valid_child, |d| d.child(open_btn).child(beside_btn))
+                .child(toggle_btn),
+        );
 
     let mut card = div()
         .id(SharedString::from(format!("spawn-card-{}", card_key)))
+        .debug_selector({
+            let d = format!("spawn-card-debug-{}", card_key);
+            move || d.clone()
+        })
         .w_full()
         .min_w_0()
         .overflow_hidden()
         .rounded(px(5.))
         .bg(p.c(&p.bg_card))
         .border_1()
-        .border_color(p.c(&p.border_strong))
-        .cursor_pointer()
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if child_idx < this.sessions.len() { this.open_session_in_main_pane(child_idx, cx); }
-        }))
+        .border_color(p.c(&p.border_subtle))
         .flex()
         .flex_col()
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .px(px(12.))
-                .py(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .w(px(28.))
-                        .h(px(28.))
-                        .flex_shrink_0()
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(p.c(&p.border_subtle))
-                        .bg(p.c(&p.bg_base))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon("git-fork", 14., p.c(&p.agent_msg))),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .w_full()
-                                .text_size(px(12.5))
-                                .line_height(px(18.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.c(&p.text_primary))
-                                .child(c.child_name.clone()),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .text_size(px(11.))
-                                .line_height(px(16.))
-                                .text_color(p.c(&p.text_muted))
-                                .truncate()
-                                .child(c.task.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .child(icon(jump_arrow_icon, 13., p.c(&p.text_muted)))
-                        .child(focus_btn),
-                ),
-        );
+        .child(header_row);
 
-    if c.expanded {
-        if !c.model.trim().is_empty() {
-            card = card.child(
+    if is_open {
+        let full_task = if c.task.trim().is_empty() { "No task description recorded.".to_string() } else { c.task.trim().to_string() };
+        let mut detail = div()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .px(px(12.))
+            .py(px(8.))
+            .border_t_1()
+            .border_color(p.c(&p.border_subtle))
+            .bg(p.c(&p.bg_base).alpha(0.35))
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(
                 div()
                     .w_full()
                     .min_w_0()
-                    .px(px(12.))
-                    .py(px(8.))
-                    .border_t_1()
-                    .border_color(p.c(&p.border_subtle))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.))
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.))
+                    .line_height(px(17.))
+                    .text_color(p.c(&p.text_secondary))
+                    .child(full_task),
+            );
+        if !c.model.trim().is_empty() {
+            detail = detail.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .truncate()
+                    .font_family(MONO_FONT)
                     .text_size(px(10.5))
                     .line_height(px(15.))
                     .text_color(p.c(&p.text_muted))
-                    .child(
-                        div()
-                            .font_family(MONO_FONT)
-                            .text_color(p.c(&p.text_secondary))
-                            .child(c.model.clone()),
-                    ),
+                    .child(c.model.clone()),
             );
         }
+        card = card.child(detail);
     }
 
     card
@@ -627,6 +832,40 @@ fn code_line_el(
         )
 }
 
+thread_local! {
+    static CODE_CELL_OPEN_OVERRIDES: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+pub(crate) fn code_cell_is_expanded(card_key: &str, default_open: bool) -> bool {
+    CODE_CELL_OPEN_OVERRIDES.with(|m| m.borrow().get(card_key).copied()).unwrap_or(default_open)
+}
+
+/// Clean collapsed receipt preview: strip noisy kernel startup banners once the cell is past startup,
+/// and return a concise Running label when nothing has been produced yet.
+pub(crate) fn code_cell_receipt_preview(stdout: &str, result: &str, stderr: &str, status: &str) -> String {
+    let pick = if !result.trim().is_empty() && status != "running" {
+        result
+    } else if !stderr.trim().is_empty() && status == "error" {
+        stderr
+    } else {
+        stdout
+    };
+    let meaningful: Vec<&str> = pick
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .filter(|l| {
+            // Drop stale kernel-startup progress lines from partial updates (e.g. `Starting Python kernel...`).
+            !l.contains("Starting Python kernel") && !l.starts_with("Running... Starting")
+        })
+        .collect();
+    if meaningful.is_empty() {
+        return String::new();
+    }
+    crate::components::rich_value::summarize_preview(&meaningful.join(" "), 80)
+}
+
 /// Refined Python execution cell. No Jupyter `In`/`Out` labels.
 /// Outer card has no click handler so selecting code never toggles expansion;
 /// only the 28px header bar (and non-button header space) toggles the card.
@@ -637,8 +876,10 @@ pub fn code_cell_card(
 ) -> impl IntoElement {
     let card_key = c.card_key.clone();
     let toggle_key = card_key.clone();
+    let default_open_prop = c.expanded;
+    let is_expanded = code_cell_is_expanded(&card_key, default_open_prop);
 
-    let chevron = if c.expanded {
+    let chevron = if is_expanded {
         "chevron-down"
     } else {
         "chevron-right"
@@ -653,6 +894,10 @@ pub fn code_cell_card(
 
     let mut toolbar = div()
         .id(SharedString::from(format!("code-bar-{}", card_key)))
+        .debug_selector({
+            let d = format!("code-bar-debug-{}", card_key);
+            move || d.clone()
+        })
         .w_full()
         .h(px(28.))
         .min_w_0()
@@ -664,7 +909,12 @@ pub fn code_cell_card(
         .border_b_1()
         .border_color(p.c(&p.border_subtle))
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.toggle_block(&toggle_key, cx);
+            let cur = CODE_CELL_OPEN_OVERRIDES.with(|m| m.borrow().get(&toggle_key).copied()).unwrap_or(default_open_prop);
+            let next = !cur;
+            CODE_CELL_OPEN_OVERRIDES.with(|m| { m.borrow_mut().insert(toggle_key.clone(), next); });
+            let in_set = this.expanded_blocks.contains(&toggle_key);
+            if next != in_set { this.toggle_block(&toggle_key, cx); }
+            cx.notify();
         }))
         .child(icon(chevron, 12., p.c(&p.text_muted)))
         .child(
@@ -685,23 +935,51 @@ pub fn code_cell_card(
             .items_center()
             .flex_wrap()
             .gap(px(4.));
-        for v in c.persistent_vars.iter().take(4) {
+        for (vi, v) in c.persistent_vars.iter().take(6).enumerate() {
+            let vname = v.clone();
+            let vname2 = v.clone();
+            let ck = card_key.clone();
+            let session_idx = c.session_idx;
             badges = badges.child(
                 div()
-                    .h(px(16.))
+                    .id(SharedString::from(format!("code-pill-{}-{}", card_key, vi)))
+                    .cursor_pointer()
+                    .h(px(17.))
                     .px(px(5.))
-                    .max_w(px(120.))
+                    .max_w(px(140.))
                     .flex()
                     .items_center()
                     .rounded(px(3.))
                     .bg(p.c(&p.bg_card))
                     .border_1()
                     .border_color(p.c(&p.border_subtle))
+                    .hover(|s| s.bg(p.c(&p.bg_hover)).border_color(p.c(&p.text_muted)))
                     .text_size(px(10.))
                     .line_height(px(14.))
                     .font_family(MONO_FONT)
                     .text_color(p.c(&p.agent_msg))
                     .truncate()
+                    .tooltip({
+                        let vn_tt = v.clone();
+                        move |w, cx| {
+                            let tip_text = crate::components::code_vars::peek_snapshot_value_text(&vn_tt);
+                            gpui_kit::component::tooltip::Tooltip::new(tip_text).build(w, cx)
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        let already = crate::components::code_vars::active_peek()
+                            .map(|pk| pk.card_key == ck && pk.var_name == vname2).unwrap_or(false);
+                        if already {
+                            crate::components::code_vars::close_variable_peek();
+                        } else {
+                            crate::components::code_vars::set_active_peek(Some(crate::components::code_vars::VariablePeekState {
+                                card_key: ck.clone(), var_name: vname.clone(), session_idx: session_idx,
+                            }));
+                        }
+                        this.request_inspect_detail_for(session_idx, vname.clone(), cx);
+                        cx.notify();
+                    }))
                     .child(v.clone()),
             );
         }
@@ -723,11 +1001,12 @@ pub fn code_cell_card(
         .child(icon(status_icon, 12., status_color));
 
     // Code body with fold thresholds
-    let all_lines: Vec<String> = c
-        .code
-        .split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
-        .collect();
+    let trimmed_code = c.code.trim_end_matches(['\n', '\r']);
+    let all_lines: Vec<String> = if trimmed_code.is_empty() {
+        vec![String::new()]
+    } else {
+        trimmed_code.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect()
+    };
     let total = all_lines.len();
 
     enum RowItem {
@@ -735,7 +1014,7 @@ pub fn code_cell_card(
         Ellipsis,
     }
 
-    let rows: Vec<RowItem> = if c.expanded || total <= 24 {
+    let rows: Vec<RowItem> = if is_expanded || total <= 24 {
         all_lines.iter().cloned().map(RowItem::Line).collect()
     } else if total <= 80 {
         let mut v = Vec::with_capacity(12);
@@ -756,9 +1035,12 @@ pub fn code_cell_card(
         v
     };
 
+    let code_sel_key = format!("code-body-{}", card_key);
     let mut code_col = div()
+        .debug_selector(move || code_sel_key.clone())
         .w_full()
         .min_w_0()
+        .flex_shrink_0()
         .overflow_hidden()
         .bg(p.c(&p.code_bg))
         .font_family(MONO_FONT)
@@ -770,11 +1052,28 @@ pub fn code_cell_card(
         .flex_col()
         .gap(px(0.));
 
+    let mut code_row_idx = 0usize;
     for row in rows {
+        code_row_idx += 1;
         match row {
             RowItem::Line(l) => {
-                let muted = l.trim().is_empty();
-                code_col = code_col.child(code_line_el(&l, &c.persistent_vars, p, 18., muted));
+                let line_sel_key = format!("code-line-sel-{}-{}", card_key, code_row_idx);
+                code_col = code_col.child(
+                    div().debug_selector(move || line_sel_key.clone()).w_full().h(px(18.)).min_w_0().overflow_hidden().whitespace_nowrap()
+                        .cursor_text()
+                        .text_size(px(11.5)).font_family(MONO_FONT)
+                        .child(crate::components::chat_interaction::python_code_line_selectable(
+                            &l,
+                            &c.persistent_vars,
+                            c.session_idx,
+                            &card_key,
+                            code_row_idx,
+                            p.c(&p.accent).alpha(0.38),
+                            &crate::components::code_vars::chat_search_query_global(),
+                            (p.c(&p.code_kw), p.c(&p.code_str), p.c(&p.code_num), p.c(&p.code_comment), p.c(&p.code_fn)),
+                            p,
+                        )),
+                );
             }
             RowItem::Ellipsis => {
                 code_col = code_col.child(
@@ -804,10 +1103,13 @@ pub fn code_cell_card(
         .child(code_col);
 
     // Receipt / output footer
-    if c.expanded {
+    if is_expanded {
         let mut out_col = div()
             .w_full()
             .min_w_0()
+            .max_h(px(520.))
+            .overflow_hidden()
+            .flex_shrink_0()
             .border_t_1()
             .border_color(p.c(&p.border_subtle))
             .px(px(12.))
@@ -816,11 +1118,27 @@ pub fn code_cell_card(
             .flex_col()
             .gap(px(6.));
 
-        let has_stdout = !c.stdout.trim().is_empty();
+        let cleaned_stdout = if c.status == "running" {
+            c.stdout.lines()
+                .filter(|l| !l.trim().contains("Starting Python kernel") && !l.trim().starts_with("Running... Starting"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            c.stdout.clone()
+        };
+        let stdout_ref = cleaned_stdout.as_str();
+        let has_stdout = !stdout_ref.trim().is_empty();
         let has_result = !c.result.trim().is_empty();
         let has_stderr = !c.stderr.trim().is_empty();
 
         if has_stdout {
+            let a_stdout = crate::components::rich_value::analyze_stdout(stdout_ref);
+            if a_stdout.is_pure_structure {
+                if let Some(struct_val) = a_stdout.structured.as_ref() {
+                    let rv_state = crate::components::rich_value::RichViewState::new(format!("cell-stdout-{}", card_key));
+                    out_col = out_col.child(crate::components::rich_value::render_rich_value(struct_val, &rv_state, cx));
+                }
+            } else {
             let mut stdout_col = div()
                 .w_full()
                 .min_w_0()
@@ -830,7 +1148,7 @@ pub fn code_cell_card(
                 .text_size(px(11.))
                 .line_height(px(17.))
                 .text_color(p.c(&p.text_secondary));
-            for line in c.stdout.trim_end_matches('\n').split('\n') {
+            for line in stdout_ref.trim_end_matches('\n').split('\n') {
                 stdout_col = stdout_col.child(
                     div()
                         .w_full()
@@ -856,42 +1174,26 @@ pub fn code_cell_card(
                 );
             }
             out_col = out_col.child(stdout_col);
+            }
         }
 
         if has_result {
-            let mut res_col = div()
-                .w_full()
-                .min_w_0()
-                .rounded(px(4.))
-                .bg(p.c(&p.bg_card))
-                .border_1()
-                .border_color(p.c(&p.border_subtle))
-                .px(px(10.))
-                .py(px(6.))
-                .font_family(MONO_FONT)
-                .text_size(px(11.5))
-                .line_height(px(18.))
-                .text_color(p.c(&p.text_primary))
-                .flex()
-                .flex_row()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .w(px(14.))
-                        .flex_shrink_0()
-                        .flex()
-                        .pt(px(3.))
-                        .child(icon("code", 11., p.c(&p.agent_msg))),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .w_full()
-                        .text_color(p.c(&p.text_primary))
-                        .child(c.result.clone()),
-                );
-            out_col = out_col.child(res_col);
+            let rv = crate::components::rich_value::RichValue::from_text_repr(&c.result);
+            if rv.is_structured() {
+                let rv_state = crate::components::rich_value::RichViewState::new(format!("cell-res-{}", card_key));
+                out_col = out_col.child(crate::components::rich_value::render_rich_value(&rv, &rv_state, cx));
+            } else {
+                let res_col = div()
+                    .w_full()
+                    .min_w_0()
+                    .rounded(px(4.))
+                    .bg(p.c(&p.bg_card))
+                    .border_1()
+                    .border_color(p.c(&p.border_subtle))
+                    .p(px(8.))
+                    .child(div().w_full().text_color(p.c(&p.text_primary)).child(c.result.clone()));
+                out_col = out_col.child(res_col);
+            }
         }
 
         if has_stderr {
@@ -939,71 +1241,68 @@ pub fn code_cell_card(
 
         card = card.child(out_col);
     } else {
-        // Compact one-line execution receipt when collapsed
-        let preview_source = if !c.result.trim().is_empty() {
-            c.result.trim()
-        } else if !c.stderr.trim().is_empty() && c.status == "error" {
-            c.stderr.trim()
-        } else {
-            c.stdout
-                .trim_end_matches('\n')
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .last()
-                .unwrap_or("")
-        };
-        let preview: String = preview_source.chars().take(60).collect();
-        let extra_dots = preview_source.chars().count() > 60;
-        let preview_text = if preview.is_empty() {
-            String::new()
-        } else if extra_dots {
-            format!("{}...", preview)
-        } else {
-            preview
-        };
-
+        // Compact single-line execution receipt when collapsed (never multi-line or overflowing code area).
+        let preview_text = code_cell_receipt_preview(&c.stdout, &c.result, &c.stderr, &c.status);
         let mut receipt = div()
             .w_full()
             .min_w_0()
-            .h(px(22.))
+            .h(px(24.))
+            .flex_shrink_0()
             .px(px(12.))
             .border_t_1()
             .border_color(p.c(&p.border_subtle))
             .flex()
             .items_center()
-            .justify_between()
             .gap(px(8.))
+            .overflow_hidden()
+            .whitespace_nowrap()
             .text_size(px(10.5))
             .text_color(p.c(&p.text_muted));
 
         if c.status == "running" {
+            let dur_trim = c.duration.trim();
+            let running_label = if !dur_trim.is_empty() && dur_trim != "--" {
+                format!("Running ({})", dur_trim)
+            } else {
+                "Running".to_string()
+            };
             receipt = receipt.child(
                 div()
-                    .text_color(p.c(&p.text_faint))
-                    .child("Running..."),
+                    .flex_shrink_0()
+                    .text_color(p.c(&p.running))
+                    .child(running_label),
             );
-        } else {
-            receipt = receipt.child(div().w(px(4.)).flex_shrink_0());
         }
 
-        receipt = receipt.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_right()
-                .font_family(MONO_FONT)
-                .truncate()
-                .text_color(if c.status == "error" {
-                    p.c(&p.diff_del_text)
-                } else {
-                    p.c(&p.text_muted)
-                })
-                .child(preview_text),
-        );
+        if !preview_text.is_empty() {
+            receipt = receipt.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(16.))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .font_family(MONO_FONT)
+                    .text_color(if c.status == "error" {
+                        p.c(&p.diff_del_text)
+                    } else {
+                        p.c(&p.text_muted)
+                    })
+                    .child(preview_text),
+            );
+        }
 
         card = card.child(receipt);
     }
 
+    if let Some(peek) = crate::components::code_vars::active_peek() {
+        if peek.card_key == card_key {
+            card = card.child(
+                div().w_full().px_2p5().py_2().border_t_1().border_color(p.c(&p.border_subtle))
+                    .child(crate::components::code_vars::render_variable_peek_snapshot(&peek, p, cx))
+            );
+        }
+    }
     card
 }
 
@@ -1140,3 +1439,4 @@ pub fn diff_card(p: &ThemePalette, c: &DiffProps) -> impl IntoElement {
         )
         .child(code_col)
 }
+

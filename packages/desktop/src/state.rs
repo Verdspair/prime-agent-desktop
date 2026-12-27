@@ -1,3 +1,6 @@
+use gpui_kit::Focusable;
+use gpui_kit::{Entity, AppContext};
+use gpui_kit::component::input::TextareaState;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -10,7 +13,7 @@ use crate::components::composer::ComposerState;
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
-pub enum PaneType { Conversation, Inspect, Trace, Graph }
+pub enum PaneType { Conversation, Inspect, Trace, Graph, Widget }
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct JsonNode {
@@ -82,6 +85,16 @@ pub fn load_preset_bundle(assets: &[(String, String)]) -> PresetBundle {
     PresetBundle { trees, content_max_width }
 }
 
+#[derive(Clone, Debug)]
+pub struct SessionLoadingState {
+    pub agent_idx: usize,
+    pub target_label: String,
+    pub target_sid: Option<String>,
+    pub session_path: Option<String>,
+    pub started_at: std::time::Instant,
+    pub error: Option<String>,
+}
+
 pub struct PrimeAgentApp {
     pub themes: Vec<ThemePalette>,
     pub theme_idx: usize,
@@ -94,6 +107,14 @@ pub struct PrimeAgentApp {
     pub expanded_blocks: HashSet<String>,
     pub expanded_vars: HashSet<String>,
     pub composer: ComposerState,
+    /// Per-leaf composer drafts, keyed by conversation leaf id, so panes never share draft text.
+    pub composer_drafts: std::collections::HashMap<String, String>,
+    /// Dedicated TextareaState entities for non-primary conversation leaves (owned here as well as
+    /// cached per window by the composer renderer so entities are never shared across windows).
+    pub composer_inputs: std::collections::HashMap<String, Entity<TextareaState>>,
+    pub composer_draft_leaf: Option<String>,
+    pub session_loading: Option<SessionLoadingState>,
+    pub composer_target_agent: Option<usize>,
     pub model_name: String,
     pub thinking_level: String,
     pub py_mode: bool,
@@ -102,6 +123,7 @@ pub struct PrimeAgentApp {
     pub leaf_tool_tabs: HashMap<String, usize>,
     pub locked_leaves: HashSet<String>,
     pub zoomed_leaf: Option<String>,
+    pub pane_dock: crate::components::pane_dock::PaneDockController,
     pub hidden_rail_agents: HashSet<usize>,
     pub sidebar_menu: Option<(String, f32, f32)>,
     pub sidebar_state: crate::components::sidebar::SidebarState,
@@ -116,6 +138,7 @@ pub struct PrimeAgentApp {
     pub sidebar_open: bool,
     pub bridge: Option<std::sync::Arc<crate::bridge_state::BridgeController>>,
     pub bridge_state_label: String,
+    pub last_prompt_send_accepted: bool,
     pub bridge_connected: bool,
     pub bridge_real_sessions_seeded: bool,
     pub bridge_status_color: u32,
@@ -123,6 +146,9 @@ pub struct PrimeAgentApp {
     pub vars_by_session: HashMap<String, Vec<VarNodeAlias>>,
     pub vars_dirty_sids: HashSet<String>,
     pub inspect_detail: Option<serde_json::Value>,
+    pub model_change_pending_at: Option<std::time::Instant>,
+    pub last_models_catalog_request: Option<std::time::Instant>,
+    pub pending_workspaces: crate::workspace_placeholder::PendingWorkspaceList,
     pub leaf_locked_agents: std::collections::HashMap<String, usize>,
     pub undo_close_tree_stack: Vec<crate::state::TileNode>,
     pub session_id_to_index: HashMap<String, usize>,
@@ -131,9 +157,100 @@ pub struct PrimeAgentApp {
     pub pending_focus_sid: Option<String>,
     pub session_refresh_in_flight: bool,
     pub context_window: Option<u64>,
+    // Unified GUI command + layout_history + dynamic UI + agent bridge fields
+    pub layout_history: Vec<crate::agent_gui::LayoutHistoryEntry>,
+    pub gui_idempotency: std::collections::HashMap<String, (serde_json::Value, std::time::Instant)>,
+    pub gui_cards: Vec<crate::agent_gui::WidgetCard>,
+    pub gui_toasts: Vec<crate::agent_gui::GuiToast>,
+    pub gui_ext_dialogs: Vec<crate::agent_gui::PendingExtDialog>,
+    pub gui_ext_dialog_deadlines: std::collections::HashMap<String, u64>,
+    pub gui_statuses: std::collections::HashMap<String, String>,
+    pub gui_pending_open_targets: std::collections::HashMap<String, (String, u64)>,
+    pub gui_pending_saved_session_queries: std::collections::HashMap<String, String>,
+    pub gui_pending_new_session: std::collections::HashMap<String, u64>,
+    pub gui_deferred_session_focus: Vec<(String, String, u64)>,
+    pub verbosity: crate::components::verbosity::Verbosity,
+    pub context_visible: bool,
+    pub session_tree_json: Option<serde_json::Value>,
+    pub session_tree_loading: bool,
+    pub heartbeat_items: Vec<crate::components::heartbeat_panel::HeartbeatItem>,
+    pub heartbeat_jobs: std::collections::HashMap<String, serde_json::Value>,
+    pub heartbeat_panel_open: bool,
+    pub context_card_data: crate::components::context_card::ContextCardData,
 }
 
+thread_local! {
+    pub static MOUSE_COMPOSER_TARGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+
+
 pub type VarNodeAlias = crate::mock::VarNode;
+
+thread_local! {
+    pub static PREBUILT_LEAF_INPUTS: std::cell::RefCell<std::collections::HashMap<String, Entity<TextareaState>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    pub static SPARE_LEAF_INPUTS: std::cell::RefCell<Vec<Entity<TextareaState>>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub static PREBUILT_PRIMARY_INPUT: std::cell::RefCell<Option<Entity<TextareaState>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn leaf_input_from_cache(leaf_id: &str) -> Option<Entity<TextareaState>> {
+    if let Some(ent) = PREBUILT_LEAF_INPUTS.with(|m| m.borrow().get(leaf_id).cloned()) {
+        return Some(ent);
+    }
+    let primary = PREBUILT_PRIMARY_INPUT.with(|p| p.borrow().clone());
+    crate::components::composer::cached_leaf_input(leaf_id).filter(|e| Some(e) != primary.as_ref())
+}
+
+pub fn prewarm_conversation_leaf_inputs(app: &mut PrimeAgentApp, tree: &crate::state::TileNode, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<PrimeAgentApp>) {
+    let mut leaves: Vec<(String, usize)> = Vec::new();
+    fn collect(n: &crate::state::TileNode, out: &mut Vec<(String, usize)>) {
+        match n {
+            crate::state::TileNode::Leaf { id, pane_type: crate::state::PaneType::Conversation, agent_idx } => out.push((id.clone(), *agent_idx)),
+            crate::state::TileNode::Split { first, second, .. } => { collect(first, out); collect(second, out); }
+            _ => {}
+        }
+    }
+    collect(tree, &mut leaves);
+    for (pos, (lid, aidx)) in leaves.iter().enumerate() {
+        if pos == 0 { continue; }
+        let exists = PREBUILT_LEAF_INPUTS.with(|m| m.borrow().contains_key(lid));
+        if exists {
+            if let Some(ent) = PREBUILT_LEAF_INPUTS.with(|m| m.borrow().get(lid).cloned()) {
+                crate::components::composer::register_leaf_input_for_window_id(crate::components::composer::window_id_of(window), lid, &ent);
+            }
+        }
+        if !exists {
+            let ent = crate::components::composer::new_leaf_textarea(window, cx);
+            crate::components::composer::subscribe_leaf_input_events_for(&ent, lid, *aidx, cx);
+            PREBUILT_LEAF_INPUTS.with(|m| { m.borrow_mut().insert(lid.clone(), ent.clone()); });
+            crate::components::composer::register_leaf_input_for_window_id(crate::components::composer::window_id_of(window), lid, &ent);
+        }
+    }
+    let cur_spares = SPARE_LEAF_INPUTS.with(|s| s.borrow().len());
+    if cur_spares < 4 {
+        for _ in cur_spares..4 {
+            let spare = crate::components::composer::new_leaf_textarea(window, cx);
+            SPARE_LEAF_INPUTS.with(|s| s.borrow_mut().push(spare));
+        }
+    }
+}
+
+pub fn is_session_lookup_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("session_not_found")
+        || lower.contains("not attached")
+        || lower.contains("session is not attached")
+        || lower.contains("not found on the connected daemon")
+        || lower.contains("no active session")
+}
+
+fn push_prompt_error_notice(app: &mut PrimeAgentApp, idx: usize, err_text: &str) {
+    if let Some(s) = app.sessions.get_mut(idx) {
+        s.blocks.push(Block::AssistantText {
+            text: format!("[Prompt rejected: {}] Your draft was restored to the input box.", err_text),
+        });
+    }
+}
 
 impl PrimeAgentApp {
     pub fn new(window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) -> Self {
@@ -142,16 +259,16 @@ impl PrimeAgentApp {
         let bundle = load_preset_bundle(&assets);
         let init_preset = std::env::var("PA_PRESET").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(bundle.trees.len().saturating_sub(1));
         let composer_state = ComposerState::new(window, cx);
+        PREBUILT_PRIMARY_INPUT.with(|p| *p.borrow_mut() = Some(composer_state.input.clone()));
         let input_handle = composer_state.input.clone();
         cx.subscribe_in(&input_handle, window, |this, _input, event: &gpui_kit::component::input::InputEvent, window, cx| {
             use gpui_kit::component::input::InputEvent;
             if let InputEvent::PressEnter { shift: false, .. } = event {
                 let text = _input.read(cx).value().to_string();
                 if !text.trim().is_empty() {
-                    let connected = this.is_bridge_connected();
                     this.submit_composer_text(&text, window, cx);
                     // Only clear input when prompt was actually accepted by the daemon.
-                    if connected {
+                    if this.last_prompt_send_accepted {
                         _input.update(cx, |s, cx| {
                             s.set_value("", window, cx);
                         });
@@ -184,6 +301,11 @@ impl PrimeAgentApp {
             expanded_blocks: HashSet::new(),
             expanded_vars: HashSet::new(),
             composer: composer_state,
+            composer_drafts: std::collections::HashMap::new(),
+            composer_inputs: HashMap::new(),
+            composer_draft_leaf: None,
+            session_loading: None,
+            composer_target_agent: None,
             model_name: "...".into(),
             thinking_level: "--".into(),
             py_mode: false,
@@ -192,6 +314,7 @@ impl PrimeAgentApp {
             leaf_tool_tabs: HashMap::new(),
             locked_leaves: HashSet::new(),
             zoomed_leaf: None,
+            pane_dock: crate::components::pane_dock::PaneDockController::new(),
             hidden_rail_agents: HashSet::new(),
             sidebar_menu: None,
             sidebar_state: crate::components::sidebar::SidebarState::new(),
@@ -206,12 +329,16 @@ impl PrimeAgentApp {
             sidebar_open: true,
             bridge: None,
             bridge_state_label: "pending connection".into(),
+            last_prompt_send_accepted: false,
             bridge_connected: false,
             bridge_real_sessions_seeded: false,
             bridge_status_color: 0x94a3b8,
             vars_by_session: HashMap::new(),
             vars_dirty_sids: HashSet::new(),
             inspect_detail: None,
+            model_change_pending_at: None,
+            last_models_catalog_request: None,
+            pending_workspaces: crate::workspace_placeholder::PendingWorkspaceList::default(),
             leaf_locked_agents: std::collections::HashMap::new(),
             undo_close_tree_stack: Vec::new(),
             session_id_to_index: HashMap::new(),
@@ -220,7 +347,34 @@ impl PrimeAgentApp {
             pending_focus_sid: None,
             session_refresh_in_flight: false,
             context_window: None,
+            layout_history: Vec::new(),
+            gui_idempotency: std::collections::HashMap::new(),
+            gui_cards: Vec::new(),
+            gui_toasts: Vec::new(),
+            gui_ext_dialogs: Vec::new(),
+            gui_ext_dialog_deadlines: std::collections::HashMap::new(),
+            gui_statuses: std::collections::HashMap::new(),
+            gui_pending_open_targets: std::collections::HashMap::new(),
+            gui_pending_saved_session_queries: std::collections::HashMap::new(),
+            gui_pending_new_session: std::collections::HashMap::new(),
+            gui_deferred_session_focus: Vec::new(),
+            verbosity: crate::components::verbosity::Verbosity::default(),
+            context_visible: true,
+            session_tree_json: None,
+            session_tree_loading: false,
+            heartbeat_items: Vec::new(),
+            heartbeat_jobs: HashMap::new(),
+            heartbeat_panel_open: false,
+            context_card_data: Default::default(),
         };
+        SPARE_LEAF_INPUTS.with(|s| {
+            let mut b = s.borrow_mut();
+            if b.is_empty() {
+                for _ in 0..6 {
+                    b.push(crate::components::composer::new_leaf_textarea(window, cx));
+                }
+            }
+        });
         crate::bridge_state::start_for_app(&mut app, cx);
         app
     }
@@ -230,12 +384,19 @@ impl PrimeAgentApp {
     }
 
     pub fn session_id_for_agent(&self, idx: usize) -> Option<String> {
+        // Prefer activeSessionId (present in session_list_cache or with `act-` prefix), then first session_id_to_index match, then ctrl mapping.
+        let mut keys: Vec<&String> = self.session_id_to_index.iter()
+            .filter(|(_, &i)| i == idx).map(|(sid, _)| sid).collect();
+        keys.sort_by_key(|sid| {
+            let cached = self.bridge.as_ref().and_then(|c| c.session_list_cache.lock().ok().map(|m| m.contains_key(sid.as_str()))).unwrap_or(false);
+            let act_pref = sid.starts_with("act-") || cached;
+            (!act_pref, (*sid).clone())
+        });
+        if let Some(k) = keys.first() { return Some((*k).clone()); }
         if let Some(ctrl) = self.bridge.as_ref() {
-            if let Some(sid) = ctrl.session_id_for(idx) {
-                return Some(sid);
-            }
+            if let Some(sid) = ctrl.session_id_for(idx) { return Some(sid); }
         }
-        self.session_id_to_index.iter().find(|(_, &i)| i == idx).map(|(sid, _)| sid.clone())
+        None
     }
 
     /// Variables for the session at `idx` (empty slice when unknown/unloaded).
@@ -253,6 +414,23 @@ impl PrimeAgentApp {
     pub fn apply_preset(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         self.preset_idx = idx % self.bundle.trees.len().max(1);
         self.bindings.clear();
+        if !self.sessions.is_empty() {
+            let f = self.focus_agent_idx.min(self.sessions.len() - 1);
+            fn conv_leaves(n: &crate::state::TileNode, out: &mut Vec<String>) {
+                match n {
+                    crate::state::TileNode::Leaf { id, pane_type: crate::state::PaneType::Conversation, .. } => out.push(id.clone()),
+                    crate::state::TileNode::Leaf { .. } => {}
+                    crate::state::TileNode::Split { first, second, .. } => { conv_leaves(first, out); conv_leaves(second, out); }
+                }
+            }
+            let mut convs = Vec::new();
+            if let Some(tree) = self.bundle.trees.get(self.preset_idx) { conv_leaves(tree, &mut convs); }
+            if let Some(first) = convs.first() { self.bindings.insert(first.clone(), f); }
+            if convs.len() > 1 {
+                let child_idx = self.sessions.iter().position(|s| s.parent_idx == Some(f)).unwrap_or(f);
+                for extra in convs.iter().skip(1) { self.bindings.insert(extra.clone(), child_idx); }
+            }
+        }
         cx.notify();
     }
 
@@ -313,23 +491,251 @@ impl PrimeAgentApp {
         cx.notify();
     }
 
-    pub fn open_agent_beside(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
-        if idx >= self.sessions.len() { return; }
-        let cur = self.focus_agent_idx.min(self.sessions.len() - 1);
-        let leaf_a = TileNode::Leaf { id: "beside-a".into(), pane_type: PaneType::Conversation, agent_idx: cur };
-        let leaf_b = TileNode::Leaf { id: "beside-b".into(), pane_type: PaneType::Conversation, agent_idx: idx };
-        let new_tree = TileNode::Split { horizontal: true, ratio: 0.5, first: Box::new(leaf_a), second: Box::new(leaf_b) };
-        if let Some(slot) = self.bundle.trees.get_mut(1) { *slot = new_tree; }
-        self.preset_idx = 1.min(self.bundle.trees.len().saturating_sub(1));
-        self.bindings.clear();
-        self.bindings.insert("beside-a".into(), cur);
-        self.bindings.insert("beside-b".into(), idx);
+        pub fn open_agent_beside(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
+        if idx >= self.sessions.len() || self.bundle.trees.is_empty() { return; }
+        self.preset_idx = self.preset_idx.min(self.bundle.trees.len() - 1);
+        thread_local! {
+            static BESIDE_SERIAL: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+            static LAST_BESIDE_LEAF: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+        }
+        // Anchor on a conversation pane, preferring the focused pane unless it was just created by
+        // a consecutive open_agent_beside call (avoids endlessly nesting splits on the new pane).
+        let focused = self.focused_leaf_id_real();
+        let prev_created = LAST_BESIDE_LEAF.with(|l| l.borrow().clone());
+        let target = if prev_created.as_deref() == Some(focused.as_str()) {
+            self.primary_conversation_leaf_id().unwrap_or(focused)
+        } else {
+            focused
+        };
+        fn all_ids(n: &TileNode, out: &mut Vec<String>) {
+            match n {
+                TileNode::Leaf { id, .. } => out.push(id.clone()),
+                TileNode::Split { first, second, .. } => { all_ids(first, out); all_ids(second, out); }
+            }
+        }
+        let mut ids = Vec::new();
+        all_ids(&self.bundle.trees[self.preset_idx], &mut ids);
+        let mut next_leaf_id = String::new();
+        for _ in 0..10000 {
+            let s = BESIDE_SERIAL.with(|c| { let v = c.get(); c.set(v.wrapping_add(1)); v });
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0) as u64;
+            let cand = format!("split-beside-{}-{}", nanos % 100000, s);
+            if !ids.contains(&cand) { next_leaf_id = cand; break; }
+        }
+        if crate::tile_ops::split_leaf_with(&mut self.bundle.trees[self.preset_idx], &target, true,
+            TileNode::Leaf { id: next_leaf_id.clone(), pane_type: PaneType::Conversation, agent_idx: idx }) {
+            self.bindings.insert(next_leaf_id.clone(), idx);
+            LAST_BESIDE_LEAF.with(|l| *l.borrow_mut() = Some(next_leaf_id));
+            crate::components::composer::set_primary_leaf_hint(self.primary_conversation_leaf_id());
+            cx.notify();
+        }
+    }
+
+pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
+        if idx >= self.sessions.len() || idx == usize::MAX { return; }
+        self.focus_agent(idx, cx);
+    }
+
+    pub fn begin_session_loading(&mut self, agent_idx: usize, label: String, sid: Option<String>, session_path: Option<String>) {
+        self.session_loading = Some(SessionLoadingState {
+            agent_idx, target_label: label, target_sid: sid, session_path,
+            started_at: std::time::Instant::now(), error: None,
+        });
+    }
+
+    pub fn clear_session_loading_for_agent(&mut self, agent_idx: usize) {
+        if self.session_loading.as_ref().map(|l| l.agent_idx == agent_idx).unwrap_or(false) {
+            self.session_loading = None;
+        }
+    }
+
+    pub fn tick_session_loading(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(l) = self.session_loading.as_mut() {
+            if l.error.is_none() && l.started_at.elapsed().as_secs() >= 10 {
+                l.error = Some("Session wake timed out after 10s. Click to retry or open another session.".into());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Resolve canonical activeSessionId for `idx` plus alternate ids (persistent sessionId, aliases).
+    pub fn prompt_session_candidates_for(&self, idx: usize) -> Vec<String> {
+        let mut all: Vec<String> = Vec::new();
+        if let Some(ctrl) = self.bridge.as_ref() {
+            if let Ok(map) = ctrl.session_ids.lock() {
+                if let Some(s) = map.get(&idx) { all.push(s.clone()); }
+            }
+        }
+        if let Some(sid) = self.session_id_for_agent(idx) {
+            if !all.contains(&sid) { all.push(sid); }
+        }
+        for (sid, i) in &self.session_id_to_index {
+            if *i == idx && !all.contains(sid) { all.push(sid.clone()); }
+        }
+        if let Some(ctrl) = self.bridge.as_ref() {
+            if let Ok(cache) = ctrl.session_list_cache.lock() {
+                for cand in all.clone() {
+                    if let Some(v) = cache.get(&cand) {
+                        if let Some(asid) = v.get("activeSessionId").and_then(serde_json::Value::as_str) {
+                            if !all.contains(&asid.to_string()) { all.insert(0, asid.to_string()); }
+                        }
+                        if let Some(psid) = v.get("sessionId").and_then(serde_json::Value::as_str) {
+                            if !all.contains(&psid.to_string()) { all.push(psid.to_string()); }
+                        }
+                    }
+                }
+                for v in cache.values() {
+                    let asid = v.get("activeSessionId").and_then(serde_json::Value::as_str);
+                    let psid = v.get("sessionId").and_then(serde_json::Value::as_str);
+                    if let (Some(a), Some(p)) = (asid, psid) {
+                        if all.iter().any(|x| x == p) {
+                            if !all.contains(&a.to_string()) { all.insert(0, a.to_string()); }
+                        }
+                    }
+                }
+            }
+        }
+        // Prefer session_list_cache key (activeSessionId) if it matches one of the candidates.
+        if let Some(ctrl) = self.bridge.as_ref() {
+            if let Ok(cache) = ctrl.session_list_cache.lock() {
+                for cand in all.clone() {
+                    if cache.contains_key(&cand) {
+                        all.retain(|x| x != &cand);
+                        all.insert(0, cand);
+                        break;
+                    }
+                }
+            }
+        }
+        all
+    }
+
+    pub fn active_target_agent_idx(&self) -> usize {
+        let mouse_target = MOUSE_COMPOSER_TARGET.with(|c| c.get());
+        if let Some(t) = mouse_target.filter(|t| *t < self.sessions.len()) {
+            return t;
+        }
+        if let Some(t) = self.composer_target_agent.filter(|t| *t < self.sessions.len()) {
+            return t;
+        }
+        self.focus_agent_idx.min(self.sessions.len().saturating_sub(1))
+    }
+
+    pub fn focus_composer_agent_in_window(&mut self, idx: usize, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) {
+        MOUSE_COMPOSER_TARGET.with(|c| c.set(Some(idx)));
+        self.composer_target_agent = Some(idx);
+        if idx < self.sessions.len() && self.focus_agent_idx != idx {
+            self.focus_agent_idx = idx;
+            if let Some(sid) = self.session_id_for_agent(idx) {
+                self.active_session_id = Some(sid);
+            }
+        }
+        // Focus the input entity that actually belongs to a conversation pane showing `idx`,
+        // never a shared entity used by another simultaneously rendered pane.
+        let mut convs = Vec::new();
+        fn find_conv(n: &TileNode, out: &mut Vec<(String, usize)>) {
+            match n {
+                TileNode::Leaf { id, pane_type, agent_idx } if matches!(pane_type, PaneType::Conversation) => out.push((id.clone(), *agent_idx)),
+                TileNode::Split { first, second, .. } => { find_conv(first, out); find_conv(second, out); }
+                _ => {}
+            }
+        }
+        find_conv(&self.bundle.trees[self.preset_idx], &mut convs);
+        let target_leaf = convs.iter()
+            .find(|(id, def_idx)| self.bound_agent(id, *def_idx) == idx)
+            .map(|(id, _)| id.clone())
+            .unwrap_or_else(|| self.active_conversation_leaf_id());
+        let entity = self.ensure_composer_input_for_leaf(&target_leaf, window, cx);
+        entity.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
 
-    pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
-        if idx >= self.sessions.len() || idx == usize::MAX { return; }
-        self.focus_agent(idx, cx);
+    pub fn sync_composer_draft_for_focus(&mut self, _window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) {
+        // Per-leaf TextareaState entities own their own drafts, so switching pane focus must NOT
+        // overwrite composer.input (doing so wiped drafts or clobbered another pane's text).
+        crate::components::composer::set_primary_leaf_hint(self.primary_conversation_leaf_id());
+        let leaf_id = self.active_conversation_leaf_id();
+        if !leaf_id.is_empty() {
+            let val = self.composer.input.read(cx).value().to_string();
+            self.composer_drafts.insert(leaf_id, val);
+        }
+    }
+
+    pub fn active_conversation_leaf_id(&self) -> String {
+        fn find_conv(n: &crate::state::TileNode, out: &mut Vec<String>) {
+            match n {
+                crate::state::TileNode::Leaf { id, pane_type, .. } if matches!(pane_type, crate::state::PaneType::Conversation) => out.push(id.clone()),
+                crate::state::TileNode::Split { first, second, .. } => { find_conv(first, out); find_conv(second, out); }
+                _ => {}
+            }
+        }
+        let mut convs = Vec::new();
+        if let Some(tree) = self.bundle.trees.get(self.preset_idx) {
+            find_conv(tree, &mut convs);
+        }
+        if convs.is_empty() { return String::new(); }
+        for lid in &convs {
+            if self.bound_agent(lid, self.focus_agent_idx) == self.focus_agent_idx {
+                return lid.clone();
+            }
+        }
+        convs[0].clone()
+    }
+
+    /// Return the primary conversation leaf id for the current layout tree.
+    pub fn primary_conversation_leaf_id(&self) -> Option<String> {
+        fn find_first(n: &crate::state::TileNode) -> Option<String> {
+            match n {
+                crate::state::TileNode::Leaf { id, pane_type, .. } if matches!(pane_type, crate::state::PaneType::Conversation) => Some(id.clone()),
+                crate::state::TileNode::Leaf { .. } => None,
+                crate::state::TileNode::Split { first, second, .. } => find_first(first).or_else(|| find_first(second)),
+            }
+        }
+        let found = self.bundle.trees.get(self.preset_idx).and_then(find_first);
+        crate::components::composer::set_primary_leaf_hint(found.clone());
+        found
+    }
+
+    pub fn ensure_composer_input_for_leaf(&mut self, leaf_id: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) -> Entity<TextareaState> {
+        if leaf_id.is_empty() || self.primary_conversation_leaf_id().as_deref() == Some(leaf_id) {
+            return self.composer.input.clone();
+        }
+        let wid = window.window_handle().window_id().as_u64();
+        if let Some(existing) = crate::components::composer::cached_leaf_input(leaf_id)
+            .or_else(|| self.composer_inputs.get(leaf_id).cloned())
+        {
+            if existing != self.composer.input {
+                crate::components::composer::register_leaf_input_for_window_id(wid, leaf_id, &existing);
+                self.composer_inputs.entry(leaf_id.to_string()).or_insert_with(|| existing.clone());
+                return existing;
+            }
+        }
+        let input = crate::components::composer::new_leaf_textarea(window, cx);
+        self.composer_inputs.insert(leaf_id.to_string(), input.clone());
+        crate::components::composer::register_leaf_input_for_window_id(wid, leaf_id, &input);
+        crate::components::composer::subscribe_leaf_input_events_for(&input, leaf_id, self.bound_agent(leaf_id, self.focus_agent_idx), cx);
+        input
+    }
+
+    pub fn composer_input_for_leaf(&self, leaf_id: &str) -> Entity<TextareaState> {
+        if leaf_id.is_empty() || self.primary_conversation_leaf_id().as_deref() == Some(leaf_id) {
+            return self.composer.input.clone();
+        }
+        if let Some(existing) = self.composer_inputs.get(leaf_id) {
+            return existing.clone();
+        }
+        crate::components::composer::cached_leaf_input(leaf_id).unwrap_or_else(|| self.composer.input.clone())
+    }
+
+    pub fn submit_composer_text_for(&mut self, raw: &str, target_idx: usize, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) {
+        let prev_target = self.composer_target_agent;
+        let prev_mouse = MOUSE_COMPOSER_TARGET.with(|c| { let v = c.get(); c.set(Some(target_idx)); v });
+        self.composer_target_agent = Some(target_idx);
+        self.submit_composer_text(raw, window, cx);
+        self.composer_target_agent = prev_target;
+        MOUSE_COMPOSER_TARGET.with(|c| c.set(prev_mouse));
     }
 
     pub fn submit_composer_text(&mut self, raw: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) {
@@ -351,7 +757,7 @@ impl PrimeAgentApp {
             return;
         }
 
-        let Some(idx) = (if self.sessions.is_empty() { None } else { Some(self.focus_agent_idx.min(self.sessions.len() - 1)) }) else {
+        let Some(idx) = (if self.sessions.is_empty() { None } else { Some(self.active_target_agent_idx()) }) else {
             self.bridge_state_label = "Session not ready yet".into();
             cx.notify();
             return;
@@ -373,6 +779,7 @@ impl PrimeAgentApp {
                     persistent_vars: extract_code_assigned_vars(&code),
                 });
                 self.sessions[idx].status = AgentStatus::Running;
+            crate::components::activity_status::note_local_send(idx);
                 self.py_mode = false;
             } else {
                 self.bridge_state_label = "python.exec failed to send".into();
@@ -407,20 +814,159 @@ impl PrimeAgentApp {
             }
         }
 
-        let sent = self.bridge.as_ref().map(|b| b.submit_prompt_with_images(idx, &prompt_text, &images)).unwrap_or(false);
-        if sent {
-            self.sessions[idx].blocks.push(Block::UserText { text: txt, time: now_hm() });
-            self.sessions[idx].status = AgentStatus::Running;
-            if let Some(sid) = self.session_id_for_agent(idx) {
-                self.history_loaded_sids.insert(sid);
+        self.send_prompt_tracked(idx, prompt_text, images, txt, window, cx);
+    }
+
+    pub fn send_prompt_tracked(&mut self, idx: usize, prompt_text: String, images: Vec<serde_json::Value>, raw_text: String, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) {
+        self.last_prompt_send_accepted = false;
+        if !self.is_bridge_connected() {
+            self.bridge_state_label = "Not connected to daemon yet".into();
+            self.bridge_status_color = 0x94a3b8;
+            cx.notify();
+            return;
+        }
+        let Some(b) = self.bridge.clone() else {
+            self.bridge_state_label = "Bridge unavailable: prompt not sent".into();
+            self.bridge_status_color = 0xef4444;
+            cx.notify();
+            return;
+        };
+        let candidates = self.prompt_session_candidates_for(idx);
+        let Some(first_sid) = candidates.first().cloned() else {
+            self.bridge_state_label = "Session id not ready: prompt not sent".into();
+            self.bridge_status_color = 0xef4444;
+            cx.notify();
+            return;
+        };
+        let mode = crate::components::composer::current_delivery_mode();
+        let build_params = move |sid: &str| {
+            let mut params = serde_json::json!({
+                "text": prompt_text,
+                "sessionId": sid,
+                "activeSessionId": sid,
+                "streamingBehavior": mode,
+                "queueIfBusy": true,
+            });
+            if !images.is_empty() { params["images"] = serde_json::json!(images); }
+            params
+        };
+        let Some(client) = b.get_client() else {
+            self.bridge_state_label = "Bridge client disconnected: prompt not sent".into();
+            self.bridge_status_color = 0xef4444;
+            cx.notify();
+            return;
+        };
+        match client.send_request_with_channel("prompt.send", build_params(&first_sid)) {
+            Ok((_req_id, rx)) => {
+                let block_label = raw_text.clone();
+                if let Some(s) = self.sessions.get_mut(idx) {
+                    s.blocks.push(Block::UserText { text: block_label.clone(), time: now_hm() });
+                    s.status = AgentStatus::Running;
+                }
+                crate::components::activity_status::note_local_send(idx);
+                if let Some(sid) = self.session_id_for_agent(idx) {
+                    self.history_loaded_sids.insert(sid);
+                }
+                self.attachments.clear();
+                self.attachment_paths.clear();
+                self.py_mode = false;
+                self.composer.input.update(cx, |s, c| { s.set_value(String::new(), window, c); });
+                for ent in self.composer_inputs.values() {
+                    ent.update(cx, |s, c| { s.set_value(String::new(), window, c); });
+                }
+                let mode_label = crate::components::composer::delivery_mode_short_label(mode);
+                self.bridge_state_label = format!("Sending ({} mode)...", mode_label);
+                self.bridge_status_color = 0x38bdf8;
+                self.last_prompt_send_accepted = true;
+
+                let retry_sids: Vec<String> = candidates.into_iter().skip(1).collect();
+                let client_c = client.clone();
+                cx.spawn(async move |this, async_cx: &mut gpui_kit::AsyncApp| {
+                    let mut current_rx = rx;
+                    let mut remaining_sids = retry_sids;
+                    let mut retries = 0usize;
+                    loop {
+                        let started = std::time::Instant::now();
+                        let outcome = loop {
+                            match current_rx.try_recv() {
+                                Ok(v) => break Some(v),
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                    break Some((false, serde_json::Value::Null, Some("bridge connection closed".into())));
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                            }
+                            if started.elapsed() > std::time::Duration::from_secs(45) {
+                                break Some((false, serde_json::Value::Null, Some("prompt.send timed out after 45s".into())));
+                            }
+                            async_cx.background_executor().timer(std::time::Duration::from_millis(20)).await;
+                        };
+                        let Some((ok, result, err_opt)) = outcome else { break; };
+                        let result_err = result.get("error").and_then(|e| e.as_str()).map(|s| s.to_string());
+                        let accepted = ok && result_err.is_none() && result.get("accepted").and_then(|v| v.as_bool()).unwrap_or(true);
+                        let err_text = err_opt.or(result_err).unwrap_or_else(|| "Prompt rejected by daemon".into());
+
+                        if !accepted && !remaining_sids.is_empty() && is_session_lookup_error(&err_text) {
+                            let next_sid = remaining_sids.remove(0);
+                            retries += 1;
+                            if retries <= 3 {
+                                if let Ok((_id, new_rx)) = client_c.send_request_with_channel("prompt.send", build_params(&next_sid)) {
+                                    current_rx = new_rx;
+                                    continue;
+                                }
+                            }
+                        }
+
+                        let _ = this.update(async_cx, |app, cx| {
+                            if accepted {
+                                app.bridge_state_label = format!("Sent ({} mode)", crate::components::composer::delivery_mode_short_label(mode));
+                                app.bridge_status_color = 0x22c55e;
+                            } else {
+                                app.bridge_state_label = format!("Prompt rejected: {}", err_text);
+                                app.bridge_status_color = 0xef4444;
+                                if let Some(s) = app.sessions.get_mut(idx) {
+                                    if let Some(pos) = s.blocks.iter().rposition(|blk| matches!(blk, Block::UserText { text, .. } if text == &block_label)) {
+                                        s.blocks.remove(pos);
+                                    }
+                                    s.status = AgentStatus::Idle;
+                                }
+                                app.restore_failed_prompt_draft(&block_label, cx);
+                                push_prompt_error_notice(app, idx, &err_text);
+                            }
+                            cx.notify();
+                        });
+                        break;
+                    }
+                })
+                .detach();
             }
-            self.attachments.clear();
-            self.attachment_paths.clear();
-            self.py_mode = false;
-        } else {
-            self.bridge_state_label = "Failed to send prompt to daemon".into();
+            Err(e) => {
+                self.bridge_state_label = format!("Failed to send prompt to daemon: {}", e);
+                self.bridge_status_color = 0xef4444;
+                self.last_prompt_send_accepted = false;
+            }
         }
         cx.notify();
+    }
+
+    fn restore_failed_prompt_draft(&mut self, draft: &str, cx: &mut gpui_kit::Context<Self>) {
+        if draft.trim().is_empty() { return; }
+        let mut targets: Vec<gpui_kit::Entity<TextareaState>> = vec![self.composer.input.clone()];
+        for ent in self.composer_inputs.values() {
+            if !targets.iter().any(|t| t.entity_id() == ent.entity_id()) {
+                targets.push(ent.clone());
+            }
+        }
+        for h in cx.windows() {
+            let _ = h.update(cx, |_root, window, app_cx| {
+                for ent in &targets {
+                    ent.update(app_cx, |st, c| {
+                        if st.value().trim().is_empty() {
+                            st.set_value(draft.to_string(), window, c);
+                        }
+                    });
+                }
+            });
+        }
     }
 
     pub fn add_attachment_path(&mut self, path: PathBuf, cx: &mut gpui_kit::Context<Self>) {
@@ -439,8 +985,19 @@ impl PrimeAgentApp {
     }
 
     pub fn request_models_catalog(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        // Throttle catalog pulls: backend get_model_catalog refreshes provider
+        // catalogs and can reorder models. Pulling on every click/focus caused
+        // repeated catalog replacement and redraw flicker.
+        if let Some(t) = self.last_models_catalog_request {
+            if t.elapsed() < std::time::Duration::from_secs(30)
+                && !crate::components::model_selector::models_catalog_cache().is_empty()
+            {
+                return;
+            }
+        }
         if let Some(b) = self.bridge.as_ref() {
             if b.current_state().is_connected() {
+                self.last_models_catalog_request = Some(std::time::Instant::now());
                 b.send_rpc_tracked("models.list", serde_json::json!({}), Some("models.list".into()));
                 cx.notify();
             }
@@ -448,17 +1005,35 @@ impl PrimeAgentApp {
     }
 
     pub fn select_model(&mut self, model: String, cx: &mut gpui_kit::Context<Self>) {
+        self.select_model_with_provider(model, None, cx);
+    }
+
+    pub fn select_model_with_provider(&mut self, model: String, provider: Option<String>, cx: &mut gpui_kit::Context<Self>) {
         let model = model.trim().to_string();
         if model.is_empty() { return; }
         let Some(b) = self.bridge.as_ref().filter(|b| b.current_state().is_connected()) else { return; };
-        let mut params = serde_json::json!({ "model": model });
-        if let Some(sid) = self.session_id_for_agent(self.focus_agent_idx) {
+        // Canonicalize optimistic UI label to `provider/id` so it matches the
+        // canonical labels from `sessions.list` / `get_connection_state` / `stats:`.
+        let canonical = match provider.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) if !model.contains('/') => format!("{}/{}", p, model),
+            _ => model.clone(),
+        };
+        self.model_change_pending_at = Some(std::time::Instant::now());
+        // Bind active_session_id to the session being modified so the follow-up
+        // `get_connection_state` refresh queries THIS session, not gui-host primary.
+        let target_sid = self.session_id_for_agent(self.active_target_agent_idx());
+        if let Some(sid) = target_sid.as_ref() {
+            self.active_session_id = Some(sid.clone());
+        }
+        let mut params = serde_json::json!({ "model": canonical });
+        if let Some(sid) = target_sid {
             params["sessionId"] = serde_json::json!(sid);
         }
-        b.send_rpc_tracked("model.set", params, Some(format!("model.set:{}", model)));
-        self.model_name = model.clone();
-        if let Some(s) = self.sessions.get_mut(self.focus_agent_idx) {
-            s.model = model;
+        b.send_rpc_tracked("model.set", params, Some(format!("model.set:{}", canonical)));
+        self.model_name = canonical.clone();
+        let at_idx = self.active_target_agent_idx();
+        if let Some(s) = self.sessions.get_mut(at_idx) {
+            s.model = canonical;
         }
         cx.notify();
     }
@@ -468,7 +1043,7 @@ impl PrimeAgentApp {
         if level.is_empty() || level == "--" { return; }
         let Some(b) = self.bridge.as_ref().filter(|b| b.current_state().is_connected()) else { return; };
         let mut params = serde_json::json!({ "level": level });
-        if let Some(sid) = self.session_id_for_agent(self.focus_agent_idx) {
+        if let Some(sid) = self.session_id_for_agent(self.active_target_agent_idx()) {
             params["sessionId"] = serde_json::json!(sid);
         }
         b.send_rpc_tracked("thinking.set", params, Some(format!("thinking.set:{}", level)));
@@ -479,23 +1054,38 @@ impl PrimeAgentApp {
     pub fn abort_current(&mut self, cx: &mut gpui_kit::Context<Self>) {
         let Some(b) = self.bridge.as_ref().filter(|b| b.current_state().is_connected()) else { return; };
         let mut params = serde_json::json!({});
-        if let Some(sid) = self.session_id_for_agent(self.focus_agent_idx) {
+        if let Some(sid) = self.session_id_for_agent(self.active_target_agent_idx()) {
             params["sessionId"] = serde_json::json!(sid);
         }
         b.send_rpc("agent.abort", params);
-        if let Some(s) = self.sessions.get_mut(self.focus_agent_idx) {
+        let at_idx = self.active_target_agent_idx();
+        if let Some(s) = self.sessions.get_mut(at_idx) {
             if s.status == AgentStatus::Running { s.status = AgentStatus::Idle; }
         }
         cx.notify();
+    }
+
+    pub fn request_session_history_for(&self, sid: &str) {
+        if let Some(b) = self.bridge.as_ref() {
+            b.send_rpc_tracked("session.history", serde_json::json!({ "sessionId": sid }), Some(format!("history:{}", sid)));
+        }
     }
 
     pub fn bind_leaf_agent(&mut self, leaf_id: &str, target_idx: usize, cx: &mut gpui_kit::Context<Self>) {
         if target_idx >= self.sessions.len() { return; }
         self.bindings.insert(leaf_id.to_string(), target_idx);
         self.focus_agent_idx = target_idx;
+        MOUSE_COMPOSER_TARGET.with(|c| c.set(None));
+        self.composer_target_agent = None;
         let m = self.sessions[target_idx].model.clone();
         if m != "..." && !m.is_empty() { self.model_name = m; }
         self.open_dropdown = None;
+        if let Some(sid) = self.session_id_for_agent(target_idx) {
+            self.active_session_id = Some(sid.clone());
+            if !self.history_loaded_sids.contains(&sid) {
+                self.request_session_history_for(&sid);
+            }
+        }
         cx.notify();
     }
 
@@ -628,11 +1218,60 @@ impl PrimeAgentApp {
     }
 
     pub fn create_real_session(&mut self, cwd: String, cx: &mut gpui_kit::Context<Self>) {
-        let Some(b) = self.bridge.as_ref().filter(|b| b.current_state().is_connected()) else { return; };
-        let params = if cwd.is_empty() { serde_json::json!({}) } else { serde_json::json!({ "cwd": cwd }) };
-        b.send_rpc_tracked("session.new", params, Some("session.new:".into()));
-        // Session list refresh happens after the async RPC response arrives.
+        let Some(b) = self.bridge.as_ref().filter(|b| b.current_state().is_connected()) else {
+            self.gui_toasts.push(crate::agent_gui::GuiToast {
+                id: format!("ws-offline-{}", crate::ui_orchestrator::now_ms()),
+                message: "Cannot create session: bridge is not connected".to_string(),
+                level: "error".to_string(),
+                expires_at: std::time::Instant::now() + std::time::Duration::from_millis(6_000),
+            });
+            cx.notify();
+            return;
+        };
+        let now_ms = crate::ui_orchestrator::now_ms();
+        let known_sids: Vec<String> = (0..self.sessions.len())
+            .filter_map(|i| self.session_id_for_agent(i))
+            .collect();
+        let clean_cwd = if cwd.trim().is_empty() {
+            self.sessions
+                .get(self.focus_agent_idx)
+                .map(|s| s.cwd.clone())
+                .unwrap_or_default()
+        } else {
+            cwd.trim().to_string()
+        };
+        let (key, created) = self.pending_workspaces.begin(&clean_cwd, now_ms, &known_sids);
+        if created {
+            let tag = self.pending_workspaces.rpc_tag(&key);
+            let params = if clean_cwd.is_empty() {
+                serde_json::json!({})
+            } else {
+                serde_json::json!({ "cwd": clean_cwd })
+            };
+            let sent = b.send_rpc_tracked("session.new", params, Some(tag));
+            if sent.is_none() {
+                let fail_tag = self.pending_workspaces.rpc_tag(&key);
+                self.pending_workspaces.mark_rpc_result(
+                    &fail_tag,
+                    false,
+                    None,
+                    Some("Failed to send session.new RPC to bridge".to_string()),
+                    now_ms,
+                );
+            }
+            // Expand the target project group immediately so the row is visible.
+            if !clean_cwd.is_empty() {
+                let proj_key = crate::workspace_placeholder::sidebar_project_key(&clean_cwd);
+                self.collapsed_projects.remove(&proj_key);
+            }
+        }
         cx.notify();
+    }
+
+    pub fn dismiss_pending_workspace(&mut self, key: &str, cx: &mut gpui_kit::Context<Self>) {
+        if self.pending_workspaces.dismiss(key) {
+            cx.notify();
+        }
     }
 
     pub fn fork_session(&mut self, agent_idx: usize, cx: &mut gpui_kit::Context<Self>) {
@@ -759,6 +1398,30 @@ impl PrimeAgentApp {
             Some(i) => (&after[..i], after[i..].trim()),
             None => (after, ""),
         };
+        if raw_cmd.eq_ignore_ascii_case("steer") || raw_cmd.eq_ignore_ascii_case("queue") || raw_cmd.eq_ignore_ascii_case("delivery") {
+            let mode_now = crate::components::composer::current_delivery_mode();
+            let next = match args.trim().to_ascii_lowercase().as_str() {
+                "steer" => Some("steer"),
+                "queue" | "followup" | "follow_up" => Some("followUp"),
+                _ if raw_cmd.eq_ignore_ascii_case("steer") => Some("steer"),
+                _ if raw_cmd.eq_ignore_ascii_case("queue") => Some("followUp"),
+                _ => None,
+            }.unwrap_or_else(|| crate::components::composer::cycle_delivery_mode());
+            if crate::components::composer::normalize_delivery_mode(&next).is_some() {
+                crate::components::composer::set_delivery_mode(&next);
+            }
+            let mode_label = crate::components::composer::delivery_mode_short_label(crate::components::composer::current_delivery_mode());
+            let desc = if mode_now == crate::components::composer::current_delivery_mode() {
+                format!("Delivery mode is already {} ({}).", mode_label, if next == "steer" { "interrupt current turn immediately" } else { "queue after current turn finishes" })
+            } else {
+                format!("Switched delivery mode to {} ({}).", mode_label, if next == "steer" { "interrupt current turn immediately" } else { "queue after current turn finishes" })
+            };
+            self.bridge_state_label = format!("Delivery mode: {}", mode_label);
+            self.bridge_status_color = 0x38bdf8;
+            self.push_slash_notice(desc, cx);
+            cx.notify();
+            return;
+        }
         if raw_cmd == "layout" {
             let preset = match args {
                 "focus" | "0" => Some(0),
@@ -774,6 +1437,59 @@ impl PrimeAgentApp {
             return;
         }
 
+        if raw_cmd == "theme" {
+            if args.is_empty() {
+                self.cycle_theme(cx);
+            } else {
+                let arg_l = args.to_ascii_lowercase();
+                if let Some(idx) = self.themes.iter().position(|t| t.name.to_ascii_lowercase().contains(&arg_l)) {
+                    self.theme_idx = idx;
+                    self.sync_component_theme_mode(cx);
+                    cx.notify();
+                } else {
+                    self.push_slash_notice(format!("Theme '{}' not found. Run /theme with no args to cycle.", args), cx);
+                }
+            }
+            return;
+        }
+        if raw_cmd == "agent" || raw_cmd == "agents" {
+            if raw_cmd == "agents" && args.is_empty() {
+                self.sidebar_open = true;
+                cx.notify();
+            } else if !args.is_empty() {
+                let target = self.sessions.iter().position(|s| s.name.eq_ignore_ascii_case(args))
+                    .or_else(|| args.parse::<usize>().ok().filter(|i| *i < self.sessions.len()));
+                if let Some(t) = target {
+                    self.focus_agent_idx = t;
+                    self.active_session_id = self.session_id_for_agent(t).or_else(|| self.active_session_id.clone());
+                    cx.notify();
+                } else {
+                    self.push_slash_notice(format!("No agent matching '{}'. Use /agents to list agents.", args), cx);
+                }
+            } else {
+                self.push_slash_notice(format!("Focused agent: {} (index {})", self.sessions.get(self.focus_agent_idx).map(|s| s.name.as_str()).unwrap_or("--"), self.focus_agent_idx), cx);
+            }
+            return;
+        }
+        if raw_cmd == "context" || raw_cmd == "usage" {
+            crate::components::context_card::set_context_card_open(true);
+            cx.refresh_windows();
+            cx.notify();
+            return;
+        }
+        if raw_cmd == "hotkeys" {
+            self.settings_open = true;
+            cx.notify();
+            return;
+        }
+
+        let is_known_canonical = crate::protocol::CANONICAL_BUILTIN_SLASH_COMMANDS.iter().any(|c| *c == raw_cmd);
+        let local_extras = ["layout", "theme", "agent", "agents", "context", "usage", "hotkeys", "py", "steer", "queue"];
+        if !is_known_canonical && !local_extras.contains(&raw_cmd) {
+            self.push_slash_notice(format!("Unknown command /{}. Type / or press Ctrl+Shift+P to see available commands.", raw_cmd), cx);
+            return;
+        }
+
         let action = map_slash_command(line, args);
         match action {
             SlashAction::SendPrompt { text } => {
@@ -784,29 +1500,19 @@ impl PrimeAgentApp {
                     cx.notify();
                     return;
                 }
-                let Some(idx) = self.sessions.get(self.focus_agent_idx).map(|_| self.focus_agent_idx.min(self.sessions.len() - 1)) else {
+                let Some(idx) = self.sessions.get(self.active_target_agent_idx()).map(|_| self.active_target_agent_idx()) else {
                     self.bridge_state_label = "Session not ready yet".into();
                     cx.notify();
                     return;
                 };
                 let images: Vec<serde_json::Value> = Vec::new();
-                let sent = self.bridge.as_ref().map(|b| b.submit_prompt_with_images(idx, &text, &images)).unwrap_or(false);
-                if sent {
-                    self.sessions[idx].blocks.push(Block::UserText { text: text.clone(), time: now_hm() });
-                    self.sessions[idx].status = AgentStatus::Running;
-                    if let Some(sid) = self.session_id_for_agent(idx) {
-                        self.history_loaded_sids.insert(sid);
-                    }
-                    self.py_mode = false;
-                } else {
-                    self.bridge_state_label = "Failed to send command to daemon".into();
-                }
-                cx.notify();
+                self.send_prompt_tracked(idx, text.clone(), images, text, window, cx);
             }
             SlashAction::RpcMethod { method, mut params } => {
                 if let Some(rest) = method.strip_prefix("daemon.") {
                     if rest.is_empty() { return; }
                     if !self.is_bridge_connected() {
+                        self.push_slash_notice(format!("/{} requires daemon connection (currently offline).", raw_cmd), cx);
                         self.bridge_state_label = "Not connected to daemon yet".into();
                         self.bridge_status_color = 0x94a3b8;
                         cx.notify();
@@ -893,8 +1599,10 @@ impl PrimeAgentApp {
     }
 
     pub fn request_inspect_refresh_for(&mut self, agent_idx: usize, cx: &mut gpui_kit::Context<Self>) {
+        let target_idx = self.inspect_state.target_agent_idx.unwrap_or(agent_idx);
+        let effective_idx = if target_idx < self.sessions.len() { target_idx } else { agent_idx };
         if let Some(b) = self.bridge.as_ref().filter(|b| b.current_state().is_connected()) {
-            b.send_inspect_list_tracked(agent_idx, self.session_id_for_agent(agent_idx));
+            b.send_inspect_list_tracked(effective_idx, self.session_id_for_agent(effective_idx).or_else(|| self.active_session_id.clone()));
         }
         cx.notify();
     }

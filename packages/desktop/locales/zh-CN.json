@@ -1,0 +1,510 @@
+{
+  "activity": {
+    "compacting": "正在压缩上下文...",
+    "esc_to_stop": "按 Esc 停止",
+    "running_tool": "正在运行 %{tool}...",
+    "thinking": "正在思考...",
+    "waking": "正在唤醒会话...",
+    "writing_response": "正在生成回复..."
+  },
+  "app": {
+    "title": "Prime Agent"
+  },
+  "bridge": {
+    "status_label": "桥接"
+  },
+  "common": {
+    "apply": "应用",
+    "cancel": "取消",
+    "close": "关闭",
+    "copy": "复制",
+    "delete": "删除",
+    "loading": "加载中...",
+    "no": "否",
+    "ok": "确定",
+    "open": "打开",
+    "rename": "重命名",
+    "save": "保存",
+    "search": "搜索",
+    "select": "选择",
+    "yes": "是"
+  },
+  "composer": {
+    "attach_tip": "附加文件或图片",
+    "context_details_tip": "上下文详情",
+    "placeholder": "发送消息给 Agent...  /  输入 / 使用命令"
+  },
+  "context": {
+    "session_usage": "会话用量",
+    "summary_calls": "%{count} 次工具调用",
+    "summary_full": "%{messages} 条消息，%{calls} 次工具调用",
+    "summary_messages": "%{count} 条消息",
+    "title": "上下文",
+    "tokens_only": "%{count} tokens",
+    "tokens_usage": "%{used} / %{total} tokens"
+  },
+  "heartbeat": {
+    "create": "创建心跳任务",
+    "empty": "暂无心跳任务",
+    "minutes_placeholder": "分钟数（例如 5）",
+    "new": "新建心跳任务",
+    "placeholder": "心跳指令或提示词"
+  },
+  "inspect": {
+    "added_latest": "最近单元格新增",
+    "changed": "已变更",
+    "click_hint": "点击变量查看详情；双击标量直接编辑",
+    "del_confirm": "执行 del %{name}？",
+    "edit_placeholder": "值的 Python 表达式...",
+    "eval_placeholder": "计算表达式...",
+    "filter_vars": "筛选变量",
+    "follow_focus": "跟随主焦点",
+    "follow_tip": "目标已锁定为 %{target}。点击重新跟随主焦点。",
+    "image_failed": "图片解码失败",
+    "loading": "正在从内核加载...",
+    "loading_value": "正在从内核加载值...",
+    "modified_latest": "最近单元格修改",
+    "more_lazy": "还有 %{count} 项（按需从内核加载）",
+    "not_in_snapshot": "不在当前命名空间快照中",
+    "pending": "等待连接...",
+    "pin": "将 %{name} 固定到顶部观察区",
+    "placeholder": "按名称或类型筛选变量...",
+    "target_tip": "选择检查目标 Agent。跟随焦点会跟踪当前对话；锁定会固定到某个内核。",
+    "unpin": "取消固定 %{name}",
+    "vars_count": "%{count} 个变量"
+  },
+  "menu": {
+    "chat": {
+      "copy_full_text": "复制全文",
+      "copy_selection": "复制所选内容",
+      "copy_text": "复制文本",
+      "reply_quote": "回复 / 引用所选内容"
+    }
+  },
+  "model": {
+    "count": "%{count} 个模型",
+    "search_placeholder": "搜索模型..."
+  },
+  "palette": {
+    "action": {
+      "abort_agent": "中断当前 Agent 回合",
+      "clear_filter": "显示全部命令类型",
+      "clone_repo": "克隆 Git 仓库到工作区...",
+      "close_pane": "关闭聚焦窗格（仅分离，保持 Agent 运行）",
+      "compact_context": "压缩当前会话上下文",
+      "cycle_thinking": "切换推理强度（思考等级）",
+      "fork_session": "从用户消息处分叉会话",
+      "new_folder_workspace": "新建项目文件夹并打开...",
+      "new_session": "在当前工作区新建会话",
+      "open_settings": "打开设置",
+      "open_workspace": "打开文件夹作为工作区...",
+      "split_down": "垂直分割聚焦窗格",
+      "split_right": "水平分割聚焦窗格",
+      "switch_model": "选择聚焦会话的模型",
+      "switch_theme": "切换配色主题",
+      "toggle_sidebar": "切换工作区侧栏",
+      "undo_close_pane": "撤销上次关闭窗格"
+    },
+    "empty": "没有匹配的命令",
+    "filter": {
+      "actions": "分类：操作",
+      "models": "分类：模型",
+      "sessions": "分类：会话",
+      "slash": "分类：斜杠命令",
+      "themes": "分类：主题",
+      "workspaces": "分类：工作区"
+    },
+    "placeholder": "搜索命令、会话、模型...",
+    "select": "选择"
+  },
+  "pane": {
+    "chat": "对话",
+    "close_keep_running": "关闭窗格视图（保持 Agent 会话运行）",
+    "close_keep_running_multi": "关闭窗格视图（%{shortcut}），保持所有 Agent 会话运行",
+    "close_keep_running_named": "关闭窗格视图（%{shortcut}），保持 Agent 会话运行",
+    "graph": "关系图",
+    "inspect": "检查",
+    "switch_agent": "切换对话 Agent",
+    "switch_agent_tip": "切换此窗格绑定的 Agent",
+    "switch_to_tab": "切换到 %{label} 标签页",
+    "trace": "追踪",
+    "ui_short": "UI",
+    "widgets": "组件"
+  },
+  "plural": {
+    "vars": {
+      "one": "%{count} 个变量",
+      "other": "%{count} 个变量"
+    }
+  },
+  "profiles": {
+    "delete": "删除方案",
+    "empty": "暂无已保存的方案。自由排列窗格后，在上方保存。",
+    "hint": "已保存的布局会保持 Agent 槽位持续运行。",
+    "name_placeholder": "方案名称...",
+    "panes_count": "%{count} 个窗格",
+    "save_current": "将当前布局保存为方案",
+    "templates": "模板",
+    "title": "布局方案"
+  },
+  "rename": {
+    "session_placeholder": "会话名称...",
+    "title": "重命名会话"
+  },
+  "search": {
+    "close_tip": "关闭搜索（Esc）",
+    "next_tip": "下一处匹配（Enter）",
+    "placeholder": "在对话中搜索...",
+    "prev_tip": "上一处匹配（Shift+Enter）"
+  },
+  "settings": {
+    "agents": {
+      "gui_commands": "Agent GUI 命令（gui Python 模块）",
+      "gui_commands_desc": "允许内核中的 Python `gui` 模块修改布局、主题和小组件。"
+    },
+    "appearance": {
+      "language": "语言",
+      "language_desc": "立即应用到所有窗口，并保存到桌面偏好设置。",
+      "language_system": "跟随系统（%{locale}）",
+      "theme_palette": "主题配色",
+      "theme_saved_hint": "主题选择立即生效并自动保存。"
+    },
+    "click": {
+      "focus_only": "仅聚焦（不改动分栏）",
+      "focus_only_desc": "点击只改变焦点目标，不重新绑定任何窗格",
+      "open_split": "在新分栏中打开",
+      "open_split_desc": "点击为此会话创建一个并排分栏",
+      "replace_main": "替换主窗格",
+      "replace_main_desc": "点击将该会话切换到当前对话主窗格"
+    },
+    "layout": {
+      "shortcuts": "布局快捷键"
+    },
+    "model": {
+      "available": "可用模型",
+      "loading": "正在从守护进程加载模型...",
+      "max_depth": "最大派生深度（RLM）",
+      "refresh": "刷新模型",
+      "thinking_desc": "直接应用到当前聚焦会话的守护进程配置。",
+      "thinking_level": "思考强度"
+    },
+    "real": {
+      "default_click": "会话点击行为（defaultClickBehavior）",
+      "desktop_prefs": "桌面界面偏好",
+      "font_size": "字号（fontSize）",
+      "font_size_desc": "范围 12.0 至 16.0 像素，步长 0.5，通过 desktop.prefs.set 持久保存。",
+      "refresh_daemons": "刷新守护进程",
+      "reload_settings": "重新加载 settings.json",
+      "save_failed": "保存失败（已回滚）：%{error}",
+      "show_daemon_badge": "显示守护进程来源标签（showDaemonBadge）",
+      "sidebar_metric": "侧栏右侧列指标",
+      "thinking_default": "默认思考等级（defaultThinkingLevel）",
+      "ui_density": "界面密度（uiDensity）",
+      "ui_density_comfortable": "宽松",
+      "ui_density_compact": "紧凑"
+    },
+    "shortcut": {
+      "close_dialog": "关闭对话框或菜单",
+      "close_pane": "关闭聚焦窗格",
+      "close_pane_view": "关闭窗格（仅视图）",
+      "cycle_theme": "循环切换主题",
+      "newline": "换行",
+      "palette": "命令面板",
+      "presets": "布局预设",
+      "restore_panes": "恢复已关闭的窗格",
+      "send": "发送消息",
+      "settings": "设置",
+      "split_down": "向下分栏",
+      "split_right": "向右分栏",
+      "split_right_down": "向右 / 向下分栏",
+      "toggle_sidebar": "切换侧栏",
+      "undo_layout": "撤销布局更改"
+    },
+    "shortcuts": {
+      "title": "键盘快捷键"
+    },
+    "sidebar": {
+      "click_desc": "选择单击会话时的行为。按住 Ctrl 点击可在旁边打开。",
+      "click_label": "侧栏会话点击行为",
+      "metric_desc": "侧栏每个会话右侧显示的列（默认为上下文百分比）。",
+      "metric_label": "侧栏右侧指标"
+    },
+    "tab": {
+      "agents": "Agent",
+      "appearance": "外观",
+      "daemons": "守护进程",
+      "general": "常规",
+      "layout": "布局",
+      "model": "模型",
+      "shortcuts": "快捷键"
+    },
+    "title": "设置"
+  },
+  "sidebar": {
+    "context_tip": "状态：%{status}  |  上下文：%{context}",
+    "cost_age_tip": "费用：%{cost}  |  时长：%{age}",
+    "filter_placeholder": "筛选会话...",
+    "header": {
+      "workspace": "工作区"
+    },
+    "menu": {
+      "clone_repository": "克隆仓库",
+      "collapse_all": "全部折叠",
+      "copy_cwd": "复制工作目录",
+      "copy_path": "复制路径",
+      "copy_session_id": "复制会话 ID",
+      "copy_session_path": "复制会话路径",
+      "fork_session": "分叉会话",
+      "hide_from_list": "从列表中隐藏",
+      "new_in_focused_workspace": "在当前工作区新建会话",
+      "new_in_workspace": "在此工作区新建会话",
+      "new_sibling": "新建同级会话",
+      "new_workspace_folder": "新建工作区文件夹",
+      "open_in_pane": "在新窗格中打开",
+      "open_session": "打开会话",
+      "open_workspace_folder": "打开工作区文件夹...",
+      "rename": "重命名",
+      "rename_workspace": "重命名工作区标签",
+      "search_sessions": "搜索会话（含活动与已保存）"
+    },
+    "metric": {
+      "age": "时长",
+      "age_tip": "显示会话存活或最近活动时长（如 2h 或 3d）",
+      "context_pct": "上下文百分比",
+      "context_pct_short": "上下文 %",
+      "context_tip": "显示上下文用量百分比（如 34% 或 --%）",
+      "cost": "费用",
+      "cost_tip": "显示会话费用（美元，如 $0.12）",
+      "model": "模型",
+      "model_tip": "显示缩短后的模型名称"
+    },
+    "model_tip": "模型：%{model}",
+    "new_session": "新建会话",
+    "no_sessions": "暂无会话",
+    "no_visible_sessions": "没有可见的会话",
+    "session_row_metric": "会话行指标",
+    "show_hidden": "显示已隐藏的会话",
+    "show_hidden_count": "显示已隐藏（%{count}）",
+    "show_hidden_short": "显示已隐藏",
+    "status_filter": "状态筛选：%{status}",
+    "status_filter_tip": "当前筛选：%{status}。点击切换下一状态或清除筛选",
+    "subagents_tip": "%{count} 个子 Agent，点击按状态筛选",
+    "workspaces": "工作区",
+    "workspaces_tip": "工作区（打开、新建、克隆、最近使用）"
+  },
+  "slash": {
+    "cmd": {
+      "agent": {
+        "description": "聚焦或在新窗格中打开另一个 Agent"
+      },
+      "autonomous": {
+        "description": "设置或查看自主模式及可选预算限制"
+      },
+      "btw": {
+        "description": "提问旁支问题且不写入会话；后续回复可继续追问，按 Esc 返回"
+      },
+      "changelog": {
+        "description": "查看更新日志"
+      },
+      "clear": {
+        "description": "清空当前对话视图"
+      },
+      "clone": {
+        "description": "在当前位置复制当前会话"
+      },
+      "compact": {
+        "description": "压缩会话上下文并保留关键信息"
+      },
+      "context": {
+        "description": "查看 Agent 与子 Agent 的 token、费用和上下文用量"
+      },
+      "copy": {
+        "description": "复制上一条 Agent 回复到剪贴板"
+      },
+      "effort": {
+        "description": "选择推理思考等级"
+      },
+      "export": {
+        "description": "导出会话（默认 HTML，也可指定 .html 或 .jsonl 路径）"
+      },
+      "fast": {
+        "description": "开关 OpenAI Fast 模式"
+      },
+      "fork": {
+        "description": "从之前的用户消息创建新分叉"
+      },
+      "fullscreen": {
+        "description": "切换全屏渲染模式（带可滚动记录视图）"
+      },
+      "goal": {
+        "description": "设置或查看持久目标；支持暂停、恢复和清除"
+      },
+      "heartbeat": {
+        "description": "设置或查看持久心跳任务，默认以 steer 方式投递"
+      },
+      "heartbeats": {
+        "description": "查看并管理所有用户和 Agent 心跳任务"
+      },
+      "hotkeys": {
+        "description": "显示全部键盘快捷键"
+      },
+      "import": {
+        "description": "从 JSONL 文件导入并恢复会话"
+      },
+      "layout": {
+        "description": "切换平铺布局预设（focus / command / debug）"
+      },
+      "login": {
+        "description": "配置 Provider 认证"
+      },
+      "logout": {
+        "description": "移除 Provider 认证"
+      },
+      "logs": {
+        "description": "显示守护进程与客户端日志保存位置"
+      },
+      "mcp": {
+        "description": "浏览外部服务或管理 MCP 集成"
+      },
+      "model": {
+        "description": "选择模型（打开模型选择器）"
+      },
+      "name": {
+        "description": "设置或查看会话显示名称"
+      },
+      "new": {
+        "description": "新建会话，可附带名称和初始提示词"
+      },
+      "nightly": {
+        "description": "开关 nightly 版本更新通道"
+      },
+      "plugins": {
+        "description": "浏览并连接外部服务"
+      },
+      "py": {
+        "description": "直接在常驻内核中运行 Python（不调用模型）"
+      },
+      "quit": {
+        "description": "退出 Prime Agent"
+      },
+      "refine": {
+        "description": "优化持续记忆、技能和代理配置"
+      },
+      "reload": {
+        "description": "重新加载快捷键、扩展、技能、提示词和主题"
+      },
+      "rename": {
+        "description": "重命名当前会话"
+      },
+      "resume": {
+        "description": "打开 Agent 列表，或按 ID、路径恢复指定会话"
+      },
+      "rlm-max-depth": {
+        "description": "立即设置或查看当前会话的 RLM 最大深度（不打断当前任务）"
+      },
+      "scoped-models": {
+        "description": "启用或禁用 Alt+M 循环切换的模型"
+      },
+      "session": {
+        "description": "显示当前会话信息"
+      },
+      "settings": {
+        "description": "打开设置菜单"
+      },
+      "share": {
+        "description": "以私密 GitHub Gist 分享会话"
+      },
+      "side": {
+        "description": "在当前会话旁开启侧边对话"
+      },
+      "speed": {
+        "description": "开关底部模型输出速度显示（tok/s）"
+      },
+      "system-prompt": {
+        "description": "显示发送给模型的完整系统提示词"
+      },
+      "thinking": {
+        "description": "选择思考强度等级"
+      },
+      "tier": {
+        "description": "查看或设置服务等级"
+      },
+      "traces": {
+        "description": "预览、上传或配置 Prime Agent 追踪记录"
+      },
+      "tree": {
+        "description": "浏览会话树并切换分支"
+      },
+      "update": {
+        "description": "更新 Prime Agent 或扩展（支持来源、self、extensions 等参数）"
+      },
+      "usage": {
+        "description": "查看当前会话资源用量"
+      }
+    }
+  },
+  "status": {
+    "connected": "已连接",
+    "connecting": "连接中...",
+    "disconnected": "未连接"
+  },
+  "thinking": {
+    "collapse_tip": "折叠思考过程",
+    "expand_tip": "展开思考过程",
+    "title": "思考过程"
+  },
+  "toast": {
+    "clone_failed": "git clone 失败：%{error}",
+    "clone_target_failed": "克隆目标目录无效：%{error}",
+    "cloned_to": "已克隆到 %{path}",
+    "cloning": "正在克隆 %{target}...",
+    "create_folder_failed": "创建文件夹失败：%{error}",
+    "export_html_failed": "导出 HTML 失败：%{error}",
+    "exported_html": "已导出 HTML：%{path}",
+    "fork_failed": "分叉会话失败：%{error}",
+    "git_run_failed": "运行 git 失败：%{error}",
+    "heartbeat_refresh_failed": "刷新心跳任务失败：%{error}",
+    "open_session_failed": "打开会话失败：%{error}",
+    "session_op_failed": "会话操作失败：%{error}",
+    "tree_fetch_failed": "获取会话树失败：%{error}",
+    "tree_nav_failed": "会话树跳转失败：%{error}",
+    "workspace_timeout": "工作区会话超时：%{id}"
+  },
+  "trace": {
+    "copy_code": "复制代码",
+    "empty": "此会话暂无追踪事件",
+    "filter_all": "筛选：全部节点（点击只看 Python 与工具）",
+    "filter_errors": "筛选：仅错误（点击显示全部）",
+    "filter_placeholder": "筛选追踪...",
+    "filter_python": "筛选：仅 Python 与工具（点击查看错误）",
+    "image": "图片",
+    "lanes_title": "多 Agent 活动泳道（%{count}）",
+    "more_lines": "...（还有 %{count} 行）",
+    "no_code": "（未记录代码文本）",
+    "python_cell": "Python 单元格",
+    "thinking": "思考"
+  },
+  "tree": {
+    "branch_summary": "分支摘要",
+    "empty_message": "（空消息）",
+    "fork_from_here": "从此处分叉新分支",
+    "jump": "跳转",
+    "loading": "加载中...",
+    "loading_tree": "正在加载会话树...",
+    "message_of": "第 %{index} / %{total} 条消息"
+  },
+  "workspace": {
+    "clone_hint": "`git clone` 在后台线程执行，完成后自动打开克隆的仓库。",
+    "close_tip": "关闭（Esc）",
+    "current_cwd": "当前工作目录",
+    "new_folder_hint": "在磁盘上递归创建 `parent/name` 目录并作为工作区打开。",
+    "new_here": "在此新建会话",
+    "no_recent": "暂无最近使用的项目文件夹",
+    "open_folder": "打开文件夹...",
+    "open_saved_tip": "通过桥接 session.open 打开已保存会话",
+    "recent": "最近使用的工作区",
+    "remove_recent_tip": "从最近列表移除（保留磁盘文件和会话记录）",
+    "saved_sessions": "已保存的会话（按 sessionPath 恢复）",
+    "subtitle": "切换项目工作目录上下文或开始新会话"
+  }
+}

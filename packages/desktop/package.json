@@ -1,6 +1,6 @@
 {
   "name": "prime-agent-desktop",
-  "version": "0.9.9",
+  "version": "0.9.8-desktop-1",
   "private": true,
   "scripts": {
     "build": "powershell -ExecutionPolicy Bypass -File ./scripts/build-release.ps1",

@@ -42,6 +42,8 @@ const MENU_PAD_Y: f32 = 10.0;
 const MENU_MARGIN: f32 = 8.0;
 const MENU_MIN_TOP: f32 = 38.0;
 const ROW_H: f32 = 28.0;
+const SUBAGENT_DEFAULT_COLLAPSE_THRESHOLD: usize = 5;
+const METRIC_MENU_WIDTH: f32 = 210.0;
 
 #[cfg(test)]
 thread_local! {
@@ -89,10 +91,149 @@ struct SidebarViewState {
     flat_rows: Vec<FlatRow>,
     /// Status/context filter for crowded (>30 siblings) parent levels.
     status_filter_label: Option<String>,
+    /// Explicit subagent expand/collapse choices keyed by stable sessionFile or name+cwd key.
+    subagent_overrides: HashMap<String, bool>,
+    /// Metric switcher popover open flag and anchor position.
+    metric_menu_open: bool,
+    metric_menu_pos: (f32, f32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SavedSessionItem {
+    path: String,
+    id: String,
+    name: String,
+    cwd: String,
+    summary: String,
+    model: String,
+    parent_session_path: String,
+    created_ms: Option<i64>,
+    modified_ms: Option<i64>,
+    cost: Option<f64>,
+    input_tokens: Option<u64>,
+    context_percent: Option<u32>,
+    message_count: Option<u64>,
+    daemon_label: Option<String>,
+    daemon_socket: Option<String>,
+}
+
+/// Pure merge of full saved history with active session identity.
+/// - `active_paths_norm` and `active_ids` identify sessions already in `app.sessions`;
+///   active rows always come from live `app.sessions`, never duplicated as saved rows.
+/// - `inactive` contains saved sessions not active, deduplicated by normalized path.
+fn merge_inactive_saved_sessions(
+    saved: &[SavedSessionItem],
+    active_paths_norm: &HashSet<String>,
+    active_ids: &HashSet<String>,
+) -> Vec<SavedSessionItem> {
+    let mut out: Vec<SavedSessionItem> = Vec::new();
+    let mut seen_paths: HashSet<String> = active_paths_norm.clone();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    for it in saved {
+        if it.path.trim().is_empty() {
+            continue;
+        }
+        if HIDDEN_SAVED_PATHS.with(|h| h.borrow().contains(&norm_path_key(&it.path))) {
+            continue;
+        }
+        let np = norm_path_key(&it.path);
+        if seen_paths.contains(&np) {
+            continue;
+        }
+        if !it.id.is_empty() && (active_ids.contains(&it.id) || seen_ids.contains(&it.id)) {
+            continue;
+        }
+        seen_paths.insert(np);
+        if !it.id.is_empty() {
+            seen_ids.insert(it.id.clone());
+        }
+        out.push(it.clone());
+    }
+    // Most recently modified first so active-looking history floats up.
+    out.sort_by(|a, b| b.modified_ms.unwrap_or(0).cmp(&a.modified_ms.unwrap_or(0)));
+    out
+}
+
+fn norm_path_key(path: &str) -> String {
+    let trimmed = path.trim().replace('\\', "/");
+    let stripped = trimmed.strip_prefix("//?/").unwrap_or(&trimmed);
+    let clean = stripped.trim_end_matches('/');
+    if cfg!(windows) {
+        clean.to_lowercase()
+    } else {
+        clean.to_string()
+    }
+}
+
+/// Build parent->children index for inactive saved sessions within one project (by normalized path / id).
+fn build_saved_children_map(items: &[SavedSessionItem]) -> Vec<Vec<usize>> {
+    let n = items.len();
+    let mut by_path: HashMap<String, usize> = HashMap::with_capacity(n);
+    let mut by_id: HashMap<String, usize> = HashMap::with_capacity(n);
+    for (i, it) in items.iter().enumerate() {
+        by_path.insert(norm_path_key(&it.path), i);
+        if !it.id.is_empty() {
+            by_id.entry(it.id.clone()).or_insert(i);
+        }
+    }
+    let mut map = vec![Vec::new(); n];
+    for i in 0..n {
+        let ppath = &items[i].parent_session_path;
+        if ppath.is_empty() {
+            continue;
+        }
+        if let Some(&pi) = by_path.get(&norm_path_key(ppath)) {
+            if pi != i {
+                map[pi].push(i);
+            }
+        }
+    }
+    map
+}
+
+/// Stable key for subagent expand/collapse persistence across poll refreshes.
+fn stable_subagent_key(session_file: &str, name: &str, cwd: &str, idx: usize, sessions_len: usize) -> String {
+    if !session_file.is_empty() {
+        return format!("sf:{}", norm_path_key(session_file));
+    }
+    if !name.trim().is_empty() || !cwd.trim().is_empty() {
+        return format!("nc:{}:{}", norm_path_key(cwd), name.trim());
+    }
+    format!("idx:{}:{}", sessions_len, idx)
+}
+
+/// Pure subagent collapse rule: >5 subagents default collapsed, <=5 default expanded;
+/// explicit user toggle overrides default; searching forces expansion.
+fn is_subagent_group_expanded(explicit: Option<bool>, child_count: usize, force_expand: bool) -> bool {
+    if force_expand {
+        return true;
+    }
+    match explicit {
+        Some(v) => v,
+        None => child_count <= SUBAGENT_DEFAULT_COLLAPSE_THRESHOLD,
+    }
+}
+
+
+
+struct SavedSessionsCache {
+    items: Vec<SavedSessionItem>,
+    last_fetch: Option<std::time::Instant>,
+    fetching: bool,
+    last_error: Option<String>,
 }
 
 thread_local! {
     static RENAME_CANCELLED: Cell<bool> = const { Cell::new(false) };
+    static SAVED_SESSIONS_CACHE: RefCell<SavedSessionsCache> = RefCell::new(SavedSessionsCache {
+        items: Vec::new(),
+        last_fetch: None,
+        fetching: false,
+        last_error: None,
+    });
+    static SAVED_CACHE_DIRTY: Cell<bool> = const { Cell::new(false) };
+    static HIDDEN_SAVED_PATHS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static SAVED_POLL_STARTED: Cell<bool> = const { Cell::new(false) };
     static VIEW: RefCell<SidebarViewState> = RefCell::new(SidebarViewState {
         collapsed: HashSet::new(),
         collapsed_synced: false,
@@ -106,6 +247,9 @@ thread_local! {
         list_scroll: UniformListScrollHandle::new(),
         flat_rows: Vec::new(),
         status_filter_label: None,
+        subagent_overrides: HashMap::new(),
+        metric_menu_open: false,
+        metric_menu_pos: (8.0, 44.0),
     });
 }
 
@@ -193,38 +337,74 @@ struct ProjectInfo {
     total_sessions: usize,
 }
 
-fn collect_projects(app: &PrimeAgentApp, labels: &HashMap<String, String>) -> Vec<ProjectInfo> {
+fn ensure_project_entry(
+    projects: &mut Vec<ProjectInfo>,
+    index_by_key: &mut HashMap<String, usize>,
+    labels: &HashMap<String, String>,
+    cwd: &str,
+) -> usize {
+    let clean = cwd.trim();
+    let key = if clean.is_empty() {
+        "(default workspace)".to_string()
+    } else {
+        project_key_of(clean)
+    };
+    if let Some(&pi) = index_by_key.get(&key) {
+        return pi;
+    }
+    let label = if clean.is_empty() { "workspace".to_string() } else { project_label(clean, labels) };
+    let new_pi = projects.len();
+    index_by_key.insert(key.clone(), new_pi);
+    projects.push(ProjectInfo {
+        label,
+        key,
+        cwd: clean.to_string(),
+        root_idx: 0,
+        roots: Vec::new(),
+        total_sessions: 0,
+    });
+    new_pi
+}
+
+fn collect_projects(
+    app: &PrimeAgentApp,
+    labels: &HashMap<String, String>,
+    inactive_saved: &[SavedSessionItem],
+    placeholders: &[crate::workspace_placeholder::PendingWorkspacePlaceholder],
+) -> Vec<ProjectInfo> {
     let hidden = hidden_set(app);
     let mut projects: Vec<ProjectInfo> = Vec::new();
     let mut index_by_key: HashMap<String, usize> = HashMap::new();
 
-    for (idx, s) in app.sessions.iter().enumerate() {
+    for (idx, sess) in app.sessions.iter().enumerate() {
         if hidden.contains(&idx) {
             continue;
         }
-        let key = project_key_of(&s.cwd);
-        if let Some(&pi) = index_by_key.get(&key) {
+        let pi = ensure_project_entry(&mut projects, &mut index_by_key, labels, &sess.cwd);
+        projects[pi].total_sessions += 1;
+    }
+    for it in inactive_saved {
+        if !it.cwd.trim().is_empty() {
+            let pi = ensure_project_entry(&mut projects, &mut index_by_key, labels, &it.cwd);
             projects[pi].total_sessions += 1;
-        } else {
-            let new_pi = projects.len();
-            index_by_key.insert(key.clone(), new_pi);
-            projects.push(ProjectInfo {
-                label: project_label(&s.cwd, labels),
-                key,
-                cwd: s.cwd.clone(),
-                root_idx: idx,
-                roots: Vec::new(),
-                total_sessions: 1,
-            });
+        }
+    }
+    for ph in placeholders {
+        if !ph.cwd.trim().is_empty() {
+            ensure_project_entry(&mut projects, &mut index_by_key, labels, &ph.cwd);
         }
     }
 
     for p in &mut projects {
-        p.roots = project_root_agents(app, &p.cwd, &hidden);
-        if !p.roots.contains(&p.root_idx) {
-            if let Some(first) = p.roots.first().copied() {
-                p.root_idx = first;
-            }
+        if p.key == "(default workspace)" {
+            p.roots = project_root_agents(app, "", &hidden);
+        } else {
+            p.roots = project_root_agents(app, &p.cwd, &hidden);
+        }
+        if let Some(first) = p.roots.first().copied() {
+            p.root_idx = first;
+        } else {
+            p.root_idx = usize::MAX;
         }
     }
     projects
@@ -244,16 +424,21 @@ fn matches_query(app: &PrimeAgentApp, idx: usize, q_lower: &str) -> bool {
 fn focused_project_root(app: &PrimeAgentApp, labels: &HashMap<String, String>) -> usize {
     if app.focus_agent_idx < app.sessions.len() {
         let focus_key = project_key_of(&app.sessions[app.focus_agent_idx].cwd);
-        let projects = collect_projects(app, labels);
-        if let Some(p) = projects.iter().find(|p| p.key == focus_key) {
+        let projects = collect_projects(app, labels, &[], &[]);
+        if let Some(p) = projects.iter().find(|p| p.key == focus_key && p.root_idx != usize::MAX) {
             return p.root_idx;
         }
         return app.focus_agent_idx;
     }
-    collect_projects(app, labels)
-        .first()
-        .map(|p| p.root_idx)
-        .unwrap_or(0)
+    if !app.sessions.is_empty() {
+        collect_projects(app, labels, &[], &[])
+            .into_iter()
+            .find(|p| p.root_idx != usize::MAX)
+            .map(|p| p.root_idx)
+            .unwrap_or(0)
+    } else {
+        0
+    }
 }
 
 fn with_alpha(c: Hsla, a: f32) -> Hsla {
@@ -268,12 +453,7 @@ fn expand_project_in(app: &mut PrimeAgentApp, key: &str) {
 }
 
 pub(crate) fn tip_fn(label: String) -> impl Fn(&mut Window, &mut gpui_kit::App) -> gpui_kit::AnyView + 'static {
-    let short = if label.chars().count() > 220 {
-        label.chars().take(220).collect::<String>() + "…"
-    } else {
-        label
-    };
-    move |window, cx| Tooltip::new(short.clone()).build(window, cx)
+    move |window, cx| Tooltip::new(label.clone()).build(window, cx)
 }
 
 // ---------------------------------------------------------------------------
@@ -298,6 +478,34 @@ enum FlatRow {
         ancestor_last_flags: Vec<bool>,
         show_elbow: bool,
         sibling_peer_count: usize,
+        /// True when this session has visible subagent children.
+        has_subagents: bool,
+        /// Whether subagent children are currently expanded.
+        subagents_expanded: bool,
+        /// Number of children hidden by collapse (shown as `+N`).
+        hidden_subagent_count: usize,
+        /// Stable key for toggling subagent expansion.
+        subagent_key: String,
+    },
+    SavedChildRow {
+        node_key: String,
+        item: SavedSessionItem,
+        depth: usize,
+        is_last_sibling: bool,
+        ancestor_last_flags: Vec<bool>,
+        show_elbow: bool,
+        peer_count: usize,
+        has_children: bool,
+        children_expanded: bool,
+        hidden_child_count: usize,
+    },
+    PlaceholderRow {
+        key: String,
+        cwd: String,
+        label: String,
+        context_label: String,
+        failed: bool,
+        failure_reason: Option<String>,
     },
     /// Quick status/context filter strip shown when a level has > 30 children.
     FilterStrip {
@@ -335,10 +543,18 @@ struct TopologyIndex {
     subtree_status_match: Vec<bool>,
     q_active: bool,
     status_active: bool,
+    /// Active session idx -> (subagent expansion override, visible filtered child count, stable key).
+    subagent_state: HashMap<usize, (bool, usize, String)>,
 }
 
 impl TopologyIndex {
-    fn build(app: &PrimeAgentApp, q_lower: &str, status_filter: &Option<AgentStatus>) -> Self {
+    fn build(
+        app: &PrimeAgentApp,
+        q_lower: &str,
+        status_filter: &Option<AgentStatus>,
+        subagent_overrides: &HashMap<String, bool>,
+        active_file_by_idx: &[String],
+    ) -> Self {
         let q_active = !q_lower.is_empty();
         let status_active = status_filter.is_some();
         let n = app.sessions.len();
@@ -356,6 +572,26 @@ impl TopologyIndex {
             }
         }
 
+        let mut subagent_state: HashMap<usize, (bool, usize, String)> = HashMap::new();
+        for idx in 0..n {
+            let mut direct_visible = children_map[idx]
+                .iter()
+                .filter(|&&c| (!q_active || matches_query(app, c, q_lower))
+                    && (!status_active || status_filter.as_ref().map(|sf| &app.sessions[c].status == sf).unwrap_or(true)))
+                .count();
+            if direct_visible == 0 {
+                direct_visible = children_map[idx].len();
+            }
+            let sfile = active_file_by_idx.get(idx).cloned().unwrap_or_default();
+            let skey = stable_subagent_key(&sfile, &app.sessions[idx].name, &app.sessions[idx].cwd, idx, n);
+            let explicit = subagent_overrides.get(&skey).copied();
+            let expanded = is_subagent_group_expanded(explicit, children_map[idx].len(), q_active);
+            if expanded {
+                direct_visible = children_map[idx].len();
+            }
+            subagent_state.insert(idx, (expanded, direct_visible, skey));
+        }
+
         // Iterative post-order over every node (visits cycles at most once).
         let mut state = vec![0u8; n]; // 0=unvisited, 1=on stack, 2=done
         let mut subtree_query_match = vec![false; n];
@@ -368,23 +604,22 @@ impl TopologyIndex {
                 !hidden.contains(&i)
                     && status_filter
                         .as_ref()
-                        .map(|f| &app.sessions[i].status == f)
-                        .unwrap_or(false)
+                        .map(|st| &app.sessions[i].status == st)
+                        .unwrap_or(true)
             })
             .collect();
-
         for root in 0..n {
-            if state[root] != 0 || hidden.contains(&root) {
+            if state[root] == 2 || hidden.contains(&root) {
                 continue;
             }
-            let mut stack = vec![(root, false)];
-            while let Some((node, done)) = stack.pop() {
-                if done {
+            let mut stack: Vec<(usize, bool)> = vec![(root, false)];
+            while let Some((node, leaving)) = stack.pop() {
+                if leaving {
                     let mut qm = self_query[node];
                     let mut sm = self_status[node];
                     for &c in &children_map[node] {
-                        qm |= subtree_query_match[c];
-                        sm |= subtree_status_match[c];
+                        qm = qm || subtree_query_match[c];
+                        sm = sm || subtree_status_match[c];
                     }
                     subtree_query_match[node] = qm;
                     subtree_status_match[node] = sm;
@@ -409,24 +644,44 @@ impl TopologyIndex {
             subtree_status_match,
             q_active,
             status_active,
+            subagent_state,
         }
     }
 
-    /// Iterative DFS of a visible subtree into `out` (no recursion -> deep trees safe).
-    fn push_subtree(&self, out: &mut Vec<FlatRow>, root: usize, root_is_last: bool, peer_count: usize) {
+    /// Iterative DFS of a visible active subtree into `out`.
+    fn push_active_subtree(
+        &self,
+        out: &mut Vec<FlatRow>,
+        root: usize,
+        root_is_last: bool,
+        peer_count: usize,
+        emitted: &mut [bool],
+        filtering: bool,
+    ) {
         // Stack items: (idx, depth, anc_flags, is_last, show_elbow, peer_count, expanded)
-        let mut emitted = vec![false; self.n];
         let mut stack = vec![(root, 0usize, Vec::new(), root_is_last, false, peer_count, false)];
         while let Some((idx, depth, anc, is_last, show_elbow, peers, expanded)) = stack.pop() {
             if idx >= self.n || self.hidden.contains(&idx) {
                 continue;
             }
+            let (children_expanded, _, ref skey) = self.subagent_state
+                .get(&idx)
+                .cloned()
+                .unwrap_or((true, self.children_map[idx].len(), String::new()));
+
             if !expanded {
-                // Cycle guard: a session index can only be emitted once.
                 if emitted[idx] {
                     continue;
                 }
                 emitted[idx] = true;
+                let visible_child_total = if children_expanded {
+                    self.children_map[idx]
+                        .iter()
+                        .filter(|&&c| (!self.q_active || self.subtree_query_match[c]) && (!self.status_active || self.subtree_status_match[c]))
+                        .count()
+                } else {
+                    self.children_map[idx].len()
+                };
                 out.push(FlatRow::AgentRow {
                     session_idx: idx,
                     depth: depth.min(MAX_INDENT_DEPTH),
@@ -434,8 +689,16 @@ impl TopologyIndex {
                     ancestor_last_flags: anc.clone(),
                     show_elbow,
                     sibling_peer_count: peers,
+                    has_subagents: !self.children_map[idx].is_empty(),
+                    subagents_expanded: children_expanded,
+                    hidden_subagent_count: if children_expanded { 0 } else { visible_child_total },
+                    subagent_key: skey.clone(),
                 });
                 stack.push((idx, depth, anc, is_last, show_elbow, peers, true));
+                continue;
+            }
+
+            if !children_expanded {
                 continue;
             }
 
@@ -448,14 +711,13 @@ impl TopologyIndex {
                 })
                 .collect();
             let total = children.len();
-            if children.len() > 30 {
+            if total > 30 {
                 out.push(FlatRow::FilterStrip {
                     scope_key: format!("parent:{}", idx),
                     label: format!("{}", total),
                 });
             }
 
-            // Compute ancestor continuation flags for the child generation.
             let mut child_anc = anc.clone();
             if depth >= 1 {
                 child_anc.push(!is_last);
@@ -464,7 +726,6 @@ impl TopologyIndex {
                 child_anc.remove(0);
             }
 
-            // Push in reverse so pop() yields left-to-right order.
             for (pos, ch) in children.into_iter().enumerate().rev() {
                 stack.push((
                     ch,
@@ -476,39 +737,752 @@ impl TopologyIndex {
                     false,
                 ));
             }
+            let _ = filtering;
         }
     }
 }
 
+fn json_str_field(v: &serde_json::Value, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(s) = v.get(*k).and_then(|x| x.as_str()) {
+            if !s.trim().is_empty() {
+                return s.trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn parse_cost_field(item: &serde_json::Value) -> Option<f64> {
+    for path in ["/usage/cost", "/cost", "/costUsd", "/totalCost"] {
+        if let Some(n) = item.pointer(path).and_then(|v| v.as_f64()) {
+            if n.is_finite() && n >= 0.0 {
+                return Some(n);
+            }
+        }
+        if let Some(n) = item.pointer(path).and_then(|v| v.get("total")).and_then(|v| v.as_f64()) {
+            if n.is_finite() && n >= 0.0 {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn parse_tokens_field(item: &serde_json::Value) -> Option<u64> {
+    for path in ["/usage/inputTokens", "/usage/input", "/tokens/input"] {
+        if let Some(n) = item.pointer(path).and_then(|v| v.as_u64()) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+fn parse_context_pct_field(item: &serde_json::Value) -> Option<u32> {
+    if let Some(n) = item.get("contextPercent").and_then(|v| v.as_f64()) {
+        if n.is_finite() {
+            return Some(n.round().clamp(0.0, 100.0) as u32);
+        }
+    }
+    None
+}
+
+fn parse_saved_sessions(val: &serde_json::Value) -> Vec<SavedSessionItem> {
+    parse_saved_sessions_from_value(val)
+}
+
+fn parse_saved_sessions_from_value(val: &serde_json::Value) -> Vec<SavedSessionItem> {
+    let arr = if let Some(a) = val.as_array() {
+        Some(a.clone())
+    } else if let Some(a) = val.get("sessions").and_then(|s| s.as_array()) {
+        Some(a.clone())
+    } else if let Some(a) = val.get("items").and_then(|s| s.as_array()) {
+        Some(a.clone())
+    } else if let Some(a) = val.pointer("/data/sessions").and_then(|s| s.as_array()) {
+        Some(a.clone())
+    } else {
+        None
+    };
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(a) = arr {
+        for item in &a {
+            let path = json_str_field(item, &["path", "sessionPath", "sessionFile", "file"]);
+            if path.is_empty() {
+                continue;
+            }
+            let norm = norm_path_key(&path);
+            if !seen.insert(norm) {
+                continue;
+            }
+            let id = json_str_field(item, &["id", "sessionId", "activeSessionId"]);
+            let mut name = json_str_field(item, &["name", "sessionName"]);
+            let summary = json_str_field(item, &["firstMessage", "summary", "allMessagesText"]);
+            if name.is_empty() || name.trim().eq_ignore_ascii_case("(no messages)") {
+                let clean_summary: String = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+                name = clean_summary.chars().take(72).collect();
+            }
+            if name.is_empty() {
+                name = "Empty draft".to_string();
+            }
+            let cwd = json_str_field(item, &["cwd"]);
+            let model = crate::mock::extract_model_label(item.get("model"))
+                .filter(|m| !m.trim().is_empty())
+                .or_else(|| item.get("modelId").and_then(|v| v.as_str()).map(str::to_string))
+                .unwrap_or_default();
+            let parent_session_path = json_str_field(item, &["parentSessionPath", "parentSessionFile"]);
+            let created_ms = item
+                .get("created")
+                .and_then(|v| v.as_str())
+                .and_then(crate::components::sidebar_prefs::parse_iso_timestamp_ms)
+                .or_else(|| item.get("createdAt").and_then(|v| v.as_i64()));
+            let modified_ms = item
+                .get("modified")
+                .and_then(|v| v.as_str())
+                .and_then(crate::components::sidebar_prefs::parse_iso_timestamp_ms)
+                .or_else(|| item.get("modifiedAt").and_then(|v| v.as_i64()))
+                .or_else(|| item.get("updatedAt").and_then(|v| v.as_i64()));
+            let cost = parse_cost_field(item);
+            let input_tokens = parse_tokens_field(item);
+            let context_percent = parse_context_pct_field(item);
+            let message_count = item.get("messageCount").and_then(|v| v.as_u64());
+            let daemon_label = item.get("daemonLabel").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).map(|s| s.to_string());
+            let daemon_socket = item.get("daemonSocket").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).map(|s| s.to_string());
+            out.push(SavedSessionItem {
+                path,
+                id,
+                name,
+                cwd,
+                summary,
+                model,
+                parent_session_path,
+                created_ms,
+                modified_ms,
+                cost,
+                input_tokens,
+                context_percent,
+                message_count,
+                daemon_label,
+                daemon_socket,
+            });
+        }
+    }
+    out
+}
+
+/// Result delivered from the background `sessions.saved` worker to the UI thread.
+enum SavedFetchMsg {
+    Done { result: Result<Vec<SavedSessionItem>, String> },
+}
+
+thread_local! {
+    static SAVED_RESULT_RX: RefCell<Option<std::sync::mpsc::Receiver<SavedFetchMsg>>> = const { RefCell::new(None) };
+    static SAVED_TX_GLOBAL: RefCell<Option<std::sync::mpsc::Sender<SavedFetchMsg>>> = const { RefCell::new(None) };
+    static SAVED_CACHE_CONNECTED_ONLY: Cell<bool> = const { Cell::new(false) };
+    static PENDING_OPENED_SESSION_PATHS: RefCell<Vec<(String, std::time::Instant)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Active session file paths + active session ids (from bridge cache and app.sessions).
+fn active_session_identity(app: &PrimeAgentApp) -> (HashSet<String>, HashSet<String>) {
+    let mut paths = HashSet::new();
+    let mut ids = HashSet::new();
+    if let Some(b) = app.bridge.as_ref() {
+        if let Ok(m) = b.session_list_cache.lock() {
+            for (k, v) in m.iter() {
+                ids.insert(k.clone());
+                if let Some(sf) = v.get("sessionFile").or_else(|| v.get("sessionPath")).and_then(|x| x.as_str()) {
+                    if !sf.trim().is_empty() {
+                        paths.insert(norm_path_key(sf));
+                    }
+                }
+                if let Some(sid) = v.get("sessionId").or_else(|| v.get("activeSessionId")).and_then(|x| x.as_str()) {
+                    if !sid.trim().is_empty() {
+                        ids.insert(sid.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..app.sessions.len() {
+        if let Some(sid) = app.session_id_for_agent(i) {
+            ids.insert(sid.clone());
+            if let Some(b) = app.bridge.as_ref() {
+                if let Some(sf) = b.session_file_for_id(&sid) {
+                    if !sf.trim().is_empty() {
+                        paths.insert(norm_path_key(&sf));
+                    }
+                }
+            }
+        }
+    }
+    (paths, ids)
+}
+
+/// Kick off a background `sessions.saved` RPC fetch (`scope: "all"`, 25s timeout).
+/// Uses a thread-safe mpsc channel so the worker thread never touches thread_local state.
+fn maybe_fetch_saved_sessions(app: &PrimeAgentApp, force: bool) {
+    if !app.bridge_connected && !app.bridge.as_ref().map(|b| b.current_state().is_connected()).unwrap_or(false) {
+        SAVED_SESSIONS_CACHE.with(|c| c.borrow_mut().last_error = None);
+        return;
+    }
+    SAVED_CACHE_CONNECTED_ONLY.with(|c| c.set(true));
+    let Some(b) = app.bridge.as_ref() else { return };
+    let Some(client) = b.get_client() else { return };
+
+    ensure_saved_result_receiver();
+
+    let should_start = SAVED_SESSIONS_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.fetching {
+            return false;
+        }
+        if !force {
+            if let Some(t) = cache.last_fetch {
+                if t.elapsed() < std::time::Duration::from_secs(15) {
+                    return false;
+                }
+            }
+        } else if let Some(t) = cache.last_fetch {
+            if t.elapsed() < std::time::Duration::from_millis(1500) {
+                return false;
+            }
+        }
+        cache.fetching = true;
+        cache.last_fetch = Some(std::time::Instant::now());
+        true
+    });
+    if !should_start {
+        return;
+    }
+    let tx_for_worker = SAVED_TX_GLOBAL.with(|g| g.borrow().clone());
+    std::thread::Builder::new()
+        .name("pa-sidebar-saved-sessions".into())
+        .spawn(move || {
+            let res = client.call_blocking(
+                "sessions.saved",
+                serde_json::json!({ "scope": "all" }),
+                std::time::Duration::from_secs(25),
+            );
+            let msg = match res {
+                Ok(val) => SavedFetchMsg::Done { result: Ok(parse_saved_sessions(&val)) },
+                Err(e) => SavedFetchMsg::Done { result: Err(e) },
+            };
+            if let Some(tx) = tx_for_worker {
+                let _ = tx.send(msg);
+            }
+        })
+        .ok();
+}
+
+fn ensure_saved_result_receiver() {
+    let has_tx = SAVED_TX_GLOBAL.with(|g| g.borrow().is_some());
+    if !has_tx {
+        let (tx, rx) = std::sync::mpsc::channel();
+        SAVED_TX_GLOBAL.with(|g| *g.borrow_mut() = Some(tx));
+        SAVED_RESULT_RX.with(|r| *r.borrow_mut() = Some(rx));
+    }
+}
+
+/// Keep a 500ms timer alive while the sidebar renders so background results refresh the UI.
+fn ensure_saved_cache_poller(cx: &mut Context<PrimeAgentApp>) {
+    let already = SAVED_POLL_STARTED.with(|s| s.replace(true));
+    if already {
+        return;
+    }
+    ensure_saved_result_receiver();
+    let weak = cx.entity().downgrade();
+    cx.spawn(async move |_this, async_cx: &mut gpui_kit::AsyncApp| {
+        loop {
+            async_cx
+                .background_executor()
+                .timer(std::time::Duration::from_millis(500))
+                .await;
+            let mut should_notify = SAVED_CACHE_DIRTY.with(|d| d.replace(false));
+            // Drain receiver here and apply to cache; notify via weak entity on UI thread.
+            ensure_saved_result_receiver();
+            let mut drained_any = false;
+            SAVED_RESULT_RX.with(|r| {
+                if let Some(rx) = r.borrow().as_ref() {
+                    while let Ok(SavedFetchMsg::Done { result }) = rx.try_recv() {
+                        {
+                            drained_any = true;
+                            match result {
+                                Ok(items) => SAVED_SESSIONS_CACHE.with(|c| {
+                                    let mut cache = c.borrow_mut();
+                                    cache.fetching = false;
+                                    cache.items = items;
+                                    cache.last_error = None;
+                                }),
+                                Err(err) => SAVED_SESSIONS_CACHE.with(|c| {
+                                    let mut c = c.borrow_mut();
+                                    c.fetching = false;
+                                    c.last_error = Some(err);
+                                }),
+                            }
+                        }
+                    }
+                }
+            });
+            if drained_any {
+                // Rate-limit notifications to once per 500ms (timer cadence).
+                should_notify = true;
+            }
+
+            // Follow-up session list refresh after opening an inactive saved session.
+            let need_refresh_open = PENDING_OPENED_SESSION_PATHS.with(|p| {
+                let mut list = p.borrow_mut();
+                list.retain(|(_, at)| at.elapsed() < std::time::Duration::from_secs(12));
+                if list.is_empty() {
+                    false
+                } else {
+                    let last_ok = SAVED_OPEN_REFRESH_THROTTLE.with(|t| {
+                        let mut guard = t.borrow_mut();
+                        if guard.map(|prev| prev.elapsed() < std::time::Duration::from_millis(1500)).unwrap_or(false) {
+                            return false;
+                        }
+                        *guard = Some(std::time::Instant::now());
+                        true
+                    });
+                    last_ok
+                }
+            });
+
+            let tick = weak.update(async_cx, |app, cx| {
+                if should_notify || need_refresh_open {
+                    if need_refresh_open {
+                        if let Some(b) = app.bridge.as_ref() {
+                            app.session_refresh_in_flight = false;
+                            b.send_rpc_tracked("sessions.list", serde_json::json!({}), Some("sessions.list.refresh".into()));
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+            if tick.is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
+thread_local! {
+    static SAVED_OPEN_REFRESH_THROTTLE: RefCell<Option<std::time::Instant>> = const { RefCell::new(None) };
+}
+/// Filter inactive saved sessions matching `query` (active sessions already match in the main tree).
+fn matching_inactive_saved_items(inactive: &[SavedSessionItem], query: &str) -> Vec<SavedSessionItem> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    inactive
+        .iter()
+        .filter(|it| {
+            let hay = format!(
+                "{} {} {} {} {} {}",
+                it.name, it.cwd, it.summary, it.path, it.id, it.model
+            )
+            .to_lowercase();
+            hay.contains(&q)
+        })
+        .cloned()
+        .collect()
+}
+
+fn push_local_sidebar_toast(this: &mut PrimeAgentApp, message: String, level: &str) {
+    this.gui_toasts.push(crate::agent_gui::GuiToast {
+        id: format!("sb-toast-{}", crate::ui_orchestrator::now_ms()),
+        message,
+        level: level.to_string(),
+        expires_at: std::time::Instant::now() + std::time::Duration::from_millis(5_000),
+    });
+    while this.gui_toasts.len() > 5 {
+        this.gui_toasts.remove(0);
+    }
+}
+
+fn find_agent_idx_by_session_file(app: &PrimeAgentApp, path: &str) -> Option<usize> {
+    let target_norm = norm_path_key(path);
+    (0..app.sessions.len()).find(|&i| {
+        app.session_id_for_agent(i)
+            .and_then(|sid| app.bridge.as_ref().and_then(|b| b.session_file_for_id(&sid)))
+            .map(|sf| norm_path_key(&sf) == target_norm)
+            .unwrap_or(false)
+    })
+}
+
+/// Locate a saved session's metadata snapshot by path from the cached saved list.
+fn find_saved_item_by_path(path: &str) -> Option<SavedSessionItem> {
+    let np = norm_path_key(path);
+    SAVED_SESSIONS_CACHE.with(|c| c.borrow().items.iter().find(|it| norm_path_key(&it.path) == np).cloned())
+}
+
+/// Open a saved session in split (new pane) or main pane with immediate sidebar feedback.
+fn open_saved_session_path_with_split(this: &mut PrimeAgentApp, path: &str, split: bool, cx: &mut Context<PrimeAgentApp>) {
+    let path_trim = path.trim().to_string();
+    if path_trim.is_empty() {
+        return;
+    }
+    crate::components::session_manager_modal::set_optimistic_sidebar_selected(Some(path_trim.clone()));
+    crate::components::session_manager_modal::set_optimistic_switch_agent(None);
+
+    // If already present in app.sessions, bind pane immediately (0ms), else queue background session.open.
+    if let Some(idx) = find_agent_idx_by_session_file(this, &path_trim) {
+        crate::components::session_manager_modal::set_optimistic_switch_agent(Some(idx));
+        if split {
+            this.open_agent_beside(idx, cx);
+        } else {
+            this.open_session_in_main_pane(idx, cx);
+        }
+        if matches!(this.sessions.get(idx).map(|s| &s.status), Some(AgentStatus::Inactive)) {
+            this.begin_session_loading(
+                idx,
+                this.sessions[idx].name.clone(),
+                this.session_id_for_agent(idx),
+                Some(path_trim.clone()),
+            );
+        }
+    } else {
+        // For not-yet-attached sessions, push a lightweight pending placeholder ONLY to drive loading UI? No:
+        // never mutate app.sessions (indices map to session_ids). Record pending saved path + publish loading notice.
+        OPTIMISTIC_SAVED_OPEN_NOTICE.with(|n| *n.borrow_mut() = Some(OptimisticSavedOpenNotice {
+            path: path_trim.clone(),
+            name: find_saved_item_by_path(&path_trim).map(|it| it.name).unwrap_or_else(|| "Saved session".to_string()),
+            started_at: std::time::Instant::now(),
+            error: None,
+        }));
+    }
+
+    // Background wake RPC (never blocks UI thread).
+    if let Some(b) = this.bridge.as_ref() {
+        if b.current_state().is_connected() {
+            b.send_rpc_tracked(
+                "session.open",
+                serde_json::json!({ "sessionPath": path_trim, "setPrimary": !split }),
+                Some("sidebar.session.open".to_string()),
+            );
+        } else {
+            push_local_sidebar_toast(this, "Daemon bridge is not connected yet; session open queued.".into(), "warning");
+        }
+    }
+    PENDING_OPENED_SESSION_PATHS.with(|p| {
+        p.borrow_mut().push((path_trim, std::time::Instant::now()));
+    });
+    this.sidebar_menu = None;
+    cx.notify();
+    cx.refresh_windows();
+}
+
+#[derive(Clone, Debug)]
+pub struct OptimisticSavedOpenNotice {
+    pub path: String,
+    pub name: String,
+    pub started_at: std::time::Instant,
+    pub error: Option<String>,
+}
+
+thread_local! {
+    static OPTIMISTIC_SAVED_OPEN_NOTICE: RefCell<Option<OptimisticSavedOpenNotice>> = const { RefCell::new(None) };
+    static SHOW_DAEMON_BADGES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Host pump hook: returns (and clears) the pending loading notice for a saved session that
+/// is not yet present in `app.sessions`. Used to render a loading pane or overlay without blocking.
+pub fn take_optimistic_saved_open_notice() -> Option<OptimisticSavedOpenNotice> {
+    OPTIMISTIC_SAVED_OPEN_NOTICE.with(|n| n.borrow_mut().take())
+}
+
+/// Current (non-clearing) optimistic notice for UI rendering.
+pub fn optimistic_saved_open_notice() -> Option<OptimisticSavedOpenNotice> {
+    OPTIMISTIC_SAVED_OPEN_NOTICE.with(|n| n.borrow().clone())
+}
+
+pub fn clear_optimistic_saved_open_notice() {
+    OPTIMISTIC_SAVED_OPEN_NOTICE.with(|n| *n.borrow_mut() = None);
+}
+
+fn open_saved_session_path(this: &mut PrimeAgentApp, path: &str, cx: &mut Context<PrimeAgentApp>) {
+    open_saved_session_path_with_split(this, path, false, cx);
+}
+
+/// Click handler for sessions already in `app.sessions` (active or inactive).
+/// Same-frame optimistic highlight + main-pane switch + loading placeholder, async wake in background.
+pub fn click_session_optimistic(app: &mut PrimeAgentApp, idx: usize, cx: &mut Context<PrimeAgentApp>) {
+    click_session_optimistic_with(app, idx, false, cx);
+}
+
+pub fn click_session_optimistic_with(app: &mut PrimeAgentApp, idx: usize, split: bool, cx: &mut Context<PrimeAgentApp>) {
+    if idx >= app.sessions.len() {
+        return;
+    }
+    let name = app.sessions[idx].name.clone();
+    let status_inactive = matches!(app.sessions[idx].status, AgentStatus::Inactive);
+    let sid = app.session_id_for_agent(idx);
+    let session_file = sid.as_deref().and_then(|s| app.bridge.as_ref().and_then(|b| b.session_file_for_id(s)));
+
+    // 0ms visual reaction: highlight row + bind main pane immediately.
+    let sel_key = session_file.clone().or_else(|| sid.clone()).unwrap_or_else(|| format!("idx:{}", idx));
+    crate::components::session_manager_modal::set_optimistic_sidebar_selected(Some(sel_key));
+    crate::components::session_manager_modal::set_optimistic_switch_agent(Some(idx));
+    clear_optimistic_saved_notice_internal();
+    clear_optimistic_saved_notice_internal();
+
+    if split {
+        app.open_agent_beside(idx, cx);
+    } else {
+        app.open_session_in_main_pane(idx, cx);
+    }
+    // Show waking placeholder immediately for inactive sessions or sessions without loaded history yet.
+    if status_inactive || app.sessions.get(idx).map(|s| s.blocks.is_empty()).unwrap_or(false) {
+        app.begin_session_loading(idx, name, sid.clone(), session_file.clone());
+    }
+
+    // Background wake: send session.open when session is inactive or unsynced so daemon ensures session live.
+    if status_inactive || app.sessions.get(idx).map(|s| s.blocks.is_empty()).unwrap_or(false) {
+        if let Some(b) = app.bridge.as_ref().filter(|b| b.current_state().is_connected()) {
+            let mut params = serde_json::json!({ "setPrimary": !split });
+            if let Some(sf) = session_file.clone().filter(|s| !s.is_empty()) {
+                params["sessionPath"] = serde_json::json!(sf);
+            }
+            if let Some(sid_v) = sid.clone().filter(|s| !s.is_empty()) {
+                params["activeSessionId"] = serde_json::json!(sid_v.clone());
+                params["sessionId"] = serde_json::json!(sid_v.clone());
+                // Also request history directly for this sid so existing attached child loads immediately.
+                b.send_rpc_tracked("session.history", serde_json::json!({ "sessionId": sid_v }), Some(format!("history:{}", sid_v)));
+            }
+            b.send_rpc_tracked("session.open", params, Some("sidebar.session.open".to_string()));
+            if let Some(sf) = session_file {
+                PENDING_OPENED_SESSION_PATHS.with(|p| p.borrow_mut().push((sf, std::time::Instant::now())));
+            }
+        }
+    }
+    cx.notify();
+    cx.refresh_windows();
+}
+
+fn clear_optimistic_saved_notice_internal() {
+    OPTIMISTIC_SAVED_OPEN_NOTICE.with(|n| *n.borrow_mut() = None);
+}
+
+fn build_session_target_for_agent(app: &PrimeAgentApp, idx: usize) -> crate::components::session_manager_modal::SessionTargetInfo {
+    let sid = app.session_id_for_agent(idx);
+    let sp = sid.as_deref().and_then(|s| app.bridge.as_ref().and_then(|b| b.session_file_for_id(s)));
+    let saved_meta = sp.as_deref().and_then(find_saved_item_by_path);
+    let daemon_label = saved_meta.as_ref().and_then(|m| m.daemon_label.clone())
+        .or_else(|| daemon_label_for_session_sid(app, &sid));
+    crate::components::session_manager_modal::SessionTargetInfo {
+        session_path: sp,
+        session_id: sid,
+        name: app.sessions.get(idx).map(|s| s.name.clone()).unwrap_or_default(),
+        cwd: app.sessions.get(idx).map(|s| s.cwd.clone()).unwrap_or_default(),
+        model: app.sessions.get(idx).map(|s| s.model.clone()).unwrap_or_default(),
+        daemon_label,
+        is_active: app.sessions.get(idx).map(|s| !matches!(s.status, AgentStatus::Inactive)).unwrap_or(false),
+        preview_message: app.sessions.get(idx).map(|s| s.summary.clone()).filter(|s| !s.trim().is_empty()),
+    }
+}
+
+fn daemon_label_for_session_sid(app: &PrimeAgentApp, sid: &Option<String>) -> Option<String> {
+    let sid = sid.as_ref()?;
+    let cache = app.bridge.as_ref()?.session_list_cache.lock().ok()?;
+    let v = cache.get(sid)?;
+    v.get("daemonLabel").and_then(|x| x.as_str()).map(|s| s.to_string())
+}
+
+fn open_session_manager_for_agent(
+    app: &mut PrimeAgentApp,
+    idx: usize,
+    mode: crate::components::session_manager_modal::SessionManagerOpenMode,
+    cx: &mut Context<PrimeAgentApp>,
+) {
+    let target = build_session_target_for_agent(app, idx);
+    crate::components::session_manager_modal::open_session_manager(target, mode, cx);
+    app.sidebar_menu = None;
+    cx.notify();
+    cx.refresh_windows();
+}
+
+fn open_session_manager_for_saved(
+    app: &mut PrimeAgentApp,
+    path: &str,
+    mode: crate::components::session_manager_modal::SessionManagerOpenMode,
+    cx: &mut Context<PrimeAgentApp>,
+) {
+    open_session_manager_for_path_only(path, mode, app, cx);
+}
+
+fn open_session_manager_for_path_only(
+    path: &str,
+    mode: crate::components::session_manager_modal::SessionManagerOpenMode,
+    app: &mut PrimeAgentApp,
+    cx: &mut Context<PrimeAgentApp>,
+) {
+    let saved = find_saved_item_by_path(path);
+    let target = crate::components::session_manager_modal::SessionTargetInfo {
+        session_path: Some(path.to_string()),
+        session_id: saved.as_ref().map(|s| s.id.clone()).filter(|s| !s.is_empty()),
+        name: saved.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "Saved session".to_string()),
+        cwd: saved.as_ref().map(|s| s.cwd.clone()).unwrap_or_default(),
+        model: saved.as_ref().map(|s| s.model.clone()).unwrap_or_default(),
+        daemon_label: saved.as_ref().and_then(|s| s.daemon_label.clone()),
+        is_active: false,
+        preview_message: saved.as_ref().map(|s| s.summary.clone()).filter(|s| !s.trim().is_empty()),
+    };
+    crate::components::session_manager_modal::open_session_manager(target, mode, cx);
+    app.sidebar_menu = None;
+    cx.notify();
+    cx.refresh_windows();
+}
+
+/// Mark a saved session hidden/removed locally after optimistic delete confirmation.
+pub fn mark_saved_session_deleted_optimistic(path: &str) {
+    let np = norm_path_key(path);
+    SAVED_SESSIONS_CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        g.items.retain(|it| norm_path_key(&it.path) != np);
+    });
+    SAVED_CACHE_DIRTY.with(|d| d.set(true));
+    crate::components::session_manager_modal::set_optimistic_sidebar_selected(None);
+}
+
+/// Host pump helper to re-add a saved row if `session.delete_saved` RPC fails (rollback).
+pub fn rollback_saved_session_delete(item_json: &serde_json::Value) {
+    let restored = parse_saved_sessions_from_value(&serde_json::json!([item_json]));
+    if !restored.is_empty() {
+        SAVED_SESSIONS_CACHE.with(|c| {
+            let mut g = c.borrow_mut();
+            for it in restored {
+                if !g.items.iter().any(|x| norm_path_key(&x.path) == norm_path_key(&it.path)) {
+                    g.items.push(it);
+                }
+            }
+        });
+    }
+}
+
+/// Open the sidebar search box and focus its input (usable from global shortcuts).
+pub fn open_and_focus_search(app: &mut PrimeAgentApp, window: &mut Window, cx: &mut Context<PrimeAgentApp>) {
+    with_view(|v| v.filter_open = true);
+    if !app.sidebar_open {
+        app.sidebar_open = true;
+    }
+    let ent = ensure_filter_input_with_window(window, cx);
+    ent.update(cx, |s, cx_in| {
+        s.focus(window, cx_in);
+    });
+    window.refresh();
+    cx.notify();
+}
+
+/// Whether the sidebar session filter box is expanded (test hook).
+#[allow(dead_code)]
+pub fn sidebar_filter_open_for_test() -> bool {
+    read_view(|v| v.filter_open)
+}
+
+fn placeholders_for_view(
+    app: &PrimeAgentApp,
+) -> Vec<crate::workspace_placeholder::PendingWorkspacePlaceholder> {
+    // Note: do NOT drop placeholders that share cwd with an older baseline session; the
+    // orchestrator's reconcile_with_timeout (which tracks baseline session ids) owns removal.
+    app.pending_workspaces.items.iter().cloned().map(|mut p| {
+        if p.status != "creating" && p.status != "failed" {
+            p.status = "creating".to_string();
+        }
+        p
+    }).collect()
+}
+
+#[allow(dead_code)]
 fn build_flat_rows(
     app: &PrimeAgentApp,
     labels: &HashMap<String, String>,
     query: &str,
     status_label: &Option<String>,
     v_collapsed: &HashSet<String>,
+    subagent_overrides: &HashMap<String, bool>,
 ) -> Vec<FlatRow> {
-    let projects = collect_projects(app, labels);
+    build_flat_rows_with_saved(app, labels, query, status_label, v_collapsed, subagent_overrides, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_flat_rows_with_saved(
+    app: &PrimeAgentApp,
+    labels: &HashMap<String, String>,
+    query: &str,
+    status_label: &Option<String>,
+    v_collapsed: &HashSet<String>,
+    subagent_overrides: &HashMap<String, bool>,
+    cached_saved: Option<&[SavedSessionItem]>,
+) -> Vec<FlatRow> {
+    let (active_paths, active_ids) = active_session_identity(app);
+    let owned_saved;
+    let all_saved: &[SavedSessionItem] = match cached_saved {
+        Some(slice) => slice,
+        None => {
+            owned_saved = SAVED_SESSIONS_CACHE.with(|c| c.borrow().items.clone());
+            &owned_saved
+        }
+    };
+    let inactive_saved = merge_inactive_saved_sessions(all_saved, &active_paths, &active_ids);
+    let placeholders = placeholders_for_view(app);
+
+    let projects = collect_projects(app, labels, &inactive_saved, &placeholders);
     let q_lower = query.trim().to_lowercase();
     let filtering = !q_lower.is_empty();
     let status_filter = parse_status_filter(status_label);
-    let topo = TopologyIndex::build(app, &q_lower, &status_filter);
     let status_active = status_filter.is_some();
 
-    let mut emitted_global = vec![false; app.sessions.len()];
+    let active_file_by_idx: Vec<String> = (0..app.sessions.len())
+        .map(|i| {
+            app.session_id_for_agent(i)
+                .and_then(|sid| app.bridge.as_ref().and_then(|b| b.session_file_for_id(&sid)))
+                .unwrap_or_default()
+        })
+        .collect();
+
+    let topo = TopologyIndex::build(app, &q_lower, &status_filter, subagent_overrides, &active_file_by_idx);
+
     let mut out = Vec::new();
     if projects.is_empty() {
-        out.push(FlatRow::EmptyRow {
-            message: if app.sessions.is_empty() {
-                "No sessions".into()
+        let msg = if app.sessions.is_empty() && all_saved.is_empty() {
+            if app.bridge_connected || app.bridge.as_ref().map(|b| b.current_state().is_connected()).unwrap_or(false) {
+                "Loading sessions..."
             } else {
-                "All sessions hidden".into()
-            },
-        });
+                "No sessions yet"
+            }
+        } else {
+            "All sessions hidden"
+        };
+        out.push(FlatRow::EmptyRow { message: msg.into() });
         return out;
     }
 
     let mut matched_any_project = false;
     for proj in &projects {
+        let proj_all_inactive: Vec<SavedSessionItem> = inactive_saved
+            .iter()
+            .filter(|it| project_key_of(&it.cwd) == proj.key)
+            .cloned()
+            .collect();
+        let proj_inactive: Vec<SavedSessionItem> = if filtering {
+            matching_inactive_saved_items(&proj_all_inactive, query)
+        } else {
+            proj_all_inactive
+        };
+
+        let proj_placeholders: Vec<_> = placeholders
+            .iter()
+            .filter(|ph| {
+                if proj.key == "(default workspace)" {
+                    ph.cwd.trim().is_empty()
+                } else {
+                    project_key_of(&ph.cwd) == proj.key
+                }
+            })
+            .cloned()
+            .collect();
+
         let collapsed_now =
             v_collapsed.contains(&proj.key) || app.collapsed_projects.contains(&proj.key);
         // When searching, collapsed projects are ignored (auto-expanded).
@@ -523,49 +1497,121 @@ fn build_flat_rows(
             })
             .collect();
 
-        if (filtering || status_active) && filtered_roots.is_empty() {
+        if (filtering || status_active) && filtered_roots.is_empty() && proj_inactive.is_empty() {
             continue;
         }
         matched_any_project = true;
 
-        // Compute visible row slice into a temp buffer so header count is exact.
         let mut body_rows: Vec<FlatRow> = Vec::new();
+        let mut emitted_global = vec![false; app.sessions.len()];
         if !effective_collapsed {
+            // 1. Placeholder rows at the very top of the project group.
+            for ph in &proj_placeholders {
+                let reason = app.pending_workspaces.failure_reason(&ph.key).map(str::to_string);
+                body_rows.push(FlatRow::PlaceholderRow {
+                    key: ph.key.clone(),
+                    cwd: ph.cwd.clone(),
+                    label: ph.display_label().to_string(),
+                    context_label: ph.context_label().to_string(),
+                    failed: ph.is_failed(),
+                    failure_reason: reason,
+                });
+            }
+
+            // 2. Active session tree rows.
             let n_roots = filtered_roots.len();
-            for (pos, r_idx) in filtered_roots.into_iter().enumerate() {
+            for (pos, r_idx) in filtered_roots.iter().copied().enumerate() {
                 let mut tmp = Vec::new();
-                topo.push_subtree(&mut tmp, r_idx, pos + 1 == n_roots, n_roots);
+                topo.push_active_subtree(&mut tmp, r_idx, pos + 1 == n_roots, n_roots, &mut emitted_global, filtering);
                 for row in tmp {
                     if let FlatRow::AgentRow { session_idx, .. } = &row {
-                        if emitted_global[*session_idx] {
-                            continue;
-                        }
-                        emitted_global[*session_idx] = true;
+                        // emitted_global already marked in push_active_subtree
+                        let _ = session_idx;
                     }
                     body_rows.push(row);
                 }
             }
+
+            // 3. Inactive historical saved sessions belonging to this project.
+            if !proj_inactive.is_empty() {
+                let n_sav = proj_inactive.len();
+                let saved_children_map = build_saved_children_map(&proj_inactive);
+                // Root saved nodes: those with no parent inside proj_inactive OR whose parent path is an active session.
+                let mut by_path: HashMap<String, usize> = HashMap::with_capacity(n_sav);
+                for (i, it) in proj_inactive.iter().enumerate() {
+                    by_path.insert(norm_path_key(&it.path), i);
+                }
+                let mut roots: Vec<usize> = Vec::new();
+                for i in 0..n_sav {
+                    let ppath = &proj_inactive[i].parent_session_path;
+                    let has_internal_parent = !ppath.is_empty() && by_path.get(&norm_path_key(ppath)).map(|&pi| pi != i).unwrap_or(false);
+                    if !has_internal_parent {
+                        roots.push(i);
+                    }
+                }
+                // Explicit per-saved-node overrides reuse subagent_overrides with key `saved:<path>`.
+                // Default for inactive children >5 collapsed via is_subagent_group_expanded.
+                let mut visited_sav = vec![false; n_sav];
+                let n_sroots = roots.len();
+                for (pos, r_i) in roots.iter().copied().enumerate() {
+                    push_saved_subtree(
+                        &mut body_rows,
+                        &proj_inactive,
+                        &saved_children_map,
+                        r_i,
+                        pos + 1 == n_sroots,
+                        n_sroots,
+                        0,
+                        Vec::new(),
+                        false,
+                        subagent_overrides,
+                        filtering,
+                        &mut visited_sav,
+                    );
+                }
+                // Any unreachable nodes (cycles) appended flat so no session is lost.
+                let leftover: Vec<usize> = (0..n_sav).filter(|&i| !visited_sav[i]).collect();
+                let n_left = leftover.len();
+                for (pos, li) in leftover.into_iter().enumerate() {
+                    push_saved_subtree(
+                        &mut body_rows,
+                        &proj_inactive,
+                        &saved_children_map,
+                        li,
+                        pos + 1 == n_left,
+                        n_left,
+                        0,
+                        Vec::new(),
+                        false,
+                        subagent_overrides,
+                        filtering,
+                        &mut visited_sav,
+                    );
+                }
+            }
         }
-        let agent_count = body_rows
-            .iter()
-            .filter(|r| matches!(r, FlatRow::AgentRow { .. }))
-            .count();
-        let total_count = if filtering || status_active {
-            agent_count
+
+        let active_visible_count = body_rows.iter().filter(|r| matches!(r, FlatRow::AgentRow { .. })).count();
+        let body_total = body_rows.len();
+        let count_total = if filtering || status_active {
+            active_visible_count + proj_inactive.len()
         } else {
             proj.total_sessions
         };
+        let count_visible = if effective_collapsed {
+            let hidden = hidden_set(app);
+            topo_project_visible_count(app, proj, &hidden) + if filtering || status_active { proj_inactive.len() } else { 0 }
+        } else {
+            count_total
+        };
+        let _ = body_total;
 
         out.push(FlatRow::ProjectHeader {
             key: proj.key.clone(),
             label: proj.label.clone(),
             collapsed: effective_collapsed,
-            count_visible: if effective_collapsed {
-                topo_project_visible_count(app, proj, &topo.hidden)
-            } else {
-                agent_count
-            },
-            count_total: total_count,
+            count_visible,
+            count_total,
         });
         out.extend(body_rows);
     }
@@ -573,7 +1619,7 @@ fn build_flat_rows(
     if !matched_any_project {
         out.push(FlatRow::EmptyRow {
             message: if filtering {
-                format!("No sessions match \"{}\"", query.trim())
+                "No matching sessions".to_string()
             } else if app.sessions.is_empty() {
                 "No sessions yet".into()
             } else {
@@ -583,6 +1629,61 @@ fn build_flat_rows(
     }
 
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_saved_subtree(
+    out: &mut Vec<FlatRow>,
+    items: &[SavedSessionItem],
+    children_map: &[Vec<usize>],
+    idx: usize,
+    is_last: bool,
+    peer_count: usize,
+    depth: usize,
+    anc: Vec<bool>,
+    show_elbow: bool,
+    overrides: &HashMap<String, bool>,
+    filtering: bool,
+    visited: &mut [bool],
+) {
+    // Stack frame: (idx, depth, anc, is_last, peer_count, show_elbow)
+    let mut stack = vec![(idx, depth, anc, is_last, peer_count, show_elbow)];
+    while let Some((cur, d, anc_flags, last_sib, peers, elbow)) = stack.pop() {
+        if cur >= items.len() || visited[cur] {
+            continue;
+        }
+        visited[cur] = true;
+        let item = &items[cur];
+        let node_key = format!("saved:{}", norm_path_key(&item.path));
+        let child_count = children_map[cur].len();
+        let expanded = is_subagent_group_expanded(overrides.get(&node_key).copied(), child_count, filtering);
+        out.push(FlatRow::SavedChildRow {
+            node_key: node_key.clone(),
+            item: item.clone(),
+            depth: d.min(MAX_INDENT_DEPTH),
+            is_last_sibling: last_sib,
+            ancestor_last_flags: anc_flags.clone(),
+            show_elbow: elbow,
+            peer_count: peers,
+            has_children: child_count > 0,
+            children_expanded: expanded,
+            hidden_child_count: if expanded { 0 } else { child_count },
+        });
+        if !expanded || child_count == 0 {
+            continue;
+        }
+        let mut child_anc = anc_flags.clone();
+        if d >= 1 {
+            child_anc.push(!last_sib);
+        }
+        while child_anc.len() > MAX_INDENT_DEPTH {
+            child_anc.remove(0);
+        }
+        let total = child_count;
+        for (pos, ch) in children_map[cur].iter().copied().enumerate().rev() {
+            stack.push((ch, d + 1, child_anc.clone(), pos + 1 == total, total, true));
+        }
+    }
 }
 
 fn topo_project_visible_count(app: &PrimeAgentApp, proj: &ProjectInfo, hidden: &HashSet<usize>) -> usize {
@@ -601,23 +1702,38 @@ fn topo_project_visible_count(app: &PrimeAgentApp, proj: &ProjectInfo, hidden: &
 // Input entities & inline rename lifecycle
 // ---------------------------------------------------------------------------
 
+fn build_filter_input_entity(window: &mut Window, cx: &mut gpui_kit::App) -> Entity<InputState> {
+    let ent = cx.new(|cx| InputState::new(window, cx).placeholder("Filter sessions..."));
+    cx.subscribe(&ent, |emitter, event: &InputEvent, cx| {
+        if matches!(event, InputEvent::Change) {
+            let q = emitter.read(cx).value().to_string();
+            with_view(|v| v.search_query = q);
+            cx.refresh_windows();
+        }
+    })
+    .detach();
+    with_view(|v| v.filter_input = Some(ent.clone()));
+    ent
+}
+
+fn ensure_filter_input_with_window(window: &mut Window, cx: &mut gpui_kit::App) -> Entity<InputState> {
+    if let Some(e) = read_view(|v| v.filter_input.clone()) {
+        return e;
+    }
+    build_filter_input_entity(window, cx)
+}
+
 fn ensure_filter_input(cx: &mut Context<PrimeAgentApp>) -> Option<Entity<InputState>> {
     if let Some(e) = read_view(|v| v.filter_input.clone()) {
         return Some(e);
     }
+    // Outside active window dispatch, cx.windows() is populated. Inside event handlers
+    // use ensure_filter_input_with_window because GPUI temporarily removes the window
+    // being updated from `App::windows()`.
     for h in cx.windows() {
         if let Ok(ent) = h.update(cx, |_v, window, cx_app| {
-            cx_app.new(|cx| InputState::new(window, cx).placeholder("Filter sessions..."))
+            build_filter_input_entity(window, cx_app)
         }) {
-            cx.subscribe(&ent, |_this, emitter, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let q = emitter.read(cx).value().to_string();
-                    with_view(|v| v.search_query = q);
-                    cx.notify();
-                }
-            })
-            .detach();
-            with_view(|v| v.filter_input = Some(ent.clone()));
             return Some(ent);
         }
     }
@@ -727,8 +1843,12 @@ fn cancel_rename(cx: &mut Context<PrimeAgentApp>) {
     cx.notify();
 }
 
+fn is_menu_separator_after(item_id: &str) -> bool {
+    matches!(item_id, "open-beside" | "sm-details" | "s-open-split" | "s-details")
+}
+
 fn menu_divider_count(key: &str) -> usize {
-    if key.starts_with("agent:") { 2 } else { 0 }
+    if key.starts_with("agent:") { 2 } else if key.starts_with("saved:") { 2 } else { 0 }
 }
 
 /// Estimate exact menu height in px from its item count and separators.
@@ -826,9 +1946,11 @@ fn render_header(
 
     let new_btn = div()
         .id("sb-new-session-btn")
+        .debug_selector(|| "sb-new-session-btn".to_string())
         .flex_1()
+        .w_full()
         .min_w_0()
-        .h(px(28.))
+        .h(px(30.))
         .px(px(9.))
         .rounded(px(5.))
         .bg(with_alpha(accent_fg, 0.12))
@@ -854,14 +1976,16 @@ fn render_header(
         .child(icon("plus", 13., accent_fg))
         .child(
             div()
-                .text_size(px(12.))
+                .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(text_primary)
-                .child("New session"),
+                .whitespace_nowrap().child("New session"),
         );
 
+    let filter_input_for_clear = filter_input.clone();
     let search_btn = div()
         .id("sb-filter-toggle-btn")
+        .debug_selector(|| "sb-filter-toggle-btn".to_string())
         .w(px(28.))
         .h(px(28.))
         .rounded(px(5.))
@@ -876,10 +2000,11 @@ fn render_header(
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
-            cx.stop_propagation();
-        })
         .on_click(cx.listener(move |this, _ev, w, cx| {
+            // Do not stop propagation on mouse_down: GPUI's click recognizer registers
+            // pending_mouse_down in a bubble-phase listener and never fires on_click if
+            // propagation is stopped beforehand. Stop it on click instead.
+            cx.stop_propagation();
             let now_open = with_view(|v| {
                 v.filter_open = !v.filter_open;
                 if !v.filter_open {
@@ -888,11 +2013,14 @@ fn render_header(
                 v.filter_open
             });
             if now_open {
-                if let Some(ent) = ensure_filter_input(cx) {
-                    ent.update(cx, |s, cx_in| {
-                        s.focus(w, cx_in);
-                    });
-                }
+                let ent = ensure_filter_input_with_window(w, cx);
+                ent.update(cx, |s, cx_in| {
+                    s.focus(w, cx_in);
+                });
+            } else if let Some(ent) = filter_input_for_clear.clone() {
+                ent.update(cx, |s, cx_in| {
+                    s.set_value("", w, cx_in);
+                });
             }
             this.sidebar_menu = None;
             cx.notify();
@@ -903,39 +2031,116 @@ fn render_header(
             if search_active { accent_fg } else { text_muted },
         ));
 
-    let top_row = div()
+    let ws_hover_bg = p.c(&p.bg_hover);
+    let ws_text = p.c(&p.text_primary);
+    let ws_btn = div()
+        .id("sidebar-workspaces-btn")
+        .debug_selector(|| "sidebar-workspaces-btn".to_string())
+        .cursor_pointer()
+        .flex_1()
         .w_full()
-        .h(px(44.))
-        .px(px(10.))
+        .min_w_0()
+        .h(px(30.))
+        .px_2p5()
+        .rounded(px(5.))
+        .border_1().border_color(p.c(&p.border_strong))
+        .bg(p.c(&p.bg_card))
+        .hover(move |s| s.bg(ws_hover_bg))
+        .flex().items_center().justify_center().gap_1p5()
+        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Workspaces (open, create, clone, recent)").build(w, cx))
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| { cx.stop_propagation(); })
+        .on_click(cx.listener(|_this, _ev, _w, cx| {
+            crate::components::workspace_picker::toggle_workspace_picker(cx);
+            cx.notify();
+        }))
+        .child(icon("folder", 12.5, accent_fg))
+        .child(div().text_size(px(11.)).text_color(ws_text).whitespace_nowrap().truncate().child("Workspaces"));
+
+    use crate::components::sidebar_prefs::{self, SidebarMetric};
+    let cur_metric = sidebar_prefs::metric();
+    let metric_menu_open_now = read_view(|v| v.metric_menu_open);
+    let metric_btn = div()
+        .id("sb-metric-switch-btn")
+        .w(px(26.))
+        .h(px(28.))
+        .rounded(px(5.))
+        .bg(if metric_menu_open_now { with_alpha(accent_fg, 0.14) } else { transparent_black() })
+        .hover(move |s| s.bg(hover_bg))
+        .cursor_pointer()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .justify_center()
         .flex_shrink_0()
-        .child(new_btn)
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| { cx.stop_propagation(); })
+        .on_click(cx.listener(|this, _ev, _w, cx| {
+            cx.stop_propagation();
+            let next = sidebar_prefs::cycle_metric();
+            with_view(|v| v.metric_menu_open = false);
+            this.sidebar_menu = None;
+            let _ = next;
+            cx.notify();
+            cx.refresh_windows();
+        }))
+        .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+            cx.stop_propagation();
+            let mx: f32 = f32::from(ev.position.x) - METRIC_MENU_WIDTH + 20.0;
+            let my: f32 = f32::from(ev.position.y) + 8.0;
+            with_view(|v| {
+                v.metric_menu_open = !v.metric_menu_open;
+                v.metric_menu_pos = (mx.max(4.0), my.max(38.0));
+            });
+            this.sidebar_menu = None;
+            cx.notify();
+        }))
+        .child(icon("sliders", 12.5, if metric_menu_open_now { accent_fg } else { text_muted }))
+        .tooltip(tip_fn(format!(
+            "Metric: {} ({}) - {}. Click to cycle, right-click for menu",
+            cur_metric.label(),
+            cur_metric.short_label(),
+            cur_metric.description()
+        )));
+
+    let _ = SidebarMetric::Context;
+    // Two stacked full-width action rows (user preference: New session on row 1, Workspaces on row 2),
+    // with metric toggle + search icons kept compact on the first row's right end (search input spans full width below when open).
+    let new_btn_row1 = div()
+        .flex_1()
+        .min_w_0()
+        .child(new_btn);
+
+    let row1 = div()
+        .w_full()
+        .px(px(10.))
+        .pt(px(8.)).pb(px(4.))
+        .flex().flex_row().items_center().gap(px(6.)).flex_shrink_0()
+        .child(new_btn_row1);
+
+    let row2 = div()
+        .w_full().px(px(10.)).pb(px(4.)).flex().flex_row().items_center().gap(px(6.)).flex_shrink_0()
+        .child(div().flex_1().min_w_0().flex().child(ws_btn));
+
+    let tools_row = div()
+        .w_full().px(px(10.)).pb(px(6.)).flex().flex_row().items_center().gap_1p5().flex_shrink_0()
+        .child(metric_btn)
+        .child(div().flex_1().text_size(px(10.)).text_color(text_muted).child(format!("Metric: {}", cur_metric.short_label())))
         .child(search_btn);
 
     let mut wrap = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .flex_shrink_0()
-        .border_b_1()
-        .border_color(border)
-        .child(top_row);
+        .w_full().flex().flex_col().flex_shrink_0()
+        .border_b_1().border_color(border)
+        .child(row1)
+        .child(row2)
+        .child(tools_row);
 
     if filter_open || query_nonempty {
         if let Some(ent) = filter_input {
             wrap = wrap.child(
-                div().w_full().px(px(10.)).pb(px(9.)).flex_shrink_0().child(
+                div()
+                    .debug_selector(|| "sidebar-filter-input-box".to_string())
+                    .w_full().px(px(10.)).pb(px(9.)).flex_shrink_0().child(
                     Input::new(&ent)
-                        .xsmall()
-                        .h(px(26.))
-                        .w_full()
-                        .appearance(true)
-                        .bordered(true)
-                        .cleanable(true)
-                        .bg(input_bg)
-                        .text_size(px(11.))
+                        .xsmall().h(px(26.)).w_full().appearance(true).bordered(true).cleanable(true)
+                        .bg(input_bg).text_size(px(11.))
                         .prefix(icon("search", 11., text_muted)),
                 ),
             );
@@ -943,6 +2148,137 @@ fn render_header(
     }
 
     wrap
+}
+
+
+fn render_metric_menu_overlay(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> Option<AnyElement> {
+    use crate::components::sidebar_prefs::{self, SidebarMetric};
+    let (open, (mx, my)) = read_view(|v| (v.metric_menu_open, v.metric_menu_pos));
+    if !open {
+        return None;
+    }
+    let cur = sidebar_prefs::metric();
+    let (win_w, win_h) = MENU_WINDOW_GEOM.with(|g| g.get());
+    let win_w = if win_w > 0.0 { win_w } else { 1200.0 };
+    let win_h = if win_h > 0.0 { win_h } else { 720.0 };
+    let panel_h = 4.0 * (MENU_ITEM_H + 1.0) + 38.0 + 10.0;
+    let cx_pos = mx.clamp(MENU_MARGIN, (win_w - METRIC_MENU_WIDTH - MENU_MARGIN).max(MENU_MARGIN));
+    let cy_pos = my.clamp(MENU_MIN_TOP, (win_h - panel_h - MENU_MARGIN).max(MENU_MIN_TOP));
+
+    let mut panel = div()
+        .id("sb-metric-menu-panel")
+        .w(px(METRIC_MENU_WIDTH))
+        .p(px(5.))
+        .rounded(px(7.))
+        .bg(p.c(&p.bg_elevated))
+        .border_1()
+        .border_color(p.c(&p.border_strong))
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| { cx.stop_propagation(); })
+        .on_mouse_down(MouseButton::Right, |_ev, _w, cx| { cx.stop_propagation(); })
+        .child(
+            div()
+                .w_full()
+                .h(px(28.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.c(&p.text_muted))
+                .child("Session row metric"),
+        );
+
+    for (i, m) in SidebarMetric::all().into_iter().enumerate() {
+        let active = cur == m;
+        let hover_bg = p.c(&p.bg_hover);
+        let bg = if active { with_alpha(p.c(&p.accent), 0.12) } else { transparent_black() };
+        let fg = if active { p.c(&p.accent) } else { p.c(&p.text_primary) };
+        let m_copy = m;
+        panel = panel.child(
+            div()
+                .id(SharedString::from(format!("sb-metric-menu-item-{}", i)))
+                .w_full()
+                .h(px(MENU_ITEM_H))
+                .px(px(8.))
+                .rounded(px(4.))
+                .bg(bg)
+                .hover(move |s| s.bg(hover_bg))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| { cx.stop_propagation(); })
+                .tooltip(tip_fn(m.description().to_string()))
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    cx.stop_propagation();
+                    sidebar_prefs::set_metric(m_copy);
+                    with_view(|v| v.metric_menu_open = false);
+                    this.sidebar_menu = None;
+                    cx.notify();
+                    cx.refresh_windows();
+                }))
+                .child(icon(m.icon(), 12., fg))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(fg)
+                        .child(m.label()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.))
+                        .text_color(p.c(&p.text_muted))
+                        .child(match m {
+                            SidebarMetric::Context => "34%",
+                            SidebarMetric::Cost => "$0.12",
+                            SidebarMetric::Age => "2h",
+                            SidebarMetric::ModelShort => "model",
+                        }),
+                ),
+        );
+    }
+
+    let backdrop = anchored()
+        .position_mode(AnchoredPositionMode::Window)
+        .anchor(Anchor::TopLeft)
+        .position(point(px(0.), px(0.)))
+        .child(
+            div()
+                .id("sb-metric-menu-backdrop")
+                .w(px(win_w))
+                .h(px(win_h))
+                .on_mouse_down(MouseButton::Left, cx.listener(|_this, _ev, _w, cx| {
+                    with_view(|v| v.metric_menu_open = false);
+                    cx.notify();
+                    cx.stop_propagation();
+                }))
+                .on_mouse_down(MouseButton::Right, cx.listener(|_this, _ev, _w, cx| {
+                    with_view(|v| v.metric_menu_open = false);
+                    cx.notify();
+                    cx.stop_propagation();
+                })),
+        );
+    let panel_anchored = anchored()
+        .position_mode(AnchoredPositionMode::Window)
+        .anchor(Anchor::TopLeft)
+        .position(point(px(cx_pos), px(cy_pos)))
+        .snap_to_window_with_margin(px(MENU_MARGIN))
+        .child(panel);
+
+    let overlay_root = div()
+        .w(px(0.))
+        .h(px(0.))
+        .child(backdrop)
+        .child(panel_anchored);
+    Some(deferred(overlay_root).with_priority(MENU_PRIORITY + 2).into_any_element())
 }
 
 // ---------------------------------------------------------------------------
@@ -1084,6 +2420,9 @@ fn render_project_row(
         ))
         .child(icon("folder", 13., if collapsed { text_muted } else { accent }))
         .child(label_el)
+        .when(SHOW_DAEMON_BADGES.with(|b| b.get()), |d| {
+            d.child(icon("layers", 10., text_faint).into_any_element())
+        })
         .child(
             div()
                 .flex_shrink_0()
@@ -1192,6 +2531,234 @@ fn build_gutter(
     .into_any_element()
 }
 
+
+#[derive(Clone)]
+struct RowPreviewInfo {
+    title: String,
+    subtitle: String,
+    status_line: String,
+    model_line: String,
+    context_line: String,
+    cwd: String,
+    extra_line: String,
+    inactive: bool,
+}
+
+fn rich_preview_tip_fn(info: RowPreviewInfo, p: &ThemePalette) -> impl Fn(&mut Window, &mut gpui_kit::App) -> gpui_kit::AnyView + 'static {
+    let pal = p.clone();
+    move |window, cx| {
+        let bg = pal.c(&pal.bg_elevated);
+        let border = pal.c(&pal.border_strong);
+        let text_primary = pal.c(&pal.text_primary);
+        let text_secondary = pal.c(&pal.text_secondary);
+        let text_muted = pal.c(&pal.text_muted);
+        let accent = pal.c(&pal.accent);
+        let dot_color = if info.inactive { text_muted } else { accent };
+        let info_c = info.clone();
+        let pal_c = pal.clone();
+        let build_card = move || -> gpui_kit::Div {
+        div()
+            .w(px(272.))
+            .p(px(10.))
+            .rounded(px(6.))
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .mt(px(5.))
+                            .w(px(6.))
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(dot_color)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(text_primary)
+                            .child(SharedString::from(info_c.title.clone())),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(10.5))
+                    .text_color(text_secondary)
+                    .child(SharedString::from(info_c.status_line.clone())),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(10.5))
+                    .text_color(text_secondary)
+                    .child(SharedString::from(info_c.model_line.clone())),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(10.5))
+                    .text_color(text_secondary)
+                    .child(SharedString::from(info_c.context_line.clone())),
+            )
+            .when(!info_c.extra_line.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .text_size(px(10.5))
+                        .text_color(text_muted)
+                        .child(SharedString::from(info_c.extra_line.clone())),
+                )
+            })
+            .when(!info_c.subtitle.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .max_h(px(64.))
+                        .overflow_hidden()
+                        .text_size(px(10.))
+                        .text_color(text_muted)
+                        .child(SharedString::from(info_c.subtitle.clone())),
+                )
+            })
+            .child(
+                div()
+                    .w_full()
+                    .pt(px(3.))
+                    .border_t_1()
+                    .border_color(pal_c.c(&pal_c.border_subtle))
+                    .text_size(px(10.))
+                    .text_color(text_muted)
+                    .child(SharedString::from(info_c.cwd.clone())),
+            )
+        };
+        Tooltip::element(move |_w, _cx| build_card()).build(window, cx)
+    }
+}
+
+fn metric_label_for_active(s: &SessionMeta, m: crate::components::sidebar_prefs::SidebarMetric, focused_cost: Option<f64>) -> String {
+    use crate::components::sidebar_prefs as prefs;
+    match m {
+        prefs::SidebarMetric::Context => match s.ctx_percent {
+            Some(pct) => format!("{}%", pct),
+            None => "--%".to_string(),
+        },
+        prefs::SidebarMetric::Cost => prefs::format_cost_label(s.cost.or(focused_cost)),
+        prefs::SidebarMetric::Age => s.age_label.clone(),
+        prefs::SidebarMetric::ModelShort => prefs::model_short_label(&s.model),
+    }
+}
+
+fn metric_label_for_saved(item: &SavedSessionItem, m: crate::components::sidebar_prefs::SidebarMetric, _context_window_hint: Option<f64>) -> String {
+    use crate::components::sidebar_prefs as prefs;
+    match m {
+        prefs::SidebarMetric::Context => match item.context_percent {
+            Some(pct) => format!("{}%", pct),
+            None => "--%".to_string(),
+        },
+        prefs::SidebarMetric::Cost => prefs::format_cost_label(item.cost),
+        prefs::SidebarMetric::Age => prefs::age_label_from_timestamps(item.created_ms, item.modified_ms, false, prefs::now_epoch_ms()),
+        prefs::SidebarMetric::ModelShort => prefs::model_short_label(&item.model),
+    }
+}
+
+fn subagent_chevron_btn(
+    parent_entity: &Entity<PrimeAgentApp>,
+    key: String,
+    expanded: bool,
+    has_children: bool,
+    p: &ThemePalette,
+) -> AnyElement {
+    let _ = parent_entity;
+    if !has_children {
+        return div().w(px(12.)).h(px(16.)).flex_shrink_0().into_any_element();
+    }
+    let accent = p.c(&p.accent);
+    let muted = p.c(&p.text_muted);
+    div()
+        .id(SharedString::from(format!("sb-sub-toggle-{:016x}", stable_hash(&key))))
+        .w(px(12.))
+        .h(px(18.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(3.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(with_alpha(accent, 0.18)))
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| { cx.stop_propagation(); })
+        .on_click(move |ev: &ClickEvent, _w: &mut Window, cx: &mut gpui_kit::App| {
+            cx.stop_propagation();
+            let is_double = match ev {
+                ClickEvent::Mouse(m) => m.down.click_count >= 2,
+                _ => false,
+            };
+            if is_double {
+                return;
+            }
+            with_view(|v| {
+                v.subagent_overrides.insert(key.clone(), !expanded);
+            });
+            cx.refresh_windows();
+        })
+        .child(icon(if expanded { "chevron-down" } else { "chevron-right" }, 10., if expanded { accent } else { muted }))
+        .into_any_element()
+}
+
+fn plus_n_badge(hidden_count: usize, expanded: bool, key: String, p: &ThemePalette) -> AnyElement {
+    if hidden_count == 0 || expanded {
+        return div().into_any_element();
+    }
+    let hover_bg = p.c(&p.bg_hover);
+    let accent = p.c(&p.accent);
+    div()
+        .id(SharedString::from(format!("sb-plusn-{:016x}", stable_hash(&key))))
+        .px(px(4.))
+        .h(px(16.))
+        .rounded(px(4.))
+        .bg(with_alpha(accent, 0.12))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .text_size(px(9.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(accent)
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| { cx.stop_propagation(); })
+        .on_click(move |_ev: &ClickEvent, _w: &mut Window, cx: &mut gpui_kit::App| {
+            cx.stop_propagation();
+            with_view(|v| {
+                v.subagent_overrides.insert(key.clone(), true);
+            });
+            cx.refresh_windows();
+        })
+        .child(format!("+{}", hidden_count))
+        .into_any_element()
+}
+
+pub fn open_agent_session_optimistically(app: &mut PrimeAgentApp, idx: usize, cx: &mut Context<PrimeAgentApp>) {
+    click_session_optimistic_with(app, idx, false, cx);
+}
+
+pub fn open_agent_session_optimistically_split(app: &mut PrimeAgentApp, idx: usize, cx: &mut Context<PrimeAgentApp>) {
+    click_session_optimistic_with(app, idx, true, cx);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_meta_agent_row(
     this: &Entity<PrimeAgentApp>,
     p: &ThemePalette,
@@ -1203,11 +2770,22 @@ fn render_meta_agent_row(
     anc_flags: Vec<bool>,
     show_elbow: bool,
     peer_count: usize,
+    has_subagents: bool,
+    subagents_expanded: bool,
+    hidden_subagent_count: usize,
+    subagent_key: String,
 ) -> AnyElement {
+    use crate::components::sidebar_prefs::{self, SidebarMetric};
     let Some(s) = meta.get(idx) else {
         return div().w_full().h(px(ROW_H)).into_any_element();
     };
-    let selected = focus_idx == idx;
+    let optimistic_key = crate::components::session_manager_modal::optimistic_sidebar_selected_for_test();
+    let row_key = s.session_file.clone();
+    let selected = optimistic_key
+        .as_deref()
+        .map(|k| !row_key.is_empty() && norm_path_key(&row_key) == norm_path_key(k))
+        .unwrap_or(false)
+        || (optimistic_key.is_none() && focus_idx == idx);
     let accent = p.c(&p.accent);
     let text_primary = p.c(&p.text_primary);
     let text_secondary = p.c(&p.text_secondary);
@@ -1230,42 +2808,29 @@ fn render_meta_agent_row(
 
     let status_indicator = match s.status {
         AgentStatus::Running => div()
-            .w(px(12.))
-            .h(px(12.))
+            .w(px(10.))
+            .h(px(10.))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
             .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(p.c(&p.running))),
         AgentStatus::Idle => div()
-            .w(px(12.))
-            .h(px(12.))
+            .w(px(10.))
+            .h(px(10.))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .child(
-                div()
-                    .w(px(7.))
-                    .h(px(7.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(text_muted),
-            ),
+            .child(div().w(px(6.)).h(px(6.)).rounded_full().border_1().border_color(text_muted)),
         AgentStatus::Inactive => div()
-            .w(px(12.))
-            .h(px(12.))
+            .w(px(10.))
+            .h(px(10.))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .child(
-                div()
-                    .w(px(5.))
-                    .h(px(5.))
-                    .rounded_full()
-                    .bg(p.c(&p.text_faint)),
-            ),
+            .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(p.c(&p.text_faint))),
     };
 
     let role_icon = if s.role == AgentRole::Sibling {
@@ -1287,7 +2852,7 @@ fn render_meta_agent_row(
             div()
                 .flex_1()
                 .min_w_0()
-                .overflow_hidden()
+                .h(px(22.))
                 .child(
                     Input::new(&ent)
                         .xsmall()
@@ -1301,13 +2866,7 @@ fn render_meta_agent_row(
                 )
                 .into_any_element()
         } else {
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_size(px(12.))
-                .child(SharedString::from(s.name.clone()))
-                .into_any_element()
+            div().flex_1().min_w_0().truncate().text_size(px(12.)).child(SharedString::from(if s.name.trim() == "(no messages)" { "New session".to_string() } else { s.name.clone() })).into_any_element()
         }
     } else {
         div()
@@ -1318,35 +2877,41 @@ fn render_meta_agent_row(
             .text_ellipsis()
             .truncate()
             .text_size(px(12.))
-            .font_weight(if selected {
-                FontWeight::MEDIUM
-            } else {
-                FontWeight::NORMAL
-            })
-            .text_color(if selected {
-                text_primary
-            } else {
-                text_secondary
-            })
+            .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+            .text_color(if selected { text_primary } else { text_secondary })
             .child(SharedString::from(s.name.clone()))
             .into_any_element()
     };
 
-    let tip_text = format!(
-        "{}\n{}  {}\n{}",
-        s.name,
-        status_tag(&s.status),
-        s.model,
-        s.cwd
-    );
+    let cur_metric = sidebar_prefs::metric();
+    // Focused session also has live context_card_data cost; pass via global cell set in render_sidebar.
+    let focused_cost = FOCUSED_COST_SNAPSHOT.with(|c| c.get());
+    let metric_text = metric_label_for_active(s, cur_metric, if selected { focused_cost } else { None });
 
+    let tip_info = RowPreviewInfo {
+        title: s.name.clone(),
+        subtitle: s.summary_preview.clone(),
+        status_line: format!("Status: {}  |  Context: {}", status_tag(&s.status), s.ctx_percent.map(|p| format!("{}%", p)).unwrap_or_else(|| "--%".to_string())),
+        model_line: format!("Model: {}", s.model),
+        context_line: format!("Row metric ({}): {}", cur_metric.label(), metric_text),
+        cwd: if s.cwd.is_empty() { s.session_file.clone() } else { s.cwd.clone() },
+        extra_line: if !s.session_file.is_empty() {
+            format!("Cost: {}  |  Age: {}", sidebar_prefs::format_cost_label(s.cost), s.age_label)
+        } else {
+            String::new()
+        },
+        inactive: false,
+    };
+
+    let name_for_dbl = s.name.clone();
     let mut row = div()
         .id(SharedString::from(format!("sb-agent-row-{}", idx)))
+        .debug_selector(move || format!("sidebar-agent-row-{}", idx))
         .relative()
         .w_full()
         .h(px(ROW_H))
-        .pl(px(6.))
-        .pr(px(8.))
+        .pl(px(4.))
+        .pr(px(6.))
         .rounded(px(4.))
         .bg(if selected {
             selected_bg
@@ -1359,12 +2924,13 @@ fn render_meta_agent_row(
         .cursor_pointer()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(4.))
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
             cx.stop_propagation();
         })
         .on_click(weak_listener(this, move |this, ev: &ClickEvent, _w, cx| {
+            cx.stop_propagation();
             let renaming_this = read_view(|v| {
                 v.rename_target
                     .as_ref()
@@ -1374,11 +2940,32 @@ fn render_meta_agent_row(
             if renaming_this {
                 return;
             }
+            let is_double = match ev {
+                ClickEvent::Mouse(m) => m.down.click_count >= 2,
+                _ => false,
+            };
+            if is_double {
+                let name = name_for_dbl.clone();
+                let _ = name;
+                open_session_manager_for_agent(
+                    this,
+                    idx,
+                    crate::components::session_manager_modal::SessionManagerOpenMode::Rename,
+                    cx,
+                );
+                return;
+            }
             if this.sidebar_menu.is_some() {
                 this.sidebar_menu = None;
             }
             let m = ev.modifiers();
-            this.handle_sidebar_session_click(idx, m.control, m.shift, cx);
+            if m.control {
+                this.handle_sidebar_session_click(idx, true, m.shift, cx);
+            } else if m.shift {
+                open_agent_session_optimistically_split(this, idx, cx);
+            } else {
+                open_agent_session_optimistically(this, idx, cx);
+            }
         }))
         .on_mouse_down(
             MouseButton::Right,
@@ -1403,22 +2990,27 @@ fn render_meta_agent_row(
         );
     }
 
+    row = row.child(subagent_chevron_btn(this, subagent_key.clone(), subagents_expanded, has_subagents, p));
     row = row.child(status_indicator);
     if let Some(ri) = role_icon {
         row = row.child(ri);
     }
     row = row.child(name_el);
-    if let Some(pct) = s.ctx_percent {
-        row = row.child(
-            div()
-                .flex_shrink_0()
-                .text_size(px(10.))
-                .text_color(if selected { text_secondary } else { text_muted })
-                .child(format!("{}%", pct)),
-        );
+    row = row.child(plus_n_badge(hidden_subagent_count, subagents_expanded, subagent_key, p));
+    if SHOW_DAEMON_BADGES.with(|b| b.get()) {
+        row = row.child(icon("cpu", 10., text_muted));
     }
+    row = row.child(
+        div()
+            .flex_shrink_0()
+            .text_size(px(10.))
+            .font_family(FONT_MONO)
+            .text_color(if selected { text_secondary } else { text_muted })
+            .child(SharedString::from(metric_text)),
+    );
 
-    row = row.tooltip(tip_fn(tip_text));
+    row = row.tooltip(rich_preview_tip_fn(tip_info, p));
+    let _ = SidebarMetric::Context;
     row.into_any_element()
 }
 
@@ -1490,14 +3082,29 @@ fn render_filter_strip_row(
 #[derive(Clone, Debug)]
 enum MenuAction {
     NewSessionInProject(usize),
+    NewSessionInCwd(String),
+    OpenSavedSession(String),
+    HideSavedSession(String),
     RenameWorkspace(String, String),
     CopyText(String),
     CollapseProject(String),
     NewSibling(usize),
     ForkAgent(usize),
     RenameAgent(usize),
+    OpenSavedInSplit(String),
+    FocusAgentMain(usize),
+    SessionDetailsSaved(String),
+    SessionDetailsAgent(usize),
+    RenameSavedSession(String),
+    DeleteSavedSession(String),
+    ExportSession { path: String, format: &'static str },
     OpenBeside(usize),
     HideAgent(usize),
+    OpenWorkspacePicker,
+    NewWorkspaceFolder,
+    CloneWorkspaceRepo,
+    ShowHiddenAgents,
+    FocusSidebarSearch,
 }
 
 struct MenuItemSpec {
@@ -1515,14 +3122,19 @@ fn menu_item_row(
     cx: &mut Context<PrimeAgentApp>,
 ) -> AnyElement {
     let disabled = spec.disabled;
-    let icon_c = p.c(if disabled { &p.text_faint } else { &p.text_secondary });
-    let label_c = p.c(if disabled { &p.text_muted } else { &p.text_primary });
+    let danger = id.starts_with("del-") || id.starts_with("s-del");
+    let icon_c = if danger && !disabled { p.c(&p.error) } else { p.c(if disabled { &p.text_faint } else { &p.text_secondary }) };
+    let label_c = if danger && !disabled { p.c(&p.error) } else { p.c(if disabled { &p.text_muted } else { &p.text_primary }) };
     let shortcut_c = p.c(&p.text_muted);
     let hover_bg = p.c(&p.bg_hover);
     let action = spec.action.clone();
 
     let row_el = div()
         .id(SharedString::from(format!("sb-mi-{}", id)))
+        .debug_selector({
+            let dsel = format!("sb-mi-{}", id);
+            move || dsel.clone()
+        })
         .w_full()
         .h(px(MENU_ITEM_H))
         .px(px(10.))
@@ -1545,7 +3157,24 @@ fn menu_item_row(
                     if let Some(cwd) = this.sessions.get(root_idx).map(|s| project_key_of(&s.cwd)) {
                         expand_project_in(this, &cwd);
                     }
-                    this.create_session_in_project(root_idx, cx);
+                    if root_idx != usize::MAX && root_idx < this.sessions.len() {
+                        this.create_session_in_project(root_idx, cx);
+                    } else {
+                        this.create_real_session(String::new(), cx);
+                    }
+                }
+                MenuAction::NewSessionInCwd(cwd) => {
+                    let key = project_key_of(cwd);
+                    expand_project_in(this, &key);
+                    this.create_real_session(cwd.clone(), cx);
+                }
+                MenuAction::OpenSavedSession(path) => {
+                    open_saved_session_path(this, path, cx);
+                }
+                MenuAction::HideSavedSession(path) => {
+                    let np = norm_path_key(path);
+                    HIDDEN_SAVED_PATHS.with(|h| { h.borrow_mut().insert(np); });
+                    SAVED_CACHE_DIRTY.with(|d| d.set(true));
                 }
                 MenuAction::RenameWorkspace(key, _cwd) => {
                     let cwd_for_label = this
@@ -1594,13 +3223,41 @@ fn menu_item_row(
                     expand_project_in(this, &key);
                     this.fork_session(*idx, cx);
                 }
+                MenuAction::FocusAgentMain(idx) => {
+                    open_agent_session_optimistically(this, *idx, cx);
+                    this.sidebar_menu = None;
+                    cx.notify();
+                }
                 MenuAction::RenameAgent(idx) => {
-                    let cur = this
-                        .sessions
-                        .get(*idx)
-                        .map(|s| s.name.clone())
-                        .unwrap_or_else(|| "session".into());
-                    begin_rename("agent", idx.to_string(), cur, cx);
+                    open_session_manager_for_agent(this, *idx, crate::components::session_manager_modal::SessionManagerOpenMode::Rename, cx);
+                }
+                MenuAction::OpenSavedInSplit(path) => {
+                    open_saved_session_path_with_split(this, path, true, cx);
+                }
+                MenuAction::SessionDetailsSaved(path) => {
+                    open_session_manager_for_saved(this, path, crate::components::session_manager_modal::SessionManagerOpenMode::Details, cx);
+                }
+                MenuAction::SessionDetailsAgent(idx) => {
+                    open_session_manager_for_agent(this, *idx, crate::components::session_manager_modal::SessionManagerOpenMode::Details, cx);
+                }
+                MenuAction::RenameSavedSession(path) => {
+                    open_session_manager_for_saved(this, path, crate::components::session_manager_modal::SessionManagerOpenMode::Rename, cx);
+                }
+                MenuAction::DeleteSavedSession(path) => {
+                    open_session_manager_for_path_only(path, crate::components::session_manager_modal::SessionManagerOpenMode::ConfirmDelete, this, cx);
+                }
+                MenuAction::ExportSession { path, format } => {
+                    if !path.trim().is_empty() {
+                        crate::components::session_manager_modal::push_session_mgmt_action(
+                            crate::components::session_manager_modal::SessionMgmtAction::Export {
+                                session_path: path.clone(),
+                                format: (*format).to_string(),
+                            },
+                            cx,
+                        );
+                        push_local_sidebar_toast(this, format!("Exporting session as {}...", format.to_uppercase()), "info");
+                    }
+                    cx.refresh_windows();
                 }
                 MenuAction::OpenBeside(idx) => {
                     this.open_agent_beside(*idx, cx);
@@ -1617,7 +3274,23 @@ fn menu_item_row(
                     }
                     cx.notify();
                 }
-            }
+                            MenuAction::OpenWorkspacePicker => {
+                    crate::components::workspace_picker::toggle_workspace_picker(cx);
+                }
+                MenuAction::NewWorkspaceFolder => {
+                    crate::components::workspace_picker::open_workspace_picker_on_tab(1, cx);
+                }
+                MenuAction::CloneWorkspaceRepo => {
+                    crate::components::workspace_picker::open_workspace_picker_on_tab(2, cx);
+                }
+                MenuAction::ShowHiddenAgents => {
+                    this.hidden_rail_agents.clear();
+                    HIDDEN_SAVED_PATHS.with(|h| h.borrow_mut().clear());
+                }
+                MenuAction::FocusSidebarSearch => {
+                    open_and_focus_search(this, _w, cx);
+                }
+}
             cx.notify();
         }))
         .child(icon(spec.icon, 13., icon_c))
@@ -1667,79 +3340,31 @@ fn render_context_menu(
         header_label = s.name.clone();
         let sid = app.session_id_for_agent(idx);
 
-        items.push((
-            "new-sib".into(),
-            MenuItemSpec {
-                icon: "sibling",
-                label: "New sibling session",
-                shortcut: "",
-                disabled: false,
-                action: MenuAction::NewSibling(idx),
-            },
-        ));
-        items.push((
-            "fork".into(),
-            MenuItemSpec {
-                icon: "git-fork",
-                label: "Fork session",
-                shortcut: "",
-                disabled: false,
-                action: MenuAction::ForkAgent(idx),
-            },
-        ));
-        items.push((
-            "rename".into(),
-            MenuItemSpec {
-                icon: "pencil",
-                label: "Rename",
-                shortcut: "",
-                disabled: false,
-                action: MenuAction::RenameAgent(idx),
-            },
-        ));
-        items.push((
-            "copy-id".into(),
-            MenuItemSpec {
-                icon: "copy",
-                label: "Copy session ID",
-                shortcut: "",
-                disabled: sid.is_none(),
-                action: MenuAction::CopyText(sid.unwrap_or_default()),
-            },
-        ));
-        items.push((
-            "copy-cwd".into(),
-            MenuItemSpec {
-                icon: "folder",
-                label: "Copy working directory",
-                shortcut: "",
-                disabled: false,
-                action: MenuAction::CopyText(s.cwd.clone()),
-            },
-        ));
-        items.push((
-            "open-beside".into(),
-            MenuItemSpec {
-                icon: "panel-right-open",
-                label: "Open in new pane",
-                shortcut: "",
-                disabled: false,
-                action: MenuAction::OpenBeside(idx),
-            },
-        ));
-        items.push((
-            "hide".into(),
-            MenuItemSpec {
-                icon: "eye-off",
-                label: "Hide from list",
-                shortcut: "",
-                disabled: false,
-                action: MenuAction::HideAgent(idx),
-            },
-        ));
+        let session_file = sid
+            .as_deref()
+            .and_then(|sid| app.bridge.as_ref().and_then(|b| b.session_file_for_id(sid)))
+            .unwrap_or_default();
+        let has_sf = !session_file.is_empty();
+        let mspec = |id: &str, icon_name: &'static str, label: &'static str, disabled: bool, action: MenuAction| {
+            (id.to_string(), MenuItemSpec { icon: icon_name, label, shortcut: "", disabled, action })
+        };
+        items.push(mspec("open-main", "arrow-right", "Open", false, MenuAction::FocusAgentMain(idx)));
+        items.push(mspec("open-beside", "panel-right-open", "Open in Split", false, MenuAction::OpenBeside(idx)));
+        items.push(mspec("sm-details", "sliders", "Session Details & Manage", false, MenuAction::SessionDetailsAgent(idx)));
+        items.push(mspec("rename", "pencil", "Rename", false, MenuAction::RenameAgent(idx)));
+        items.push(mspec("export-html", "download", "Export HTML", !has_sf, MenuAction::ExportSession { path: session_file.clone(), format: "html" }));
+        items.push(mspec("export-jsonl", "file", "Export JSONL", !has_sf, MenuAction::ExportSession { path: session_file.clone(), format: "jsonl" }));
+        items.push(mspec("fork", "git-fork", "Fork session", false, MenuAction::ForkAgent(idx)));
+        items.push(mspec("copy-id", "copy", "Copy session ID", sid.is_none(), MenuAction::CopyText(sid.unwrap_or_default())));
+        items.push(mspec("copy-cwd", "folder", "Copy working directory", false, MenuAction::CopyText(s.cwd.clone())));
+        items.push(mspec("new-sib", "sibling", "New sibling session", false, MenuAction::NewSibling(idx)));
+        items.push(mspec("hide", "eye-off", "Hide from list", false, MenuAction::HideAgent(idx)));
+        if has_sf {
+            items.push(mspec("del-agent", "x", "Delete Session...", false, MenuAction::DeleteSavedSession(session_file)));
+        }
     } else if let Some(proj_key) = key.strip_prefix("project:") {
         let labels = read_view(|v| v.workspace_labels.clone());
-        let projects = collect_projects(app, &labels);
+        let projects = collect_projects(app, &labels, &[], &[]);
         let proj = projects.iter().find(|pr| pr.key == proj_key)?;
         header_label = proj.label.clone();
         items.push((
@@ -1748,8 +3373,8 @@ fn render_context_menu(
                 icon: "plus",
                 label: "New session in this workspace",
                 shortcut: "Ctrl+N",
-                disabled: false,
-                action: MenuAction::NewSessionInProject(proj.root_idx),
+                disabled: proj.cwd.trim().is_empty(),
+                action: MenuAction::NewSessionInCwd(proj.cwd.clone()),
             },
         ));
         items.push((
@@ -1782,6 +3407,38 @@ fn render_context_menu(
                 action: MenuAction::CollapseProject(proj.key.clone()),
             },
         ));
+    } else if let Some(saved_path) = key.strip_prefix("saved:") {
+        if saved_path.is_empty() {
+            return None;
+        }
+        header_label = saved_path.to_string();
+        let saved_item = SAVED_SESSIONS_CACHE.with(|c| {
+            c.borrow().items.iter().find(|it| norm_path_key(&it.path) == norm_path_key(saved_path)).cloned()
+        });
+        let sid_opt = saved_item.as_ref().map(|it| it.id.clone()).filter(|i| !i.is_empty());
+        let mspec = |id: &str, icon_name: &'static str, label: &'static str, disabled: bool, action: MenuAction| {
+            (id.to_string(), MenuItemSpec { icon: icon_name, label, shortcut: "", disabled, action })
+        };
+        items.push(mspec("s-open", "folder", "Open", false, MenuAction::OpenSavedSession(saved_path.to_string())));
+        items.push(mspec("s-open-split", "panel-right-open", "Open in Split", false, MenuAction::OpenSavedInSplit(saved_path.to_string())));
+        items.push(mspec("s-details", "sliders", "Session Details & Manage", false, MenuAction::SessionDetailsSaved(saved_path.to_string())));
+        items.push(mspec("s-rename", "pencil", "Rename", false, MenuAction::RenameSavedSession(saved_path.to_string())));
+        items.push(mspec("s-export-html", "download", "Export HTML", false, MenuAction::ExportSession { path: saved_path.to_string(), format: "html" }));
+        items.push(mspec("s-export-jsonl", "file", "Export JSONL", false, MenuAction::ExportSession { path: saved_path.to_string(), format: "jsonl" }));
+        items.push(mspec("s-copy-path", "copy", "Copy session path", false, MenuAction::CopyText(saved_path.to_string())));
+        items.push(mspec("s-hide", "eye-off", "Hide from list", false, MenuAction::HideSavedSession(saved_path.to_string())));
+        let _ = sid_opt;
+        items.push(mspec("s-delete", "x", "Delete Session...", false, MenuAction::DeleteSavedSession(saved_path.to_string())));
+    } else if key == "workspace" {
+        header_label = "Workspace".to_string();
+        items.push(("w-open".into(), MenuItemSpec { icon: "folder", label: "Open workspace folder...", shortcut: "", disabled: false, action: MenuAction::OpenWorkspacePicker }));
+        items.push(("w-new-dir".into(), MenuItemSpec { icon: "plus", label: "New workspace folder", shortcut: "", disabled: false, action: MenuAction::NewWorkspaceFolder }));
+        items.push(("w-clone".into(), MenuItemSpec { icon: "git-fork", label: "Clone repository", shortcut: "", disabled: false, action: MenuAction::CloneWorkspaceRepo }));
+        items.push(("w-new-sess".into(), MenuItemSpec { icon: "sibling", label: "New session in focused workspace", shortcut: "", disabled: false, action: MenuAction::NewSessionInProject(app.focus_agent_idx) }));
+        items.push(("w-search".into(), MenuItemSpec { icon: "search", label: "Search sessions (active and saved)", shortcut: "", disabled: false, action: MenuAction::FocusSidebarSearch }));
+        if !app.hidden_rail_agents.is_empty() {
+            items.push(("w-show-hidden".into(), MenuItemSpec { icon: "eye", label: "Show hidden sessions", shortcut: "", disabled: false, action: MenuAction::ShowHiddenAgents }));
+        }
     } else {
         return None;
     }
@@ -1789,6 +3446,7 @@ fn render_context_menu(
     // Build the panel first so `anchored` can measure its true height and position.
     let mut panel = div()
         .id("sb-context-menu-panel")
+        .debug_selector(|| "sb-context-menu-panel".to_string())
         .w(px(MENU_WIDTH))
         .max_w(px(280.))
         .p(px(5.))
@@ -1811,7 +3469,15 @@ fn render_context_menu(
     if let Some(fh) = read_view(|v| v.menu_focus.clone()) {
         panel = panel.track_focus(&fh).capture_key_down(cx.listener(
             |this, ev: &KeyDownEvent, _w, cx| {
-                if ev.keystroke.key.as_str() == "escape" {
+                if ev.keystroke.modifiers.control && ev.keystroke.modifiers.shift && ev.keystroke.key.as_str().eq_ignore_ascii_case("d") {
+                let next = SHOW_DAEMON_BADGES.with(|b| !b.get());
+                SHOW_DAEMON_BADGES.with(|b| b.set(next));
+                cx.stop_propagation();
+                cx.notify();
+                cx.refresh_windows();
+                return;
+            }
+if ev.keystroke.key.as_str() == "escape" {
                     this.sidebar_menu = None;
                     cx.stop_propagation();
                     cx.notify();
@@ -1847,9 +3513,9 @@ fn render_context_menu(
             )
     );
 
-    for (i, (item_id, spec)) in items.iter().enumerate() {
-        panel = panel.child(menu_item_row(p, &format!("{}-{}", item_id, i), spec, cx));
-        if item_id == "copy-cwd" || item_id == "open-beside" {
+    for (_i, (item_id, spec)) in items.iter().enumerate() {
+        panel = panel.child(menu_item_row(p, item_id, spec, cx));
+        if is_menu_separator_after(item_id) {
             panel = panel.child(
                 div()
                     .w_full()
@@ -1959,31 +3625,107 @@ pub fn render_sidebar(
     let filter_input = ensure_filter_input(cx);
     let filter_open = read_view(|v| v.filter_open);
     let query = read_view(|v| v.search_query.clone());
+
+    // Poll bridge-driven timers and background saved-session fetches whenever the sidebar is open.
+    ensure_saved_cache_poller(cx);
+    let bridge_ok = app.bridge_connected
+        || app.bridge.as_ref().map(|b| b.current_state().is_connected()).unwrap_or(false);
+    if bridge_ok {
+        maybe_fetch_saved_sessions(app, false);
+    }
+
+    let saved_snapshot: Vec<SavedSessionItem> = SAVED_SESSIONS_CACHE.with(|c| c.borrow().items.clone());
     let status_label = read_view(|v| v.status_filter_label.clone());
     let v_collapsed = read_view(|v| v.collapsed.clone());
+    let subagent_overrides = read_view(|v| v.subagent_overrides.clone());
 
-    let flat_rows = build_flat_rows(app, &labels, &query, &status_label, &v_collapsed);
+    let flat_rows = build_flat_rows_with_saved(
+        app,
+        &labels,
+        &query,
+        &status_label,
+        &v_collapsed,
+        &subagent_overrides,
+        Some(&saved_snapshot),
+    );
     let item_count = flat_rows.len();
     MENU_KEY_SNAPSHOT.with(|m| m.borrow_mut().clone_from(&app.sidebar_menu.as_ref().map(|(k, _, _)| k.clone())));
 
-    let entity = cx.entity();
-    // Shared render context snapshot for uniform_list's `Fn(Range, &mut Window, &mut App)`.
-    // Store a lightweight view-model snapshot of sessions to avoid cloning blocks/vars.
-    let session_meta: Arc<Vec<SessionMeta>> = Arc::new(
-        app.sessions
-            .iter()
-            .map(|s| SessionMeta {
+    FOCUSED_COST_SNAPSHOT.with(|c| c.set(app.context_card_data.total_cost_usd));
+
+    // Map saved sessions by normalized path and by id so active rows can reuse historical cost/timestamps.
+    let mut saved_by_path: HashMap<String, &SavedSessionItem> = HashMap::new();
+    let mut saved_by_id: HashMap<String, &SavedSessionItem> = HashMap::new();
+    for it in &saved_snapshot {
+        saved_by_path.insert(norm_path_key(&it.path), it);
+        if !it.id.is_empty() {
+            saved_by_id.entry(it.id.clone()).or_insert(it);
+        }
+    }
+    let now_ms = crate::components::sidebar_prefs::now_epoch_ms();
+    let mut path_by_idx: Vec<String> = Vec::with_capacity(app.sessions.len());
+    let session_meta_vec: Vec<SessionMeta> = app
+        .sessions
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let sid = app.session_id_for_agent(i);
+            let sfile = sid
+                .as_ref()
+                .and_then(|s| app.bridge.as_ref().and_then(|b| b.session_file_for_id(s)))
+                .unwrap_or_default();
+            path_by_idx.push(sfile.clone());
+            let matched_saved = if !sfile.is_empty() {
+                saved_by_path.get(&norm_path_key(&sfile)).copied()
+            } else {
+                None
+            }
+            .or_else(|| sid.as_ref().and_then(|sid| saved_by_id.get(sid).copied()));
+
+            let cost = matched_saved.and_then(|m| m.cost).or(if i == app.focus_agent_idx {
+                app.context_card_data.total_cost_usd
+            } else {
+                None
+            });
+            let created_ms = matched_saved
+                .and_then(|m| m.created_ms)
+                .or_else(|| sid.as_ref().and_then(|s| app.bridge.as_ref()?.session_list_cache.lock().ok()?.values().find_map(|v| {
+                    let vsid = v.get("activeSessionId").or_else(|| v.get("sessionId")).and_then(|x| x.as_str())?;
+                    if vsid == s {
+                        v.get("created").and_then(|c| c.as_str()).and_then(crate::components::sidebar_prefs::parse_iso_timestamp_ms)
+                    } else { None }
+                })));
+            let modified_ms = matched_saved.and_then(|m| m.modified_ms);
+            let age_label = if created_ms.is_some() || modified_ms.is_some() {
+                crate::components::sidebar_prefs::age_label_from_timestamps(created_ms, modified_ms, true, now_ms)
+            } else {
+                "--".to_string()
+            };
+            SessionMeta {
                 name: s.name.clone(),
                 role: s.role.clone(),
                 model: s.model.clone(),
                 status: s.status.clone(),
-                ctx_percent: s.ctx_percent,
+                ctx_percent: s.ctx_percent.or_else(|| {
+                    if i == app.focus_agent_idx {
+                        app.context_card_data.context_percent.map(|v| v.round().clamp(0.0, 100.0) as u32)
+                    } else {
+                        None
+                    }
+                }),
                 cwd: s.cwd.clone(),
-            })
-            .collect(),
-    );
+                session_file: sfile,
+                summary_preview: s.summary.chars().take(140).collect(),
+                cost,
+                age_label,
+            }
+        })
+        .collect();
+    let _ = path_by_idx;
+    let session_meta: Arc<Vec<SessionMeta>> = Arc::new(session_meta_vec);
     let palette_arc = Arc::new(p.clone());
     let focus_idx = app.focus_agent_idx;
+    let entity = cx.entity();
     let app_entity_for_rows = entity.clone();
     let rows_snapshot = Arc::new(flat_rows.clone());
     with_view(|v| {
@@ -2071,6 +3813,7 @@ pub fn render_sidebar(
                 })
                 .on_click(cx.listener(|this, _ev, _w, cx| {
                     this.hidden_rail_agents.clear();
+                    HIDDEN_SAVED_PATHS.with(|h| h.borrow_mut().clear());
                     cx.notify();
                 }))
                 .child(
@@ -2123,6 +3866,7 @@ pub fn render_sidebar(
 
     let mut root = div()
         .id("pa-sidebar")
+        .debug_selector(|| "pa-sidebar".to_string())
         .relative()
         .w(px(240.))
         .h_full()
@@ -2136,8 +3880,23 @@ pub fn render_sidebar(
         .text_color(p.c(&p.text_primary))
         .flex()
         .flex_col()
-        .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
+                .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, w: &mut Window, cx| {
+            open_context_menu(this, "workspace".to_string(), ev, w, cx);
+            cx.stop_propagation();
+        }))
+.capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
             let ks = &ev.keystroke;
+            if ks.modifiers.control && ks.modifiers.shift && !ks.modifiers.alt && ks.key.as_str() == "f" {
+                with_view(|v| v.filter_open = true);
+                let ent = ensure_filter_input_with_window(window, cx);
+                ent.update(cx, |s, cx_in| {
+                    s.focus(window, cx_in);
+                });
+                this.sidebar_menu = None;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             if ks.modifiers.control && ks.key.as_str() == "n" {
                 let labels = read_view(|v| v.workspace_labels.clone());
                 let root_idx = focused_project_root(this, &labels);
@@ -2150,6 +3909,12 @@ pub fn render_sidebar(
                 return;
             }
             if ev.keystroke.key.as_str() == "escape" {
+                if read_view(|v| v.metric_menu_open) {
+                    with_view(|v| v.metric_menu_open = false);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if this.sidebar_menu.is_some() {
                     this.sidebar_menu = None;
                     cx.stop_propagation();
@@ -2167,16 +3932,19 @@ pub fn render_sidebar(
                     cx.notify();
                     return;
                 }
-                if !read_view(|v| v.search_query.is_empty()) {
+                let filter_open_now = read_view(|v| v.filter_open);
+                if filter_open_now {
+                    let had_query = !read_view(|v| v.search_query.is_empty());
                     let inp = read_view(|v| v.filter_input.clone());
-                    with_view(|v| v.search_query.clear());
-                    if let Some(ent) = inp {
-                        for h in cx.windows() {
-                            let e2 = ent.clone();
-                            let _ = h.update(cx, |_v, window, cx_app| {
-                                e2.update(cx_app, |s, cx| s.set_value("", window, cx));
+                    with_view(|v| {
+                        v.search_query.clear();
+                        v.filter_open = false;
+                    });
+                    if had_query {
+                        if let Some(ent) = inp {
+                            ent.update(cx, |s, cx_in| {
+                                s.set_value("", window, cx_in);
                             });
-                            break;
                         }
                     }
                     cx.notify();
@@ -2207,7 +3975,75 @@ pub fn render_sidebar(
         }
     }
 
+    if let Some(mm) = render_metric_menu_overlay(&p, cx) {
+        root = root.child(mm);
+    }
+
+
     root.into_any_element()
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod sidebar_filter_e2e_tests {
+    use super::*;
+    use gpui_kit::{point, TestAppContext};
+
+    fn setup(cx: &mut TestAppContext) {
+        cx.update(|cx: &mut gpui_kit::App| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+            crate::bind_global_keys(cx);
+        });
+    }
+
+    fn redraw(cx: &mut gpui_kit::VisualTestContext) {
+        for _ in 0..4 {
+            cx.update(|w, cx| crate::test_redraw(w, cx));
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_search_button_toggles_filter_input_and_focuses_it(cx: &mut TestAppContext) {
+        setup(cx);
+        with_view(|v| v.filter_open = false);
+        let (app_entity, cx) = cx.add_window_view(|window, cx| {
+            crate::state::PrimeAgentApp::new(window, cx)
+        });
+        crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_entity.downgrade()));
+        app_entity.update(cx, |a, app_cx| {
+            a.sidebar_open = true;
+            app_cx.notify();
+        });
+        redraw(cx);
+
+        assert!(!sidebar_filter_open_for_test());
+        assert!(cx.debug_bounds("sidebar-filter-input-box").is_none(), "filter input hidden before opening");
+
+        let btn = cx.debug_bounds("sb-filter-toggle-btn").expect("sidebar search button rendered");
+        let center = point(btn.origin.x + btn.size.width / 2.0, btn.origin.y + btn.size.height / 2.0);
+        cx.simulate_click(center, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        redraw(cx);
+
+        assert!(sidebar_filter_open_for_test(), "clicking sb-filter-toggle-btn must set filter_open = true");
+        assert!(cx.debug_bounds("sidebar-filter-input-box").is_some(), "filter input must be rendered when filter_open");
+
+        let focused_is_filter = cx.update(|window, app_cx| {
+            let ent = read_view(|v| v.filter_input.clone()).expect("filter input entity exists");
+            let fh = gpui_kit::Focusable::focus_handle(ent.read(app_cx), app_cx);
+            fh.is_focused(window)
+        });
+        assert!(focused_is_filter, "filter input should be focused after toggling open");
+
+        // Second click toggles closed again.
+        cx.simulate_click(center, gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        redraw(cx);
+        assert!(!sidebar_filter_open_for_test(), "second click must toggle filter_open back to false");
+        assert!(cx.debug_bounds("sidebar-filter-input-box").is_none());
+    }
 }
 
 /// Lightweight session view data for uniform_list row construction (avoids
@@ -2220,6 +4056,251 @@ struct SessionMeta {
     status: AgentStatus,
     ctx_percent: Option<u32>,
     cwd: String,
+    session_file: String,
+    summary_preview: String,
+    cost: Option<f64>,
+    age_label: String,
+}
+
+thread_local! {
+    static FOCUSED_COST_SNAPSHOT: Cell<Option<f64>> = const { Cell::new(None) };
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_saved_child_row(
+    p: &ThemePalette,
+    entity: &Entity<PrimeAgentApp>,
+    item: &SavedSessionItem,
+    node_key: String,
+    depth: usize,
+    is_last: bool,
+    anc_flags: Vec<bool>,
+    show_elbow: bool,
+    _peer_count: usize,
+    has_children: bool,
+    children_expanded: bool,
+    hidden_child_count: usize,
+) -> AnyElement {
+    use crate::components::sidebar_prefs as prefs;
+    let hover_bg = p.c(&p.bg_hover);
+    let text_primary = p.c(&p.text_primary);
+    let text_secondary = p.c(&p.text_secondary);
+    let text_muted = p.c(&p.text_muted);
+    let line_color = with_alpha(p.c(&p.border_strong), 0.8);
+
+    let name = if item.name.trim().is_empty() {
+        item.summary.trim().chars().take(48).collect::<String>()
+    } else {
+        item.name.clone()
+    };
+    let metric_text = metric_label_for_saved(item, prefs::metric(), None);
+    let path_for_click = item.path.clone();
+    let path_for_ctx = item.path.clone();
+    let node_key_for_badge = node_key.clone();
+    let ent = entity.clone();
+    let model_disp = if item.model.is_empty() { "unknown".to_string() } else { item.model.clone() };
+    let extra_line = format!(
+        "Cost: {}  |  Age: {}  |  Messages: {}",
+        prefs::format_cost_label(item.cost),
+        prefs::age_label_from_timestamps(item.created_ms, item.modified_ms, false, prefs::now_epoch_ms()),
+        item.message_count.map(|n| n.to_string()).unwrap_or_else(|| "--".into())
+    );
+    let tip = RowPreviewInfo {
+        title: name.clone(),
+        subtitle: item.summary.chars().take(140).collect(),
+        status_line: format!(
+            "Inactive saved session - click to wake | Daemon: {}",
+            item.daemon_label.clone().unwrap_or_else(|| "Desktop".to_string())
+        ),
+        model_line: format!("Model: {}", model_disp),
+        context_line: format!("Row metric: {}", metric_text),
+        cwd: if item.cwd.is_empty() { item.path.clone() } else { format!("{}  |  {}", item.cwd, item.path) },
+        extra_line,
+        inactive: true,
+    };
+    let _ = text_primary;
+
+    let optimistic_key = crate::components::session_manager_modal::optimistic_sidebar_selected_for_test();
+    let saved_selected = optimistic_key
+        .as_deref()
+        .map(|k| norm_path_key(k) == norm_path_key(&item.path))
+        .unwrap_or(false);
+    let mut row = div()
+        .id(SharedString::from(format!("sb-hist-{:016x}", stable_hash(&node_key))))
+        .debug_selector({
+            let sel_id = format!("sb-saved-row-{:016x}", stable_hash(&item.path));
+            move || sel_id.clone()
+        })
+        .relative()
+        .w_full()
+        .h(px(ROW_H))
+        .pl(px(4.))
+        .pr(px(6.))
+        .rounded(px(4.))
+        .when(saved_selected, |d| d.bg(p.c(&p.bg_selected)))
+        .hover(move |s| s.bg(hover_bg))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| { cx.stop_propagation(); })
+        .on_click(weak_listener(&ent, move |this, ev: &ClickEvent, _w, cx| {
+            cx.stop_propagation();
+            if let ClickEvent::Mouse(m) = ev {
+                if m.down.click_count >= 2 {
+                    open_saved_session_path(this, &path_for_click, cx);
+                    return;
+                }
+            }
+            open_saved_session_path(this, &path_for_click, cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            weak_listener(&ent, move |this, ev: &MouseDownEvent, w: &mut Window, cx| {
+                cx.stop_propagation();
+                open_context_menu(this, format!("saved:{}", path_for_ctx), ev, w, cx);
+                cx.notify();
+            }),
+        )
+        .child(build_gutter(depth, anc_flags, is_last, show_elbow, line_color, line_color, ROW_H));
+
+    row = row.child(subagent_chevron_btn(entity, node_key_for_badge, children_expanded, has_children, p));
+    row = row.child(
+        div()
+            .w(px(10.))
+            .h(px(10.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon("clock", 9.5, text_muted)),
+    );
+    row = row.child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_size(px(11.5))
+            .text_color(text_secondary)
+            .child(SharedString::from(name)),
+    );
+    row = row.child(plus_n_badge(hidden_child_count, children_expanded, node_key.clone(), p));
+    if SHOW_DAEMON_BADGES.with(|b| b.get()) || item.daemon_label.is_some() {
+        let _dl = item.daemon_label.clone().unwrap_or_else(|| "Desktop".to_string());
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .child(icon("layers", 10., text_muted)),
+        );
+    }
+    row = row.child(
+        div()
+            .flex_shrink_0()
+            .text_size(px(10.))
+            .text_color(text_muted)
+            .child(SharedString::from(metric_text)),
+    );
+    row.tooltip(rich_preview_tip_fn(tip, p)).into_any_element()
+}
+
+fn render_placeholder_row(
+    p: &ThemePalette,
+    entity: &Entity<PrimeAgentApp>,
+    key: String,
+    cwd: String,
+    label: String,
+    context_label: String,
+    failed: bool,
+    failure_reason: Option<String>,
+) -> AnyElement {
+    let hover_bg = p.c(&p.bg_hover);
+    let text_muted = p.c(&p.text_muted);
+    let error_c = p.c(&p.error);
+    let border = p.c(&p.border_subtle);
+    let reason_for_click = failure_reason.clone().unwrap_or_else(|| "Session creation failed".to_string());
+    let cwd_for_retry = cwd.clone();
+    let key_for_click = key.clone();
+    let ent = entity.clone();
+
+    let dot = if failed {
+        div().w(px(7.)).h(px(7.)).rounded_full().bg(error_c).flex_shrink_0().into_any_element()
+    } else {
+        div().w(px(7.)).h(px(7.)).rounded_full().bg(text_muted).opacity(0.55).flex_shrink_0().into_any_element()
+    };
+
+    div()
+        .id(SharedString::from(format!("sb-wp-ph-{:016x}", stable_hash(&key))))
+        .w_full()
+        .h(px(ROW_H))
+        .px(px(8.))
+        .pl(px(24.))
+        .rounded(px(4.))
+        .hover(move |s| s.bg(hover_bg))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| { cx.stop_propagation(); })
+        .on_click(weak_listener(&ent, move |this, _ev, _w, cx| {
+            cx.stop_propagation();
+            if failed {
+                // Dismiss failed placeholder and retry session creation in the same workspace cwd.
+                this.dismiss_pending_workspace(&key_for_click, cx);
+                this.create_real_session(cwd_for_retry.clone(), cx);
+            } else {
+                let _ = &reason_for_click;
+            }
+            cx.notify();
+        }))
+        .child(dot)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(11.5))
+                .text_color(if failed { error_c } else { text_muted })
+                .child(SharedString::from(label)),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(10.))
+                .text_color(text_muted)
+                .child(SharedString::from(context_label)),
+        )
+        .when(failed, |d| {
+            d.child(
+                div()
+                    .id(SharedString::from(format!("sb-wp-dismiss-{:016x}", stable_hash(&key))))
+                    .ml(px(2.))
+                    .w(px(16.))
+                    .h(px(16.))
+                    .rounded(px(3.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .hover(move |s| s.bg(p.c(&p.bg_hover)))
+                    .border_1()
+                    .border_color(border)
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| { cx.stop_propagation(); })
+                    .on_click(weak_listener(&ent, move |this, _ev: &ClickEvent, _w, cx| {
+                        cx.stop_propagation();
+                        this.dismiss_pending_workspace(&key, cx);
+                        cx.notify();
+                    }))
+                    .child(icon("x", 9.5, text_muted)),
+            )
+        })
+        .tooltip(tip_fn(if failed {
+            format!("Failed to create session. Click row to retry, or x to dismiss. {}", failure_reason.unwrap_or_default())
+        } else {
+            "Creating session... (--%)".to_string()
+        }))
+        .into_any_element()
 }
 
 fn render_virtual_row(
@@ -2244,6 +4325,10 @@ fn render_virtual_row(
             ancestor_last_flags,
             show_elbow,
             sibling_peer_count,
+            has_subagents,
+            subagents_expanded,
+            hidden_subagent_count,
+            subagent_key,
         } => render_meta_agent_row(
             entity,
             p,
@@ -2255,7 +4340,39 @@ fn render_virtual_row(
             ancestor_last_flags.clone(),
             *show_elbow,
             *sibling_peer_count,
+            *has_subagents,
+            *subagents_expanded,
+            *hidden_subagent_count,
+            subagent_key.clone(),
         ),
+        FlatRow::SavedChildRow {
+            node_key,
+            item,
+            depth,
+            is_last_sibling,
+            ancestor_last_flags,
+            show_elbow,
+            peer_count,
+            has_children,
+            children_expanded,
+            hidden_child_count,
+        } => render_saved_child_row(
+            p,
+            entity,
+            item,
+            node_key.clone(),
+            *depth,
+            *is_last_sibling,
+            ancestor_last_flags.clone(),
+            *show_elbow,
+            *peer_count,
+            *has_children,
+            *children_expanded,
+            *hidden_child_count,
+        ),
+        FlatRow::PlaceholderRow { key, cwd, label, context_label, failed, failure_reason } => {
+            render_placeholder_row(p, entity, key.clone(), cwd.clone(), label.clone(), context_label.clone(), *failed, failure_reason.clone())
+        }
         FlatRow::FilterStrip { scope_key, label } => {
             render_filter_strip_row(p, scope_key.clone(), label.clone())
         }
@@ -2278,8 +4395,8 @@ fn render_virtual_row(
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(all(test, feature = "test-support"))]
+mod runtime_tests {
     use super::*;
     use gpui_kit::TestAppContext;
 
@@ -2346,10 +4463,15 @@ mod tests {
             a.sessions = list;
         });
 
-        // Verify pure flat row build directly.
+        // Verify pure flat row build directly (explicitly expand all subagent groups).
         let rows = win_cx.update(|_, cx| {
             let app = app_entity.read(cx);
-            build_flat_rows(app, &HashMap::new(), "", &None, &HashSet::new())
+            let mut overrides = HashMap::new();
+            for (i, s) in app.sessions.iter().enumerate() {
+                let sf = app.session_id_for_agent(i).and_then(|sid| app.bridge.as_ref().and_then(|b| b.session_file_for_id(&sid))).unwrap_or_default();
+                overrides.insert(stable_subagent_key(&sf, &s.name, &s.cwd, i, app.sessions.len()), true);
+            }
+            build_flat_rows(app, &HashMap::new(), "", &None, &HashSet::new(), &overrides)
         });
         assert!(rows.len() >= 10_000, "expected >=10k rows, got {}", rows.len());
         let max_d = rows
@@ -2361,6 +4483,23 @@ mod tests {
             .max()
             .unwrap_or(0);
         assert_eq!(max_d, MAX_INDENT_DEPTH, "indent depth must be capped");
+
+        // Default (>5 subagents collapsed) should collapse the tree to a small row count.
+        let collapsed_rows = win_cx.update(|_, cx| {
+            build_flat_rows(app_entity.read(cx), &HashMap::new(), "", &None, &HashSet::new(), &HashMap::new())
+        });
+        assert!(collapsed_rows.len() < 100, "expected default-collapsed tree to be compact, got {}", collapsed_rows.len());
+
+        // Pre-populate view subagent_overrides to expand all so full 10k virtualization is exercised in Render pass.
+        win_cx.update(|_, cx| {
+            let app = app_entity.read(cx);
+            with_view(|v| {
+                for (i, s) in app.sessions.iter().enumerate() {
+                    let sf = app.session_id_for_agent(i).and_then(|sid| app.bridge.as_ref().and_then(|b| b.session_file_for_id(&sid))).unwrap_or_default();
+                    v.subagent_overrides.insert(stable_subagent_key(&sf, &s.name, &s.cwd, i, app.sessions.len()), true);
+                }
+            });
+        });
 
         // Render through full PrimeAgentApp Render pass (sidebar_open = true) at extreme corners.
         app_entity.update(win_cx, |a, cx| {
@@ -2398,4 +4537,138 @@ mod tests {
         win_cx.update(|w, cx| crate::test_redraw(w, cx));
         win_cx.run_until_parked();
     }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_saved(path: &str, id: &str, name: &str, cwd: &str, parent: &str, modified_ms: i64, cost: Option<f64>) -> SavedSessionItem {
+        SavedSessionItem {
+            path: path.to_string(),
+            id: id.to_string(),
+            name: name.to_string(),
+            cwd: cwd.to_string(),
+            summary: String::new(),
+            model: "anthropic/claude-sonnet-4".to_string(),
+            parent_session_path: parent.to_string(),
+            created_ms: Some(modified_ms - 3_600_000),
+            modified_ms: Some(modified_ms),
+            cost,
+            input_tokens: None,
+            context_percent: None,
+            message_count: Some(4),
+            daemon_label: None,
+            daemon_socket: None,
+        }
+    }
+
+    #[test]
+    fn saved_sessions_parse_and_dedup_against_active_paths_and_ids() {
+        let v = serde_json::json!({
+            "sessions": [
+                { "path": "C:\\Sessions\\A.jsonl", "id": "s-a", "cwd": "C:\\dev\\proj", "firstMessage": "Hello world task", "modified": "2026-12-27T10:00:00Z", "created": "2026-12-27T09:00:00Z", "usage": { "inputTokens": 1200, "outputTokens": 50, "cost": 0.123 }, "model": { "provider": "anthropic", "modelId": "claude-sonnet-4" }, "messageCount": 7 },
+                { "sessionPath": "C:\\Sessions\\B.jsonl", "id": "s-b", "cwd": "C:\\dev\\proj", "name": "Child task", "parentSessionPath": "C:\\Sessions\\A.jsonl", "modified": "2026-12-27T11:00:00Z", "cost": 0.05 },
+                { "sessionFile": "C:\\Sessions\\A.jsonl", "id": "s-a-dup", "cwd": "C:\\other" }
+            ]
+        });
+        let parsed = parse_saved_sessions_from_value(&v);
+        assert_eq!(parsed.len(), 2, "duplicate normalized path must be deduped");
+        assert_eq!(parsed[0].cost, Some(0.123));
+        assert_eq!(parsed[0].name, "Hello world task", "title falls back to firstMessage");
+        assert_eq!(parsed[0].model, "anthropic/claude-sonnet-4");
+        assert_eq!(parsed[1].parent_session_path, "C:\\Sessions\\A.jsonl");
+
+        // Active dedup by path (case-insensitive, slash-normalized) and by id.
+        let mut active_paths = HashSet::new();
+        active_paths.insert(norm_path_key("c:/sessions/a.jsonl"));
+        let mut active_ids = HashSet::new();
+        active_ids.insert("s-b".to_string());
+        let inactive = merge_inactive_saved_sessions(&parsed, &active_paths, &active_ids);
+        assert!(inactive.is_empty(), "both active-matching sessions must be excluded: {:?}", inactive);
+
+        // When B is not active, B remains in inactive list.
+        active_ids.clear();
+        let inactive2 = merge_inactive_saved_sessions(&parsed, &active_paths, &active_ids);
+        assert_eq!(inactive2.len(), 1);
+        assert_eq!(inactive2[0].id, "s-b");
+    }
+
+    #[test]
+    fn subagent_default_collapse_and_stable_keys() {
+        assert!(is_subagent_group_expanded(None, 1, false));
+        assert!(is_subagent_group_expanded(None, 5, false));
+        assert!(!is_subagent_group_expanded(None, 6, false), "more than 5 children default collapsed");
+        assert!(!is_subagent_group_expanded(None, 100, false));
+        assert!(is_subagent_group_expanded(Some(true), 100, false), "explicit expand overrides default");
+        assert!(!is_subagent_group_expanded(Some(false), 2, false), "explicit collapse overrides default");
+        assert!(is_subagent_group_expanded(None, 50, true), "searching force-expands");
+
+        assert_eq!(stable_subagent_key("C:\\A\\1.jsonl", "x", "C:\\w", 0, 10), "sf:c:/a/1.jsonl");
+        assert_eq!(stable_subagent_key("", "my agent", "C:\\Work\\Proj\\", 0, 10), "nc:c:/work/proj:my agent");
+        assert_eq!(stable_subagent_key("", "", "", 3, 10), "idx:10:3");
+    }
+
+    #[test]
+    fn saved_children_map_links_by_parent_session_path() {
+        let items = vec![
+            mk_saved("C:/s/root.jsonl", "r", "root", "C:/w", "", 200, None),
+            mk_saved("C:/s/c1.jsonl", "c1", "c1", "C:/w", "C:/s/root.jsonl", 100, None),
+            mk_saved("C:/s/c2.jsonl", "c2", "c2", "C:/w", "C:/s/root.jsonl", 50, None),
+            mk_saved("C:/s/c3.jsonl", "c3", "c3", "C:/w", "C:/missing.jsonl", 10, None),
+        ];
+        let map = build_saved_children_map(&items);
+        assert_eq!(map[0], vec![1, 2]);
+        assert!(map[1].is_empty());
+        assert!(map[3].is_empty(), "unknown parent stays top-level (not lost)");
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_seed_saved_session_for_test(path: &str, name: &str) {
+    SAVED_SESSIONS_CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        g.items.retain(|it| norm_path_key(&it.path) != norm_path_key(path));
+        g.items.push(SavedSessionItem {
+            path: path.to_string(),
+            id: format!("sid-{:016x}", stable_hash(path)),
+            name: name.to_string(),
+            cwd: "C:\\test\\ws".to_string(),
+            summary: "Saved summary".to_string(),
+            model: "anthropic/claude-sonnet-4".to_string(),
+            parent_session_path: String::new(),
+            created_ms: None,
+            modified_ms: None,
+            cost: None,
+            input_tokens: None,
+            context_percent: None,
+            message_count: Some(5),
+            daemon_label: Some("Desktop".to_string()),
+            daemon_socket: None,
+        });
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn open_saved_session_path_for_test(app: &mut PrimeAgentApp, path: &str, cx: &mut Context<PrimeAgentApp>) {
+    open_saved_session_path(app, path, cx);
+}
+
+/// Snapshot cached saved session entry as JSON for optimistic-delete rollback.
+pub fn find_saved_item_json_for_test_pub(path: &str) -> Option<serde_json::Value> {
+    find_saved_item_by_path(path).map(|it| {
+        serde_json::json!({
+            "path": it.path,
+            "sessionPath": it.path,
+            "id": it.id,
+            "sessionId": it.id,
+            "name": it.name,
+            "sessionName": it.name,
+            "cwd": it.cwd,
+            "model": it.model,
+            "messageCount": it.message_count,
+            "daemonLabel": it.daemon_label,
+        })
+    })
 }

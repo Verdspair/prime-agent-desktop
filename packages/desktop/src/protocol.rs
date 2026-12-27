@@ -281,6 +281,24 @@ pub enum ProtocolUpdate {
     StatusNotice { level: String, message: String },
     #[serde(rename = "clear_streaming", rename_all = "camelCase")]
     ClearStreaming,
+    /// Marks the start of a new assistant message so subsequent thinking/text deltas
+    /// never append onto a previous message's trailing block.
+    #[serde(rename = "assistant_message_start", rename_all = "camelCase")]
+    AssistantMessageStart,
+    /// Marks the end of an assistant message boundary for streaming block tracking.
+    #[serde(rename = "assistant_message_end", rename_all = "camelCase")]
+    AssistantMessageEnd,
+    /// Streaming text delta tagged with its contentIndex so interleaved indices never mix.
+    #[serde(rename = "append_text_indexed", rename_all = "camelCase")]
+    AppendTextWithIndex { text: String, content_index: usize },
+    /// Streaming thinking delta tagged with its contentIndex so interleaved indices never mix.
+    #[serde(rename = "append_thinking_indexed", rename_all = "camelCase")]
+    AppendThinkingWithIndex {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+        content_index: usize,
+    },
 }
 // ============================================================================
 // 3. Inspect kernel interface types
@@ -1249,36 +1267,74 @@ thread_local! {
     /// carries only `{ toolCallId, toolName, result, isError }` (no `args`).
     static TOOL_ARGS_CACHE: std::cell::RefCell<std::collections::HashMap<String, serde_json::Value>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
-    /// Tracks whether text deltas already streamed for the active assistant
-    /// message, so `message_end` can emit a fallback only when none streamed.
-    static ASSISTANT_DELTA_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Tracks whether text deltas already streamed for each assistant message,
+    /// keyed by session identity so concurrent sessions never clear each other's flag.
+    static ASSISTANT_DELTA_SEEN: std::cell::RefCell<std::collections::HashMap<String, bool>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// Key of the last session seen on this thread (used when convert_session_event is
+    /// called with an inner event without session id right after its envelope).
+    static LAST_DELTA_SESSION_KEY: std::cell::RefCell<String> = std::cell::RefCell::new(String::new());
 }
 
-fn convert_inner(ev: &Value) -> Vec<ProtocolUpdate> {
+fn event_session_key(ev: &Value) -> String {
+    for key in ["activeSessionId", "sessionId"] {
+        if let Some(s) = ev.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            return s.to_string();
+        }
+    }
+    if let Some(inner) = ev.get("event") {
+        for key in ["activeSessionId", "sessionId"] {
+            if let Some(s) = inner.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                return s.to_string();
+            }
+        }
+    }
+    LAST_DELTA_SESSION_KEY.with(|k| {
+        let cur = k.borrow();
+        if cur.is_empty() { "__default__".to_string() } else { cur.clone() }
+    })
+}
+
+fn remember_session_key(key: &str) {
+    LAST_DELTA_SESSION_KEY.with(|k| *k.borrow_mut() = key.to_string());
+}
+
+fn delta_flag_set(key: &str, value: bool) {
+    ASSISTANT_DELTA_SEEN.with(|c| { c.borrow_mut().insert(key.to_string(), value); });
+}
+
+fn delta_flag_get(key: &str) -> bool {
+    ASSISTANT_DELTA_SEEN.with(|c| c.borrow().get(key).copied().unwrap_or(false))
+}
+
+fn convert_inner(ev: &Value, session_key: &str) -> Vec<ProtocolUpdate> {
     let ev_type = as_str(ev, "type").unwrap_or("");
     match ev_type {
-        "session_event" => {
+        "session_event" | "observed_session_event" => {
             let inner = ev.get("event").unwrap_or(&Value::Null);
-            convert_inner(inner)
-        }
-        "observed_session_event" => {
-            let inner = ev.get("event").unwrap_or(&Value::Null);
-            convert_inner(inner)
+            convert_inner(inner, session_key)
         }
         "agent_start" => {
-            ASSISTANT_DELTA_SEEN.with(|c| c.set(false));
+            delta_flag_set(session_key, false);
             vec![ProtocolUpdate::UpdateStats {
                 context_percent: None,
                 reset_context_percent: false,
                 is_streaming: Some(true),
             }]
         }
-        "agent_end" => vec![ProtocolUpdate::UpdateStats {
+        "agent_end" | "agent_settled" | "run_settled" => vec![
+            ProtocolUpdate::UpdateStats {
+                context_percent: None,
+                reset_context_percent: false,
+                is_streaming: Some(false),
+            },
+            ProtocolUpdate::ClearStreaming,
+        ],
+        "turn_start" => vec![ProtocolUpdate::UpdateStats {
             context_percent: None,
             reset_context_percent: false,
-            is_streaming: Some(false),
+            is_streaming: Some(true),
         }],
-        "turn_start" => Vec::new(),
         "turn_end" => {
             let msg = ev.get("message").unwrap_or(&Value::Null);
             let mut out = Vec::new();
@@ -1297,9 +1353,13 @@ fn convert_inner(ev: &Value) -> Vec<ProtocolUpdate> {
         "message_start" => {
             let msg = ev.get("message").unwrap_or(&Value::Null);
             if as_str(msg, "role") == Some("assistant") {
-                ASSISTANT_DELTA_SEEN.with(|c| c.set(false));
+                delta_flag_set(session_key, false);
+                let mut out = vec![ProtocolUpdate::AssistantMessageStart];
+                out.extend(convert_message_start_or_end(msg, false));
+                out
+            } else {
+                convert_message_start_or_end(msg, false)
             }
-            convert_message_start_or_end(msg, false)
         }
         "message_update" => {
             let ame = ev.get("assistantMessageEvent").unwrap_or(&Value::Null);
@@ -1310,8 +1370,9 @@ fn convert_inner(ev: &Value) -> Vec<ProtocolUpdate> {
                     if delta.is_empty() {
                         Vec::new()
                     } else {
-                        ASSISTANT_DELTA_SEEN.with(|c| c.set(true));
-                        vec![ProtocolUpdate::AppendText { text: delta.to_string() }]
+                        delta_flag_set(session_key, true);
+                        let ci = ame.get("contentIndex").and_then(Value::as_u64).unwrap_or(0);
+                        vec![ProtocolUpdate::AppendTextWithIndex { text: delta.to_string(), content_index: ci as usize }]
                     }
                 }
                 "thinking_delta" => {
@@ -1319,7 +1380,12 @@ fn convert_inner(ev: &Value) -> Vec<ProtocolUpdate> {
                     if delta.is_empty() {
                         Vec::new()
                     } else {
-                        vec![ProtocolUpdate::AppendThinking { text: delta.to_string(), duration_ms: None }]
+                        let ci = ame.get("contentIndex").and_then(Value::as_u64).unwrap_or(0);
+                        vec![ProtocolUpdate::AppendThinkingWithIndex {
+                            text: delta.to_string(),
+                            duration_ms: None,
+                            content_index: ci as usize,
+                        }]
                     }
                 }
                 "done" | "error" => Vec::new(),
@@ -1336,7 +1402,7 @@ fn convert_inner(ev: &Value) -> Vec<ProtocolUpdate> {
                     // Fallback: if no text_delta arrived for this message, emit
                     // its final text content so non-streaming / replay-only
                     // message_end streams still display assistant text.
-                    let saw_delta = ASSISTANT_DELTA_SEEN.with(|c| c.get());
+                    let saw_delta = delta_flag_get(session_key);
                     let mut out = Vec::new();
                     if !saw_delta {
                         if let Some(arr) = msg.get("content").and_then(Value::as_array) {
@@ -1351,7 +1417,7 @@ fn convert_inner(ev: &Value) -> Vec<ProtocolUpdate> {
                             }
                         }
                     }
-                    ASSISTANT_DELTA_SEEN.with(|c| c.set(false));
+                    delta_flag_set(session_key, false);
                     if let Some(err) = as_str(msg, "errorMessage") {
                         if !err.is_empty() {
                             out.push(ProtocolUpdate::StatusNotice {
@@ -1360,7 +1426,26 @@ fn convert_inner(ev: &Value) -> Vec<ProtocolUpdate> {
                             });
                         }
                     }
+                    out.push(ProtocolUpdate::AssistantMessageEnd);
                     out
+                }
+                Some("toolResult") => {
+                    // Fallback close when `tool_execution_end` was dropped on the wire.
+                    // `tool_execution_end` removes the id from TOOL_ARGS_CACHE; if the args are still cached
+                    // when the toolResult message ends, close the running tool/cell with its original args.
+                    let tc_id = as_str(msg, "toolCallId").unwrap_or("");
+                    if tc_id.is_empty() { return Vec::new(); }
+                    let cached_args = TOOL_ARGS_CACHE.with(|cache| cache.borrow_mut().remove(tc_id));
+                    let Some(cached) = cached_args else { return Vec::new(); };
+                    let name = as_str(msg, "toolName").unwrap_or("tool");
+                    let is_error = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                    let empty_details = Value::Null;
+                    let details = msg.get("details").unwrap_or(&empty_details);
+                    let synthetic_result = serde_json::json!({
+                        "content": msg.get("content").cloned().unwrap_or(Value::Null),
+                        "details": details,
+                    });
+                    emit_tool_end_payload(name, Some(&cached), &synthetic_result, is_error, tc_id)
                 }
                 _ => Vec::new(),
             }
@@ -1696,8 +1781,67 @@ fn convert_inner(ev: &Value) -> Vec<ProtocolUpdate> {
 /// Images inside user content, tool results (`content` image blocks), and IPython
 /// `details.attachments` / `KernelAttachment` are always preserved as
 /// `ImageAttachment` and never collapsed into `[image]` text.
+/// Extract a monotonic daemon sequence number from an event envelope or inner event.
+fn event_sequence_number(ev: &Value) -> Option<u64> {
+    for path in [
+        ev.get("sequence"),
+        ev.get("meta").and_then(|m| m.get("sequence")),
+        ev.get("cursor").and_then(|c| c.get("sequence")),
+        ev.get("event").and_then(|inner| inner.get("sequence")),
+        ev.get("event").and_then(|inner| inner.get("meta")).and_then(|m| m.get("sequence")),
+        ev.get("event").and_then(|inner| inner.get("cursor")).and_then(|c| c.get("sequence")),
+    ] {
+        if let Some(n) = path.and_then(Value::as_u64).filter(|n| *n > 0) {
+            return Some(n);
+        }
+    }
+    None
+}
+
+thread_local! {
+    static SEEN_EVENT_SEQUENCES: std::cell::RefCell<std::collections::HashMap<String, (std::collections::HashSet<u64>, std::collections::VecDeque<u64>)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Returns true if this event's `sequence` was already processed for `session_key`
+/// (duplicate replay from parallel subscriptions, reconnect replay, or delayed frames).
+/// Non-sequenced events (including ordinary live deltas without sequence metadata) return false.
+pub fn is_duplicate_event_sequence(session_key: &str, ev: &Value) -> bool {
+    let Some(seq) = event_sequence_number(ev) else { return false; };
+    SEEN_EVENT_SEQUENCES.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if map.len() > 1024 {
+            map.clear();
+        }
+        let entry = map.entry(session_key.to_string()).or_insert_with(|| (std::collections::HashSet::new(), std::collections::VecDeque::new()));
+        if !entry.0.insert(seq) {
+            return true;
+        }
+        entry.1.push_back(seq);
+        if entry.1.len() > 4096 {
+            if let Some(old) = entry.1.pop_front() {
+                entry.0.remove(&old);
+            }
+        }
+        false
+    })
+}
+
 pub fn convert_session_event(ev: &serde_json::Value) -> Vec<ProtocolUpdate> {
-    convert_inner(ev)
+    convert_session_event_for(ev, None)
+}
+
+/// Convert an official session event with an explicit session key for per-session state.
+pub fn convert_session_event_for(ev: &serde_json::Value, session_key: Option<&str>) -> Vec<ProtocolUpdate> {
+    let key = match session_key.filter(|s| !s.is_empty()) {
+        Some(s) => s.to_string(),
+        None => event_session_key(ev),
+    };
+    remember_session_key(&key);
+    if is_duplicate_event_sequence(&key, ev) {
+        return Vec::new();
+    }
+    convert_inner(ev, &key)
 }
 
 // ============================================================================
@@ -1978,7 +2122,10 @@ mod tests {
             }
         });
         let u3 = convert_session_event(&wrapped);
-        assert_eq!(u3, vec![ProtocolUpdate::AppendText { text: "Hello".into() }]);
+        assert_eq!(
+            u3,
+            vec![ProtocolUpdate::AppendTextWithIndex { text: "Hello".into(), content_index: 0 }]
+        );
 
         // compaction_end resets contextPercent to unknown (--%)
         let comp = json!({ "type": "compaction_end", "aborted": false, "willRetry": false });
@@ -1987,6 +2134,74 @@ mod tests {
             u,
             ProtocolUpdate::UpdateStats { context_percent: None, reset_context_percent: true, .. }
         )));
+    }
+
+#[test]
+    fn assistant_delta_flag_is_keyed_per_session() {
+        let key_a = "sess-flag-A";
+        let key_b = "sess-flag-B";
+        // A streams text_delta
+        let u_a = convert_session_event_for(
+            &json!({ "type": "message_update", "assistantMessageEvent": { "type": "text_delta", "delta": "A text" } }),
+            Some(key_a),
+        );
+        assert!(u_a.iter().any(|u| matches!(u, ProtocolUpdate::AppendTextWithIndex { text, .. } if text == "A text")));
+        // B message_end without any delta must still emit its fallback text
+        let end_b = convert_session_event_for(
+            &json!({ "type": "message_end", "message": { "role": "assistant", "content": [{ "type": "text", "text": "B final" }] } }),
+            Some(key_b),
+        );
+        assert!(end_b.iter().any(|u| matches!(u, ProtocolUpdate::AppendText { text } if text == "B final")));
+        // A message_end with delta must NOT emit fallback
+        let end_a = convert_session_event_for(
+            &json!({ "type": "message_end", "message": { "role": "assistant", "content": [{ "type": "text", "text": "A text final" }] } }),
+            Some(key_a),
+        );
+        assert!(!end_a.iter().any(|u| matches!(u, ProtocolUpdate::AppendText { .. })));
+    }
+
+    #[test]
+    fn tool_result_message_end_closes_tool_when_execution_end_missing() {
+        let key = "sess-fallback-tool-result";
+        let start = json!({
+            "type": "tool_execution_start",
+            "toolCallId": "tc-fb-1",
+            "toolName": "ipython",
+            "args": { "code": "await agent_message.send('hi', receiver_role='parent')" }
+        });
+        let _ = convert_session_event_for(&start, Some(key));
+        // Simulate missed tool_execution_end: message_end for toolResult must still close the running cell with original code.
+        let end = json!({
+            "type": "message_end",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "tc-fb-1",
+                "toolName": "ipython",
+                "isError": false,
+                "content": [{ "type": "text", "text": "ok" }],
+                "details": { "status": "ok", "durationMs": 1234, "stdout": "sent" }
+            }
+        });
+        let u = convert_session_event_for(&end, Some(key));
+        let cell = find_code_block(&u).expect("expected fallback code cell completion from toolResult");
+        match cell {
+            MessageBlock::CodeCell { code, status, duration_ms, .. } => {
+                assert_eq!(code, "await agent_message.send('hi', receiver_role='parent')");
+                assert_eq!(status, "ok");
+                assert_eq!(*duration_ms, Some(1234));
+            }
+            _ => panic!("unexpected cell"),
+        }
+        // Second time (after normal tool_execution_end already consumed cache) must not emit duplicate.
+        let u2 = convert_session_event_for(&end, Some(key));
+        assert!(u2.is_empty(), "cache consumed once; no duplicate close");
+    }
+
+    #[test]
+    fn agent_settled_clears_streaming_status() {
+        let u = convert_session_event(&json!({ "type": "agent_settled" }));
+        assert!(u.iter().any(|x| matches!(x, ProtocolUpdate::ClearStreaming)));
+        assert!(u.iter().any(|x| matches!(x, ProtocolUpdate::UpdateStats { is_streaming: Some(false), .. })));
     }
 
     #[test]
@@ -2088,3 +2303,5 @@ mod tests {
         assert_eq!(ev_ser["data"][0]["type"], "update_stats");
     }
 }
+
+

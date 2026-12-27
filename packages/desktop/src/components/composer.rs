@@ -1,3 +1,41 @@
+// Delivery mode label for prompts sent while the target agent is streaming: "steer" (default) or "followUp" (queue).
+thread_local! {
+    static DELIVERY_MODE: std::cell::RefCell<&'static str> = const { std::cell::RefCell::new("steer") };
+}
+
+pub fn normalize_delivery_mode(mode: &str) -> Option<&'static str> {
+    match mode.trim() {
+        "steer" => Some("steer"),
+        "followUp" | "queue" | "Queue" => Some("followUp"),
+        _ => None,
+    }
+}
+
+pub fn current_delivery_mode() -> &'static str {
+    DELIVERY_MODE.with(|m| *m.borrow())
+}
+
+pub fn set_delivery_mode(mode: &str) -> bool {
+    match normalize_delivery_mode(mode) {
+        Some(normalized) => {
+            DELIVERY_MODE.with(|m| *m.borrow_mut() = normalized);
+            true
+        }
+        None => false,
+    }
+}
+
+pub fn cycle_delivery_mode() -> &'static str {
+    let next = if current_delivery_mode() == "steer" { "followUp" } else { "steer" };
+    DELIVERY_MODE.with(|m| *m.borrow_mut() = next);
+    next
+}
+
+pub fn delivery_mode_short_label(mode: &str) -> &'static str {
+    if mode == "followUp" { "Queue" } else { "Steer" }
+}
+
+use gpui_kit::MouseButton;
 use std::cell::{Cell, RefCell};
 
 use gpui_kit::{
@@ -27,6 +65,163 @@ thread_local! {
     static MODEL_RENDER_CACHE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static RENDERING_COMPOSER_LEAF: RefCell<Option<(String, usize)>> = const { RefCell::new(None) };
     static MODEL_DROPDOWN_LEAF: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Per-window cache of non-primary composer input entities keyed by (window_id, leaf_id).
+    /// Only the single primary conversation leaf of a layout tree uses `ComposerState::input`;
+    /// every other conversation leaf owns a distinct `TextareaState` (and therefore a distinct
+    /// `FocusHandle`). This eliminates the `set_focus called more than once in a single frame`
+    /// accessibility panic caused by two Textareas sharing `app.composer.input`.
+    static LEAF_INPUTS: RefCell<std::collections::BTreeMap<(u64, String), Entity<TextareaState>>> =
+        const { RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// Build a `TextareaState` with the same configuration as the main composer input.
+pub fn new_leaf_textarea(
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> Entity<TextareaState> {
+    create_leaf_input_entity(window, cx)
+}
+
+/// Create a standalone `TextareaState` entity bound to `window`.
+pub fn create_leaf_input_entity(
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> Entity<TextareaState> {
+    let entity = cx.new(|cx| TextareaState::new(window, cx)
+        .placeholder("Message agent...  /  type / for commands")
+        .auto_grow(1, 6)
+        .submit_on_enter(true));
+    cx.observe(&entity, |_e, app: &mut gpui_kit::App| {
+        app.refresh_windows();
+    }).detach();
+    entity
+}
+
+pub fn window_id_of(w: &Window) -> u64 {
+    w.window_handle().window_id().as_u64()
+}
+
+pub fn subscribe_leaf_input_events_for(
+    entity: &Entity<TextareaState>,
+    leaf_id: &str,
+    agent_idx: usize,
+    cx: &mut Context<crate::state::PrimeAgentApp>,
+) {
+    let leaf_owned = leaf_id.to_string();
+    for h in cx.windows() {
+        let ent_c = entity.clone();
+        let leaf_c = leaf_owned.clone();
+        let target_agent = agent_idx;
+        let ok = h.update(cx, |_root, window, app_cx| {
+            window
+                .subscribe(&ent_c, app_cx, move |emitter, ev: &gpui_kit::component::input::InputEvent, w, app_cx| {
+                    use gpui_kit::component::input::InputEvent;
+                    if matches!(ev, InputEvent::Change) {
+                        let text = emitter.read(app_cx).value().to_string();
+                        if let Some(app_entity) = crate::MAIN_APP.with(|m| m.borrow().as_ref().and_then(|h| h.upgrade())) {
+                            app_entity.update(app_cx, |this, _| {
+                                this.composer_drafts.insert(leaf_c.clone(), text);
+                            });
+                        }
+                        return;
+                    }
+                    if let InputEvent::PressEnter { shift: false, secondary: false, .. } = ev {
+                        let text = emitter.read(app_cx).value().to_string();
+                        if text.trim().is_empty() { return; }
+                        let main_handle = crate::MAIN_APP.with(|m| m.borrow().as_ref().and_then(|h| h.upgrade()));
+                        if let Some(app_entity) = main_handle {
+                            app_entity.update(app_cx, |this, cx| {
+                                let target_agent = this.bound_agent(&leaf_c, target_agent);
+                                if let Some((_, entries)) = slash_matches(&text) {
+                                    if !entries.is_empty() {
+                                        let idx = this.composer.menu_selected.min(entries.len() - 1);
+                                        let entry_name = entries[idx].name.clone();
+                                        let is_exact = entry_name.eq_ignore_ascii_case(&text[1..]) || text.contains(char::is_whitespace);
+                                        if !is_exact {
+                                            choose_slash_command_for(this, &emitter, &entry_name, w, cx);
+                                            cx.stop_propagation();
+                                            return;
+                                        }
+                                    }
+                                }
+                                this.submit_composer_text_for(&text, target_agent, w, cx);
+                                if this.last_prompt_send_accepted {
+                                    emitter.update(cx, |s, cx| s.set_value("", w, cx));
+                                } else {
+                                    this.composer_drafts.insert(leaf_c.clone(), text.clone());
+                                }
+                                this.composer_drafts.insert(leaf_c.clone(), emitter.read(cx).value().to_string());
+                                cx.notify();
+                            });
+                        }
+                    }
+                })
+                .detach();
+        });
+        if ok.is_ok() {
+            return;
+        }
+    }
+}
+
+/// Register a per-leaf input entity in the cache for `window_id`.
+pub fn register_leaf_input_for_window_id(window_id: u64, leaf_id: &str, entity: &Entity<TextareaState>) {
+    LEAF_INPUTS.with(|m| {
+        m.borrow_mut().insert((window_id, leaf_id.to_string()), entity.clone());
+    });
+}
+
+/// Fetch a cached per-leaf input entity for the current window (if already created).
+pub fn cached_leaf_input(leaf_id: &str) -> Option<Entity<TextareaState>> {
+    LEAF_INPUTS.with(|m| {
+        let m = m.borrow();
+        m.iter().find(|(k, _)| k.1 == leaf_id).map(|(_, v)| v.clone())
+    })
+}
+
+thread_local! {
+    static PRIMARY_LEAF_HINT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+pub fn set_primary_leaf_hint(leaf_id: Option<String>) {
+    PRIMARY_LEAF_HINT.with(|p| *p.borrow_mut() = leaf_id);
+}
+
+pub fn primary_leaf_hint() -> Option<String> {
+    PRIMARY_LEAF_HINT.with(|p| p.borrow().clone())
+}
+
+/// Resolve the dedicated input entity for a composer leaf.
+/// The primary conversation leaf uses `state.input`; all other leaves get an isolated entity.
+pub fn input_entity_for_leaf(
+    leaf_id: &str,
+    _props_agent_idx: usize,
+    state: &ComposerState,
+    _cx: &mut gpui_kit::App,
+) -> Entity<TextareaState> {
+    let hint = primary_leaf_hint();
+    let is_primary = leaf_id.is_empty() || hint.as_deref() == Some(leaf_id);
+    if is_primary {
+        return state.input.clone();
+    }
+    // NEVER call `cx.windows()` during render and NEVER fall back to shared `state.input`!
+    // Non-primary leaves use prewarmed isolated entities or a distinct spare entity from the prebuilt pool.
+    if let Some(ent) = crate::state::leaf_input_from_cache(leaf_id) {
+        return ent;
+    }
+    if let Some(spare) = crate::state::SPARE_LEAF_INPUTS.with(|s| s.borrow().get(0).cloned()) {
+        crate::state::PREBUILT_LEAF_INPUTS.with(|m| { m.borrow_mut().insert(leaf_id.to_string(), spare.clone()); });
+        return spare;
+    }
+    // If prewarm hasn't run (pure unit test), return a persistent static spare created via main thread window only in tests.
+    SPARE_TEST_FALLBACK.with(|t| {
+        if let Some(e) = t.borrow().as_ref() { return e.clone(); }
+        state.input.clone()
+    })
+}
+
+thread_local! {
+    static SPARE_TEST_FALLBACK: std::cell::RefCell<Option<Entity<TextareaState>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Record which pane leaf is currently rendering a composer (for per-pane dropdown & session targeting).
@@ -61,6 +256,9 @@ pub fn sync_composer_render_cache(available_models: &[String], model_dropdown_op
         *c.borrow_mut() = available_models.to_vec();
     });
     MODEL_DROPDOWN_OPEN.with(|open| open.set(model_dropdown_open));
+    if crate::components::model_selector::is_model_selector_open() != model_dropdown_open {
+        crate::components::model_selector::set_model_selector_open(model_dropdown_open);
+    }
 }
 
 const THINKING_LEVELS: [&str; 4] = ["low", "high", "xhigh", "max"];
@@ -106,6 +304,19 @@ impl ComposerState {
             menu_open: Cell::new(false),
             menu_dismissed_for: RefCell::new(None),
         }
+    }
+
+    pub fn clone_state_for_input(&self, input: Entity<TextareaState>) -> Self {
+        Self {
+            input,
+            menu_selected: self.menu_selected,
+            menu_open: Cell::new(self.menu_open.get()),
+            menu_dismissed_for: RefCell::new(self.menu_dismissed_for.borrow().clone()),
+        }
+    }
+
+    pub fn clone_state_for_leaf(&self, input: Option<Entity<TextareaState>>) -> Self {
+        self.clone_state_for_input(input.unwrap_or_else(|| self.input.clone()))
     }
 
     /// Programmatically replace the input text (useful for main-app shortcuts).
@@ -210,15 +421,40 @@ fn menu_is_open(state: &ComposerState, text: &str, entries: &[SlashEntry]) -> bo
     true
 }
 
-/// Apply a chosen Slash command into the input entity and update py_mode.
+/// Apply a chosen Slash command into the target leaf's input entity and update py_mode.
 fn choose_slash_command(
     this: &mut crate::state::PrimeAgentApp,
     window: &mut Window,
     cx: &mut Context<crate::state::PrimeAgentApp>,
     command_name: &str,
 ) {
+    let leaf_id = RENDERING_COMPOSER_LEAF.with(|l| l.borrow().as_ref().map(|(id, _)| id.clone()))
+        .or_else(|| Some(this.active_conversation_leaf_id()));
+    let input = match leaf_id {
+        Some(id) if !id.is_empty() => input_entity_for_leaf(&id, this.focus_agent_idx, &this.composer, cx),
+        _ => this.composer.input.clone(),
+    };
+    choose_slash_command_on(this, input, window, cx, command_name);
+}
+
+fn choose_slash_command_for(
+    this: &mut crate::state::PrimeAgentApp,
+    input: &Entity<TextareaState>,
+    command_name: &str,
+    window: &mut Window,
+    cx: &mut Context<crate::state::PrimeAgentApp>,
+) {
+    choose_slash_command_on(this, input.clone(), window, cx, command_name);
+}
+
+fn choose_slash_command_on(
+    this: &mut crate::state::PrimeAgentApp,
+    input: Entity<TextareaState>,
+    window: &mut Window,
+    cx: &mut Context<crate::state::PrimeAgentApp>,
+    command_name: &str,
+) {
     let next_value = format!("/{} ", command_name);
-    let input = this.composer.input.clone();
     input.update(cx, |s, cx| {
         apply_text(s, next_value, window, cx);
     });
@@ -239,8 +475,10 @@ fn command_label_row(
     entry: &SlashEntry,
     selected: bool,
     idx: usize,
+    target_input: &Entity<TextareaState>,
     cx: &mut Context<crate::state::PrimeAgentApp>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let target_input = target_input.clone();
     let row_bg = if selected {
         p.c(&p.bg_active)
     } else {
@@ -283,7 +521,7 @@ fn command_label_row(
         .items_center()
         .gap_2()
         .on_click(cx.listener(move |this, _, window, cx| {
-            choose_slash_command(this, window, cx, &name);
+            choose_slash_command_for(this, &target_input, &name, window, cx);
         }))
         .child(icon(icon_name, 12.0, icon_color))
         .child(
@@ -328,13 +566,25 @@ fn command_label_row(
         )
 }
 
+
+pub fn is_model_dropdown_open_for(leaf_id: &str) -> bool {
+    let open = MODEL_DROPDOWN_OPEN.with(|o| o.get());
+    if !open { return false; }
+    let owner = MODEL_DROPDOWN_LEAF.with(|l| l.borrow().clone());
+    match owner {
+        Some(ref o) => o == leaf_id,
+        None => is_focused_or_default_leaf(leaf_id),
+    }
+}
+fn is_focused_or_default_leaf(leaf_id: &str) -> bool { true }
 pub fn render_composer(
     p: &ThemePalette,
     props: &ComposerProps,
     state: &ComposerState,
     cx: &mut Context<crate::state::PrimeAgentApp>,
 ) -> AnyElement {
-    let value = state.input.read(cx).value().to_string();
+    let leaf_input = input_entity_for_leaf(&props.leaf_id, props.agent_idx, state, cx);
+    let value = leaf_input.read(cx).value().to_string();
     let query_and_entries = slash_matches(&value);
     let entries_all = query_and_entries.as_ref().map(|(_, e)| e.as_slice()).unwrap_or(&[]);
     let is_menu_open = menu_is_open(state, &value, entries_all);
@@ -365,6 +615,7 @@ pub fn render_composer(
     let model_dropdown_open = MODEL_DROPDOWN_OPEN.with(|open| open.get());
     let model_btn = div()
         .id("composer-model-btn")
+            .debug_selector(|| "composer-model-btn".to_string())
         .h(px(22.))
         .px_1p5()
         .rounded(px(4.))
@@ -383,20 +634,46 @@ pub fn render_composer(
                 next
             });
             MODEL_DROPDOWN_LEAF.with(|l| *l.borrow_mut() = if next { leaf_key } else { None });
+            crate::components::model_selector::set_model_selector_open(next);
             this.open_dropdown = if next { Some("composer-model".into()) } else { None };
             if next {
                 this.request_models_catalog(cx);
             }
             cx.notify();
         }))
-        .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(chip_dot_color))
+        .flex_shrink_0()
+        .min_w(px(132.))
+        .max_w(px(210.))
+        .tooltip({
+            let full_tip = if props.model_name.is_empty() {
+                "Select model".to_string()
+            } else {
+                format!("Model: {}", props.model_name)
+            };
+            move |w: &mut Window, cx: &mut gpui_kit::App| {
+                gpui_kit::component::tooltip::Tooltip::new(full_tip.clone()).build(w, cx)
+            }
+        })
+        .child(div().flex_shrink_0().w(px(6.)).h(px(6.)).rounded_full().bg(chip_dot_color))
         .child(
             div()
                 .text_size(px(11.))
                 .text_color(model_color)
-                .max_w(px(190.))
+                .min_w(px(88.))
+                .max_w(px(162.))
                 .truncate()
-                .child(if props.model_name.is_empty() { "Select model".to_string() } else { props.model_name.clone() }),
+                .child(if props.model_name.is_empty() {
+                    "Select model".to_string()
+                } else {
+                    // Show compact model id (strip leading provider/ prefix only for the
+                    // chip label; full `provider/id` stays in tooltip and dropdown).
+                    props.model_name
+                        .rsplit('/')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&props.model_name)
+                        .to_string()
+                }),
         )
         .child(icon("chevron-down", 11.0, chevron_color));
 
@@ -439,6 +716,7 @@ pub fn render_composer(
         );
     }
 
+    let ctx_pill_hover_bg = p.c(&p.bg_hover);
     // Context indicator: exact percentage + bar, or `--%` with hollow track when None.
     let ctx_label = match props.ctx_percent {
         Some(pct) => format!("{}%", pct.min(100)),
@@ -520,22 +798,54 @@ pub fn render_composer(
         .gap_1p5()
         .child(model_btn)
         .child(thinking_pill)
+        .child(delivery_mode_badge(&props, p, cx))
         .child(div().flex_1())
         .child(
             div()
+                .relative()
                 .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .mr_0p5()
                 .child(
                     div()
-                        .font_family(FONT_MONO)
-                        .text_size(px(10.5))
-                        .text_color(p.c(&p.text_secondary))
-                        .child(ctx_label),
+                        .id("composer-ctx-pill")
+                        .debug_selector(|| "composer-ctx-pill".to_string())
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_1p5()
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .hover(move |s| s.bg(ctx_pill_hover_bg))
+                        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Context details").build(w, cx))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            crate::components::context_card::push_context_card_action(crate::components::context_card::ContextCardAction::ToggleOpen);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .font_family(FONT_MONO)
+                                .text_size(px(10.5))
+                                .text_color(p.c(&p.text_secondary))
+                                .child(ctx_label),
+                        )
+                        .child(ctx_bar),
                 )
-                .child(ctx_bar),
+                .child(
+                    gpui_kit::canvas(
+                        |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, _w, _cx| {
+                            crate::components::context_card::set_ctx_pill_bounds(Some(bounds));
+                        },
+                        |_b, _p, _w, _cx| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w_full()
+                    .h_full(),
+                )
+                .mr_0p5(),
         )
         .child(paperclip_btn);
 
@@ -550,85 +860,7 @@ pub fn render_composer(
         .flex_col()
         .child(toolbar);
 
-    if model_dropdown_open {
-        let models: Vec<String> = MODEL_RENDER_CACHE.with(|c| c.borrow().clone());
-        let mut menu = div()
-            .id("composer-model-menu")
-            .mx_2p5()
-            .mb_1()
-            .max_h(px(300.))
-            .overflow_y_scrollbar()
-            .rounded(px(6.))
-            .bg(p.c(&p.bg_elevated))
-            .border_1()
-            .border_color(p.c(&p.border_strong))
-            .shadow_md()
-            .flex()
-            .flex_col()
-            .p_1()
-            .gap(px(1.));
-
-        if models.is_empty() {
-            menu = menu.child(
-                div()
-                    .w_full()
-                    .px_2()
-                    .py_1p5()
-                    .text_size(px(11.))
-                    .text_color(p.c(&p.text_muted))
-                    .child("Loading models..."),
-            );
-        } else {
-            for (m_idx, model_name) in models.into_iter().enumerate() {
-                let is_sel = model_name == props.model_name;
-                let row_bg = if is_sel { p.c(&p.accent_soft) } else { transparent_black() };
-                let hover_bg = p.c(&p.bg_hover);
-                let label_col = if is_sel { p.c(&p.text_primary) } else { p.c(&p.text_secondary) };
-                let target_model = model_name.clone();
-                menu = menu.child(
-                    div()
-                        .id(SharedString::from(format!("composer-model-opt-{}", m_idx)))
-                        .w_full()
-                        .h(px(26.))
-                        .px_2()
-                        .rounded(px(4.))
-                        .bg(row_bg)
-                        .hover(move |s| s.bg(hover_bg))
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            MODEL_DROPDOWN_OPEN.with(|open| open.set(false));
-                            MODEL_DROPDOWN_LEAF.with(|l| *l.borrow_mut() = None);
-                            this.open_dropdown = None;
-                            focus_composer_session(this, cx);
-                            this.select_model(target_model.clone(), cx);
-                        }))
-                        .child(
-                            div()
-                                .w(px(14.))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(is_sel, |d| d.child(icon("check", 12.0, p.c(&p.accent)))),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(label_col)
-                                .child(model_name),
-                        ),
-                );
-            }
-        }
-        card = card.child(menu);
-    }
+    // Model selector popover floats above the composer card (rendered on `outer` below).
 
 
     if !props.attachments.is_empty() {
@@ -698,13 +930,16 @@ pub fn render_composer(
     }
 
     // ---- 3. Input row + send/stop button ----
-    let textarea_el = Textarea::new(&state.input)
+    let textarea_el = Textarea::new(&leaf_input)
         .appearance(false)
         .bordered(false)
         .w_full()
         .min_h(px(36.))
         .text_size(px(13.));
 
+    let send_leaf_c = props.leaf_id.clone();
+    let send_agent_c = props.agent_idx;
+    let stop_agent_c = props.agent_idx;
     let send_btn = if props.is_running {
         let stop_hover_bg = p.c(&p.bg_hover);
         div()
@@ -738,18 +973,19 @@ pub fn render_composer(
             .flex()
             .items_center()
             .justify_center()
-            .on_click(cx.listener(|this, _, window, cx| {
-                let text = this.composer.input.read(cx).value().to_string();
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let leaf_input = input_entity_for_leaf(&send_leaf_c, send_agent_c, &this.composer, cx);
+                let text = leaf_input.read(cx).value().to_string();
                 if text.trim().is_empty() { return; }
-                this.submit_composer_text(&text, window, cx);
-                this.attachments.clear();
-                this.attachment_paths.clear();
-                *this.composer.menu_dismissed_for.borrow_mut() = None;
-                this.composer.menu_selected = 0;
-                this.composer.input.update(cx, |st, cx| {
-                    st.set_value("", window, cx);
-                    st.focus(window, cx);
-                });
+                this.submit_composer_text_for(&text, send_agent_c, window, cx);
+                if this.last_prompt_send_accepted {
+                    this.attachments.clear();
+                    this.attachment_paths.clear();
+                    leaf_input.update(cx, |st, cx| {
+                        st.set_value("", window, cx);
+                        st.focus(window, cx);
+                    });
+                }
                 cx.notify();
             }))
             .child(icon("send", 13.0, p.c(&p.bg_base)))
@@ -775,26 +1011,55 @@ pub fn render_composer(
     card = card.child(input_row);
 
     // ---- Slash completion menu (float above the composer card) ----
+    let outer_agent_idx = props.agent_idx;
+    let cap_leaf_id = props.leaf_id.clone();
+    let up_leaf_id = props.leaf_id.clone();
+    let down_leaf_id = props.leaf_id.clone();
+    let esc_leaf_id = props.leaf_id.clone();
     let mut outer = div()
-        .id("composer-root")
+        .id(SharedString::from(format!("composer-root-{}", props.leaf_id)))
         .w_full()
         .relative()
         .flex()
         .flex_col()
-        .capture_action(cx.listener(|this, _: &Enter, window, cx| {
-            let text = this.composer.input.read(cx).value().to_string();
-            if let Some((_, entries)) = slash_matches(&text) {
-                if menu_is_open(&this.composer, &text, &entries) {
+        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, window, cx| {
+            this.focus_composer_agent_in_window(outer_agent_idx, window, cx);
+        }))
+        .on_key_down(cx.listener(|_this, ev: &gpui_kit::KeyDownEvent, _w, cx| {
+            let ks = &ev.keystroke;
+            if ks.modifiers.alt && !ks.modifiers.control && !ks.modifiers.shift && ks.key.eq_ignore_ascii_case("s") {
+                let next = cycle_delivery_mode();
+                _this.bridge_state_label = format!("Delivery mode: {}", delivery_mode_short_label(next));
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }))
+        .capture_action(cx.listener(move |this, _: &Enter, window, cx| {
+            if crate::components::model_selector::is_model_selector_open() { cx.propagate(); return; }
+            let leaf_input = input_entity_for_leaf(&cap_leaf_id, outer_agent_idx, &this.composer, cx);
+            let text = leaf_input.read(cx).value().to_string();
+            if let Some((q, entries)) = slash_matches(&text) {
+                if !entries.is_empty() && menu_is_open(&this.composer, &text, &entries) {
                     let idx = this.composer.menu_selected.min(entries.len() - 1);
-                    let name = entries[idx].name.clone();
-                    choose_slash_command(this, window, cx, &name);
+                    let entry = &entries[idx];
+                    let is_exact_match = entry.name.eq_ignore_ascii_case(&q) || text.contains(char::is_whitespace);
+                    if is_exact_match {
+                        cx.propagate();
+                        return;
+                    }
+                    let name = entry.name.clone();
+                    choose_slash_command_for(this, &leaf_input, &name, window, cx);
                     cx.stop_propagation();
                     return;
                 }
             }
+            // Normal text or non-menu slash input: propagate Enter so Textarea submits via PressEnter
+            cx.propagate();
         }))
-        .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
-            let text = this.composer.input.read(cx).value().to_string();
+        .capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
+            if crate::components::model_selector::is_model_selector_open() { return; }
+            let leaf_input = input_entity_for_leaf(&up_leaf_id, outer_agent_idx, &this.composer, cx);
+            let text = leaf_input.read(cx).value().to_string();
             if let Some((_, entries)) = slash_matches(&text) {
                 if menu_is_open(&this.composer, &text, &entries) && !entries.is_empty() {
                     let len = entries.len();
@@ -805,8 +1070,10 @@ pub fn render_composer(
                 }
             }
         }))
-        .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
-            let text = this.composer.input.read(cx).value().to_string();
+        .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
+            if crate::components::model_selector::is_model_selector_open() { return; }
+            let leaf_input = input_entity_for_leaf(&down_leaf_id, outer_agent_idx, &this.composer, cx);
+            let text = leaf_input.read(cx).value().to_string();
             if let Some((_, entries)) = slash_matches(&text) {
                 if menu_is_open(&this.composer, &text, &entries) && !entries.is_empty() {
                     let len = entries.len();
@@ -817,8 +1084,9 @@ pub fn render_composer(
                 }
             }
         }))
-        .capture_action(cx.listener(|this, _: &Escape, _, cx| {
-            let text = this.composer.input.read(cx).value().to_string();
+        .capture_action(cx.listener(move |this, _: &Escape, _, cx| {
+            let leaf_input = input_entity_for_leaf(&esc_leaf_id, outer_agent_idx, &this.composer, cx);
+            let text = leaf_input.read(cx).value().to_string();
             let mut handled = false;
             if let Some((_, entries)) = slash_matches(&text) {
                 if menu_is_open(&this.composer, &text, &entries) {
@@ -831,6 +1099,7 @@ pub fn render_composer(
             }
             if !handled && MODEL_DROPDOWN_OPEN.with(|open| open.get()) {
                 MODEL_DROPDOWN_OPEN.with(|open| open.set(false));
+                crate::components::model_selector::set_model_selector_open(false);
                 MODEL_DROPDOWN_LEAF.with(|l| *l.borrow_mut() = None);
                 this.open_dropdown = None;
                 cx.notify();
@@ -874,6 +1143,7 @@ pub fn render_composer(
                 entry,
                 abs_idx == selected_idx,
                 abs_idx,
+                &leaf_input,
                 cx,
             ));
         }
@@ -881,7 +1151,101 @@ pub fn render_composer(
         outer = outer.child(menu);
     }
 
+    if model_dropdown_open {
+        let popover = div()
+            .absolute()
+            .bottom(px(78.))
+            .left(px(8.))
+            .right(px(8.))
+            .child(crate::components::model_selector::render_model_selector_popover(
+                crate::components::model_selector::POPOVER_WIDTH,
+                &props.model_name,
+                p,
+                cx,
+            ));
+        outer = outer.child(popover);
+    }
+
     state.menu_open.set(is_menu_open);
     outer.child(card).into_any_element()
 }
 
+
+
+/// Compact clickable pill showing the active delivery mode (Steer vs Queue) for streaming turns.
+pub fn delivery_mode_badge(
+    props: &ComposerProps,
+    p: &ThemePalette,
+    cx: &mut Context<crate::state::PrimeAgentApp>,
+) -> AnyElement {
+    let mode = current_delivery_mode();
+    let is_steer = mode == "steer";
+    let label = delivery_mode_short_label(mode);
+    let accent = p.c(&p.accent);
+    let idle_bg = p.c(&p.bg_hover);
+    let idle_fg = p.c(&p.text_secondary);
+    let bg = if is_steer { accent.opacity(0.18) } else { idle_bg };
+    let fg = if is_steer { accent } else { idle_fg };
+    let tooltip_text: SharedString = format!(
+        "Prompt delivery while agent is running: {} (click to switch, Alt+S, or /steer /queue)",
+        if is_steer { "Steer (interrupt current turn)" } else { "Queue (follow up after current turn)" }
+    )
+    .into();
+    let mut el = div()
+        .id(SharedString::from(format!("composer-delivery-mode-{}", props.leaf_id)))
+        .h(px(22.))
+        .px(px(7.))
+        .rounded(px(4.))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap_1()
+        .bg(bg)
+        .text_size(px(11.))
+        .text_color(fg)
+        .cursor_pointer()
+        .on_click(cx.listener(|this, _, _, cx| {
+            let next = cycle_delivery_mode();
+            this.bridge_state_label = format!(
+                "Delivery mode: {} ({})",
+                delivery_mode_short_label(next),
+                if next == "steer" { "interrupt now" } else { "queue after turn" }
+            );
+            cx.notify();
+        }))
+        .child(label);
+    el = el.tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tooltip_text.clone()).build(window, cx));
+    el.into_any_element()
+}
+
+#[cfg(test)]
+mod delivery_mode_tests {
+    use super::{current_delivery_mode, cycle_delivery_mode, delivery_mode_short_label, normalize_delivery_mode, set_delivery_mode};
+
+    #[test]
+    fn delivery_mode_switching_and_normalization() {
+        assert_eq!(set_delivery_mode("steer"), true);
+        assert_eq!(current_delivery_mode(), "steer");
+        assert_eq!(delivery_mode_short_label(current_delivery_mode()), "Steer");
+
+        assert_eq!(cycle_delivery_mode(), "followUp");
+        assert_eq!(current_delivery_mode(), "followUp");
+        assert_eq!(delivery_mode_short_label(current_delivery_mode()), "Queue");
+
+        assert_eq!(cycle_delivery_mode(), "steer");
+        assert_eq!(current_delivery_mode(), "steer");
+
+        assert_eq!(set_delivery_mode("queue"), true);
+        assert_eq!(current_delivery_mode(), "followUp");
+        assert_eq!(set_delivery_mode("bogus"), false);
+        assert_eq!(current_delivery_mode(), "followUp");
+        assert_eq!(normalize_delivery_mode("followUp"), Some("followUp"));
+        assert_eq!(normalize_delivery_mode("steer"), Some("steer"));
+
+        assert!(set_delivery_mode("steer"));
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+#[path = "composer_crash_tests.rs"]
+mod composer_crash_tests;

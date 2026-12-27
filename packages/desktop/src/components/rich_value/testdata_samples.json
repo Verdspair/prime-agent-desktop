@@ -1,0 +1,2297 @@
+{
+  "schemaVersion": 1,
+  "samples": [
+    {
+      "name": "nested_dict",
+      "richValue": {
+        "kind": "dict",
+        "typeName": "dict",
+        "preview": "{'name': '康康 \\'O\\\\\\'Reilly\\' \"double\"', 'count': 42, 'ratio': 3.14159, 'enabled': True, 'disabled': False, 'empty': None, 'tags': ['python', 'gui', 'tree'], ...",
+        "entries": [
+          {
+            "key": "name",
+            "keyRepr": "'name'",
+            "value": {
+              "kind": "str",
+              "typeName": "str",
+              "preview": "'康康 \\'O\\\\\\'Reilly\\' \"double\"'",
+              "value": "康康 'O\\'Reilly' \"double\"",
+              "truncated": false
+            }
+          },
+          {
+            "key": "count",
+            "keyRepr": "'count'",
+            "value": {
+              "kind": "number",
+              "typeName": "int",
+              "preview": "42",
+              "value": 42,
+              "truncated": false
+            }
+          },
+          {
+            "key": "ratio",
+            "keyRepr": "'ratio'",
+            "value": {
+              "kind": "number",
+              "typeName": "float",
+              "preview": "3.14159",
+              "value": 3.14159
+            }
+          },
+          {
+            "key": "enabled",
+            "keyRepr": "'enabled'",
+            "value": {
+              "kind": "bool",
+              "typeName": "bool",
+              "preview": "True",
+              "value": true
+            }
+          },
+          {
+            "key": "disabled",
+            "keyRepr": "'disabled'",
+            "value": {
+              "kind": "bool",
+              "typeName": "bool",
+              "preview": "False",
+              "value": false
+            }
+          },
+          {
+            "key": "empty",
+            "keyRepr": "'empty'",
+            "value": {
+              "kind": "none",
+              "typeName": "NoneType",
+              "preview": "None",
+              "value": null
+            }
+          },
+          {
+            "key": "tags",
+            "keyRepr": "'tags'",
+            "value": {
+              "kind": "list",
+              "typeName": "list",
+              "preview": "['python', 'gui', 'tree']",
+              "items": [
+                {
+                  "kind": "str",
+                  "typeName": "str",
+                  "preview": "'python'",
+                  "value": "python",
+                  "truncated": false
+                },
+                {
+                  "kind": "str",
+                  "typeName": "str",
+                  "preview": "'gui'",
+                  "value": "gui",
+                  "truncated": false
+                },
+                {
+                  "kind": "str",
+                  "typeName": "str",
+                  "preview": "'tree'",
+                  "value": "tree",
+                  "truncated": false
+                }
+              ],
+              "totalCount": 3,
+              "truncated": false
+            }
+          },
+          {
+            "key": "nested",
+            "keyRepr": "'nested'",
+            "value": {
+              "kind": "dict",
+              "typeName": "dict",
+              "preview": "{'inner': [{'k': (1, 2)}, {'s': {'y', 'x'}}]}",
+              "entries": [
+                {
+                  "key": "inner",
+                  "keyRepr": "'inner'",
+                  "value": {
+                    "kind": "list",
+                    "typeName": "list",
+                    "preview": "[{'k': (1, 2)}, {'s': {'y', 'x'}}]",
+                    "items": [
+                      {
+                        "kind": "dict",
+                        "typeName": "dict",
+                        "preview": "{'k': (1, 2)}",
+                        "entries": [
+                          {
+                            "key": "k",
+                            "keyRepr": "'k'",
+                            "value": {
+                              "kind": "tuple",
+                              "typeName": "tuple",
+                              "preview": "(1, 2)",
+                              "items": [
+                                {
+                                  "kind": "number",
+                                  "typeName": "int",
+                                  "preview": "1",
+                                  "value": 1,
+                                  "truncated": false
+                                },
+                                {
+                                  "kind": "number",
+                                  "typeName": "int",
+                                  "preview": "2",
+                                  "value": 2,
+                                  "truncated": false
+                                }
+                              ],
+                              "totalCount": 2,
+                              "truncated": false
+                            }
+                          }
+                        ],
+                        "totalCount": 1,
+                        "truncated": false
+                      },
+                      {
+                        "kind": "dict",
+                        "typeName": "dict",
+                        "preview": "{'s': {'y', 'x'}}",
+                        "entries": [
+                          {
+                            "key": "s",
+                            "keyRepr": "'s'",
+                            "value": {
+                              "kind": "set",
+                              "typeName": "set",
+                              "preview": "{'y', 'x'}",
+                              "items": [
+                                {
+                                  "kind": "str",
+                                  "typeName": "str",
+                                  "preview": "'y'",
+                                  "value": "y",
+                                  "truncated": false
+                                },
+                                {
+                                  "kind": "str",
+                                  "typeName": "str",
+                                  "preview": "'x'",
+                                  "value": "x",
+                                  "truncated": false
+                                }
+                              ],
+                              "totalCount": 2,
+                              "truncated": false
+                            }
+                          }
+                        ],
+                        "totalCount": 1,
+                        "truncated": false
+                      }
+                    ],
+                    "totalCount": 2,
+                    "truncated": false
+                  }
+                }
+              ],
+              "totalCount": 1,
+              "truncated": false
+            }
+          }
+        ],
+        "totalCount": 8,
+        "truncated": false
+      }
+    },
+    {
+      "name": "dataclass",
+      "richValue": {
+        "kind": "object",
+        "typeName": "__main__.UserProfile",
+        "preview": "UserProfile(name='Alice', age=31, tags=['admin', 'dev'], active=True, created_at=datetime.datetime(2026, 12, 20, 9, 30), secret=b'\\x00\\xffhello')",
+        "entries": [
+          {
+            "key": "name",
+            "keyRepr": "name",
+            "value": {
+              "kind": "str",
+              "typeName": "str",
+              "preview": "'Alice'",
+              "value": "Alice",
+              "truncated": false
+            }
+          },
+          {
+            "key": "age",
+            "keyRepr": "age",
+            "value": {
+              "kind": "number",
+              "typeName": "int",
+              "preview": "31",
+              "value": 31,
+              "truncated": false
+            }
+          },
+          {
+            "key": "tags",
+            "keyRepr": "tags",
+            "value": {
+              "kind": "list",
+              "typeName": "list",
+              "preview": "['admin', 'dev']",
+              "items": [
+                {
+                  "kind": "str",
+                  "typeName": "str",
+                  "preview": "'admin'",
+                  "value": "admin",
+                  "truncated": false
+                },
+                {
+                  "kind": "str",
+                  "typeName": "str",
+                  "preview": "'dev'",
+                  "value": "dev",
+                  "truncated": false
+                }
+              ],
+              "totalCount": 2,
+              "truncated": false
+            }
+          },
+          {
+            "key": "active",
+            "keyRepr": "active",
+            "value": {
+              "kind": "bool",
+              "typeName": "bool",
+              "preview": "True",
+              "value": true
+            }
+          },
+          {
+            "key": "created_at",
+            "keyRepr": "created_at",
+            "value": {
+              "kind": "str",
+              "typeName": "datetime.datetime",
+              "preview": "datetime.datetime(2026, 12, 20, 9, 30)",
+              "value": "2026-12-20 09:30:00",
+              "displayValue": "2026-12-20 09:30:00"
+            }
+          },
+          {
+            "key": "secret",
+            "keyRepr": "secret",
+            "value": {
+              "kind": "raw",
+              "typeName": "bytes",
+              "preview": "b'\\x00\\xffhello'",
+              "rawText": "b'00ff68656c6c6f' (7 bytes)"
+            }
+          }
+        ],
+        "totalCount": 6,
+        "truncated": false,
+        "isDataclass": true
+      }
+    },
+    {
+      "name": "plain_object",
+      "richValue": {
+        "kind": "object",
+        "typeName": "__main__.PlainBox",
+        "preview": "<__main__.PlainBox object at 0x000002343415EC90>",
+        "entries": [
+          {
+            "key": "title",
+            "keyRepr": "title",
+            "value": {
+              "kind": "str",
+              "typeName": "str",
+              "preview": "'hello \\'world\\' \"quoted\"'",
+              "value": "hello 'world' \"quoted\"",
+              "truncated": false
+            }
+          },
+          {
+            "key": "values",
+            "keyRepr": "values",
+            "value": {
+              "kind": "list",
+              "typeName": "list",
+              "preview": "[1, 2, 3]",
+              "items": [
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "1",
+                  "value": 1,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "2",
+                  "value": 2,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "3",
+                  "value": 3,
+                  "truncated": false
+                }
+              ],
+              "totalCount": 3,
+              "truncated": false
+            }
+          },
+          {
+            "key": "meta",
+            "keyRepr": "meta",
+            "value": {
+              "kind": "dict",
+              "typeName": "dict",
+              "preview": "{'ok': True, 'nothing': None}",
+              "entries": [
+                {
+                  "key": "ok",
+                  "keyRepr": "'ok'",
+                  "value": {
+                    "kind": "bool",
+                    "typeName": "bool",
+                    "preview": "True",
+                    "value": true
+                  }
+                },
+                {
+                  "key": "nothing",
+                  "keyRepr": "'nothing'",
+                  "value": {
+                    "kind": "none",
+                    "typeName": "NoneType",
+                    "preview": "None",
+                    "value": null
+                  }
+                }
+              ],
+              "totalCount": 2,
+              "truncated": false
+            }
+          }
+        ],
+        "totalCount": 3,
+        "truncated": false
+      }
+    },
+    {
+      "name": "special_scalars",
+      "richValue": {
+        "kind": "dict",
+        "typeName": "dict",
+        "preview": "{'when': datetime.datetime(2026, 12, 20, 12, 0), 'raw_bytes': b'\\x00\\x01\\x02\\xff', 'a_set': {1, 2, 3}, 'a_tuple': (10, 'twenty', None), 'big_list': [0, 1, 2,...",
+        "entries": [
+          {
+            "key": "when",
+            "keyRepr": "'when'",
+            "value": {
+              "kind": "str",
+              "typeName": "datetime.datetime",
+              "preview": "datetime.datetime(2026, 12, 20, 12, 0)",
+              "value": "2026-12-20 12:00:00",
+              "displayValue": "2026-12-20 12:00:00"
+            }
+          },
+          {
+            "key": "raw_bytes",
+            "keyRepr": "'raw_bytes'",
+            "value": {
+              "kind": "raw",
+              "typeName": "bytes",
+              "preview": "b'\\x00\\x01\\x02\\xff'",
+              "rawText": "b'000102ff' (4 bytes)"
+            }
+          },
+          {
+            "key": "a_set",
+            "keyRepr": "'a_set'",
+            "value": {
+              "kind": "set",
+              "typeName": "set",
+              "preview": "{1, 2, 3}",
+              "items": [
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "1",
+                  "value": 1,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "2",
+                  "value": 2,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "3",
+                  "value": 3,
+                  "truncated": false
+                }
+              ],
+              "totalCount": 3,
+              "truncated": false
+            }
+          },
+          {
+            "key": "a_tuple",
+            "keyRepr": "'a_tuple'",
+            "value": {
+              "kind": "tuple",
+              "typeName": "tuple",
+              "preview": "(10, 'twenty', None)",
+              "items": [
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "10",
+                  "value": 10,
+                  "truncated": false
+                },
+                {
+                  "kind": "str",
+                  "typeName": "str",
+                  "preview": "'twenty'",
+                  "value": "twenty",
+                  "truncated": false
+                },
+                {
+                  "kind": "none",
+                  "typeName": "NoneType",
+                  "preview": "None",
+                  "value": null
+                }
+              ],
+              "totalCount": 3,
+              "truncated": false
+            }
+          },
+          {
+            "key": "big_list",
+            "keyRepr": "'big_list'",
+            "value": {
+              "kind": "list",
+              "typeName": "list",
+              "preview": "list of 120 items ([...)",
+              "items": [
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "0",
+                  "value": 0,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "1",
+                  "value": 1,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "2",
+                  "value": 2,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "3",
+                  "value": 3,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "4",
+                  "value": 4,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "5",
+                  "value": 5,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "6",
+                  "value": 6,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "7",
+                  "value": 7,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "8",
+                  "value": 8,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "9",
+                  "value": 9,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "10",
+                  "value": 10,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "11",
+                  "value": 11,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "12",
+                  "value": 12,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "13",
+                  "value": 13,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "14",
+                  "value": 14,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "15",
+                  "value": 15,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "16",
+                  "value": 16,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "17",
+                  "value": 17,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "18",
+                  "value": 18,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "19",
+                  "value": 19,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "20",
+                  "value": 20,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "21",
+                  "value": 21,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "22",
+                  "value": 22,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "23",
+                  "value": 23,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "24",
+                  "value": 24,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "25",
+                  "value": 25,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "26",
+                  "value": 26,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "27",
+                  "value": 27,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "28",
+                  "value": 28,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "29",
+                  "value": 29,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "30",
+                  "value": 30,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "31",
+                  "value": 31,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "32",
+                  "value": 32,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "33",
+                  "value": 33,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "34",
+                  "value": 34,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "35",
+                  "value": 35,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "36",
+                  "value": 36,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "37",
+                  "value": 37,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "38",
+                  "value": 38,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "39",
+                  "value": 39,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "40",
+                  "value": 40,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "41",
+                  "value": 41,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "42",
+                  "value": 42,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "43",
+                  "value": 43,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "44",
+                  "value": 44,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "45",
+                  "value": 45,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "46",
+                  "value": 46,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "47",
+                  "value": 47,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "48",
+                  "value": 48,
+                  "truncated": false
+                },
+                {
+                  "kind": "number",
+                  "typeName": "int",
+                  "preview": "49",
+                  "value": 49,
+                  "truncated": false
+                }
+              ],
+              "totalCount": 120,
+              "truncated": true
+            }
+          }
+        ],
+        "totalCount": 5,
+        "truncated": false
+      }
+    },
+    {
+      "name": "circular_dict",
+      "richValue": {
+        "kind": "dict",
+        "typeName": "dict",
+        "preview": "{'name': 'cycle', 'self': {...}}",
+        "entries": [
+          {
+            "key": "name",
+            "keyRepr": "'name'",
+            "value": {
+              "kind": "str",
+              "typeName": "str",
+              "preview": "'cycle'",
+              "value": "cycle",
+              "truncated": false
+            }
+          },
+          {
+            "key": "self",
+            "keyRepr": "'self'",
+            "value": {
+              "kind": "raw",
+              "typeName": "dict",
+              "preview": "<circular reference>",
+              "circular": true
+            }
+          }
+        ],
+        "totalCount": 2,
+        "truncated": false
+      }
+    },
+    {
+      "name": "pandas_dataframe",
+      "richValue": {
+        "kind": "table",
+        "typeName": "pandas.DataFrame",
+        "preview": "DataFrame(75 rows x 4 cols)",
+        "shape": "75x4",
+        "columns": [
+          "id",
+          "name",
+          "score",
+          "active"
+        ],
+        "rows": [
+          [
+            "0",
+            "item_0",
+            "0",
+            "True"
+          ],
+          [
+            "1",
+            "item_1",
+            "1.25",
+            "False"
+          ],
+          [
+            "2",
+            "item_2",
+            "2.5",
+            "True"
+          ],
+          [
+            "3",
+            "item_3",
+            "3.75",
+            "False"
+          ],
+          [
+            "4",
+            "item_4",
+            "5",
+            "True"
+          ],
+          [
+            "5",
+            "item_5",
+            "6.25",
+            "False"
+          ],
+          [
+            "6",
+            "item_6",
+            "7.5",
+            "True"
+          ],
+          [
+            "7",
+            "item_7",
+            "8.75",
+            "False"
+          ],
+          [
+            "8",
+            "item_8",
+            "10",
+            "True"
+          ],
+          [
+            "9",
+            "item_9",
+            "11.25",
+            "False"
+          ],
+          [
+            "10",
+            "item_10",
+            "12.5",
+            "True"
+          ],
+          [
+            "11",
+            "item_11",
+            "13.75",
+            "False"
+          ],
+          [
+            "12",
+            "item_12",
+            "15",
+            "True"
+          ],
+          [
+            "13",
+            "item_13",
+            "16.25",
+            "False"
+          ],
+          [
+            "14",
+            "item_14",
+            "17.5",
+            "True"
+          ],
+          [
+            "15",
+            "item_15",
+            "18.75",
+            "False"
+          ],
+          [
+            "16",
+            "item_16",
+            "20",
+            "True"
+          ],
+          [
+            "17",
+            "item_17",
+            "21.25",
+            "False"
+          ],
+          [
+            "18",
+            "item_18",
+            "22.5",
+            "True"
+          ],
+          [
+            "19",
+            "item_19",
+            "23.75",
+            "False"
+          ],
+          [
+            "20",
+            "item_20",
+            "25",
+            "True"
+          ],
+          [
+            "21",
+            "item_21",
+            "26.25",
+            "False"
+          ],
+          [
+            "22",
+            "item_22",
+            "27.5",
+            "True"
+          ],
+          [
+            "23",
+            "item_23",
+            "28.75",
+            "False"
+          ],
+          [
+            "24",
+            "item_24",
+            "30",
+            "True"
+          ],
+          [
+            "25",
+            "item_25",
+            "31.25",
+            "False"
+          ],
+          [
+            "26",
+            "item_26",
+            "32.5",
+            "True"
+          ],
+          [
+            "27",
+            "item_27",
+            "33.75",
+            "False"
+          ],
+          [
+            "28",
+            "item_28",
+            "35",
+            "True"
+          ],
+          [
+            "29",
+            "item_29",
+            "36.25",
+            "False"
+          ],
+          [
+            "30",
+            "item_30",
+            "37.5",
+            "True"
+          ],
+          [
+            "31",
+            "item_31",
+            "38.75",
+            "False"
+          ],
+          [
+            "32",
+            "item_32",
+            "40",
+            "True"
+          ],
+          [
+            "33",
+            "item_33",
+            "41.25",
+            "False"
+          ],
+          [
+            "34",
+            "item_34",
+            "42.5",
+            "True"
+          ],
+          [
+            "35",
+            "item_35",
+            "43.75",
+            "False"
+          ],
+          [
+            "36",
+            "item_36",
+            "45",
+            "True"
+          ],
+          [
+            "37",
+            "item_37",
+            "46.25",
+            "False"
+          ],
+          [
+            "38",
+            "item_38",
+            "47.5",
+            "True"
+          ],
+          [
+            "39",
+            "item_39",
+            "48.75",
+            "False"
+          ],
+          [
+            "40",
+            "item_40",
+            "50",
+            "True"
+          ],
+          [
+            "41",
+            "item_41",
+            "51.25",
+            "False"
+          ],
+          [
+            "42",
+            "item_42",
+            "52.5",
+            "True"
+          ],
+          [
+            "43",
+            "item_43",
+            "53.75",
+            "False"
+          ],
+          [
+            "44",
+            "item_44",
+            "55",
+            "True"
+          ],
+          [
+            "45",
+            "item_45",
+            "56.25",
+            "False"
+          ],
+          [
+            "46",
+            "item_46",
+            "57.5",
+            "True"
+          ],
+          [
+            "47",
+            "item_47",
+            "58.75",
+            "False"
+          ],
+          [
+            "48",
+            "item_48",
+            "60",
+            "True"
+          ],
+          [
+            "49",
+            "item_49",
+            "61.25",
+            "False"
+          ]
+        ],
+        "totalRows": 75,
+        "totalCols": 4,
+        "truncated": true
+      }
+    },
+    {
+      "name": "pandas_series",
+      "richValue": {
+        "kind": "table",
+        "typeName": "pandas.Series",
+        "preview": "Series(len=75, name='score')",
+        "columns": [
+          "index",
+          "score"
+        ],
+        "rows": [
+          [
+            "0",
+            "0"
+          ],
+          [
+            "1",
+            "1.25"
+          ],
+          [
+            "2",
+            "2.5"
+          ],
+          [
+            "3",
+            "3.75"
+          ],
+          [
+            "4",
+            "5"
+          ],
+          [
+            "5",
+            "6.25"
+          ],
+          [
+            "6",
+            "7.5"
+          ],
+          [
+            "7",
+            "8.75"
+          ],
+          [
+            "8",
+            "10"
+          ],
+          [
+            "9",
+            "11.25"
+          ],
+          [
+            "10",
+            "12.5"
+          ],
+          [
+            "11",
+            "13.75"
+          ],
+          [
+            "12",
+            "15"
+          ],
+          [
+            "13",
+            "16.25"
+          ],
+          [
+            "14",
+            "17.5"
+          ],
+          [
+            "15",
+            "18.75"
+          ],
+          [
+            "16",
+            "20"
+          ],
+          [
+            "17",
+            "21.25"
+          ],
+          [
+            "18",
+            "22.5"
+          ],
+          [
+            "19",
+            "23.75"
+          ],
+          [
+            "20",
+            "25"
+          ],
+          [
+            "21",
+            "26.25"
+          ],
+          [
+            "22",
+            "27.5"
+          ],
+          [
+            "23",
+            "28.75"
+          ],
+          [
+            "24",
+            "30"
+          ],
+          [
+            "25",
+            "31.25"
+          ],
+          [
+            "26",
+            "32.5"
+          ],
+          [
+            "27",
+            "33.75"
+          ],
+          [
+            "28",
+            "35"
+          ],
+          [
+            "29",
+            "36.25"
+          ],
+          [
+            "30",
+            "37.5"
+          ],
+          [
+            "31",
+            "38.75"
+          ],
+          [
+            "32",
+            "40"
+          ],
+          [
+            "33",
+            "41.25"
+          ],
+          [
+            "34",
+            "42.5"
+          ],
+          [
+            "35",
+            "43.75"
+          ],
+          [
+            "36",
+            "45"
+          ],
+          [
+            "37",
+            "46.25"
+          ],
+          [
+            "38",
+            "47.5"
+          ],
+          [
+            "39",
+            "48.75"
+          ],
+          [
+            "40",
+            "50"
+          ],
+          [
+            "41",
+            "51.25"
+          ],
+          [
+            "42",
+            "52.5"
+          ],
+          [
+            "43",
+            "53.75"
+          ],
+          [
+            "44",
+            "55"
+          ],
+          [
+            "45",
+            "56.25"
+          ],
+          [
+            "46",
+            "57.5"
+          ],
+          [
+            "47",
+            "58.75"
+          ],
+          [
+            "48",
+            "60"
+          ],
+          [
+            "49",
+            "61.25"
+          ]
+        ],
+        "totalRows": 75,
+        "totalCols": 2,
+        "truncated": true
+      }
+    },
+    {
+      "name": "numpy_1d",
+      "richValue": {
+        "kind": "list",
+        "typeName": "numpy.ndarray",
+        "preview": "ndarray(80, int64)",
+        "shape": "80",
+        "dtype": "int64",
+        "items": [
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "0",
+            "value": 0,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "1",
+            "value": 1,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "2",
+            "value": 2,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "3",
+            "value": 3,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "4",
+            "value": 4,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "5",
+            "value": 5,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "6",
+            "value": 6,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "7",
+            "value": 7,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "8",
+            "value": 8,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "9",
+            "value": 9,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "10",
+            "value": 10,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "11",
+            "value": 11,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "12",
+            "value": 12,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "13",
+            "value": 13,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "14",
+            "value": 14,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "15",
+            "value": 15,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "16",
+            "value": 16,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "17",
+            "value": 17,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "18",
+            "value": 18,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "19",
+            "value": 19,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "20",
+            "value": 20,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "21",
+            "value": 21,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "22",
+            "value": 22,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "23",
+            "value": 23,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "24",
+            "value": 24,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "25",
+            "value": 25,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "26",
+            "value": 26,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "27",
+            "value": 27,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "28",
+            "value": 28,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "29",
+            "value": 29,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "30",
+            "value": 30,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "31",
+            "value": 31,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "32",
+            "value": 32,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "33",
+            "value": 33,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "34",
+            "value": 34,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "35",
+            "value": 35,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "36",
+            "value": 36,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "37",
+            "value": 37,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "38",
+            "value": 38,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "39",
+            "value": 39,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "40",
+            "value": 40,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "41",
+            "value": 41,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "42",
+            "value": 42,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "43",
+            "value": 43,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "44",
+            "value": 44,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "45",
+            "value": 45,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "46",
+            "value": 46,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "47",
+            "value": 47,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "48",
+            "value": 48,
+            "truncated": false
+          },
+          {
+            "kind": "number",
+            "typeName": "int",
+            "preview": "49",
+            "value": 49,
+            "truncated": false
+          }
+        ],
+        "totalCount": 80,
+        "truncated": true
+      }
+    },
+    {
+      "name": "numpy_2d",
+      "richValue": {
+        "kind": "table",
+        "typeName": "numpy.ndarray",
+        "preview": "ndarray(6x10, int64)",
+        "shape": "6x10",
+        "columns": [
+          "0",
+          "1",
+          "2",
+          "3",
+          "4",
+          "5",
+          "6",
+          "7",
+          "8",
+          "9"
+        ],
+        "rows": [
+          [
+            "0",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9"
+          ],
+          [
+            "10",
+            "11",
+            "12",
+            "13",
+            "14",
+            "15",
+            "16",
+            "17",
+            "18",
+            "19"
+          ],
+          [
+            "20",
+            "21",
+            "22",
+            "23",
+            "24",
+            "25",
+            "26",
+            "27",
+            "28",
+            "29"
+          ],
+          [
+            "30",
+            "31",
+            "32",
+            "33",
+            "34",
+            "35",
+            "36",
+            "37",
+            "38",
+            "39"
+          ],
+          [
+            "40",
+            "41",
+            "42",
+            "43",
+            "44",
+            "45",
+            "46",
+            "47",
+            "48",
+            "49"
+          ],
+          [
+            "50",
+            "51",
+            "52",
+            "53",
+            "54",
+            "55",
+            "56",
+            "57",
+            "58",
+            "59"
+          ]
+        ],
+        "totalRows": 6,
+        "totalCols": 10,
+        "truncated": false
+      }
+    },
+    {
+      "name": "pil_image",
+      "richValue": {
+        "kind": "image",
+        "typeName": "PIL.Image.Image",
+        "preview": "<PIL.Image.Image 24x16>",
+        "sizeLabel": "24x16",
+        "image": {
+          "mimeType": "image/png",
+          "dataBase64": "iVBORw0KGgoAAAANSUhEUgAAABgAAAAQCAIAAACDRijCAAAAI0lEQVR4nGO0WXCJgRqAiSqmMIwaRAwYDWzCYDSMCIPBF0YA8+cBzl02a+0AAAAASUVORK5CYII="
+        }
+      }
+    },
+    {
+      "name": "matplotlib_figure",
+      "richValue": {
+        "kind": "image",
+        "typeName": "matplotlib.figure.Figure",
+        "preview": "<matplotlib.figure.Figure>",
+        "sizeLabel": "",
+        "image": {
+          "mimeType": "image/png",
+          "dataBase64": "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"
+        }
+      }
+    }
+  ],
+  "stdoutCases": [
+    {
+      "name": "pure_print",
+      "input": "{'a': 1, 'b': [True, False, None], 'c': (1, 2), 's': \"it\\'s\"}",
+      "analysis": {
+        "modeSuggestion": "structured",
+        "structured": {
+          "kind": "dict",
+          "typeName": "dict",
+          "preview": "{'a': 1, 'b': [True, False, None], 'c': (1, 2), 's': \"it's\"}",
+          "entries": [
+            {
+              "key": "a",
+              "keyRepr": "'a'",
+              "value": {
+                "kind": "number",
+                "typeName": "int",
+                "preview": "1",
+                "value": 1,
+                "truncated": false
+              }
+            },
+            {
+              "key": "b",
+              "keyRepr": "'b'",
+              "value": {
+                "kind": "list",
+                "typeName": "list",
+                "preview": "[True, False, None]",
+                "items": [
+                  {
+                    "kind": "bool",
+                    "typeName": "bool",
+                    "preview": "True",
+                    "value": true
+                  },
+                  {
+                    "kind": "bool",
+                    "typeName": "bool",
+                    "preview": "False",
+                    "value": false
+                  },
+                  {
+                    "kind": "none",
+                    "typeName": "NoneType",
+                    "preview": "None",
+                    "value": null
+                  }
+                ],
+                "totalCount": 3,
+                "truncated": false
+              }
+            },
+            {
+              "key": "c",
+              "keyRepr": "'c'",
+              "value": {
+                "kind": "tuple",
+                "typeName": "tuple",
+                "preview": "(1, 2)",
+                "items": [
+                  {
+                    "kind": "number",
+                    "typeName": "int",
+                    "preview": "1",
+                    "value": 1,
+                    "truncated": false
+                  },
+                  {
+                    "kind": "number",
+                    "typeName": "int",
+                    "preview": "2",
+                    "value": 2,
+                    "truncated": false
+                  }
+                ],
+                "totalCount": 2,
+                "truncated": false
+              }
+            },
+            {
+              "key": "s",
+              "keyRepr": "'s'",
+              "value": {
+                "kind": "str",
+                "typeName": "str",
+                "preview": "\"it's\"",
+                "value": "it's",
+                "truncated": false
+              }
+            }
+          ],
+          "totalCount": 4,
+          "truncated": false
+        },
+        "segments": [
+          {
+            "type": "rich",
+            "rawText": "{'a': 1, 'b': [True, False, None], 'c': (1, 2), 's': \"it\\'s\"}",
+            "value": {
+              "kind": "dict",
+              "typeName": "dict",
+              "preview": "{'a': 1, 'b': [True, False, None], 'c': (1, 2), 's': \"it's\"}",
+              "entries": [
+                {
+                  "key": "a",
+                  "keyRepr": "'a'",
+                  "value": {
+                    "kind": "number",
+                    "typeName": "int",
+                    "preview": "1",
+                    "value": 1,
+                    "truncated": false
+                  }
+                },
+                {
+                  "key": "b",
+                  "keyRepr": "'b'",
+                  "value": {
+                    "kind": "list",
+                    "typeName": "list",
+                    "preview": "[True, False, None]",
+                    "items": [
+                      {
+                        "kind": "bool",
+                        "typeName": "bool",
+                        "preview": "True",
+                        "value": true
+                      },
+                      {
+                        "kind": "bool",
+                        "typeName": "bool",
+                        "preview": "False",
+                        "value": false
+                      },
+                      {
+                        "kind": "none",
+                        "typeName": "NoneType",
+                        "preview": "None",
+                        "value": null
+                      }
+                    ],
+                    "totalCount": 3,
+                    "truncated": false
+                  }
+                },
+                {
+                  "key": "c",
+                  "keyRepr": "'c'",
+                  "value": {
+                    "kind": "tuple",
+                    "typeName": "tuple",
+                    "preview": "(1, 2)",
+                    "items": [
+                      {
+                        "kind": "number",
+                        "typeName": "int",
+                        "preview": "1",
+                        "value": 1,
+                        "truncated": false
+                      },
+                      {
+                        "kind": "number",
+                        "typeName": "int",
+                        "preview": "2",
+                        "value": 2,
+                        "truncated": false
+                      }
+                    ],
+                    "totalCount": 2,
+                    "truncated": false
+                  }
+                },
+                {
+                  "key": "s",
+                  "keyRepr": "'s'",
+                  "value": {
+                    "kind": "str",
+                    "typeName": "str",
+                    "preview": "\"it's\"",
+                    "value": "it's",
+                    "truncated": false
+                  }
+                }
+              ],
+              "totalCount": 4,
+              "truncated": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "mixed_print",
+      "input": "name = 'test'\ndetails = {\n    'user': \"O'Neil\",\n    'flags': [True, False, None],\n    'coords': (3, 4),\n    'nested': {'inner': [1, 2, {'x': 'y'}]},\n}\nsaved = True\n",
+      "analysis": {
+        "modeSuggestion": "raw",
+        "structured": null,
+        "segments": [
+          {
+            "type": "text",
+            "text": "name = 'test'\ndetails = "
+          },
+          {
+            "type": "rich",
+            "rawText": "{\n    'user': \"O'Neil\",\n    'flags': [True, False, None],\n    'coords': (3, 4),\n    'nested': {'inner': [1, 2, {'x': 'y'}]},\n}",
+            "value": {
+              "kind": "dict",
+              "typeName": "dict",
+              "preview": "{'user': \"O'Neil\", 'flags': [True, False, None], 'coords': (3, 4), 'nested': {'inner': [1, 2, {'x': 'y'}]}}",
+              "entries": [
+                {
+                  "key": "user",
+                  "keyRepr": "'user'",
+                  "value": {
+                    "kind": "str",
+                    "typeName": "str",
+                    "preview": "\"O'Neil\"",
+                    "value": "O'Neil",
+                    "truncated": false
+                  }
+                },
+                {
+                  "key": "flags",
+                  "keyRepr": "'flags'",
+                  "value": {
+                    "kind": "list",
+                    "typeName": "list",
+                    "preview": "[True, False, None]",
+                    "items": [
+                      {
+                        "kind": "bool",
+                        "typeName": "bool",
+                        "preview": "True",
+                        "value": true
+                      },
+                      {
+                        "kind": "bool",
+                        "typeName": "bool",
+                        "preview": "False",
+                        "value": false
+                      },
+                      {
+                        "kind": "none",
+                        "typeName": "NoneType",
+                        "preview": "None",
+                        "value": null
+                      }
+                    ],
+                    "totalCount": 3,
+                    "truncated": false
+                  }
+                },
+                {
+                  "key": "coords",
+                  "keyRepr": "'coords'",
+                  "value": {
+                    "kind": "tuple",
+                    "typeName": "tuple",
+                    "preview": "(3, 4)",
+                    "items": [
+                      {
+                        "kind": "number",
+                        "typeName": "int",
+                        "preview": "3",
+                        "value": 3,
+                        "truncated": false
+                      },
+                      {
+                        "kind": "number",
+                        "typeName": "int",
+                        "preview": "4",
+                        "value": 4,
+                        "truncated": false
+                      }
+                    ],
+                    "totalCount": 2,
+                    "truncated": false
+                  }
+                },
+                {
+                  "key": "nested",
+                  "keyRepr": "'nested'",
+                  "value": {
+                    "kind": "dict",
+                    "typeName": "dict",
+                    "preview": "{'inner': [1, 2, {'x': 'y'}]}",
+                    "entries": [
+                      {
+                        "key": "inner",
+                        "keyRepr": "'inner'",
+                        "value": {
+                          "kind": "list",
+                          "typeName": "list",
+                          "preview": "[1, 2, {'x': 'y'}]",
+                          "items": [
+                            {
+                              "kind": "number",
+                              "typeName": "int",
+                              "preview": "1",
+                              "value": 1,
+                              "truncated": false
+                            },
+                            {
+                              "kind": "number",
+                              "typeName": "int",
+                              "preview": "2",
+                              "value": 2,
+                              "truncated": false
+                            },
+                            {
+                              "kind": "dict",
+                              "typeName": "dict",
+                              "preview": "{'x': 'y'}",
+                              "entries": [
+                                {
+                                  "key": "x",
+                                  "keyRepr": "'x'",
+                                  "value": {
+                                    "kind": "str",
+                                    "typeName": "str",
+                                    "preview": "'y'",
+                                    "value": "y",
+                                    "truncated": false
+                                  }
+                                }
+                              ],
+                              "totalCount": 1,
+                              "truncated": false
+                            }
+                          ],
+                          "totalCount": 3,
+                          "truncated": false
+                        }
+                      }
+                    ],
+                    "totalCount": 1,
+                    "truncated": false
+                  }
+                }
+              ],
+              "totalCount": 4,
+              "truncated": false
+            }
+          },
+          {
+            "type": "text",
+            "text": "\nsaved = True\n"
+          }
+        ]
+      }
+    },
+    {
+      "name": "plain_log",
+      "input": "2026-12-20 10:00:00 [INFO] Starting worker pool (size=8)\n[worker-1] {\"json\": true} plain log line\nTraceback (most recent call last):\n  File \"app.py\", line 12, in <module>\n    main()\nValueError: invalid literal for int() with base 10: 'abc'\nstatus: [ok]\nvalues = []\n",
+      "analysis": {
+        "modeSuggestion": "raw",
+        "structured": null,
+        "segments": [
+          {
+            "type": "text",
+            "text": "2026-12-20 10:00:00 [INFO] Starting worker pool (size=8)\n[worker-1] {\"json\": true} plain log line\nTraceback (most recent call last):\n  File \"app.py\", line 12, in <module>\n    main()\nValueError: invalid literal for int() with base 10: 'abc'\nstatus: [ok]\nvalues = []\n"
+          }
+        ]
+      }
+    }
+  ],
+  "legacyInspectDetail": {
+    "name": "legacy",
+    "type": "dict",
+    "typeName": "dict",
+    "repr": "{'x': 1}",
+    "reprPreview": "{'x': 1}",
+    "kind": "other",
+    "value": {
+      "x": 1,
+      "y": [
+        1,
+        2
+      ]
+    }
+  }
+}
