@@ -201,6 +201,9 @@ The portable archive `prime-agent-desktop-0.9.9-win-x64.zip` is written with `pr
 | --- | --- |
 | `Alt+1` / `Alt+2` / `Alt+3` | Apply **Focus** / **Command** / **Debug** layout preset |
 | `Alt+/` | Toggle the left agent sidebar |
+| `Alt+D` / `Alt+Shift+D` | Split current pane right / down |
+| `Ctrl+W` | Close focused pane view (session stays alive) |
+| `Ctrl+Alt+Z` | Restore current layout preset panes |
 | `Ctrl+,` | Open or close Settings (themes, fonts, click behavior) |
 | `Ctrl+Shift+T` | Cycle loaded JSON themes |
 | `Ctrl` / `Shift` (hold while clicking sidebar row) | Temporarily override configured click behavior (new split / focus override) |
@@ -211,7 +214,7 @@ The portable archive `prime-agent-desktop-0.9.9-win-x64.zip` is written with `pr
 | `1` or double-click (Lightbox) | Toggle 1:1 native size vs fit |
 | `Escape` | Close the active modal or image Lightbox |
 
-Mouse actions: drag pane headers or splitters to rearrange or resize, use the lock toggle on a pane header to lock its target, and use zoom on a pane header to maximize or restore it.
+Mouse actions: use the lock toggle on a tool pane header to pin its Inspect target, and use the zoom button on a pane header to maximize or restore it within the window.
 
 ---
 
