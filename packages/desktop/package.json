@@ -1,0 +1,9 @@
+{
+  "name": "prime-agent-desktop",
+  "version": "0.9.9",
+  "private": true,
+  "scripts": {
+    "build": "powershell -ExecutionPolicy Bypass -File ./scripts/build-release.ps1",
+    "test": "rustup run nightly-2026-10-31 cargo test --features test-support --lib"
+  }
+}

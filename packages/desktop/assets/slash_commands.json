@@ -1,0 +1,247 @@
+[
+ {
+  "name": "py",
+  "description": "Run Python directly in the persistent kernel (no model call)",
+  "hint": "<code>"
+ },
+ {
+  "name": "layout",
+  "description": "Switch tiling layout preset (focus / command / debug)",
+  "hint": "[preset]"
+ },
+ {
+  "name": "agent",
+  "description": "Focus or open another agent in a pane",
+  "hint": "[name]"
+ },
+ {
+  "name": "settings",
+  "description": "Open settings menu",
+  "hint": ""
+ },
+ {
+  "name": "model",
+  "description": "Select model (opens selector UI)",
+  "hint": "[search]"
+ },
+ {
+  "name": "effort",
+  "description": "Select reasoning/thinking level (opens selector UI)",
+  "hint": "[level]"
+ },
+ {
+  "name": "fast",
+  "description": "Toggle OpenAI Fast mode",
+  "hint": ""
+ },
+ {
+  "name": "tier",
+  "description": "Show or set the service tier",
+  "hint": "[default|flex|priority|auto]"
+ },
+ {
+  "name": "scoped-models",
+  "description": "Enable/disable models for Alt+M cycling",
+  "hint": ""
+ },
+ {
+  "name": "export",
+  "description": "Export session (HTML default, or specify path: .html/.jsonl)",
+  "hint": "[path]"
+ },
+ {
+  "name": "import",
+  "description": "Import and resume a session from a JSONL file",
+  "hint": "<path.jsonl>"
+ },
+ {
+  "name": "share",
+  "description": "Share session as a secret GitHub gist",
+  "hint": ""
+ },
+ {
+  "name": "copy",
+  "description": "Copy last agent message to clipboard",
+  "hint": ""
+ },
+ {
+  "name": "btw",
+  "description": "Ask a side question without adding it to the session; replies follow up, esc returns",
+  "hint": "<question>"
+ },
+ {
+  "name": "name",
+  "description": "Set or show the session display name",
+  "hint": "[name]"
+ },
+ {
+  "name": "session",
+  "description": "Show session info",
+  "hint": ""
+ },
+ {
+  "name": "system-prompt",
+  "description": "Show the exact system prompt sent to the model",
+  "hint": ""
+ },
+ {
+  "name": "logs",
+  "description": "Show where daemon and client logs are saved",
+  "hint": ""
+ },
+ {
+  "name": "traces",
+  "description": "Preview, upload, or configure Prime Agent traces",
+  "hint": "[status|on|off|preview|upload|upload-current|upload-all|login]"
+ },
+ {
+  "name": "context",
+  "description": "Show token, cost, and context usage for agent and sub-agents",
+  "hint": ""
+ },
+ {
+  "name": "changelog",
+  "description": "Show changelog entries",
+  "hint": ""
+ },
+ {
+  "name": "update",
+  "description": "",
+  "hint": "[source|--self|--extensions|--nightly|--stable]"
+ },
+ {
+  "name": "nightly",
+  "description": "",
+  "hint": "[on|off|status]"
+ },
+ {
+  "name": "hotkeys",
+  "description": "Show all keyboard shortcuts",
+  "hint": ""
+ },
+ {
+  "name": "fork",
+  "description": "Create a new fork from a previous user message",
+  "hint": ""
+ },
+ {
+  "name": "clone",
+  "description": "Duplicate the current session at the current position",
+  "hint": ""
+ },
+ {
+  "name": "tree",
+  "description": "Navigate session tree (switch branches)",
+  "hint": ""
+ },
+ {
+  "name": "login",
+  "description": "Configure provider authentication",
+  "hint": ""
+ },
+ {
+  "name": "logout",
+  "description": "Remove provider authentication",
+  "hint": ""
+ },
+ {
+  "name": "mcp",
+  "description": "Browse external services or manage MCP integrations",
+  "hint": "[add|list|get|remove|login|logout]"
+ },
+ {
+  "name": "plugins",
+  "description": "Browse and connect external services",
+  "hint": "[search]"
+ },
+ {
+  "name": "new",
+  "description": "Start a new session, optionally named and/or with an initial prompt",
+  "hint": ""
+ },
+ {
+  "name": "compact",
+  "description": "Compact the session context; optional instructions focus the summary",
+  "hint": "[instructions]"
+ },
+ {
+  "name": "refine",
+  "description": "Refine continual harness prompt notes, skills, subagents, and memory",
+  "hint": ""
+ },
+ {
+  "name": "goal",
+  "description": "Set or view a persistent goal; supports pause, resume, and clear",
+  "hint": "[objective]"
+ },
+ {
+  "name": "autonomous",
+  "description": "Set or view autonomous mode with an optional budget",
+  "hint": "[status|off|on [--max-continuations <n>] [--max-turns <n>] [--max-tokens <n>] [--timeout-ms <n>] [--gate <command>]]"
+ },
+ {
+  "name": "rlm-max-depth",
+  "description": "Set/view the per-chat persistent RLM max depth immediately; never interrupts or queues the",
+  "hint": "[<int> [--global]]"
+ },
+ {
+  "name": "heartbeat",
+  "description": "Set or view a persistent heartbeat; delivery defaults to steer, use --follow-up to queue; ",
+  "hint": "[status|pause|resume|stop|[every <duration>] [--steer|--follow-up] <instruction>]"
+ },
+ {
+  "name": "heartbeats",
+  "description": "View and manage all user and agent heartbeats",
+  "hint": ""
+ },
+ {
+  "name": "resume",
+  "description": "Open the agents view, or resume a session by id or path",
+  "hint": "[id|path]"
+ },
+ {
+  "name": "reload",
+  "description": "Reload keybindings, extensions, skills, prompts, and themes",
+  "hint": ""
+ },
+ {
+  "name": "fullscreen",
+  "description": "Toggle fullscreen (alternate screen) rendering with scrollable transcript",
+  "hint": "[on|off]"
+ },
+ {
+  "name": "speed",
+  "description": "Toggle footer readout of model output tok/sec (latest response and session average)",
+  "hint": "[on|off]"
+ },
+ {
+  "name": "quit",
+  "description": "",
+  "hint": ""
+ },
+ {
+  "name": "clear",
+  "description": "",
+  "hint": ""
+ },
+ {
+  "name": "usage",
+  "description": "",
+  "hint": ""
+ },
+ {
+  "name": "thinking",
+  "description": "",
+  "hint": ""
+ },
+ {
+  "name": "rename",
+  "description": "",
+  "hint": ""
+ },
+ {
+  "name": "side",
+  "description": "",
+  "hint": ""
+ }
+]

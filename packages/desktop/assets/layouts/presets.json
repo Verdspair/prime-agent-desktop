@@ -1,0 +1,224 @@
+{
+  "$schema_version": "1.0.0",
+  "product": "Prime Agent Native GUI (Rust + GPUI)",
+  "reference": "ux-theory-report.md",
+  "conventions": {
+    "node_type": "split | leaf",
+    "direction": "row means horizontal left-to-right split; column means top-to-bottom split",
+    "ratio": "Fraction of the split's inner main axis allocated to children[0], after subtracting layout.gutter_px once. Range (0, 1).",
+    "binary_tree": "Every split has exactly 2 children. Sidebar topology rail is NOT a node in the binary tree.",
+    "agent_role_resolution": {
+      "focus": "Agent currently bound to the primary focus target (defaults to Root, updated by rail click or gui.focus.agent).",
+      "child_of_focus": "Preferred open child of focus (priority: most recently messaged child, else currently active child selected in graph); resolved by AgentHandle, not by a status-grouped list."
+    },
+    "pane_type_enum": [
+      "conversation",
+      "inspect",
+      "trace",
+      "graph"
+    ],
+    "node_type_field": "type (string: 'split' or 'leaf')"
+  },
+  "layout": {
+    "gutter_px": 8,
+    "gutter_drag_hit_px": 12,
+    "pane_radius_px": 6,
+    "pane_header_height_px": 28,
+    "window_outer_margin_px": 8,
+    "top_bar_height_px": 32,
+    "fixed_left_rail": {
+      "is_binary_tree_node": false,
+      "width_px": 240,
+      "min_width_px": 208,
+      "max_width_px": 320,
+      "collapsible": true,
+      "toggle_shortcut": "Alt+/",
+      "can_split_clone_as_pane": true,
+      "clone_as_leaf_convention": "When cloned via gui.pane.split, represented as pane_type='graph' with view_mode='tree' (not part of standard presets)."
+    }
+  },
+  "presets": {
+    "focus": {
+      "id": "focus",
+      "name": "Focus Thread (专注单线对话)",
+      "shortcut": "Alt+1",
+      "gui_call": "gui.layout.apply('focus')",
+      "min_window_px": {
+        "width": 1024,
+        "height": 680
+      },
+      "notes": "Deep reading and writing with one agent. Trace ledger stays visible at right as peripheral awareness; context column inside conversation is capped at 760px.",
+      "tree": {
+        "type": "split",
+        "id": "focus-root",
+        "direction": "row",
+        "ratio": 0.68,
+        "children": [
+          {
+            "type": "leaf",
+            "id": "focus-conv",
+            "pane_type": "conversation",
+            "agent_role": "focus"
+          },
+          {
+            "type": "leaf",
+            "id": "focus-trace",
+            "pane_type": "trace",
+            "agent_role": "focus"
+          }
+        ]
+      }
+    },
+    "command": {
+      "id": "command",
+      "name": "Command Topology (多 Agent 并行指挥)",
+      "shortcut": "Alt+2",
+      "gui_call": "gui.layout.apply('command')",
+      "min_window_px": {
+        "width": 1440,
+        "height": 860
+      },
+      "notes": "Simultaneous perception of focus thread, child thread, family graph, and cross-agent message ledger. 4 panes = 4 working-memory chunks.",
+      "tree": {
+        "type": "split",
+        "id": "cmd-root",
+        "direction": "row",
+        "ratio": 0.52,
+        "children": [
+          {
+            "type": "split",
+            "id": "cmd-left-col",
+            "direction": "column",
+            "ratio": 0.62,
+            "children": [
+              {
+                "type": "leaf",
+                "id": "cmd-conv-focus",
+                "pane_type": "conversation",
+                "agent_role": "focus"
+              },
+              {
+                "type": "leaf",
+                "id": "cmd-trace",
+                "pane_type": "trace",
+                "agent_role": "focus"
+              }
+            ]
+          },
+          {
+            "type": "split",
+            "id": "cmd-right-col",
+            "direction": "column",
+            "ratio": 0.55,
+            "children": [
+              {
+                "type": "leaf",
+                "id": "cmd-graph",
+                "pane_type": "graph",
+                "agent_role": "focus"
+              },
+              {
+                "type": "leaf",
+                "id": "cmd-conv-child",
+                "pane_type": "conversation",
+                "agent_role": "child_of_focus"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "debug": {
+      "id": "debug",
+      "name": "Kernel & Inspect (代码与变量调试)",
+      "shortcut": "Alt+3",
+      "gui_call": "gui.layout.apply('debug')",
+      "min_window_px": {
+        "width": 1280,
+        "height": 760
+      },
+      "notes": "Conversation (code blocks, diffs, /py input) beside IPython variable tree and execution/trace ledger. Kernel target follows focus agent by default; lockable.",
+      "tree": {
+        "type": "split",
+        "id": "dbg-root",
+        "direction": "row",
+        "ratio": 0.46,
+        "children": [
+          {
+            "type": "leaf",
+            "id": "dbg-conv",
+            "pane_type": "conversation",
+            "agent_role": "focus"
+          },
+          {
+            "type": "split",
+            "id": "dbg-right-col",
+            "direction": "column",
+            "ratio": 0.6,
+            "children": [
+              {
+                "type": "leaf",
+                "id": "dbg-inspect",
+                "pane_type": "inspect",
+                "agent_role": "focus"
+              },
+              {
+                "type": "leaf",
+                "id": "dbg-trace",
+                "pane_type": "trace",
+                "agent_role": "focus"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "leaf_defaults": {
+    "conversation": {
+      "min_width_px": 420,
+      "min_height_px": 220,
+      "content_max_width_px": 760,
+      "body_padding_px": 16,
+      "default_collapsed": [
+        "thinking_trace",
+        "stale_tool_output",
+        "long_agent_message_body_gt_12_lines"
+      ],
+      "code_block": {
+        "collapsed_max_lines": 6,
+        "header_height_px": 28,
+        "auto_expand_max_lines": 24,
+        "always_show_footer": [
+          "exit_code",
+          "duration_ms",
+          "defined_var_names"
+        ]
+      }
+    },
+    "inspect": {
+      "min_width_px": 320,
+      "min_height_px": 180,
+      "row_height_px": 26,
+      "tree_indent_step_px": 16,
+      "disclosure_hit_px": 24,
+      "default_value_truncate_chars": 96,
+      "max_collection_preview_items": 20
+    },
+    "trace": {
+      "min_width_px": 360,
+      "min_height_px": 120,
+      "row_height_px": 28,
+      "max_visible_default": 12
+    },
+    "graph": {
+      "min_width_px": 320,
+      "min_height_px": 240,
+      "node_card_width_px": 168,
+      "node_card_height_px": 48,
+      "spawn_edge_stroke_px": 1.5,
+      "message_edge_stroke_px": 1.0
+    }
+  },
+  "focus_ring_color_note": "Colors are resolved from theme tokens (rex-theme-spec.json), not hardcoded here."
+}

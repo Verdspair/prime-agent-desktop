@@ -1,0 +1,175 @@
+#[derive(Clone, Debug, PartialEq)]
+pub enum AgentRole { Root, Child, Sibling }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AgentStatus { Running, Idle, Inactive }
+
+#[derive(Clone, Debug)]
+pub struct VarNode {
+    pub name: String,
+    pub type_name: String,
+    pub preview: String,
+    pub children: Vec<VarNode>,
+    pub size_hint: String,
+    pub dirty_kind: Option<String>, // Some("added") or Some("modified") from real kernel diff, None otherwise
+}
+
+#[derive(Clone, Debug)]
+pub enum Block {
+    UserText { text: String, time: String },
+    AssistantText { text: String },
+    AgentMessage {
+        direction: String, // "in" or "out"
+        peer_name: String,
+        peer_role: String, // "child", "sibling", "parent"
+        peer_agent_idx: usize,
+        label: String,
+        body: String,
+        delivery: String,
+        time: String,
+    },
+    Spawn {
+        child_name: String,
+        child_agent_idx: usize,
+        task: String,
+        model: String,
+    },
+    CodeCell {
+        code: String,
+        status: String, // "ok", "running", "error"
+        duration: String,
+        stdout: String,
+        result: String,
+        stderr: String,
+        internal_tools: Vec<(String, String)>, // (label, summary)
+        persistent_vars: Vec<String>, // real per-cell created/modified variable names (empty when unknown)
+    },
+    ImageCard {
+        path: String,
+        caption: String,
+        dimensions: String,
+    },
+    DiffCard {
+        file: String,
+        adds: usize,
+        dels: usize,
+        lines: Vec<(char, String)>,
+    },
+}
+
+/// Pure UI session data container (populated ONLY from real daemon RPCs or explicit test fixtures).
+#[derive(Clone, Debug)]
+pub struct AgentSessionData {
+    pub name: String,
+    pub role: AgentRole,
+    pub parent_idx: Option<usize>,
+    pub model: String,
+    pub status: AgentStatus,
+    pub ctx_percent: Option<u32>,
+    pub ctx_label: String,
+    pub summary: String,
+    pub cwd: String,
+    pub blocks: Vec<Block>,
+    pub vars: Vec<VarNode>,
+}
+
+/// Compatibility alias for UI modules that still import `AgentSessionMock`.
+pub type AgentSessionMock = AgentSessionData;
+
+/// Returns an empty session list; the GUI never fabricates mock sessions.
+pub fn empty_sessions() -> Vec<AgentSessionData> {
+    Vec::new()
+}
+
+impl AgentSessionData {
+    /// Pending placeholder shell used while connecting (empty blocks, unknown context, no vars).
+    pub fn new_pending(name: &str, cwd: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            role: AgentRole::Root,
+            parent_idx: None,
+            model: "...".into(),
+            status: AgentStatus::Inactive,
+            ctx_percent: None,
+            ctx_label: "--%".into(),
+            summary: String::new(),
+            cwd: cwd.to_string(),
+            blocks: Vec::new(),
+            vars: Vec::new(),
+        }
+    }
+
+    /// Build a session record from a real `sessions.list` item (before history is fetched).
+    pub fn from_session_summary(item: &serde_json::Value, fallback_model: &str) -> Self {
+        let name = item.get("sessionName").and_then(|v| v.as_str())
+            .or_else(|| item.get("name").and_then(|v| v.as_str()))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Unnamed session")
+            .to_string();
+        let cwd = item.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let model = extract_model_label(item.get("model")).unwrap_or_else(|| fallback_model.to_string());
+        let streaming = item.get("isStreaming").and_then(|v| v.as_bool()).unwrap_or(false)
+            || item.get("isRunningTools").and_then(|v| v.as_bool()).unwrap_or(false)
+            || item.get("activity").and_then(|v| v.as_str()) == Some("busy");
+        let parent_id = item.get("parentActiveSessionId").and_then(|v| v.as_str())
+            .or_else(|| item.get("parentSessionId").and_then(|v| v.as_str()));
+        let runtime_kind = item.get("runtimeKind").and_then(|v| v.as_str()).unwrap_or("");
+        let role = if parent_id.is_some() || runtime_kind == "subagent" {
+            AgentRole::Child
+        } else {
+            AgentRole::Root
+        };
+        let summary = item.get("summary").and_then(|v| v.as_str())
+            .or_else(|| item.get("firstMessage").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .chars()
+            .take(160)
+            .collect();
+        Self {
+            name,
+            role,
+            parent_idx: None,
+            model: if model.is_empty() { "...".into() } else { model },
+            status: if streaming { AgentStatus::Running } else { AgentStatus::Idle },
+            ctx_percent: None,
+            ctx_label: "--%".into(),
+            summary,
+            cwd,
+            blocks: Vec::new(),
+            vars: Vec::new(),
+        }
+    }
+
+    pub fn set_context_percent(&mut self, pct: Option<f64>) {
+        match pct.filter(|p| p.is_finite()) {
+            Some(p) => {
+                let rounded = p.round().clamp(0.0, 100.0) as u32;
+                self.ctx_percent = Some(rounded);
+                self.ctx_label = format!("{}%", rounded);
+            }
+            None => {
+                self.ctx_percent = None;
+                self.ctx_label = "--%".into();
+            }
+        }
+    }
+}
+
+/// Extract a human-readable model label (`id` or `name`, optionally `provider/id`) from a model value.
+pub fn extract_model_label(model: Option<&serde_json::Value>) -> Option<String> {
+    let v = model?;
+    if let Some(s) = v.as_str() {
+        let s = s.trim();
+        return if s.is_empty() { None } else { Some(s.to_string()) };
+    }
+    let id = v.get("id").and_then(|x| x.as_str())
+        .or_else(|| v.get("modelId").and_then(|x| x.as_str()))
+        .unwrap_or("");
+    let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
+    let label = if !id.is_empty() { id } else { name };
+    if label.is_empty() {
+        None
+    } else {
+        Some(label.to_string())
+    }
+}

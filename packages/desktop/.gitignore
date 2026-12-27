@@ -1,0 +1,6 @@
+/target
+assets/gui_prefs.json
+*.log
+assets/theme_pref.json
+assets/gui_prefs.json
+release/

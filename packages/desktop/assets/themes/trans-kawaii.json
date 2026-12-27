@@ -1,0 +1,190 @@
+{
+  "name": "Trans Kawaii",
+  "bg_window": "#f6faff",
+  "bg_sidebar": "#edf6fd",
+  "bg_base": "#fbfdfd",
+  "bg_card": "#ffffff",
+  "bg_elevated": "#ffffff",
+  "bg_input": "#f1f8fe",
+  "bg_hover": "#e5f3fd",
+  "bg_active": "#d5ebfc",
+  "bg_selected": "#fbe8f2",
+  "border_subtle": "#d6e9f7",
+  "border_strong": "#a5d4f3",
+  "border_focus": "#1a96d9",
+  "text_primary": "#1f2e47",
+  "text_secondary": "#354968",
+  "text_muted": "#516480",
+  "text_faint": "#6a7e9d",
+  "accent": "#026ea3",
+  "accent_soft": "#e2f2fe",
+  "agent_msg": "#b42c66",
+  "agent_msg_bg": "#fff0f6",
+  "sibling": "#6d4ac2",
+  "sibling_bg": "#f2edfe",
+  "success": "#1b7a53",
+  "warning": "#8f5309",
+  "error": "#c02445",
+  "running": "#086da6",
+  "idle": "#5d708e",
+  "diff_add_bg": "#e2f8ee",
+  "diff_add_text": "#166b45",
+  "diff_del_bg": "#ffe6ee",
+  "diff_del_text": "#b3224d",
+  "code_bg": "#f0f7fd",
+  "code_kw": "#a82260",
+  "code_str": "#0d6e56",
+  "code_fn": "#0a64a0",
+  "code_num": "#8d4a0b",
+  "code_comment": "#4f607b",
+  "bg_gradient": {
+    "angle_deg": 135.0,
+    "stops": [
+      {
+        "color": "#e9f6ff",
+        "position": 0.0
+      },
+      {
+        "color": "#f5fbff",
+        "position": 0.3
+      },
+      {
+        "color": "#fffafc",
+        "position": 0.55
+      },
+      {
+        "color": "#fff0f6",
+        "position": 0.82
+      },
+      {
+        "color": "#ffe9f2",
+        "position": 1.0
+      }
+    ]
+  },
+  "bg_shapes": [
+    {
+      "kind": "stripe_band",
+      "color": "#9ed9fc",
+      "angle_deg": -20.0,
+      "width_pct": 165.0,
+      "height_pct": 15.0,
+      "y_offset_pct": -18.0,
+      "opacity": 0.3
+    },
+    {
+      "kind": "stripe_band",
+      "color": "#ffc4da",
+      "angle_deg": -20.0,
+      "width_pct": 165.0,
+      "height_pct": 12.0,
+      "y_offset_pct": -4.0,
+      "opacity": 0.3
+    },
+    {
+      "kind": "stripe_band",
+      "color": "#ffffff",
+      "angle_deg": -20.0,
+      "width_pct": 165.0,
+      "height_pct": 8.0,
+      "y_offset_pct": 6.0,
+      "opacity": 0.55
+    },
+    {
+      "kind": "stripe_band",
+      "color": "#ffc4da",
+      "angle_deg": -20.0,
+      "width_pct": 165.0,
+      "height_pct": 12.0,
+      "y_offset_pct": 16.0,
+      "opacity": 0.3
+    },
+    {
+      "kind": "stripe_band",
+      "color": "#9ed9fc",
+      "angle_deg": -20.0,
+      "width_pct": 165.0,
+      "height_pct": 15.0,
+      "y_offset_pct": 28.0,
+      "opacity": 0.3
+    },
+    {
+      "kind": "stripe_band",
+      "colors": [
+        "#b7e4ff00",
+        "#b7e4ff66",
+        "#ffd0e266",
+        "#ffffff99",
+        "#ffd0e266",
+        "#b7e4ff00"
+      ],
+      "angle_deg": -30.0,
+      "width_pct": 125.0,
+      "height_pct": 12.0,
+      "y_offset_pct": 30.0
+    },
+    {
+      "kind": "glow",
+      "color": "#a8dcff",
+      "x_pct": 8.0,
+      "y_pct": 4.0,
+      "radius_pct": 44.0,
+      "opacity": 0.24
+    },
+    {
+      "kind": "glow",
+      "color": "#ffc2da",
+      "x_pct": 94.0,
+      "y_pct": 10.0,
+      "radius_pct": 42.0,
+      "opacity": 0.24
+    },
+    {
+      "kind": "glow",
+      "color": "#ffb8d4",
+      "x_pct": 92.0,
+      "y_pct": 94.0,
+      "radius_pct": 46.0,
+      "opacity": 0.22
+    },
+    {
+      "kind": "glow",
+      "color": "#b9e8ff",
+      "x_pct": 6.0,
+      "y_pct": 92.0,
+      "radius_pct": 40.0,
+      "opacity": 0.2
+    }
+  ],
+  "surface_style": {
+    "card_opacity": 0.88,
+    "pane_opacity": 0.88,
+    "sidebar_opacity": 0.9,
+    "input_opacity": 0.92,
+    "header_gradient_stops": [
+      {
+        "color": "#d9f0ff",
+        "position": 0.0
+      },
+      {
+        "color": "#ffffff",
+        "position": 0.5
+      },
+      {
+        "color": "#ffe6f0",
+        "position": 1.0
+      }
+    ],
+    "header_gradient_angle_deg": 90.0
+  },
+  "card_accent_style": {
+    "gradient_colors": [
+      "#2db2f5",
+      "#8ecbff",
+      "#f9a8c5",
+      "#f472a8"
+    ],
+    "angle_deg": 180.0,
+    "width_px": 3.0
+  }
+}

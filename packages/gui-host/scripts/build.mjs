@@ -45,7 +45,7 @@ console.log(`[gui-host] built ${outFile}`);
 const outDir = dirname(outFile);
 const runtimeLink = resolve(outDir, "runtime");
 const repoCaDir = resolve(pkgDir, "../coding-agent");
-if (!existsSync(resolve(runtimeLink, "dist"))) {
+if (outDir === resolve(pkgDir, "dist") && !existsSync(resolve(runtimeLink, "dist"))) {
 	try {
 		mkdirSync(outDir, { recursive: true });
 		symlinkSync(repoCaDir, runtimeLink, "junction");

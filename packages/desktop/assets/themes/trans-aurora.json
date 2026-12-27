@@ -1,0 +1,198 @@
+{
+  "name": "Trans Aurora",
+  "bg_window": "#080f20",
+  "bg_sidebar": "#0d172b",
+  "bg_base": "#0e1930",
+  "bg_card": "#182640",
+  "bg_elevated": "#1f3050",
+  "bg_input": "#111f38",
+  "bg_hover": "#213557",
+  "bg_active": "#2a4470",
+  "bg_selected": "#254062",
+  "border_subtle": "#2c4266",
+  "border_strong": "#4f72a6",
+  "border_focus": "#55cdfc",
+  "text_primary": "#f5f9ff",
+  "text_secondary": "#d4e3f7",
+  "text_muted": "#a3b8d8",
+  "text_faint": "#8ca3c7",
+  "accent": "#55cdfc",
+  "accent_soft": "#173450",
+  "agent_msg": "#f7a8b8",
+  "agent_msg_bg": "#2d243d",
+  "sibling": "#cbb8ff",
+  "sibling_bg": "#242546",
+  "success": "#62ebb2",
+  "warning": "#ffcb66",
+  "error": "#ff8278",
+  "running": "#55cdfc",
+  "idle": "#93a8ca",
+  "diff_add_bg": "#123d34",
+  "diff_add_text": "#74e8b9",
+  "diff_del_bg": "#432134",
+  "diff_del_text": "#ffa6b8",
+  "code_bg": "#0d182e",
+  "code_kw": "#f7a8b8",
+  "code_str": "#7ee2b8",
+  "code_fn": "#6cc8ff",
+  "code_num": "#ffcb8e",
+  "code_comment": "#94a8cf",
+  "bg_gradient": {
+    "angle_deg": 128.0,
+    "stops": [
+      {
+        "color": "#060c1b",
+        "position": 0.0
+      },
+      {
+        "color": "#0b1730",
+        "position": 0.32
+      },
+      {
+        "color": "#112340",
+        "position": 0.62
+      },
+      {
+        "color": "#1d2245",
+        "position": 0.84
+      },
+      {
+        "color": "#2a1f3e",
+        "position": 1.0
+      }
+    ]
+  },
+  "bg_shapes": [
+    {
+      "kind": "stripe_band",
+      "color": "#55cdfc",
+      "angle_deg": -18.0,
+      "width_pct": 165.0,
+      "height_pct": 14.0,
+      "y_offset_pct": -16.0,
+      "opacity": 0.085
+    },
+    {
+      "kind": "stripe_band",
+      "color": "#f7a8b8",
+      "angle_deg": -18.0,
+      "width_pct": 165.0,
+      "height_pct": 11.0,
+      "y_offset_pct": -4.0,
+      "opacity": 0.075
+    },
+    {
+      "kind": "stripe_band",
+      "color": "#ffffff",
+      "angle_deg": -18.0,
+      "width_pct": 165.0,
+      "height_pct": 7.0,
+      "y_offset_pct": 5.0,
+      "opacity": 0.045
+    },
+    {
+      "kind": "stripe_band",
+      "color": "#f7a8b8",
+      "angle_deg": -18.0,
+      "width_pct": 165.0,
+      "height_pct": 11.0,
+      "y_offset_pct": 14.0,
+      "opacity": 0.075
+    },
+    {
+      "kind": "stripe_band",
+      "color": "#55cdfc",
+      "angle_deg": -18.0,
+      "width_pct": 165.0,
+      "height_pct": 14.0,
+      "y_offset_pct": 26.0,
+      "opacity": 0.085
+    },
+    {
+      "kind": "stripe_band",
+      "colors": [
+        "#55cdfc00",
+        "#55cdfc26",
+        "#f7a8b833",
+        "#ffffff24",
+        "#f7a8b82b",
+        "#55cdfc24",
+        "#55cdfc00"
+      ],
+      "angle_deg": -32.0,
+      "width_pct": 120.0,
+      "height_pct": 9.0,
+      "y_offset_pct": 34.0
+    },
+    {
+      "kind": "glow",
+      "color": "#55cdfc",
+      "x_pct": 12.0,
+      "y_pct": 6.0,
+      "radius_pct": 48.0,
+      "opacity": 0.13
+    },
+    {
+      "kind": "glow",
+      "color": "#38bdf8",
+      "x_pct": 85.0,
+      "y_pct": 10.0,
+      "radius_pct": 40.0,
+      "opacity": 0.09
+    },
+    {
+      "kind": "glow",
+      "color": "#f7a8b8",
+      "x_pct": 90.0,
+      "y_pct": 92.0,
+      "radius_pct": 50.0,
+      "opacity": 0.12
+    },
+    {
+      "kind": "glow",
+      "color": "#a78bfa",
+      "x_pct": 52.0,
+      "y_pct": 48.0,
+      "radius_pct": 56.0,
+      "opacity": 0.065
+    },
+    {
+      "kind": "dots",
+      "color": "#cfeaff",
+      "spacing_px": 44.0,
+      "stroke_px": 1.4,
+      "opacity": 0.038
+    }
+  ],
+  "surface_style": {
+    "card_opacity": 0.9,
+    "pane_opacity": 0.91,
+    "sidebar_opacity": 0.93,
+    "input_opacity": 0.88,
+    "header_gradient_stops": [
+      {
+        "color": "#55cdfc1f",
+        "position": 0.0
+      },
+      {
+        "color": "#cbb8ff14",
+        "position": 0.5
+      },
+      {
+        "color": "#f7a8b81c",
+        "position": 1.0
+      }
+    ],
+    "header_gradient_angle_deg": 90.0
+  },
+  "card_accent_style": {
+    "gradient_colors": [
+      "#55cdfc",
+      "#7ccfff",
+      "#cbb8ff",
+      "#f7a8b8"
+    ],
+    "angle_deg": 180.0,
+    "width_px": 3.0
+  }
+}
