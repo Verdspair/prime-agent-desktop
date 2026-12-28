@@ -91,25 +91,26 @@ export interface InspectVariableDetail extends InspectVariableInfo {
 	dataframe?: InspectDataFrameSample;
 }
 
-export interface InspectListParams {
+export interface InspectTargetIds {
 	sessionId?: string;
+	activeSessionId?: string;
+	agentId?: string;
 }
 
-export interface InspectEvalParams {
-	sessionId?: string;
+export interface InspectListParams extends InspectTargetIds {}
+
+export interface InspectEvalParams extends InspectTargetIds {
 	name?: string;
 	expr?: string;
 }
 
-export interface InspectAssignParams {
-	sessionId?: string;
+export interface InspectAssignParams extends InspectTargetIds {
 	name?: string;
 	value?: unknown;
 	code?: string;
 }
 
-export interface InspectDeleteParams {
-	sessionId?: string;
+export interface InspectDeleteParams extends InspectTargetIds {
 	name?: string;
 }
 

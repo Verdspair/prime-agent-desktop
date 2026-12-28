@@ -217,6 +217,15 @@ impl PrimeAgentApp {
 }
 
 fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usize, cx: &mut Context<PrimeAgentApp>) -> impl IntoElement {
+    if let Some(sid) = app.session_id_for_agent(agent_idx) {
+        if let Some(ctrl) = app.bridge.as_ref() {
+            if let Ok(cache) = ctrl.session_list_cache.lock() {
+                if let Some(cwd_str) = cache.get(&sid).and_then(|s| s.get("cwd")).and_then(|c| c.as_str()) {
+                    if !cwd_str.is_empty() { crate::components::path_pills::set_workspace_root_hint(cwd_str); }
+                }
+            }
+        }
+    }
     let p = app.theme().clone();
     let verbosity = pls::effective_verbosity_for(leaf_id, app.verbosity);
     if let Some(ld) = app.session_loading.as_ref().filter(|l| l.agent_idx == agent_idx) {
@@ -239,10 +248,7 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
     let mut col = div().w_full().px_4().py_3p5().flex().flex_col().gap_3p5();
 
     let mut pending_imgs: Vec<gpui_kit::AnyElement> = Vec::new();
-    let cs_query = crate::components::chat_search::active_search_query_for_leaf(leaf_id);
-    let cs_matches = crate::components::chat_search::compute_matches_for_leaf(leaf_id, &s.blocks);
-    let cs_selected_block = crate::components::chat_search::active_selected_match_for_leaf(leaf_id);
-    let _ = (&cs_query, &cs_matches, cs_selected_block);
+    col = crate::components::chat_search::attach_chat_search_to_column(col, leaf_id, &s.blocks, verbosity.show_thinking(), p.c(&p.accent));
 
     let mut seen_spawn_children: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (b_idx, b_ref) in s.blocks.iter().enumerate() {

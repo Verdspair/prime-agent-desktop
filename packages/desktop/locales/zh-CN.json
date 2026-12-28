@@ -633,5 +633,6 @@
   "settings.appearance.expand_code": "默认展开代码块",
   "settings.appearance.expand_code_desc": "开启后 Python 工具卡片默认展开完整代码；关闭时（默认）像 TUI 一样保持收起，只显示简要输出摘要与执行元数据。",
   "settings.appearance.expand_code_off": "默认收起（类 TUI）",
-  "settings.appearance.expand_code_on": "默认展开代码"
+  "settings.appearance.expand_code_on": "默认展开代码",
+  "settings.tab.about": "关于"
 }

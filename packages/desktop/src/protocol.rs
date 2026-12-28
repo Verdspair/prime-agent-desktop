@@ -940,6 +940,41 @@ fn is_ipython_tool(name: &str) -> bool {
     matches!(name, "ipython" | "python" | "repl")
 }
 
+/// Collapse stdout/result duplication when the tool protocol reports the same text
+/// in both `stdout` (print output) and `result` / `content` (last text block).
+/// `result` is cleared only when `stdout` already renders its full content.
+pub(crate) fn dedup_code_cell_result(result: Option<String>, stdout: &str) -> Option<String> {
+    let out_trim = stdout.trim();
+    if out_trim.is_empty() {
+        return result.filter(|s| !s.trim().is_empty());
+    }
+    let out_lines: Vec<&str> = out_trim.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    result.filter(|res| {
+        let res_trim = res.trim();
+        if res_trim.is_empty() {
+            return false;
+        }
+        if res_trim == out_trim {
+            return false;
+        }
+        // Drop `result` if it is a verbatim suffix or line/whitespace-subset of stdout.
+        if out_trim.ends_with(res_trim) {
+            return false;
+        }
+        let res_lines: Vec<&str> = res_trim.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        if !res_lines.is_empty() && res_lines.iter().all(|rl| out_lines.contains(rl)) {
+            return false;
+        }
+        // Also tolerate reflowed single-paragraph wrapping differences.
+        let res_joined = res_lines.join(" ");
+        let out_joined = out_lines.join(" ");
+        if !res_joined.is_empty() && (out_joined == res_joined || out_joined.ends_with(&res_joined)) {
+            return false;
+        }
+        true
+    })
+}
+
 fn build_code_cell(
     code: &str,
     status: &str,
@@ -950,13 +985,15 @@ fn build_code_cell(
     persistent_vars: Vec<String>,
     images: Vec<ImageAttachment>,
 ) -> MessageBlock {
+    let stdout_clean = stdout.filter(|s| !s.is_empty());
+    let result_clean = dedup_code_cell_result(result, stdout_clean.as_deref().unwrap_or(""));
     MessageBlock::CodeCell {
         code: code.to_string(),
         language: "python".to_string(),
         status: status.to_string(),
         duration_ms,
-        result: result.filter(|s| !s.is_empty()),
-        stdout: stdout.filter(|s| !s.is_empty()),
+        result: result_clean,
+        stdout: stdout_clean,
         stderr: stderr.filter(|s| !s.is_empty()),
         persistent_vars,
         images,
@@ -1019,13 +1056,27 @@ fn emit_tool_end_payload(
         .or_else(|| as_u64(result, "durationMs"));
 
     if is_ipython_tool(tool_name) {
+        // Only use content_text as stdout fallback when `details` carries no stdout field at all;
+        // never promote combined `content_text` into `result` (it repeats stdout + stderr + repr).
         let stdout = details
             .get("stdout")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .or_else(|| if content_text.is_empty() { None } else { Some(content_text.clone()) });
+            .or_else(|| {
+                if details.get("result").and_then(Value::as_str).is_some() {
+                    None
+                } else if content_text.is_empty() {
+                    None
+                } else {
+                    Some(content_text.clone())
+                }
+            });
         let stderr = details.get("stderr").and_then(Value::as_str).map(str::to_string);
-        let cell_result = details.get("result").and_then(Value::as_str).map(str::to_string);
+        let cell_result = details
+            .get("result")
+            .and_then(Value::as_str)
+            .or_else(|| details.get("resultRepr").and_then(Value::as_str))
+            .map(str::to_string);
         let status = details
             .get("status")
             .and_then(Value::as_str)
@@ -1540,13 +1591,14 @@ fn convert_inner(ev: &Value, session_key: &str) -> Vec<ProtocolUpdate> {
                     .get("details")
                     .and_then(|d| d.get("stdout"))
                     .and_then(Value::as_str)
-                    .unwrap_or(&text);
+                    .map(str::to_string)
+                    .unwrap_or_default();
                 let cell = build_code_cell(
                     "",
                     "running",
                     None,
                     None,
-                    if stdout.is_empty() { None } else { Some(stdout.to_string()) },
+                    if stdout.is_empty() { None } else { Some(stdout) },
                     None,
                     Vec::new(),
                     images.clone(),
@@ -1859,6 +1911,97 @@ mod tests {
             ProtocolUpdate::UpsertTool { code_block: Some(b), .. } => Some(b),
             _ => None,
         })
+    }
+
+    #[test]
+    fn code_cell_dedup_print_result_matches_stdout() {
+        // print('hello') where upstream puts the same text in details.result and content
+        let ev = json!({
+            "type": "tool_execution_end",
+            "toolCallId": "tc-dedup-1",
+            "toolName": "ipython",
+            "isError": false,
+            "result": {
+                "content": [{ "type": "text", "text": "hello\n" }],
+                "details": { "status": "ok", "stdout": "hello\n", "result": "hello" }
+            }
+        });
+        // Populate args cache via start so code is preserved.
+        let start = json!({
+            "type": "tool_execution_start",
+            "toolCallId": "tc-dedup-1",
+            "toolName": "ipython",
+            "args": { "code": "print('hello')" }
+        });
+        let _ = convert_session_event_for(&start, Some("test-dedup-1"));
+        let updates = convert_session_event_for(&ev, Some("test-dedup-1"));
+        match find_code_block(&updates).expect("code cell") {
+            MessageBlock::CodeCell { result, stdout, .. } => {
+                assert_eq!(stdout.as_deref(), Some("hello\n"));
+                assert!(result.is_none(), "duplicate result must be cleared, got {result:?}");
+            }
+            other => panic!("unexpected block: {other:?}"),
+        }
+
+        // Missing details.result: content_text must not be stuffed into result.
+        let ev2 = json!({
+            "type": "tool_execution_end",
+            "toolCallId": "tc-dedup-2",
+            "toolName": "ipython",
+            "isError": false,
+            "result": {
+                "content": [{ "type": "text", "text": "Report written: out.md bytes: 20399" }],
+                "details": { "status": "ok", "stdout": "Report written: out.md bytes: 20399\n" }
+            }
+        });
+        let start2 = json!({
+            "type": "tool_execution_start",
+            "toolCallId": "tc-dedup-2",
+            "toolName": "ipython",
+            "args": { "code": "print('Report written: out.md bytes: 20399')" }
+        });
+        let _ = convert_session_event_for(&start2, Some("test-dedup-2"));
+        let u2 = convert_session_event_for(&ev2, Some("test-dedup-2"));
+        match find_code_block(&u2).expect("code cell 2") {
+            MessageBlock::CodeCell { result, stdout, .. } => {
+                assert_eq!(stdout.as_deref(), Some("Report written: out.md bytes: 20399\n"));
+                assert!(result.is_none());
+            }
+            other => panic!("unexpected block: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn code_cell_dedup_preserves_pure_expression_and_mixed_outputs() {
+        // Pure expression: stdout empty, result = "42" -> keep result.
+        let pure = build_code_cell("2+2", "ok", None, Some("4".into()), None, None, Vec::new(), Vec::new());
+        match pure {
+            MessageBlock::CodeCell { result, stdout, .. } => {
+                assert_eq!(result.as_deref(), Some("4"));
+                assert!(stdout.is_none());
+            }
+            _ => unreachable!(),
+        }
+
+        // Mixed: print('a'); 42 -> stdout = "a\n", result = "42" -> keep both.
+        let mixed = build_code_cell("print('a'); 42", "ok", None, Some("42".into()), Some("a\n".into()), None, Vec::new(), Vec::new());
+        match mixed {
+            MessageBlock::CodeCell { result, stdout, .. } => {
+                assert_eq!(result.as_deref(), Some("42"));
+                assert_eq!(stdout.as_deref(), Some("a\n"));
+            }
+            _ => unreachable!(),
+        }
+
+        // Suffix duplicate: stdout has multiple lines and result repeats the last line with extra whitespace.
+        let suffix = build_code_cell("print('x'); print('done')", "ok", None, Some("  done\n\n".into()), Some("x\ndone\n".into()), None, Vec::new(), Vec::new());
+        match suffix {
+            MessageBlock::CodeCell { result, stdout, .. } => {
+                assert!(result.is_none());
+                assert_eq!(stdout.as_deref(), Some("x\ndone\n"));
+            }
+            _ => unreachable!(),
+        }
     }
 
     #[test]

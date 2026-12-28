@@ -1,10 +1,10 @@
 [package]
 name = "prime-agent-desktop"
-version = "0.9.8-desktop-1"
+version = "0.9.8-desktop-2"
 edition = "2021"
 
 [lib]
-name = "pa_gui_proto"
+name = "pa_desktop"
 path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 

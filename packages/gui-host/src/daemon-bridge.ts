@@ -1,4 +1,5 @@
-import { existsSync, realpathSync } from "node:fs";
+import { inflateSync } from "node:zlib";
+import { closeSync, existsSync, openSync, readSync, realpathSync } from "node:fs";
 import { join as joinPath } from "node:path";
 import { dirname, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -63,7 +64,7 @@ import {
 } from "./protocol.js";
 import {
 	buildInspectDetailCode,
-	buildInspectListCode,
+	INSPECT_TRANSPORT_MIME, buildInspectListCode,
 	buildInspectVarDetailCode,
 	DirectReplKernel,
 } from "./kernel-runner.js";
@@ -201,6 +202,7 @@ export interface RawCodeRun {
 	stdout: string;
 	stderr: string;
 	resultRepr?: string;
+	inspectPayloads?: Array<{ data: string; path?: string }>;
 	images?: { mimeType: string; dataBase64: string; path?: string }[];
 	durationMs: number;
 	error?: string;
@@ -736,11 +738,104 @@ export class DaemonBridge {
 	}
 
 	private findEntryByAnySessionId(id: string): SessionEntry | undefined {
-		const direct = this.sessions.get(id) ?? this.sessionAliases.get(id);
+		const trimmed = id.trim();
+		if (!trimmed) return undefined;
+		const direct = this.sessions.get(trimmed) ?? this.sessionAliases.get(trimmed);
 		if (direct?.active) return direct;
 		return Array.from(new Set(this.sessions.values())).find(
-			(e) => e.active && (e.activeSessionId === id || e.sessionId === id || e.key === id),
+			(e) =>
+				e.active &&
+				(e.activeSessionId === trimmed ||
+					e.sessionId === trimmed ||
+					e.key === trimmed ||
+					(typeof (e as unknown as Record<string, unknown>).agentId === "string" && (e as unknown as Record<string, unknown>).agentId === trimmed) ||
+					(typeof (e as unknown as Record<string, unknown>).rlmChildId === "string" && (e as unknown as Record<string, unknown>).rlmChildId === trimmed)),
 		);
+	}
+
+	private collectSessionTargetIds(params: Record<string, unknown>): string[] {
+		const out: string[] = [];
+		const push = (v: unknown) => {
+			if (typeof v === "string" && v.trim() && !out.includes(v.trim())) out.push(v.trim());
+		};
+		// Prefer explicit sessionId, then activeSessionId, agentId, activeSessionId aliases.
+		push(params.sessionId);
+		push(params.activeSessionId);
+		push(params.agentId);
+		push(params.targetSessionId);
+		push(params.targetAgentId);
+		push((params.target as Record<string, unknown> | undefined)?.sessionId);
+		push((params.target as Record<string, unknown> | undefined)?.agentId);
+		return out;
+	}
+
+	private async resolveEntryForInspect(params: Record<string, unknown>): Promise<SessionEntry> {
+		const ids = this.collectSessionTargetIds(params);
+		for (const id of ids) {
+			const entry = this.findEntryByAnySessionId(id) ?? this.sessions.get(id);
+			if (entry?.active) {
+				if (!entry.activeSessionId) entry.activeSessionId = id;
+				return this.ensureEntryStreaming(entry);
+			}
+			const byFile = Array.from(new Set(this.sessions.values())).find((e) => e.active && e.sessionFile === id);
+			if (byFile) return this.ensureEntryStreaming(byFile);
+		}
+		if (ids.length === 0) {
+			return this.requireEntry(undefined);
+		}
+		// Unknown id: resolve via daemon `list` (activeSessionId, sessionId, rlmChildId, id or sessionFile).
+		// Never silently fall back to `primary` when a concrete target id was requested.
+		const primaryTarget = ids[0]!;
+		return this.attachSessionById(primaryTarget, ids);
+	}
+
+	private async attachSessionById(primaryId: string, candidateIds: string[]): Promise<SessionEntry> {
+		try {
+			await this.ensureDaemon(this.primaryCwd);
+			const client = await this.ensureClient();
+			const summaries = await this.listActiveSummaries(client);
+			const idSet = new Set(candidateIds);
+			const match = summaries.find((s) => {
+				const rec = s as unknown as Record<string, unknown>;
+				return (
+					(s.activeSessionId && idSet.has(s.activeSessionId)) ||
+					(s.sessionId && idSet.has(s.sessionId)) ||
+					(rec.id && typeof rec.id === "string" && idSet.has(rec.id)) ||
+					(rec.childId && typeof rec.childId === "string" && idSet.has(rec.childId)) ||
+					(rec.rlmChildId && typeof rec.rlmChildId === "string" && idSet.has(rec.rlmChildId)) ||
+					(rec.agentId && typeof rec.agentId === "string" && idSet.has(rec.agentId)) ||
+					(s.sessionFile && idSet.has(s.sessionFile))
+				);
+			});
+			const targetActiveId = match?.activeSessionId || (match?.id && !match?.sessionFile ? match.id : undefined);
+			if (!targetActiveId) {
+				// Some daemon versions accept non-active session ids via switch/create; do not attach blindly.
+				throw new BridgeError(
+					"session_not_found",
+					`Session ${primaryId} is not an active runtime on the connected daemon. Open the session first.`,
+				);
+			}
+			const already = this.findEntryByAnySessionId(targetActiveId);
+			if (already) {
+				for (const id of candidateIds) this.sessionAliases.set(id, already);
+				if (match?.rlmChildId) this.sessionAliases.set(match.rlmChildId, already);
+				return this.ensureEntryStreaming(already);
+			}
+			const connection = await this.deps.attach(client, targetActiveId);
+			const entry = this.registerSessionEntry(connection, targetActiveId);
+			if (match?.sessionId) entry.sessionId = match.sessionId;
+			this.indexSessionEntryAliases(entry);
+			if (match?.rlmChildId) this.sessionAliases.set(match.rlmChildId, entry);
+			for (const id of candidateIds) this.sessionAliases.set(id, entry);
+			this.closeWatchersForSession(targetActiveId, entry.sessionId, ...candidateIds);
+			return this.ensureEntryStreaming(entry);
+		} catch (err) {
+			if (err instanceof BridgeError && err.code === "session_not_found") throw err;
+			throw new BridgeError(
+				"session_not_found",
+				`Session ${primaryId} could not be resolved on the connected daemon: ${err instanceof Error ? err.message : String(err)}`,
+			);
+		}
 	}
 
 	private isSessionIdMatch(entry: SessionEntry, id: string): boolean {
@@ -992,7 +1087,7 @@ export class DaemonBridge {
 		if (sessionId === undefined || sessionId === null || sessionId === "") {
 			return this.primary;
 		}
-		const sid = String(sessionId);
+		const sid = String(sessionId).trim();
 		const byAny = this.findEntryByAnySessionId(sid);
 		if (byAny) return byAny;
 		for (const entry of new Set(this.sessions.values())) {
@@ -1000,6 +1095,34 @@ export class DaemonBridge {
 		}
 		if (this.primary.activeSessionId === sid || this.primary.sessionId === sid) return this.primary;
 		throw new BridgeError("session_not_found", `Session is not attached in gui-host: ${sid}. Use session.open or session.watch first.`);
+	}
+
+	/**
+	 * Read the original workspace cwd from the first JSONL header record of a session file.
+	 * Never rely on this.primaryCwd for existing sessions: passing current cwd as daemon config.cwd
+	 * acts as cwdOverride and moves the session into the caller's workspace group.
+	 */
+	private readSessionOriginalCwd(sessionPath: string): string | undefined {
+		try {
+			const fd = openSync(sessionPath, "r");
+			try {
+				const buf = Buffer.alloc(8192);
+				const bytesRead = readSync(fd, buf, 0, buf.length, 0);
+				const chunk = buf.subarray(0, bytesRead).toString("utf8");
+				const newline = chunk.indexOf("\n");
+				const firstLine = (newline >= 0 ? chunk.slice(0, newline) : chunk).trim();
+				if (!firstLine) return undefined;
+				const parsed: unknown = JSON.parse(firstLine);
+				if (isRecord(parsed) && typeof parsed.cwd === "string" && parsed.cwd.trim()) {
+					return parsed.cwd.trim();
+				}
+			} finally {
+				closeSync(fd);
+			}
+		} catch {
+			// Best-effort header read; caller falls back to params.cwd only if explicitly supplied.
+		}
+		return undefined;
 	}
 
 	private async sessionOpen(params: Record<string, unknown>): Promise<unknown> {
@@ -1023,6 +1146,10 @@ export class DaemonBridge {
 		}
 		const sessionPath = sessionPathParam ?? summary?.sessionFile ?? "";
 		const canon = sessionPath ? canonicalPath(sessionPath) : "";
+		const paramCwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : undefined;
+		const headerCwd = canon ? this.readSessionOriginalCwd(canon) : undefined;
+		// For an existing session file, its own recorded cwd wins; never substitute this.primaryCwd.
+		const originalCwd = summary?.cwd ?? headerCwd ?? paramCwd;
 		if (!sessionPath && summary) {
 			// Session is already active on daemon (e.g. RLM subagent with no standalone file path yet): attach directly.
 			const targetActiveId = summary.activeSessionId;
@@ -1056,7 +1183,11 @@ export class DaemonBridge {
 				await client.request({
 					type: "create",
 					sessionPath: canon,
-					config: { cwd: summary?.cwd ?? this.primaryCwd, agentDir: this.resolveSessionCreateAgentDir(), executionMode: "interactive" },
+					config: {
+						...(originalCwd ? { cwd: originalCwd } : {}),
+						agentDir: this.resolveSessionCreateAgentDir(),
+						executionMode: "interactive",
+					},
 					env: collectDaemonClientEnv(),
 					launchEnv: collectDaemonLaunchEnv(),
 					lifecycle: "resident",
@@ -1344,7 +1475,8 @@ export class DaemonBridge {
 	}
 
 	private async resolveEntryForPrompt(params: Record<string, unknown>): Promise<SessionEntry> {
-		const rawSid = params.sessionId ?? params.activeSessionId;
+		const ids = this.collectSessionTargetIds(params);
+		const rawSid = ids[0] ?? params.sessionId ?? params.activeSessionId;
 		try {
 			return this.ensureEntryStreaming(this.requireEntry(rawSid));
 		} catch (firstErr) {
@@ -1355,10 +1487,18 @@ export class DaemonBridge {
 				await this.ensureDaemon(this.primaryCwd);
 				const client = await this.ensureClient();
 				const summaries = await this.listActiveSummaries(client);
-				const match = summaries.find((s) =>
-					s.activeSessionId === sid || s.sessionId === sid || s.id === sid ||
-					(s as unknown as Record<string, unknown>).childId === sid || (s as unknown as Record<string, unknown>).rlmChildId === sid,
-				);
+				const idSet = new Set(ids);
+				const match = summaries.find((s) => {
+					const rec = s as unknown as Record<string, unknown>;
+					return (
+						(s.activeSessionId && idSet.has(s.activeSessionId)) ||
+						(s.sessionId && idSet.has(s.sessionId)) ||
+						(rec.id && typeof rec.id === "string" && idSet.has(rec.id)) ||
+						(rec.childId && typeof rec.childId === "string" && idSet.has(rec.childId)) ||
+						(rec.rlmChildId && typeof rec.rlmChildId === "string" && idSet.has(rec.rlmChildId)) ||
+						(rec.agentId && typeof rec.agentId === "string" && idSet.has(rec.agentId))
+					);
+				});
 				const targetActiveId = match?.activeSessionId || (match?.id && !match?.sessionFile ? match.id : undefined);
 				if (targetActiveId) {
 					const already = this.findEntryByAnySessionId(targetActiveId);
@@ -1732,10 +1872,15 @@ export class DaemonBridge {
 			error = rec.status === "aborted" ? "Aborted" : "Python execution failed";
 		}
 		const images: { mimeType: string; dataBase64: string; path?: string }[] = [];
+		const inspectPayloads: Array<{ data: string; path?: string }> = [];
 		if (Array.isArray(rec.attachments)) {
 			for (const a of rec.attachments) {
 				if (!isRecord(a)) continue;
 				const b64 = typeof a.data === "string" ? a.data : typeof a.dataBase64 === "string" ? a.dataBase64 : undefined;
+				if (a.mimeType === INSPECT_TRANSPORT_MIME && b64) {
+					inspectPayloads.push({ data: b64, ...(typeof a.path === "string" ? { path: a.path } : {}) });
+					continue;
+				}
 				if (b64 && typeof a.mimeType === "string") {
 					images.push({
 						mimeType: a.mimeType,
@@ -1749,6 +1894,7 @@ export class DaemonBridge {
 			stdout,
 			stderr,
 			...(resultRepr !== undefined ? { resultRepr } : {}),
+			...(inspectPayloads.length > 0 ? { inspectPayloads } : {}),
 			...(images.length > 0 ? { images } : {}),
 			durationMs: typeof rec.durationMs === "number" ? rec.durationMs : durationMs,
 			...(error !== undefined ? { error } : {}),
@@ -1824,10 +1970,18 @@ export class DaemonBridge {
 		}
 		const kernel = await this.ensureFallbackKernelReady(entry);
 		const res = await kernel.execute(code, timeoutMs);
+		const inspectPayloads: Array<{ data: string; path?: string }> = [];
+		for (const display of res.displays) {
+			const raw = display[INSPECT_TRANSPORT_MIME];
+			if (isRecord(raw) && typeof raw.data === "string") {
+				inspectPayloads.push({ data: raw.data, ...(typeof raw.path === "string" ? { path: raw.path } : {}) });
+			}
+		}
 		return {
 			stdout: res.stdout,
 			stderr: res.stderr,
 			...(res.resultRepr !== undefined && !silent ? { resultRepr: res.resultRepr } : {}),
+			...(inspectPayloads.length > 0 ? { inspectPayloads } : {}),
 			...(res.images.length > 0 ? { images: res.images } : {}),
 			durationMs: res.durationMs,
 			...(res.error ? { error: res.error } : {}),
@@ -1835,20 +1989,59 @@ export class DaemonBridge {
 		};
 	}
 
-	private extractJsonFromRun(run: { stdout: string; resultRepr?: string; error?: string; kernelSource: string }): unknown {
+	private decodeInspectPayload(item: { data: string; path?: string }): string | undefined {
+		const buf = Buffer.from(item.data, "base64");
+		if (item.path === "__pa_compressed_zlib_b64__") {
+			return inflateSync(buf).toString("utf8");
+		}
+		return buf.toString("utf8");
+	}
+
+	private extractJsonFromRun(run: { stdout: string; resultRepr?: string; error?: string; kernelSource: string; inspectPayloads?: Array<{ data: string; path?: string }> }): unknown {
 		if (run.error) {
 			return { error: run.error, kernelSource: run.kernelSource };
 		}
+		// 1. Transport via inspect attachment display events (immune to 64 KiB stdout cap).
+		const payloads = run.inspectPayloads ?? [];
+		if (payloads.length === 1 && !payloads[0]!.path?.startsWith("__pa_chunk__:")) {
+			const text = this.decodeInspectPayload(payloads[0]!);
+			if (text !== undefined) return JSON.parse(text);
+		} else if (payloads.length > 1) {
+			const chunks = new Map<number, string>();
+			let total = 0;
+			for (const p of payloads) {
+				const m = p.path ? /^__pa_chunk__:(\d+):(\d+)$/.exec(p.path) : null;
+				if (m) {
+					chunks.set(Number(m[1]), p.data);
+					total = Number(m[2]);
+				}
+			}
+			if (total > 0 && chunks.size === total) {
+				const ordered = Array.from({ length: total }, (_, i) => chunks.get(i) ?? "").join("");
+				const text = this.decodeInspectPayload({ data: ordered, path: "__pa_compressed_zlib_b64__" });
+				if (text !== undefined) return JSON.parse(text);
+			}
+		}
+		// 2. Legacy __PA_JSON_BEGIN__ ... __PA_JSON_END__ markers in stdout.
 		const match = run.stdout.match(/__PA_JSON_BEGIN__([\s\S]*?)__PA_JSON_END__/);
 		if (match && match[1] !== undefined) {
 			return JSON.parse(match[1]);
+		}
+		// 3. Short base64-line fallback written to stdout (not truncated if complete).
+		const beginM = run.stdout.match(/__PA_B64_BEGIN__(\d+)\r?\n([\s\S]*?)__PA_B64_END__/);
+		if (beginM && beginM[2] !== undefined) {
+			const expected = Number(beginM[1]);
+			const parts = [...beginM[2].matchAll(/__PA_B64_PART__([^\r\n]*)/g)].map((x) => x[1] ?? "");
+			if (parts.length === expected) {
+				return JSON.parse(Buffer.from(parts.join(""), "base64").toString("utf8"));
+			}
 		}
 		throw new BridgeError("python_error", `Missing JSON markers in kernel output: ${run.stdout.slice(0, 300)}`);
 	}
 
 	private async pythonExec(params: Record<string, unknown>): Promise<PythonExecResult & { kernelSource: string }> {
 		const code = requireString(params.code, "code");
-		const entry = this.requireEntry(params.sessionId);
+		const entry = await this.resolveEntryForInspect(params);
 		const run = await this.runCode(
 			entry,
 			code,
@@ -1867,10 +2060,28 @@ export class DaemonBridge {
 	}
 
 	private async inspectList(params: Record<string, unknown>): Promise<unknown> {
-		const entry = this.requireEntry((params as InspectListParams).sessionId);
-		const run = await this.runCode(entry, buildInspectListCode(), 30_000, true);
-		if (run.error) return { variables: [], error: run.error, kernelSource: run.kernelSource };
-		const raw = this.extractJsonFromRun(run);
+		const entry = await this.resolveEntryForInspect(params);
+		let raw: unknown;
+		let kernelSource = "daemon";
+		let run: RawCodeRun | undefined;
+		try {
+			run = await this.runCode(entry, buildInspectListCode(), 30_000, true);
+			kernelSource = run.kernelSource;
+			if (run.error) return { variables: [], error: run.error, kernelSource: run.kernelSource };
+			raw = this.extractJsonFromRun(run);
+		} catch (firstErr) {
+			// Safety net when the target runtime cannot emit attachments and the namespace exceeds
+			// the 64 KiB stdout cap: fetch compact pages via python.exec-sized slices (<32 KiB/page).
+			kernelSource = run?.kernelSource ?? "daemon";
+			const paged = await this.inspectListPagedViaStdout(entry).catch(() => undefined);
+			if (paged) {
+				raw = paged;
+			} else if (firstErr instanceof BridgeError) {
+				throw firstErr;
+			} else {
+				throw new BridgeError("python_error", firstErr instanceof Error ? firstErr.message : String(firstErr));
+			}
+		}
 		const list = Array.isArray(raw)
 			? (raw as { name: string; type: string; reprPreview: string; shape?: string; kind?: string }[])
 			: [];
@@ -1886,12 +2097,46 @@ export class DaemonBridge {
 			};
 		});
 		entry.lastNamespaceSnapshot = next;
-		return { variables: enriched, kernelSource: run.kernelSource };
+		return { variables: enriched, kernelSource };
+	}
+
+	private async inspectListPagedViaStdout(entry: SessionEntry): Promise<unknown[] | undefined> {
+		const pageSize = 48;
+		const maxPages = 32;
+		const out: unknown[] = [];
+		for (let page = 0; page < maxPages; page++) {
+			const code = `import json as __pa_j
+def __pa_pg__():
+    _ns = dict(globals())
+    _keys = [k for k in sorted(_ns) if not k.startswith("_") and k not in ("In","Out","get_ipython","exit","quit","open","rlm","mcp","bash","asyncio")]
+    _items = []
+    for _k in _keys[${page * pageSize}:${(page + 1) * pageSize}]:
+        _v = _ns[_k]
+        _mod = getattr(type(_v), "__module__", "") or ""
+        _typ = type(_v).__name__
+        try:
+            _r = repr(_v)
+        except Exception:
+            _r = "<repr error>"
+        if len(_r) > 200: _r = _r[:200] + "..."
+        _items.append({"name": _k, "type": f"{_mod}.{_typ}" if _mod and _mod != "builtins" else _typ, "reprPreview": _r})
+    return __pa_j.dumps({"total": len(_keys), "variables": _items}, ensure_ascii=False)
+print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
+			const r = await this.runCode(entry, code, 30_000, true);
+			if (r.error) return undefined;
+			const m = r.stdout.match(/__PA_JSON_BEGIN__([\s\S]*?)__PA_JSON_END__/);
+			if (!m || m[1] === undefined) return undefined;
+			const parsed = JSON.parse(m[1]) as { total?: number; variables?: unknown[] };
+			if (!Array.isArray(parsed.variables) || parsed.variables.length === 0) break;
+			out.push(...parsed.variables);
+			if (out.length >= (parsed.total ?? out.length) || parsed.variables.length < pageSize) break;
+		}
+		return out;
 	}
 
 	private async inspectEval(params: Record<string, unknown>): Promise<unknown> {
 		const p = params as InspectEvalParams;
-		const entry = this.requireEntry(p.sessionId);
+		const entry = await this.resolveEntryForInspect(params);
 		const expr = p.expr ?? p.name;
 		if (!expr) throw new BridgeError("invalid_params", "inspect.eval requires expr or name");
 		const run = await this.runCode(entry, buildInspectDetailCode(expr), 30_000, true);
@@ -1902,7 +2147,7 @@ export class DaemonBridge {
 
 	private async inspectAssign(params: Record<string, unknown>): Promise<unknown> {
 		const p = params as InspectAssignParams;
-		const entry = this.requireEntry(p.sessionId);
+		const entry = await this.resolveEntryForInspect(params);
 		const name = p.name ? requireString(p.name, "name") : undefined;
 		if (!name && !p.code) throw new BridgeError("invalid_params", "inspect.assign requires name (with value) or code");
 		if (name && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
@@ -1917,7 +2162,7 @@ export class DaemonBridge {
 
 	private async inspectDelete(params: Record<string, unknown>): Promise<unknown> {
 		const p = params as InspectDeleteParams;
-		const entry = this.requireEntry(p.sessionId);
+		const entry = await this.resolveEntryForInspect(params);
 		const name = requireString(p.name, "name");
 		if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
 			throw new BridgeError("invalid_params", "name must be a valid Python identifier");
@@ -2368,7 +2613,7 @@ export class DaemonBridge {
 
 	private async inspectDetail(params: Record<string, unknown>): Promise<unknown> {
 		const name = requireString(params.name ?? params.expr, "name");
-		const entry = this.requireEntry(params.sessionId);
+		const entry = await this.resolveEntryForInspect(params);
 		const run = await this.runCode(entry, buildInspectVarDetailCode(name), 30_000, true);
 		if (run.error) {
 			return { name, error: run.error, kernelSource: run.kernelSource };

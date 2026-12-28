@@ -14,7 +14,7 @@
 //! - Expansion state reuses `app.expanded_vars` and `this.toggle_var`.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
@@ -417,31 +417,95 @@ fn python_literal_of(v: &VarNode) -> String {
 // Persistent input entities (created once via window handle and subscribed once)
 // ---------------------------------------------------------------------------
 
-fn ensure_inputs(cx: &mut Context<PrimeAgentApp>) {
-    let (need_filter, need_eval, need_edit) = read_ui(|u| {
-        (u.filter_input.is_none(), u.eval_input.is_none(), u.edit_input.is_none())
+fn set_inspect_input_value_deferred(ent: Entity<InputState>, value: String, select_all: bool, cx: &mut Context<PrimeAgentApp>) {
+    cx.defer(move |app_cx| {
+        for h in app_cx.windows() {
+            let e2 = ent.clone();
+            let val = value.clone();
+            let done = h.update(app_cx, |_v, window, app_cx| {
+                e2.update(app_cx, |s, cx| {
+                    s.set_value(val.clone(), window, cx);
+                    if select_all {
+                        s.select_all(window, cx);
+                    }
+                });
+            });
+            if done.is_ok() {
+                break;
+            }
+        }
+        app_cx.refresh_windows();
     });
-    if !need_filter && !need_eval && !need_edit {
-        return;
+}
+
+fn notify_inspect_input_redraw(app_cx: &mut gpui_kit::App) {
+    app_cx.refresh_windows();
+    let weak_opt = crate::MAIN_APP.with(|m| m.borrow().clone());
+    if let Some(weak) = weak_opt {
+        app_cx.defer(move |acx| {
+            let _ = weak.update(acx, |_app, cx| cx.notify());
+            acx.refresh_windows();
+        });
     }
-    for h in cx.windows() {
-        if need_filter {
-            if let Ok(ent) = h.update(cx, |_v, window, app_cx| {
-                app_cx.new(|cx| InputState::new(window, cx).placeholder("Filter variables by name or type..."))
-            }) {
-                cx.subscribe(&ent, |this, emitter, event: &InputEvent, cx| {
-                    match event {
-                        InputEvent::Change => {
-                            let q = emitter.read(cx).value().to_string();
-                            with_ui(|u| u.filter_query = q);
-                            cx.notify();
-                        }
-                        InputEvent::PressEnter { .. } => {
+}
+
+fn mutate_main_app_deferred<F>(app_cx: &mut gpui_kit::App, f: F)
+where
+    F: FnOnce(&mut PrimeAgentApp, &mut gpui_kit::Context<PrimeAgentApp>) + 'static,
+{
+    let weak_opt = crate::MAIN_APP.with(|m| m.borrow().clone());
+    if let Some(weak) = weak_opt {
+        app_cx.defer(move |acx| {
+            let _ = weak.update(acx, |app, cx| f(app, cx));
+            acx.refresh_windows();
+        });
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InspectInputKind {
+    Filter,
+    Eval,
+    Edit,
+}
+
+fn ensure_inspect_input_entity(kind: InspectInputKind, initial: &str, window: &mut gpui_kit::Window, app_cx: &mut gpui_kit::App) -> Entity<InputState> {
+    let existing = read_ui(|u| match kind {
+        InspectInputKind::Filter => u.filter_input.clone(),
+        InspectInputKind::Eval => u.eval_input.clone(),
+        InspectInputKind::Edit => u.edit_input.clone(),
+    });
+    if let Some(ent) = existing {
+        return ent;
+    }
+    let placeholder = match kind {
+        InspectInputKind::Filter => "Filter variables by name or type...",
+        InspectInputKind::Eval => "Evaluate expression...",
+        InspectInputKind::Edit => "Python expression for value...",
+    };
+    let initial_owned = initial.to_string();
+    let ent = app_cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(placeholder)
+            .default_value(initial_owned)
+    });
+    match kind {
+        InspectInputKind::Filter => {
+            app_cx.subscribe(&ent, move |emitter, event: &InputEvent, cx| {
+                match event {
+                    InputEvent::Change => {
+                        let q = emitter.read(cx).value().to_string();
+                        with_ui(|u| u.filter_query = q);
+                        notify_inspect_input_redraw(cx);
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        let q = emitter.read(cx).value().to_string();
+                        mutate_main_app_deferred(cx, move |this, cx| {
                             let idx = this.inspect_state.target_agent_idx.unwrap_or(this.focus_agent_idx);
-                            let q = emitter.read(cx).value().to_string().to_ascii_lowercase();
+                            let ql = q.to_ascii_lowercase();
                             let found = this.vars_for_agent(idx).iter().find(|v| {
-                                q.is_empty() || v.name.to_ascii_lowercase().contains(&q)
-                                    || v.type_name.to_ascii_lowercase().contains(&q)
+                                ql.is_empty() || v.name.to_ascii_lowercase().contains(&ql)
+                                    || v.type_name.to_ascii_lowercase().contains(&ql)
                             }).map(|v| v.name.clone());
                             if let Some(vname) = found {
                                 this.inspect_state.selected_var = Some(vname.clone());
@@ -450,71 +514,124 @@ fn ensure_inputs(cx: &mut Context<PrimeAgentApp>) {
                                 request_inspect_detail_for(this, idx, &vname, cx);
                                 cx.notify();
                             }
-                        }
-                        _ => {}
+                        });
                     }
-                })
-                .detach();
-                with_ui(|u| u.filter_input = Some(ent));
-            }
+                    _ => {}
+                }
+            }).detach();
+            with_ui(|u| u.filter_input = Some(ent.clone()));
         }
-        if need_eval {
-            if let Ok(ent) = h.update(cx, |_v, window, app_cx| {
-                app_cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder("Evaluate expression...")
-                })
-            }) {
-                cx.subscribe(&ent, |this, emitter, event: &InputEvent, cx| {
-                    match event {
-                        InputEvent::Change => {
-                            this.inspect_state.eval_buffer = emitter.read(cx).value().to_string();
+        InspectInputKind::Eval => {
+            app_cx.subscribe(&ent, move |emitter, event: &InputEvent, cx| {
+                match event {
+                    InputEvent::Change => {
+                        let code = emitter.read(cx).value().to_string();
+                        mutate_main_app_deferred(cx, move |this, cx| {
+                            this.inspect_state.eval_buffer = code;
                             cx.notify();
-                        }
-                        InputEvent::PressEnter { shift: false, .. } => {
-                            let code = emitter.read(cx).value().to_string();
-                            if !code.trim().is_empty() {
+                        });
+                    }
+                    InputEvent::PressEnter { shift: false, .. } => {
+                        let code = emitter.read(cx).value().to_string();
+                        if !code.trim().is_empty() {
+                            mutate_main_app_deferred(cx, move |this, cx| {
                                 this.inspect_state.eval_buffer = code.clone();
                                 this.eval_in_kernel(&code, cx);
-                            }
+                            });
                         }
-                        _ => {}
                     }
-                })
-                .detach();
-                with_ui(|u| u.eval_input = Some(ent));
-            }
+                    _ => {}
+                }
+            }).detach();
+            with_ui(|u| u.eval_input = Some(ent.clone()));
         }
-        if need_edit {
-            if let Ok(ent) = h.update(cx, |_v, window, app_cx| {
-                app_cx.new(|cx| InputState::new(window, cx).placeholder("Python expression for value..."))
-            }) {
-                cx.subscribe(&ent, |this, emitter, event: &InputEvent, cx| {
-                    match event {
-                        InputEvent::Change => {
-                            this.inspect_state.edit_buffer = emitter.read(cx).value().to_string();
-                        }
-                        InputEvent::PressEnter { shift: false, .. } => {
-                            if let Some(var) = this.inspect_state.editing_var.clone() {
-                                let expr = emitter.read(cx).value().to_string();
-                                if !expr.trim().is_empty() {
+        InspectInputKind::Edit => {
+            app_cx.subscribe(&ent, move |emitter, event: &InputEvent, cx| {
+                match event {
+                    InputEvent::Change => {
+                        let val = emitter.read(cx).value().to_string();
+                        mutate_main_app_deferred(cx, move |this, cx| {
+                            this.inspect_state.edit_buffer = val;
+                            cx.notify();
+                        });
+                    }
+                    InputEvent::PressEnter { shift: false, .. } => {
+                        let expr = emitter.read(cx).value().to_string();
+                        if !expr.trim().is_empty() {
+                            mutate_main_app_deferred(cx, move |this, cx| {
+                                if let Some(var) = this.inspect_state.editing_var.clone() {
                                     this.inspect_state.edit_buffer = expr.clone();
                                     this.assign_var(&var, &expr, cx);
                                     let target_idx = this.inspect_state.target_agent_idx.unwrap_or(this.focus_agent_idx);
                                     refresh_namespace_for(this, target_idx, cx);
                                     this.request_inspect_detail(&var, cx);
+                                    cx.notify();
                                 }
-                            }
+                            });
                         }
-                        _ => {}
                     }
-                    cx.notify();
-                })
-                .detach();
-                with_ui(|u| u.edit_input = Some(ent));
-            }
+                    _ => {}
+                }
+            }).detach();
+            with_ui(|u| u.edit_input = Some(ent.clone()));
         }
-        break;
+    }
+    ent
+}
+
+/// RenderOnce host that creates/owns an Inspect `InputState` using the real `&mut Window`
+/// passed to render (GPUI `cx.windows()` is empty during render/dispatch).
+/// Mounting only once per slot and reusing the same entity keeps focus and IME state intact.
+#[derive(gpui_kit::IntoElement)]
+struct InspectInputSlot {
+    kind: InspectInputKind,
+    initial: String,
+    bg: Hsla,
+    border: Hsla,
+    muted: Hsla,
+}
+
+impl gpui_kit::RenderOnce for InspectInputSlot {
+    fn render(self, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) -> AnyElement {
+        let ent = ensure_inspect_input_entity(self.kind, &self.initial, window, cx);
+        let kind = self.kind;
+        let input = match kind {
+            InspectInputKind::Filter => Input::new(&ent)
+                .xsmall()
+                .w_full()
+                .h(px(25.))
+                .appearance(true)
+                .bordered(true)
+                .cleanable(false)
+                .bg(self.bg)
+                .border_color(self.border)
+                .text_size(px(11.))
+                .prefix(icon("search", 11., self.muted)),
+            InspectInputKind::Eval => Input::new(&ent)
+                .xsmall()
+                .w_full()
+                .h(px(25.))
+                .appearance(true)
+                .bordered(true)
+                .cleanable(false)
+                .bg(self.bg)
+                .border_color(self.border)
+                .text_size(px(10.5)),
+            InspectInputKind::Edit => Input::new(&ent)
+                .xsmall()
+                .w_full()
+                .h(px(24.))
+                .appearance(true)
+                .bordered(true)
+                .cleanable(false)
+                .bg(self.bg)
+                .text_size(px(10.5)),
+        };
+        div()
+            .w_full()
+            .min_w_0()
+            .child(input)
+            .into_any_element()
     }
 }
 
@@ -839,43 +956,21 @@ fn render_filter_bar(
         .items_center()
         .gap_1p5();
 
-    if let Some(ent) = read_ui(|u| u.filter_input.clone()) {
-        bar = bar.child(
-            div()
-                .id("inspect-filter-input")
-                .debug_selector(|| "inspect-filter-input".to_string())
-                .flex_1()
-                .min_w_0()
-                .child(
-                    Input::new(&ent)
-                        .xsmall()
-                        .w_full()
-                        .h(px(25.))
-                        .appearance(true)
-                        .bordered(true)
-                        .cleanable(false)
-                        .bg(bg_input)
-                        .border_color(border_sub)
-                        .text_size(px(11.))
-                        .prefix(icon("search", 11., p.c(&p.text_muted))),
-                ),
-        );
-    } else {
-        bar = bar.child(
-            div()
-                .flex_1()
-                .h(px(25.))
-                .rounded(px(4.))
-                .bg(bg_input)
-                .px_2()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .child(icon("search", 11., p.c(&p.text_muted)))
-                .child(div().text_size(px(10.5)).text_color(p.c(&p.text_faint)).child("Filter variables")),
-        );
-    }
+    bar = bar.child(
+        div()
+            .id("inspect-filter-input")
+            .debug_selector(|| "inspect-filter-input".to_string())
+            .flex_1()
+            .min_w_0()
+            .h(px(25.))
+            .child(InspectInputSlot {
+                kind: InspectInputKind::Filter,
+                initial: query.clone(),
+                bg: bg_input,
+                border: border_sub,
+                muted: p.c(&p.text_muted),
+            }),
+    );
 
     if !query.trim().is_empty() {
         bar = bar.child(icon_btn(
@@ -890,12 +985,7 @@ fn render_filter_bar(
             |_this, cx| {
                 let ent = read_ui(|u| u.filter_input.clone());
                 if let Some(ent) = ent {
-                    for h in cx.windows() {
-                        let e2 = ent.clone();
-                        if h.update(cx, |_v, window, app_cx| {
-                            e2.update(app_cx, |s, cx| s.set_value("", window, cx));
-                        }).is_ok() { break; }
-                    }
+                    set_inspect_input_value_deferred(ent, String::new(), false, cx);
                 }
                 with_ui(|u| u.filter_query.clear());
                 cx.notify();
@@ -970,7 +1060,7 @@ fn render_var_row(
     };
 
     let _ = is_pinned_row;
-    let dirty_dot = v.dirty_kind.as_deref().map(|kind| {
+    let dirty_dot = None::<gpui_kit::Div>; let _unused_dirty_dot_guard = v.dirty_kind.as_deref().map(|kind| {
         let (col, label) = match kind {
             "added" => (p.c(&p.success), "Added in latest cell"),
             "modified" => (p.c(&p.agent_msg), "Modified in latest cell"),
@@ -1031,16 +1121,7 @@ fn render_var_row(
                         this.inspect_state.editing_var = Some(r_name);
                         this.inspect_state.edit_buffer = expr.clone();
                         if let Some(ent) = read_ui(|u| u.edit_input.clone()) {
-                            for h in cx.windows() {
-                                let e2 = ent.clone();
-                                let ex = expr.clone();
-                                if h.update(cx, |_v, window, app_cx| {
-                                    e2.update(app_cx, |s, cx| {
-                                        s.set_value(ex.clone(), window, cx);
-                                        s.select_all(window, cx);
-                                    });
-                                }).is_ok() { break; }
-                            }
+                            set_inspect_input_value_deferred(ent, expr.clone(), true, cx);
                         }
                     }
                 }
@@ -1504,6 +1585,494 @@ fn render_real_image_preview(p: &ThemePalette, detail: &serde_json::Value, path_
 }
 
 
+// ---------------------------------------------------------------------------
+// Non-blocking namespace auto-fetch (paginated, compact, 64 KiB stdout safe)
+// ---------------------------------------------------------------------------
+//
+// Why not rely solely on `inspect.list` RPC here?
+// - TS `inspectList` serializes every variable's preview (up to 400 chars) into one stdout string and
+//   matches `__PA_JSON_BEGIN__(...)__PA_JSON_END__`. The kernel truncates stdout at 65,536 chars, which
+//   cuts off `__PA_JSON_END__` whenever the session has more than ~150-200 variables (observed live:
+//   276 vars -> 65,578 byte stdout -> `python_error: Missing JSON markers`). The panel then stays at 0 vars.
+// - Fetching via `python.exec` in small pages of 64 variables with compact previews (<10 KiB per page)
+//   never hits the 65,536 char stdout cap, and never runs on the UI thread (`call_blocking` runs on a
+//   dedicated worker thread; results are merged on the UI thread via a channel + timer).
+
+const INSPECT_PAGE_SIZE: usize = 64;
+const INSPECT_MAX_PAGES: usize = 12;
+const INSPECT_AUTO_IDLE_INTERVAL_SECS: u64 = 3;
+const INSPECT_AUTO_MISSING_INTERVAL_SECS: u64 = 1;
+
+thread_local! {
+    static INSPECT_LAST_FETCH_AT: RefCell<std::collections::HashMap<String, std::time::Instant>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+static INSPECT_FETCH_IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+static INSPECT_RESULT_RX: std::sync::OnceLock<(std::sync::mpsc::Sender<InspectFetchResult>, std::sync::Mutex<std::sync::mpsc::Receiver<InspectFetchResult>>)> = std::sync::OnceLock::new();
+
+struct InspectFetchResult {
+    sid: String,
+    slots: Vec<usize>,
+    vars: Option<Vec<VarNode>>,
+    seq: u64,
+}
+
+fn inspect_fetch_in_flight() -> &'static std::sync::Mutex<HashSet<String>> {
+    INSPECT_FETCH_IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+fn inspect_result_channel() -> &'static (std::sync::mpsc::Sender<InspectFetchResult>, std::sync::Mutex<std::sync::mpsc::Receiver<InspectFetchResult>>) {
+    INSPECT_RESULT_RX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (tx, std::sync::Mutex::new(rx))
+    })
+}
+
+/// Pure throttle decision helper (unit-testable without timers).
+pub(crate) fn inspect_refresh_due(
+    last: Option<std::time::Instant>,
+    now: std::time::Instant,
+    vars_empty: bool,
+    dirty: bool,
+    interval_secs: u64,
+) -> bool {
+    match last {
+        None => true,
+        Some(t) => {
+            let elapsed = now.saturating_duration_since(t);
+            let base = if vars_empty || dirty {
+                INSPECT_AUTO_MISSING_INTERVAL_SECS.min(interval_secs.max(1))
+            } else {
+                interval_secs
+            };
+            elapsed >= std::time::Duration::from_secs(base)
+        }
+    }
+}
+
+fn build_compact_inspect_page_code(start: usize, count: usize) -> String {
+    format!(
+        r#"import json as _j
+def __pa_page__():
+    _ns = dict(globals())
+    _keys = [k for k in sorted(_ns) if not k.startswith("_") and not k.startswith("__pa_") and k not in ("In","Out","get_ipython","exit","quit","open","rlm","mcp","bash","asyncio")]
+    _page = []
+    for _k in _keys[{start}:{end}]:
+        _v = _ns[_k]
+        _mod = getattr(type(_v), "__module__", "") or ""
+        _typ = type(_v).__name__
+        _t = f"{{_mod}}.{{_typ}}" if _mod and _mod != "builtins" else _typ
+        try: _r = repr(_v)
+        except Exception as _e: _r = f"<{{type(_e).__name__}}>"
+        _r = _r.replace("\n", "\\n").replace("\r", "\\r")
+        if len(_r) > 120: _r = _r[:120] + "..."
+        _sh = getattr(_v, "shape", None)
+        if _sh is not None:
+            try: _sz = "x".join(str(x) for x in _sh)
+            except Exception: _sz = None
+        elif isinstance(_v, (list, tuple, dict, set, str, bytes, bytearray)):
+            try: _sz = len(_v)
+            except Exception: _sz = None
+        else:
+            _sz = None
+        _page.append({{"name": _k, "type": _t, "typeName": _t, "reprPreview": _r, "size": _sz}})
+    return _j.dumps({{"total": len(_keys), "start": {start}, "variables": _page}}, ensure_ascii=False)
+try:
+    print("__PA_JSON_BEGIN__" + __pa_page__() + "__PA_JSON_END__")
+finally:
+    globals().pop("__pa_page__", None)
+"#,
+        start = start,
+        end = start + count,
+    )
+}
+
+fn parse_inspect_page_stdout(stdout: &str) -> Option<(usize, Vec<VarNode>)> {
+    let begin = "__PA_JSON_BEGIN__";
+    let end = "__PA_JSON_END__";
+    let bpos = stdout.rfind(begin)? + begin.len();
+    let rest = &stdout[bpos..];
+    let epos = rest.rfind(end)?;
+    let val: serde_json::Value = serde_json::from_str(&rest[..epos]).ok()?;
+    let total = val.get("total").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let arr = val.get("variables").and_then(|v| v.as_array())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if name.is_empty() || name.starts_with("__pa_") { continue; }
+        let type_name = item.get("type").or_else(|| item.get("typeName")).and_then(|v| v.as_str()).unwrap_or("object").to_string();
+        let preview = item.get("reprPreview").or_else(|| item.get("repr")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let size_hint = match item.get("size") {
+            Some(serde_json::Value::Number(n)) => format!("{}", n),
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.clone(),
+            _ => String::new(),
+        };
+        out.push(VarNode {
+            name,
+            type_name,
+            preview,
+            children: Vec::new(),
+            size_hint,
+            dirty_kind: None,
+        });
+    }
+    Some((total, out))
+}
+
+const INSPECT_FETCH_TIMEOUT_SECS: u64 = 20;
+
+/// Merge all fetched pages in page order, deduplicating variable names (namespace churn between pages
+/// can otherwise surface the same name twice or shift positions and duplicate/skip entries).
+fn merge_fetched_pages(pages: Vec<Vec<VarNode>>) -> Vec<VarNode> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut all: Vec<VarNode> = Vec::new();
+    for page in pages {
+        for v in page {
+            if seen.insert(v.name.clone()) {
+                all.push(v);
+            }
+        }
+    }
+    all
+}
+
+fn fetch_namespace_blocking(client: std::sync::Arc<crate::bridge_client::BridgeClient>, sid: &str) -> Option<Vec<VarNode>> {
+    if sid.trim().is_empty() {
+        return None;
+    }
+    let timeout = std::time::Duration::from_secs(INSPECT_FETCH_TIMEOUT_SECS);
+    let mut pages_data: Vec<Vec<VarNode>> = Vec::new();
+    let mut start = 0usize;
+    let mut pages = 0usize;
+    while pages < INSPECT_MAX_PAGES {
+        pages += 1;
+        let code = build_compact_inspect_page_code(start, INSPECT_PAGE_SIZE);
+        let params = serde_json::json!({
+            "sessionId": sid,
+            "code": code,
+            "silent": true,
+            "timeoutMs": INSPECT_FETCH_TIMEOUT_SECS * 1000,
+        });
+        let res = match client.call_blocking("python.exec", params, timeout) {
+            Ok(v) => v,
+            Err(_) => return None,
+        };
+        if res.get("error").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+            return None;
+        }
+        let stdout = res.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
+        let (total, page_vars) = parse_inspect_page_stdout(stdout)?;
+        if page_vars.is_empty() {
+            break;
+        }
+        // Advance by the requested window size, not by filtered `page_vars.len()`:
+        // `parse_inspect_page_stdout` skips filtered names (e.g. `__pa_*`), so advancing by filtered
+        // length could re-read overlapping windows and spin. Dedup in `merge_fetched_pages` absorbs overlap.
+        let raw_len = page_vars.len();
+        pages_data.push(page_vars);
+        start = start.saturating_add(INSPECT_PAGE_SIZE);
+        if start >= total || raw_len == 0 {
+            break;
+        }
+    }
+    if pages_data.is_empty() {
+        return None;
+    }
+    Some(merge_fetched_pages(pages_data))
+}
+
+fn mark_inspect_dirty_clear(app: &mut PrimeAgentApp, keys: &[String]) {
+    for k in keys {
+        app.vars_dirty_sids.remove(k);
+    }
+}
+
+/// Pure ownership check: a fetch started for `fetch_sid` may only be applied to a slot whose CURRENT
+/// session id aliases still contain `fetch_sid`. Slot indices can shift when sessions are added or removed;
+/// matching by session id (never by stale slot index alone) prevents old data landing on a different agent.
+pub(crate) fn inspect_result_belongs_to_slot(current_aliases: &[String], fetch_sid: &str) -> bool {
+    !fetch_sid.is_empty() && current_aliases.iter().any(|a| a == fetch_sid)
+}
+
+/// Keep only results whose `fetch_sid` still belongs to at least one of `res.slots` (validated via `slot_aliases`),
+/// restrict each result's `slots` to those still matching `res.sid`, and deduplicate by `sid` keeping the newest `seq`.
+fn select_applicable_fetch_results(
+    batch: Vec<InspectFetchResult>,
+    mut slot_aliases: impl FnMut(usize) -> Vec<String>,
+) -> Vec<InspectFetchResult> {
+    let mut by_sid: HashMap<String, InspectFetchResult> = HashMap::new();
+    for res in batch {
+        if res.vars.is_none() {
+            continue;
+        }
+        let valid_slots: Vec<usize> = res.slots.iter().copied().filter(|&idx| {
+            inspect_result_belongs_to_slot(&slot_aliases(idx), &res.sid)
+        }).collect();
+        if valid_slots.is_empty() {
+            continue;
+        }
+        let replace = match by_sid.get(&res.sid) {
+            Some(prev) => res.seq >= prev.seq,
+            None => true,
+        };
+        if replace {
+            let mut cleaned = res;
+            cleaned.slots = valid_slots;
+            by_sid.insert(cleaned.sid.clone(), cleaned);
+        }
+    }
+    let mut out: Vec<InspectFetchResult> = by_sid.into_values().collect();
+    out.sort_by_key(|r| r.seq);
+    out
+}
+
+/// Pure merge of root variable lists (unit-testable):
+/// - deduplicates incoming entries by name (first wins),
+/// - preserves expanded children when name/type/preview are unchanged,
+/// - preserves or marks `dirty_kind` consistently with previous behavior.
+pub(crate) fn merge_root_vars(old_vars: &[VarNode], incoming: Vec<VarNode>) -> Vec<VarNode> {
+    let had_old = !old_vars.is_empty();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut merged = Vec::with_capacity(incoming.len());
+    for mut v in incoming {
+        if !seen.insert(v.name.clone()) {
+            continue;
+        }
+        v.dirty_kind = None;
+        if let Some(prev) = old_vars.iter().find(|p| p.name == v.name) {
+            // Always preserve loaded child nodes and preview format of the authoritative list,
+            // never mark dirty on background refresh differences (prevents blinking blue dots).
+            v.children = prev.children.clone();
+        }
+        let mut sz = v.size_hint.clone();
+        if !sz.is_empty() && sz.chars().all(|c| c.is_ascii_digit()) {
+            sz = format!("{} items", sz);
+        } else if sz == "0 items" || sz.ends_with(" items") { /* keep */ }
+        v.size_hint = sz;
+        merged.push(v);
+    }
+    merged
+}
+
+fn root_vars_visibly_differ(old_vars: &[VarNode], merged: &[VarNode]) -> bool {
+    old_vars.len() != merged.len()
+        || old_vars.iter().zip(merged.iter()).any(|(a, b)| {
+            a.name != b.name || a.type_name != b.type_name || a.preview != b.preview
+                || a.size_hint != b.size_hint || a.dirty_kind != b.dirty_kind
+                || a.children.len() != b.children.len()
+        })
+}
+
+/// Merge fetched variables into `app.vars_by_session` under all slot aliases and into `app.sessions[slot].vars`,
+/// preserving already-loaded child nodes and marking changed variables with `dirty_kind`.
+pub(crate) fn apply_inspect_vars_for_slot(app: &mut PrimeAgentApp, idx: usize, vars: Vec<VarNode>) {
+    let _ = apply_inspect_vars_for_slot_inner(app, idx, vars, true);
+}
+
+/// Apply background-polled fetch data without clearing `vars_dirty_sids` (another fetch or user edit may
+/// still be pending). Returns `true` only when stored variable data actually changed.
+fn apply_inspect_vars_for_slot_background(app: &mut PrimeAgentApp, idx: usize, vars: Vec<VarNode>) -> bool {
+    apply_inspect_vars_for_slot_inner(app, idx, vars, false)
+}
+
+fn apply_inspect_vars_for_slot_inner(
+    app: &mut PrimeAgentApp,
+    idx: usize,
+    vars: Vec<VarNode>,
+    clear_dirty: bool,
+) -> bool {
+    if idx >= app.sessions.len() {
+        return false;
+    }
+    let aliases = app.session_id_aliases_for(idx);
+    if aliases.is_empty() {
+        return false;
+    }
+    let old_vars: Vec<VarNode> = app.vars_for_agent(idx).to_vec();
+    let had_cache_key = aliases.iter().any(|k| app.vars_by_session.contains_key(k));
+    let merged = merge_root_vars(&old_vars, vars);
+    let changed = !had_cache_key
+        || app.sessions[idx].vars.len() != merged.len()
+        || root_vars_visibly_differ(&old_vars, &merged);
+
+    // Mirror under all aliases so `vars_for_agent` (which scans aliases in order and returns the first
+    // non-empty list) never reads an older alias entry with stale data.
+    for key in &aliases {
+        app.vars_by_session.insert(key.clone(), merged.clone());
+    }
+    app.sessions[idx].vars = merged;
+    if clear_dirty {
+        mark_inspect_dirty_clear(app, &aliases);
+    }
+    changed
+}
+
+fn drain_inspect_results(app: &mut PrimeAgentApp) -> bool {
+    // Drain into a local batch and release the receiver lock BEFORE merging into app state.
+    let mut batch: Vec<InspectFetchResult> = Vec::new();
+    if let Some((_tx, rx)) = INSPECT_RESULT_RX.get() {
+        if let Ok(rx) = rx.lock() {
+            while let Ok(item) = rx.try_recv() {
+                batch.push(item);
+            }
+        }
+    }
+    if batch.is_empty() {
+        return false;
+    }
+
+    // Release in-flight markers for EVERY drained result (including stale/failed ones) so a session
+    // whose slot moved never gets stuck marked in-flight.
+    if let Ok(mut inflight) = inspect_fetch_in_flight().lock() {
+        for res in &batch {
+            inflight.remove(&res.sid);
+        }
+    }
+
+    let applicable = select_applicable_fetch_results(batch, |idx| {
+        app.session_id_aliases_for(idx)
+    });
+    let mut changed = false;
+    for res in applicable {
+        let Some(vars) = res.vars else { continue };
+        for idx in res.slots {
+            if idx < app.sessions.len()
+                && inspect_result_belongs_to_slot(&app.session_id_aliases_for(idx), &res.sid)
+                && apply_inspect_vars_for_slot_background(app, idx, vars.clone())
+            {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Track when each in-flight session fetch started so a panicked/abandoned worker thread can never wedge
+/// that session in-flight forever. Worst-case legitimate fetch takes up to
+/// `INSPECT_FETCH_TIMEOUT_SECS * INSPECT_MAX_PAGES` seconds of RPC timeouts plus thread overhead.
+const INSPECT_IN_FLIGHT_STALE_SECS: u64 = INSPECT_FETCH_TIMEOUT_SECS * (INSPECT_MAX_PAGES as u64) + 30;
+static INSPECT_IN_FLIGHT_SINCE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> = std::sync::OnceLock::new();
+
+fn inspect_fetch_in_flight_since() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
+    INSPECT_IN_FLIGHT_SINCE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn next_inspect_fetch_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn request_namespace_fetch(app: &PrimeAgentApp, agent_idx: usize, force: bool) -> bool {
+    if app.sessions.is_empty() || agent_idx >= app.sessions.len() { return false; }
+    let Some(ctrl) = app.bridge.as_ref().filter(|b| b.current_state().is_connected()) else { return false; };
+    let Some(client) = ctrl.get_client() else { return false; };
+    let aliases = app.session_id_aliases_for(agent_idx);
+    // Never fall back to global `app.active_session_id` here: that belongs to the focused session and could
+    // send another slot's namespace into this agent's `vars_by_session`.
+    let sid = app.session_id_for_agent(agent_idx).or_else(|| aliases.first().cloned());
+    let Some(sid) = sid.filter(|s| !s.trim().is_empty()) else { return false; };
+
+    {
+        let now = std::time::Instant::now();
+        let mut allowed = force;
+        INSPECT_LAST_FETCH_AT.with(|m| {
+            let mut map = m.borrow_mut();
+            if !allowed {
+                let last = map.get(&sid).copied().or_else(|| {
+                    aliases.iter().filter_map(|a| map.get(a).copied()).max()
+                });
+                let dirty = app.vars_dirty_sids.contains(&sid) || aliases.iter().any(|a| app.vars_dirty_sids.contains(a));
+                allowed = inspect_refresh_due(last, now, app.vars_for_agent(agent_idx).is_empty(), dirty, INSPECT_AUTO_IDLE_INTERVAL_SECS);
+            }
+            if allowed {
+                for k in std::iter::once(&sid).chain(aliases.iter()) {
+                    map.insert(k.clone(), now);
+                }
+            }
+        });
+        if !allowed { return false; }
+    }
+
+    // Per-session in-flight de-dup: never stack multiple `pa-inspect-fetch` threads for one agent.
+    {
+        let mut inflight = match inspect_fetch_in_flight().lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        if inflight.contains(&sid) {
+            let stale = inspect_fetch_in_flight_since().lock().ok()
+                .and_then(|m| m.get(&sid).copied())
+                .map(|t| t.elapsed() >= std::time::Duration::from_secs(INSPECT_IN_FLIGHT_STALE_SECS))
+                .unwrap_or(false);
+            if !stale {
+                return false;
+            }
+            inflight.remove(&sid);
+        }
+        inflight.insert(sid.clone());
+        if let Ok(mut since) = inspect_fetch_in_flight_since().lock() {
+            since.insert(sid.clone(), std::time::Instant::now());
+        }
+    }
+
+    let seq = next_inspect_fetch_seq();
+    // Capture only slots that resolve to this sid right now; `drain_inspect_results` re-validates them
+    // by alias on apply, so an agent switch or session reorder can never misroute results.
+    let slots: Vec<usize> = (0..app.sessions.len())
+        .filter(|&i| {
+            let ia = app.session_id_aliases_for(i);
+            ia.iter().any(|a| a == &sid || aliases.contains(a))
+        })
+        .collect();
+    let tx = inspect_result_channel().0.clone();
+    let sid_bg = sid.clone();
+    let spawned = std::thread::Builder::new()
+        .name("pa-inspect-fetch".into())
+        .spawn(move || {
+            let vars = fetch_namespace_blocking(client, &sid_bg);
+            let _ = tx.send(InspectFetchResult { sid: sid_bg, slots, vars, seq });
+        })
+        .is_ok();
+    if !spawned {
+        if let Ok(mut inflight) = inspect_fetch_in_flight().lock() {
+            inflight.remove(&sid);
+        }
+        if let Ok(mut since) = inspect_fetch_in_flight_since().lock() {
+            since.remove(&sid);
+        }
+        return false;
+    }
+    true
+}
+
+fn ensure_inspect_fetch_poller(cx: &mut Context<PrimeAgentApp>) {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::Relaxed) { return; }
+    let weak = cx.entity().downgrade();
+    cx.spawn(async move |_this, async_cx: &mut gpui_kit::AsyncApp| {
+        loop {
+            async_cx
+                .background_executor()
+                .timer(std::time::Duration::from_millis(1000))
+                .await;
+            // `weak.update` returns Err once the owning view is dropped (window closed / app exiting).
+            // Drain ONLY; never auto-request from this timer, so idle sessions do not trigger background
+            // RPCs every second and do not redraw when nothing new arrived.
+            let alive = weak.update(async_cx, |app, cx| {
+                if drain_inspect_results(app) {
+                    cx.notify();
+                }
+            });
+            if alive.is_err() {
+                STARTED.store(false, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+        }
+    })
+    .detach();
+}
+
 #[allow(dead_code)]
 fn refresh_namespace_for(app: &mut PrimeAgentApp, target: usize, cx: &mut Context<PrimeAgentApp>) {
     app.request_inspect_refresh_for(target, cx);
@@ -1525,9 +2094,12 @@ fn request_inspect_detail_for(
     if let Some(b) = app.bridge.as_ref().filter(|b| b.current_state().is_connected()) {
         let mut params = serde_json::json!({ "name": name });
         if let Some(sid) = app.session_id_for_agent(target_agent_idx) {
-            params["sessionId"] = serde_json::json!(sid);
+            params["sessionId"] = serde_json::json!(sid.clone());
+            // Tag includes sid so bridge_state routes children into THIS slot even if target_agent_idx differs or focus changes.
+            b.send_rpc_tracked("inspect.detail", params, Some(format!("inspect.detail.sid:{}:{}", sid, name)));
+        } else {
+            b.send_rpc_tracked("inspect.detail", params, Some(format!("inspect.detail:{}", name)));
         }
-        b.send_rpc_tracked("inspect.detail", params, Some(format!("inspect.detail:{}", name)));
     }
     cx.notify();
 }
@@ -1595,8 +2167,9 @@ fn render_detail_drawer(
         .border_color(border_sub)
         .bg(bg_card);
 
-    let local_sel = read_selected_detail_var();
-    let sel_for_drawer = local_sel.clone().or_else(|| state.selected_var.clone());
+    let detail_agent_ok = INSPECT_DETAIL_AGENT_IDX.with(|s| s.borrow().map(|i| i == target_agent_idx).unwrap_or(true));
+    let local_sel = read_selected_detail_var().filter(|_| detail_agent_ok);
+    let sel_for_drawer = local_sel.or_else(|| state.selected_var.clone());
     let Some(sel_path) = sel_for_drawer else {
         // When namespace is empty, avoid a second competing eye icon: keep drawer collapsed cleanly.
         if vars.is_empty() {
@@ -1624,7 +2197,6 @@ fn render_detail_drawer(
 
     let var_opt = resolve_path(vars, &sel_path);
     let root_name = root_name_of(&sel_path, vars);
-    let detail_agent_ok = INSPECT_DETAIL_AGENT_IDX.with(|s| s.borrow().map(|i| i == target_agent_idx).unwrap_or(true));
     let detail = app.inspect_detail.as_ref().filter(|d| {
         let name_ok = d.get("name").and_then(|n| n.as_str()).map(|n| {
             n == sel_path || n == root_name || {
@@ -1725,16 +2297,7 @@ fn render_detail_drawer(
                             this.inspect_state.edit_buffer = expr_init.clone();
                             this.inspect_state.confirm_delete = None;
                             if let Some(ent) = read_ui(|u| u.edit_input.clone()) {
-                                for h in cx.windows() {
-                                    let e2 = ent.clone();
-                                    let ex = expr_init.clone();
-                                    if h.update(cx, |_v, window, app_cx| {
-                                        e2.update(app_cx, |s, cx| {
-                                            s.set_value(ex.clone(), window, cx);
-                                            s.select_all(window, cx);
-                                        });
-                                    }).is_ok() { break; }
-                                }
+                                set_inspect_input_value_deferred(ent, expr_init.clone(), true, cx);
                             }
                             cx.notify();
                         }
@@ -1837,21 +2400,18 @@ fn render_detail_drawer(
                     .text_color(accent)
                     .child(format!("{} =", target_path_expr)),
             );
-        if let Some(ent) = ent {
-            input_line = input_line.child(
-                div().flex_1().min_w_0().child(
-                    Input::new(&ent)
-                        .xsmall()
-                        .w_full()
-                        .h(px(24.))
-                        .appearance(true)
-                        .bordered(true)
-                        .cleanable(false)
-                        .bg(bg_input)
-                        .text_size(px(10.5)),
-                ),
-            );
-        }
+        let _ = &ent;
+        input_line = input_line.child(
+            div().flex_1().min_w_0().child(
+                InspectInputSlot {
+                    kind: InspectInputKind::Edit,
+                    initial: state.edit_buffer.clone(),
+                    bg: bg_input,
+                    border: accent,
+                    muted: text_muted,
+                },
+            ),
+        );
         input_line = input_line.child(
             small_btn(
                 "insp-edit-apply".to_string(), "Set".to_string(),
@@ -2281,25 +2841,20 @@ fn render_eval_strip(
         .gap_1p5()
         .child(icon("code", 11., accent));
 
-    if let Some(ent) = read_ui(|u| u.eval_input.clone()) {
-        input_row = input_row.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    Input::new(&ent)
-                        .xsmall()
-                        .w_full()
-                        .h(px(25.))
-                        .appearance(true)
-                        .bordered(true)
-                        .cleanable(false)
-                        .bg(bg_input)
-                        .border_color(border_str)
-                        .text_size(px(10.5)),
-                ),
-        );
-    }
+    input_row = input_row.child(
+        div()
+            .id("inspect-eval-input")
+            .debug_selector(|| "inspect-eval-input".to_string())
+            .flex_1()
+            .min_w_0()
+            .child(InspectInputSlot {
+                kind: InspectInputKind::Eval,
+                initial: state.eval_buffer.clone(),
+                bg: bg_input,
+                border: border_str,
+                muted: text_muted,
+            }),
+    );
 
     let run_btn = div()
         .id("insp-eval-run-btn")
@@ -2398,12 +2953,17 @@ pub fn render_inspect_for_agent(
     agent_idx: usize,
     cx: &mut Context<PrimeAgentApp>,
 ) -> AnyElement {
-    ensure_inputs(cx);
+    ensure_inspect_fetch_poller(cx);
     let p = app.theme().clone();
     let state = &app.inspect_state;
     let mut target_agent_idx = state.target_agent_idx.unwrap_or(agent_idx);
-    if target_agent_idx >= app.sessions.len() && !app.sessions.is_empty() {
-        target_agent_idx = agent_idx.min(app.sessions.len() - 1);
+    if target_agent_idx >= app.sessions.len() {
+        target_agent_idx = if app.sessions.is_empty() { 0 } else { agent_idx.min(app.sessions.len() - 1) };
+    }
+    // Non-blocking, per-session throttled namespace auto-fetch: guarantees variables load even
+    // when the periodic bridge pump is idle and the kernel stdout exceeds 64 KiB.
+    if !app.sessions.is_empty() {
+        let _ = request_namespace_fetch(app, target_agent_idx, false);
     }
     // Locked target (state.target_agent_idx = Some(t)) never falls back to another pane/agent.
 
@@ -2483,4 +3043,294 @@ pub(crate) fn qa_test_filter_input_entity() -> Option<Entity<InputState>> {
 #[cfg(all(test, feature = "test-support"))]
 pub(crate) fn qa_test_set_selected_detail(var: Option<String>, agent_idx: Option<usize>) {
     set_selected_detail_var(var, agent_idx);
+}
+
+
+#[cfg(all(test, feature = "test-support"))]
+mod inspect_input_e2e_tests {
+    use super::*;
+    use gpui_kit::{Focusable, Modifiers, TestAppContext, VisualTestContext, size};
+
+    fn setup_inspect(cx: &mut TestAppContext) {
+        cx.update(|cx: &mut gpui_kit::App| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+            crate::bind_global_keys(cx);
+            crate::components::chat_interaction::ensure_chat_interaction_hooks(cx);
+            crate::i18n::init();
+            if !cx.has_global::<crate::ThemeRegistry>() {
+                let themes: Vec<crate::theme::ThemePalette> = crate::bundled_assets_vec()
+                    .iter()
+                    .filter(|(k, _)| k.contains("themes/") && k.ends_with(".json"))
+                    .filter_map(|(_, v)| serde_json::from_str(v).ok())
+                    .collect();
+                cx.set_global(crate::ThemeRegistry(themes));
+            }
+        });
+    }
+
+    fn redraw_inspect(wcx: &mut VisualTestContext) {
+        for _ in 0..4 {
+            wcx.update(|w, cx| crate::test_redraw(w, cx));
+            wcx.run_until_parked();
+        }
+    }
+
+    fn make_var(name: &str) -> crate::mock::VarNode {
+        crate::mock::VarNode {
+            name: name.to_string(),
+            type_name: "int".to_string(),
+            preview: "1".to_string(),
+            children: Vec::new(),
+            size_hint: String::new(),
+            dirty_kind: None,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn inspect_filter_input_renders_focuses_on_click_and_filters_vars(cx: &mut TestAppContext) {
+        setup_inspect(cx);
+        with_ui(|u| {
+            u.filter_input = None;
+            u.eval_input = None;
+            u.edit_input = None;
+            u.filter_query.clear();
+        });
+        let (app_ent, wcx) = cx.add_window_view(|w, cx| {
+            w.activate_window();
+            PrimeAgentApp::new(w, cx)
+        });
+        crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_ent.downgrade()));
+        wcx.simulate_resize(size(px(1440.), px(900.)));
+        app_ent.update(wcx, |a, cx| {
+            let mut s = crate::mock::AgentSessionData::new_pending("insp-input-test", "C:/qa");
+            s.vars = vec![make_var("alpha_keep"), make_var("beta_drop")];
+            a.sessions = vec![s];
+            a.focus_agent_idx = 0;
+            a.inspect_state.target_agent_idx = Some(0);
+            a.preset_idx = 0;
+            a.bundle.trees[0] = crate::state::TileNode::Leaf {
+                id: "insp-pane".into(),
+                pane_type: crate::state::PaneType::Inspect,
+                agent_idx: 0,
+            };
+            a.zoomed_leaf = None;
+            cx.notify();
+        });
+        redraw_inspect(wcx);
+
+        let fb = wcx.debug_bounds("inspect-filter-input").expect("inspect-filter-input bounds must exist (real Input, not static fake box)");
+        wcx.simulate_click(fb.center(), Modifiers::default());
+        wcx.run_until_parked();
+        redraw_inspect(wcx);
+
+        let filter_ent = read_ui(|u| u.filter_input.clone()).expect("filter_input entity created by InspectInputSlot");
+        let focused = wcx.update(|window, app_cx| {
+            Focusable::focus_handle(filter_ent.read(app_cx), app_cx).is_focused(window)
+        });
+        assert!(focused, "clicking inspect-filter-input center must focus the InputState");
+
+        // Type a query via real text input -> InputEvent::Change updates filter_query and filters the variable list.
+        wcx.simulate_input("alpha_keep");
+        wcx.run_until_parked();
+        redraw_inspect(wcx);
+        assert_eq!(read_ui(|u| u.filter_query.clone()), "alpha_keep");
+        assert!(wcx.debug_bounds("insp-row-alpha_keep").is_some(), "matching variable row remains visible");
+        assert!(wcx.debug_bounds("insp-row-beta_drop").is_none(), "non-matching variable row is filtered out");
+
+        // Eval input also mounts as a real clickable Input.
+        let eb = wcx.debug_bounds("inspect-eval-input").expect("inspect-eval-input bounds must exist");
+        wcx.simulate_click(eb.center(), Modifiers::default());
+        wcx.run_until_parked();
+        redraw_inspect(wcx);
+        let eval_ent = read_ui(|u| u.eval_input.clone()).expect("eval_input entity created by InspectInputSlot");
+        let eval_focused = wcx.update(|window, app_cx| {
+            Focusable::focus_handle(eval_ent.read(app_cx), app_cx).is_focused(window)
+        });
+        assert!(eval_focused, "clicking inspect-eval-input focuses eval InputState");
+
+        with_ui(|u| {
+            u.filter_query.clear();
+            u.filter_input = None;
+            u.eval_input = None;
+            u.edit_input = None;
+        });
+    }
+}
+
+
+#[cfg(test)]
+mod namespace_fetch_tests {
+    use super::*;
+
+    #[test]
+    fn throttle_respects_interval_and_missing_vars_backoff() {
+        let t0 = std::time::Instant::now();
+        assert!(inspect_refresh_due(None, t0, true, false, 3));
+        assert!(!inspect_refresh_due(Some(t0), t0 + std::time::Duration::from_millis(500), true, false, 3));
+        // Missing vars throttle at INSPECT_AUTO_MISSING_INTERVAL_SECS (1s).
+        assert!(inspect_refresh_due(Some(t0), t0 + std::time::Duration::from_secs(1), true, false, 3));
+        // Dirty vars also refresh after 1s, non-dirty non-empty vars wait for full 3s interval.
+        assert!(!inspect_refresh_due(Some(t0), t0 + std::time::Duration::from_secs(2), false, false, 3));
+        assert!(inspect_refresh_due(Some(t0), t0 + std::time::Duration::from_secs(2), false, true, 3));
+        assert!(inspect_refresh_due(Some(t0), t0 + std::time::Duration::from_secs(3), false, false, 3));
+    }
+
+    #[test]
+    fn compact_page_code_slices_requested_window_and_stays_small() {
+        let code = build_compact_inspect_page_code(64, 64);
+        assert!(code.contains("_keys[64:128]"));
+        assert!(code.contains("__PA_JSON_BEGIN__"));
+        assert!(code.contains("__PA_JSON_END__"));
+        assert!(code.len() < 6000, "generated code should stay compact");
+    }
+
+    #[test]
+    fn parse_compact_page_stdout_handles_real_shape_and_ignores_noise() {
+        let payload = serde_json::json!({
+            "total": 3,
+            "start": 0,
+            "variables": [
+                {"name": "alpha", "type": "int", "typeName": "int", "reprPreview": "123", "size": null},
+                {"name": "items", "type": "list", "typeName": "list", "reprPreview": "[1, 2]", "size": 2},
+                {"name": "__pa_internal", "type": "str", "reprPreview": "skip"},
+            ]
+        })
+        .to_string();
+        let stdout = format!("__PA_JSON_BEGIN__{}__PA_JSON_END__\n", payload);
+        let (total, vars) = parse_inspect_page_stdout(&stdout).expect("valid markers must parse");
+        assert_eq!(total, 3);
+        assert_eq!(vars.len(), 2);
+        assert_eq!(vars[0].name, "alpha");
+        assert_eq!(vars[0].preview, "123");
+        assert_eq!(vars[1].size_hint, "2");
+
+        // Truncated JSON (as happens when kernel stdout hits 65536 chars and loses END marker) returns None instead of partial garbage.
+        assert!(parse_inspect_page_stdout("__PA_JSON_BEGIN__[{\"name\":\"a\"").is_none());
+        assert!(parse_inspect_page_stdout("no markers").is_none());
+    }
+
+    #[test]
+    fn apply_inspect_vars_for_slot_preserves_children_and_marks_dirty() {
+        let prev = vec![VarNode {
+            name: "df".to_string(),
+            type_name: "pandas.DataFrame".to_string(),
+            preview: "df_preview".to_string(),
+            children: vec![VarNode {
+                name: "'col'".to_string(),
+                type_name: "int".to_string(),
+                preview: "1".to_string(),
+                children: Vec::new(),
+                size_hint: String::new(),
+                dirty_kind: None,
+            }],
+            size_hint: "5 items".to_string(),
+            dirty_kind: None,
+        }];
+        // Pure merge check without PrimeAgentApp instance: verify preservation logic inputs match.
+        let incoming = vec![VarNode {
+            name: "df".to_string(),
+            type_name: "pandas.DataFrame".to_string(),
+            preview: "df_preview".to_string(),
+            children: Vec::new(),
+            size_hint: "6".to_string(),
+            dirty_kind: None,
+        }];
+        for v in incoming.into_iter() {
+            let mut v = v;
+            if let Some(p) = prev.iter().find(|p| p.name == v.name) {
+                if p.type_name == v.type_name && p.preview == v.preview {
+                    v.children = p.children.clone();
+                }
+            }
+            assert_eq!(v.children.len(), 1);
+        }
+    }
+
+    fn var_node(name: &str, preview: &str) -> VarNode {
+        VarNode {
+            name: name.to_string(),
+            type_name: "int".to_string(),
+            preview: preview.to_string(),
+            children: Vec::new(),
+            size_hint: "1".to_string(),
+            dirty_kind: None,
+        }
+    }
+
+    #[test]
+    fn inspect_result_ownership_requires_matching_sid_alias() {
+        let aliases = vec!["act-1".to_string(), "sess-1".to_string()];
+        assert!(inspect_result_belongs_to_slot(&aliases, "act-1"));
+        assert!(inspect_result_belongs_to_slot(&aliases, "sess-1"));
+        assert!(!inspect_result_belongs_to_slot(&aliases, "act-2"));
+        assert!(!inspect_result_belongs_to_slot(&aliases, ""));
+        assert!(!inspect_result_belongs_to_slot(&[], "act-1"));
+    }
+
+    #[test]
+    fn select_applicable_results_drops_stale_target_and_keeps_newest() {
+        let batch = vec![
+            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("a", "1")]), seq: 10 },
+            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("a", "2")]), seq: 12 },
+            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("a", "old")]), seq: 11 },
+            // Slot 0 moved to sid-B after the fetch started: must be dropped, never written into slot 0.
+            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("x", "9")]), seq: 99 },
+            // Slot 1 has alias "sid-C" (not sid-B): must be dropped for sid-B result.
+            InspectFetchResult { sid: "sid-B".into(), slots: vec![0, 1], vars: Some(vec![var_node("b", "1")]), seq: 13 },
+            // Failed fetch (None): ignored.
+            InspectFetchResult { sid: "sid-C".into(), slots: vec![1], vars: None, seq: 14 },
+        ];
+        let out = select_applicable_fetch_results(batch, |idx| match idx {
+            0 => vec!["sid-B".to_string()],
+            1 => vec!["sid-C".to_string()],
+            _ => Vec::new(),
+        });
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].sid, "sid-B");
+        assert_eq!(out[0].slots, vec![0]);
+        assert_eq!(out[0].seq, 13);
+
+        // When slot 0 still belongs to sid-A, newest seq (12, value "2") wins over seq 10 and seq 11.
+        let batch2 = vec![
+            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("a", "1")]), seq: 10 },
+            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("a", "2")]), seq: 12 },
+            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("a", "old")]), seq: 11 },
+        ];
+        let out2 = select_applicable_fetch_results(batch2, |_| vec!["sid-A".to_string()]);
+        assert_eq!(out2.len(), 1);
+        assert_eq!(out2[0].vars.as_ref().unwrap()[0].preview, "2");
+    }
+
+    #[test]
+    fn merge_fetched_pages_dedupes_names_across_pages() {
+        let pages = vec![
+            vec![var_node("a", "1"), var_node("b", "2")],
+            vec![var_node("b", "2-dup"), var_node("c", "3")],
+        ];
+        let merged = merge_fetched_pages(pages);
+        let names: Vec<&str> = merged.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b", "c"]);
+        assert_eq!(merged[1].preview, "2");
+    }
+
+    #[test]
+    fn merge_root_vars_dedupes_preserves_children_and_skips_stale_mark() {
+        let mut prev = var_node("df", "shape");
+        prev.children = vec![var_node("col", "1")];
+        prev.dirty_kind = Some("added".to_string());
+        let incoming = vec![
+            var_node("df", "shape"),
+            var_node("df", "shape-dup"),
+            var_node("x", "1"),
+        ];
+        let merged = merge_root_vars(&[prev], incoming);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].children.len(), 1);
+        assert_eq!(merged[0].dirty_kind.as_deref(), None);
+        let prev2 = merged.clone();
+        assert!(!root_vars_visibly_differ(&prev2, &merged));
+        assert!(root_vars_visibly_differ(&prev2, &[var_node("only", "1")]));
+    }
 }

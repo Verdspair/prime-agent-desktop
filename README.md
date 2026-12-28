@@ -1,6 +1,6 @@
 # Prime Agent Desktop
 
-**Version 0.9.8-desktop-1** | Native GPU desktop client for [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent)
+**Version 0.9.8-desktop-2** | Native GPU desktop client for [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent)
 
 Prime Agent Desktop is a native, GPU-rendered desktop client built on the official Prime Agent TypeScript monorepo. The interface is written in **Rust + GPUI**: no Electron, no Chromium process tree, and no WebView2 runtime. It communicates with the Prime Agent TypeScript daemon over a local Windows Named Pipe bridge, so sessions, subagents, Python cells, and kernel variables belong to a real Prime Agent daemon and persistent IPython kernels.
 
@@ -21,7 +21,13 @@ Prime Agent Desktop is a native, GPU-rendered desktop client built on the offici
 - **Tiling pane workspace**: independent split and tile panes (`pane_dock` controller) with linear-proportional splitter dragging, live drop-position preview, window-outside or `Esc` drop cancellation, and layout presets (`Alt+1` Focus, `Alt+2` Command, `Alt+3` Debug).
 - **Agent topology graph and trace**: live graph nodes with Beside opening, multi-agent waterfall lane view, and trace tree with Markdown-clean previews.
 - **Visual model selector and Provider configuration**: two-column provider and model picker with global search and capability badges. In **Settings > Model**, manage providers visually (`models.json`): add or edit `baseUrl`, `apiKey`, and API protocol, fetch remote models from the provider's `/models` endpoint, and select models to import into your configuration without hand-editing JSON.
-- **Full settings center and i18n**: real persistence to desktop `settings.json` and local preferences across 7 tabs (General, Appearance, Model, Agents, Daemons, Layout, Shortcuts), with English and Simplified Chinese UI switching.
+- **Seamless auto-update and Settings > About**: background version check via `latest.json`, silent zip download with SHA-256 verification, non-modal banner below the title bar with **Restart & Update** and **Later**, plus an About settings tab with manual check and auto-update toggles.
+- **Graph scale and Scope selector**: Workspace / All / Session scope switch, Sugiyama layered layout, PAVA coordinate assignment, quadtree culling, LOD clustering and batched canvas rendering.
+- **Background tasks panel**: manage running subagents, abort bash, and control Cron and Heartbeat jobs from the Trace toolbar.
+- **File path pills and Explorer integration**: left click opens the folder (or reveals a file with native Shell selection, no stray Explorer windows), right click copies absolute or relative paths.
+- **Inspect reliability and detail context menu**: namespace listing via official attachment envelopes with base64/zlib chunking (no 64 KB stdout truncation), no blinking modified dots, Tree/Raw right-click menu (Copy Value, Copy Python repr, Copy JSON, Copy Path), selectable Raw text, and session-id alias routing.
+- **Workspace isolation on session open**: opening an inactive session from another workspace preserves its original recorded working directory instead of moving it into the current workspace.
+- **Full settings center and i18n**: real persistence to desktop `settings.json` and local preferences across 8 tabs (General, Appearance, Model, Agents, Daemons, Layout, Shortcuts, About), with English and Simplified Chinese UI switching.
 - **Multi-daemon support**: discover and switch between Prime Agent daemons from Settings without terminating background daemons.
 
 ## Desktop environment isolation
@@ -75,11 +81,11 @@ Build the portable release zip (bundles the executable, assets, fonts, `gui-host
 node packages/desktop/scripts/pack-portable.mjs
 ```
 
-Output: `packages/desktop/release/prime-agent-desktop-0.9.8-desktop-1-win-x64.zip`.
+Output: `packages/desktop/release/prime-agent-desktop-0.9.8-desktop-2-win-x64.zip`.
 
 ## Running from the portable zip
 
-1. Download `prime-agent-desktop-0.9.8-desktop-1-win-x64.zip` from GitHub Releases and extract it.
+1. Download `prime-agent-desktop-0.9.8-desktop-2-win-x64.zip` from GitHub Releases and extract it.
 2. Run `start-prime-agent-desktop.cmd` (starts `prime-agent-gui-host` on `\\.\pipe\prime-agent-gui-desktop` and launches `prime-agent-desktop.exe`).
 3. Keep `assets/`, `prime-agent-gui-host.mjs`, and `runtime/` next to the executable.
 

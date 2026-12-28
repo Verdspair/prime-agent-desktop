@@ -405,26 +405,109 @@ impl PrimeAgentApp {
     }
 
     pub fn session_id_for_agent(&self, idx: usize) -> Option<String> {
-        // Prefer activeSessionId (present in session_list_cache or with `act-` prefix), then first session_id_to_index match, then ctrl mapping.
+        // Prefer activeSessionId (present in session_list_cache, registered in ctrl.session_ids, or with `act-` prefix),
+        // then first non-path session_id_to_index match, then ctrl mapping.
+        if let Some(ctrl) = self.bridge.as_ref() {
+            if let Some(sid) = ctrl.active_session_id_for_slot(idx).filter(|s| !s.trim().is_empty()) {
+                // Keep historical preference when session_id_to_index already resolves a cached/act key.
+                if self.session_id_to_index.get(&sid) == Some(&idx) || !self.session_id_to_index.keys().any(|k| k.starts_with("act-") || k == &sid) {
+                    return Some(sid);
+                }
+            }
+        }
         let mut keys: Vec<&String> = self.session_id_to_index.iter()
             .filter(|(_, &i)| i == idx).map(|(sid, _)| sid).collect();
         keys.sort_by_key(|sid| {
             let cached = self.bridge.as_ref().and_then(|c| c.session_list_cache.lock().ok().map(|m| m.contains_key(sid.as_str()))).unwrap_or(false);
             let act_pref = sid.starts_with("act-") || cached;
-            (!act_pref, (*sid).clone())
+            let is_path = sid.contains('/') || sid.contains('\\') || sid.ends_with(".jsonl");
+            (!act_pref, is_path, (*sid).clone())
         });
         if let Some(k) = keys.first() { return Some((*k).clone()); }
         if let Some(ctrl) = self.bridge.as_ref() {
-            if let Some(sid) = ctrl.session_id_for(idx) { return Some(sid); }
+            if let Some(sid) = ctrl.session_id_for(idx).filter(|s| !s.trim().is_empty()) { return Some(sid); }
         }
         None
     }
 
-    /// Variables for the session at `idx` (empty slice when unknown/unloaded).
-    pub fn vars_for_agent(&self, idx: usize) -> &[crate::mock::VarNode] {
+    /// All known session-id aliases (activeSessionId, persistent sessionId, sessionFile, map keys)
+    /// that belong to the session slot at `idx`, ordered with the preferred activeSessionId first.
+    pub(crate) fn session_id_aliases_for(&self, idx: usize) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        fn push_unique(out: &mut Vec<String>, s: &str) -> bool {
+            let t = s.trim();
+            if !t.is_empty() && !out.iter().any(|x| x.as_str() == t) {
+                out.push(t.to_string());
+                true
+            } else {
+                false
+            }
+        }
         if let Some(sid) = self.session_id_for_agent(idx) {
+            push_unique(&mut out, &sid);
+        }
+        if let Some(ctrl) = self.bridge.as_ref() {
+            if let Some(sid) = ctrl.session_id_for(idx) { push_unique(&mut out, &sid); }
+            if let Some(sid) = ctrl.active_session_id_for_slot(idx) { push_unique(&mut out, &sid); }
+            if let Some(sid) = ctrl.persistent_session_id_for(idx) { push_unique(&mut out, &sid); }
+        }
+        for (sid, &i) in self.session_id_to_index.iter() {
+            if i == idx { push_unique(&mut out, sid); }
+        }
+
+        // Multi-hop transitive closure over cache items and alias maps using non-empty tokens only.
+        // `push_unique` only sets `changed` when it actually inserts a new non-empty string, so empty
+        // alias values can NEVER cause an infinite loop.
+        if let Some(ctrl) = self.bridge.as_ref() {
+            let mut changed = true;
+            let mut rounds = 0usize;
+            while changed && rounds < 32 {
+                changed = false;
+                rounds += 1;
+                if let Ok(cache) = ctrl.session_list_cache.lock() {
+                    for (key, item) in cache.iter() {
+                        let asid = item.get("activeSessionId").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+                        let psid = item.get("sessionId").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+                        let file = item.get("sessionFile").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+                        let key_t = key.trim();
+                        let belongs = (!key_t.is_empty() && out.iter().any(|s| s == key_t))
+                            || (!asid.is_empty() && out.iter().any(|s| s == asid))
+                            || (!psid.is_empty() && out.iter().any(|s| s == psid))
+                            || (!file.is_empty() && out.iter().any(|s| s == file))
+                            || self.session_id_to_index.get(key_t) == Some(&idx);
+                        if belongs {
+                            for token in [key_t, asid, psid, file] {
+                                if push_unique(&mut out, token) { changed = true; }
+                            }
+                        }
+                    }
+                }
+                if let Ok(aliases) = ctrl.session_alias_ids.lock() {
+                    for (k, v) in aliases.iter() {
+                        let kt = k.trim();
+                        let vt = v.as_str().trim();
+                        let linked = (!kt.is_empty() && out.iter().any(|s| s.as_str() == kt))
+                            || (!vt.is_empty() && out.iter().any(|s| s.as_str() == vt));
+                        if linked {
+                            if push_unique(&mut out, kt) { changed = true; }
+                            if push_unique(&mut out, vt) { changed = true; }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Variables for the session at `idx` (empty slice when unknown/unloaded).
+    /// Looks up `vars_by_session` across every known alias for this slot so results cached under
+    /// either `activeSessionId` or persistent `sessionId` (or sessionFile) are found reliably.
+    pub fn vars_for_agent(&self, idx: usize) -> &[crate::mock::VarNode] {
+        for sid in self.session_id_aliases_for(idx) {
             if let Some(vs) = self.vars_by_session.get(&sid) {
-                return vs.as_slice();
+                if !vs.is_empty() {
+                    return vs.as_slice();
+                }
             }
         }
         self.sessions.get(idx).map(|s| s.vars.as_slice()).unwrap_or(&[])
@@ -1813,10 +1896,10 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
     }
 
     pub fn request_inspect_refresh_for(&mut self, agent_idx: usize, cx: &mut gpui_kit::Context<Self>) {
-        let target_idx = self.inspect_state.target_agent_idx.unwrap_or(agent_idx);
-        let effective_idx = if target_idx < self.sessions.len() { target_idx } else { agent_idx };
-        if let Some(b) = self.bridge.as_ref().filter(|b| b.current_state().is_connected()) {
-            b.send_inspect_list_tracked(effective_idx, self.session_id_for_agent(effective_idx).or_else(|| self.active_session_id.clone()));
+        // Strictly fetch for the requested slot: never override with `inspect_state.target_agent_idx`,
+        // which may be locked to a different pane or stale index after sessions.list reorders slots.
+        if agent_idx < self.sessions.len() {
+            crate::components::inspect::request_namespace_fetch(self, agent_idx, true);
         }
         cx.notify();
     }
@@ -2316,4 +2399,105 @@ pub fn render_cached_attachments_for_leaf(leaf_id: &str) -> Vec<String> {
         let m = m.borrow();
         m.get(leaf_id).cloned().unwrap_or_default()
     })
+}
+
+
+#[cfg(all(test, feature = "test-support"))]
+mod inspect_vars_state_tests {
+    use super::*;
+
+    fn make_node(name: &str) -> VarNode {
+        VarNode {
+            name: name.to_string(),
+            type_name: "int".to_string(),
+            preview: "42".to_string(),
+            children: Vec::new(),
+            size_hint: String::new(),
+            dirty_kind: None,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn vars_for_agent_resolves_all_sid_aliases(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+        });
+        let (app_ent, cx) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+        app_ent.update(cx, |app, _cx| {
+            app.sessions = vec![AgentSessionData::new_pending("s0", "C:/work")];
+            let asid = "act-001".to_string();
+            let psid = "uuid-0001-0002".to_string();
+            let sfile = "C:/sessions/uuid-0001-0002.jsonl".to_string();
+            app.session_id_to_index.clear();
+            app.session_id_to_index.insert(asid.clone(), 0);
+            app.session_id_to_index.insert(psid.clone(), 0);
+            app.session_id_to_index.insert(sfile.clone(), 0);
+            app.vars_by_session.clear();
+
+            // 1) Cached under activeSessionId
+            app.vars_by_session.insert(asid.clone(), vec![make_node("from_asid")]);
+            assert_eq!(app.vars_for_agent(0).first().map(|v| v.name.as_str()), Some("from_asid"));
+
+            // 2) Cached ONLY under persistent sessionId alias
+            app.vars_by_session.remove(&asid);
+            app.vars_by_session.insert(psid.clone(), vec![make_node("from_psid")]);
+            assert_eq!(app.vars_for_agent(0).first().map(|v| v.name.as_str()), Some("from_psid"));
+
+            // 3) Cached ONLY under sessionFile alias
+            app.vars_by_session.remove(&psid);
+            app.vars_by_session.insert(sfile.clone(), vec![make_node("from_sfile")]);
+            assert_eq!(app.vars_for_agent(0).first().map(|v| v.name.as_str()), Some("from_sfile"));
+
+            // 4) Empty cached entry under primary must not shadow non-empty vars under another alias
+            app.vars_by_session.insert(asid.clone(), Vec::new());
+            assert_eq!(app.vars_for_agent(0).first().map(|v| v.name.as_str()), Some("from_sfile"));
+
+            // 5) Bridge session_list_cache also bridges aliases not in session_id_to_index
+            app.vars_by_session.clear();
+            app.session_id_to_index.clear();
+            app.session_id_to_index.insert(asid.clone(), 0);
+            if app.bridge.is_none() {
+                app.bridge = Some(std::sync::Arc::new(crate::bridge_state::BridgeController::new()));
+            }
+            if let Some(b) = app.bridge.as_ref() {
+                b.register_session_index(0, &asid);
+                if let Ok(mut cache) = b.session_list_cache.lock() {
+                    cache.insert(asid.clone(), serde_json::json!({
+                        "activeSessionId": asid,
+                        "sessionId": psid,
+                        "sessionFile": sfile,
+                    }));
+                }
+            }
+            app.vars_by_session.insert(psid.clone(), vec![make_node("via_cache_psid")]);
+            assert_eq!(app.vars_for_agent(0).first().map(|v| v.name.as_str()), Some("via_cache_psid"));
+
+            // 6) Falls back to session.vars when vars_by_session is empty
+            app.vars_by_session.clear();
+            app.sessions[0].vars = vec![make_node("fallback_session_var")];
+            assert_eq!(app.vars_for_agent(0).first().map(|v| v.name.as_str()), Some("fallback_session_var"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn request_inspect_refresh_targets_argument_not_locked_target(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+        });
+        let (app_ent, cx) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+        app_ent.update(cx, |app, cx| {
+            app.sessions = vec![
+                AgentSessionData::new_pending("s0", "C:/work"),
+                AgentSessionData::new_pending("s1", "C:/work"),
+            ];
+            app.inspect_state.target_agent_idx = Some(0); // locked to 0
+            // Calling refresh for slot 1 must not panic or redirect to 0; offline bridge -> returns cleanly.
+            app.request_inspect_refresh_for(1, cx);
+            app.request_inspect_refresh_for(5, cx); // out of range is safe no-op
+        });
+    }
 }

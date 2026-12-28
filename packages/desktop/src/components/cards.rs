@@ -836,13 +836,250 @@ fn code_line_el(
         )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodeCellOpenState {
+    pub code_open: bool,
+    pub output_open: bool,
+    pub code_explicit: bool,
+    pub output_explicit: bool,
+    pub full_code: bool,
+    pub closed_explicitly: bool,
+    pub last_c_expanded: bool,
+}
+
+impl CodeCellOpenState {
+    pub fn from_default(code_default: bool) -> Self {
+        Self {
+            code_open: code_default,
+            output_open: false,
+            code_explicit: false,
+            output_explicit: false,
+            full_code: false,
+            closed_explicitly: false,
+            last_c_expanded: false,
+        }
+    }
+
+}
+
 thread_local! {
     static CODE_CELL_OPEN_OVERRIDES: std::cell::RefCell<std::collections::HashMap<String, bool>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    static CODE_CELL_SPLIT_OPEN: std::cell::RefCell<std::collections::HashMap<String, CodeCellOpenState>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    static EXPANDED_KEYS_THIS_FRAME: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 pub(crate) fn code_cell_is_expanded(card_key: &str, default_open: bool) -> bool {
     CODE_CELL_OPEN_OVERRIDES.with(|m| m.borrow().get(card_key).copied()).unwrap_or(default_open)
+}
+
+/// Tracks whether `card_key` is in `app.expanded_blocks` on the current render pass, recorded
+/// via `note_expanded_block_key` from layout or from `c.expanded` in `code_cell_card`.
+fn mark_expanded_block_key(card_key: &str, present: bool) {
+    EXPANDED_KEYS_THIS_FRAME.with(|s| {
+        let mut set = s.borrow_mut();
+        if present { set.insert(card_key.to_string()); } else { set.remove(card_key); }
+    });
+}
+
+fn is_in_expanded_blocks(card_key: &str) -> bool {
+    EXPANDED_KEYS_THIS_FRAME.with(|s| s.borrow().contains(card_key))
+}
+
+/// Resolve independent code/output visibility for a Python card, isolated by `card_key`.
+/// `explicit_expanded_prop` is `c.expanded` (from `app.expanded_blocks` via layout.rs):
+/// a fresh transition to true (or initial true without an explicit local close) forces
+/// BOTH code and output open so explicit expansion and tests always win.
+pub(crate) fn resolve_code_cell_open(
+    card_key: &str,
+    code_default: bool,
+    explicit_expanded_prop: bool,
+) -> CodeCellOpenState {
+    CODE_CELL_SPLIT_OPEN.with(|sm| {
+        let mut map = sm.borrow_mut();
+        let mut st = map.get(card_key).copied().unwrap_or_else(|| {
+            let mut s = CodeCellOpenState::from_default(code_default);
+            s.last_c_expanded = explicit_expanded_prop;
+            s
+        });
+        if explicit_expanded_prop {
+            let newly_expanded = !st.last_c_expanded;
+            if newly_expanded || !st.closed_explicitly {
+                st.code_open = true;
+                st.output_open = true;
+                st.full_code = true;
+            }
+        } else {
+            st.closed_explicitly = false;
+            st.full_code = false;
+        }
+        st.last_c_expanded = explicit_expanded_prop;
+        map.insert(card_key.to_string(), st);
+        st
+    })
+}
+
+fn set_code_cell_code_open(card_key: &str, code_default: bool, open: bool, full_code: bool) {
+    CODE_CELL_SPLIT_OPEN.with(|sm| {
+        let mut map = sm.borrow_mut();
+        let mut st = map.get(card_key).copied().unwrap_or_else(|| CodeCellOpenState::from_default(code_default));
+        st.code_open = open;
+        st.full_code = full_code;
+        st.code_explicit = true;
+        st.closed_explicitly = !open;
+        map.insert(card_key.to_string(), st);
+    });
+}
+
+fn set_code_cell_output_open(card_key: &str, code_default: bool, open: bool) {
+    CODE_CELL_SPLIT_OPEN.with(|sm| {
+        let mut map = sm.borrow_mut();
+        let mut st = map.get(card_key).copied().unwrap_or_else(|| CodeCellOpenState::from_default(code_default));
+        st.output_open = open;
+        st.output_explicit = true;
+        map.insert(card_key.to_string(), st);
+    });
+}
+
+fn extract_bash_from_pos(s: &str, open_paren: usize) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut j = open_paren + 1;
+    while j < bytes.len() && (bytes[j] as char).is_ascii_whitespace() {
+        j += 1;
+    }
+    // Optional string prefixes: f, r, b, u, fr, rf, br, rb
+    let mut prefix_count = 0;
+    while j < bytes.len() && prefix_count < 2 {
+        let c = bytes[j] as char;
+        if matches!(c, 'f' | 'F' | 'r' | 'R' | 'b' | 'B' | 'u' | 'U') {
+            j += 1;
+            prefix_count += 1;
+        } else {
+            break;
+        }
+    }
+    while j < bytes.len() && (bytes[j] as char).is_ascii_whitespace() {
+        j += 1;
+    }
+    if j >= bytes.len() || (bytes[j] != b'"' && bytes[j] != b'\'') {
+        return None;
+    }
+    let quote = bytes[j];
+    let triple = j + 2 < bytes.len() && bytes[j + 1] == quote && bytes[j + 2] == quote;
+    let qlen = if triple { 3 } else { 1 };
+    j += qlen;
+    let mut out = String::new();
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'\\' && j + 1 < bytes.len() {
+            let nb = bytes[j + 1];
+            match nb {
+                b'n' | b't' => out.push(' '),
+                b'r' => {}
+                _ => out.push(nb as char),
+            }
+            j += 2;
+            continue;
+        }
+        if b == quote {
+            if !triple {
+                break;
+            }
+            if j + 2 < bytes.len() && bytes[j + 1] == quote && bytes[j + 2] == quote {
+                break;
+            }
+        }
+        // Decode UTF-8 char properly from remainder
+        let ch = s[j..].chars().next()?;
+        out.push(ch);
+        j += ch.len_utf8();
+    }
+    Some(out)
+}
+
+/// Extract the command string inside a Python `bash("...")` / `bash('...')` / `bash(f'...')` call
+/// and return a compact one-line `bash: <command>` summary (max 80 chars).
+pub(crate) fn bash_command_summary(code: &str) -> Option<String> {
+    let mut from = 0usize;
+    while from < code.len() {
+        let rel = code[from..].find("bash")?;
+        let abs = from + rel;
+        let prev_ok = abs == 0 || {
+            let c = code[..abs].chars().next_back().unwrap();
+            !(c.is_ascii_alphanumeric() || c == '_')
+        };
+        // Ensure the token after `bash` is `(` (possibly with whitespace), not `bash_cmd` etc.
+        let after = &code[abs + 4..];
+        let trimmed_after = after.trim_start();
+        let next_after_token_ok = trimmed_after.starts_with('(');
+        if prev_ok && next_after_token_ok {
+            let open_paren_abs = abs + 4 + (after.len() - trimmed_after.len());
+            if let Some(raw_cmd) = extract_bash_from_pos(code, open_paren_abs) {
+                let cmd = raw_cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !cmd.is_empty() {
+                    return Some(format!("bash: {}", one_line_trunc(&cmd, 80)));
+                }
+            }
+        }
+        from = abs + 4;
+    }
+    None
+}
+
+fn one_line_trunc(s: &str, max_chars: usize) -> String {
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = collapsed.chars().count();
+    if count <= max_chars {
+        collapsed
+    } else {
+        let t: String = collapsed.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{}...", t)
+    }
+}
+
+/// One-line summary representing what the code block executes (or did execute).
+pub(crate) fn code_cell_code_summary(code: &str, has_output: bool, status: &str) -> String {
+    if let Some(b) = bash_command_summary(code) {
+        return b;
+    }
+    for raw in code.lines() {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with("//") {
+            continue;
+        }
+        return one_line_trunc(t, 88);
+    }
+    if status == "running" {
+        return "Running Python cell...".to_string();
+    }
+    if has_output {
+        "Executed Python cell (code not in snapshot)".to_string()
+    } else {
+        "Executed Python cell".to_string()
+    }
+}
+
+/// Short right-aligned output brief such as `stdout: 13092` or `result: {...}`.
+fn code_cell_output_brief(stdout: &str, result: &str, stderr: &str, status: &str) -> String {
+    let clean_out = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.contains("Starting Python kernel") && !l.starts_with("Running... Starting"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if status == "error" && !stderr.trim().is_empty() {
+        return format!("stderr: {}", one_line_trunc(stderr, 40));
+    }
+    if !result.trim().is_empty() {
+        let r = crate::components::rich_value::summarize_preview(result, 40);
+        return format!("result: {}", r);
+    }
+    if !clean_out.is_empty() {
+        return format!("stdout: {}", one_line_trunc(&clean_out, 40));
+    }
+    String::new()
 }
 
 /// Clean collapsed receipt preview: strip noisy kernel startup banners once the cell is past startup,
@@ -871,8 +1108,12 @@ pub(crate) fn code_cell_receipt_preview(stdout: &str, result: &str, stderr: &str
 }
 
 /// Refined Python execution cell. No Jupyter `In`/`Out` labels.
-/// Outer card has no click handler so selecting code never toggles expansion;
-/// only the 28px header bar (and non-button header space) toggles the card.
+/// Two independent per-card states: `code_open` (code area) and `output_open` (output area).
+/// - Default collapsed mode (`code_expanded_by_default() == false`): one compact receipt line.
+///   Clicking the row expands BOTH full code and output.
+/// - Default expanded mode (`code_expanded_by_default() == true`): code preview shown by default.
+///   Collapsing the code shows a receipt row whose click toggles output.
+/// Cards listed in `app.expanded_blocks` always force both code and output open.
 pub fn code_cell_card(
     p: &ThemePalette,
     c: &CodeCellProps,
@@ -882,14 +1123,16 @@ pub fn code_cell_card(
     let weak_app_for_code = cx.weak_entity();
     let session_idx_for_block = c.session_idx;
     let toggle_key = card_key.clone();
-    let default_open_prop = c.expanded;
-    let is_expanded = code_cell_is_expanded(&card_key, default_open_prop);
+    let code_chevron_key = card_key.clone();
+    let receipt_key = card_key.clone();
 
-    let chevron = if is_expanded {
-        "chevron-down"
-    } else {
-        "chevron-right"
-    };
+    let code_default = crate::components::code_display_prefs::code_expanded_by_default();
+    let open_state = resolve_code_cell_open(&card_key, code_default, c.expanded);
+    let code_open = open_state.code_open;
+    let output_open = open_state.output_open;
+    let full_code = open_state.full_code;
+
+    let chevron = if code_open { "chevron-down" } else { "chevron-right" };
 
     let (status_icon, status_color) = match c.status.as_str() {
         "ok" => ("check", p.c(&p.success)),
@@ -897,6 +1140,40 @@ pub fn code_cell_card(
         "error" => ("x", p.c(&p.error)),
         _ => ("circle", p.c(&p.text_faint)),
     };
+
+    let non_empty_lines = c.code.lines().filter(|l| !l.trim().is_empty()).count();
+    let has_any_output = !c.stdout.trim().is_empty() || !c.result.trim().is_empty() || !c.stderr.trim().is_empty();
+    let code_summary = code_cell_code_summary(&c.code, has_any_output, &c.status);
+    let output_brief = code_cell_output_brief(&c.stdout, &c.result, &c.stderr, &c.status);
+
+    // Primary row action:
+    // - Default collapsed mode: toggle code + output together.
+    // - Default expanded mode: when code is open, collapse code; when code is collapsed, toggle output.
+    let has_code = !c.code.trim().is_empty();
+    let c_expanded_prop = c.expanded;
+    let primary_action = move |_this: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<PrimeAgentApp>| {
+        if !has_code {
+            let cur = resolve_code_cell_open(&toggle_key, code_default, c_expanded_prop);
+            set_code_cell_output_open(&toggle_key, code_default, !cur.output_open);
+        } else if !code_default {
+            let cur = resolve_code_cell_open(&toggle_key, code_default, c_expanded_prop);
+            let next_open = !(cur.code_open && cur.output_open);
+            set_code_cell_code_open(&toggle_key, code_default, next_open, true);
+            set_code_cell_output_open(&toggle_key, code_default, next_open);
+        } else {
+            let cur = resolve_code_cell_open(&toggle_key, code_default, c_expanded_prop);
+            if cur.code_open {
+                set_code_cell_code_open(&toggle_key, code_default, false, false);
+                set_code_cell_output_open(&toggle_key, code_default, false);
+            } else {
+                set_code_cell_code_open(&toggle_key, code_default, true, true);
+                set_code_cell_output_open(&toggle_key, code_default, true);
+            }
+        }
+        cx.notify();
+    };
+
+    let primary_for_bar = primary_action.clone();
 
     let mut toolbar = div()
         .id(SharedString::from(format!("code-bar-{}", card_key)))
@@ -912,40 +1189,95 @@ pub fn code_cell_card(
         .items_center()
         .gap(px(8.))
         .cursor_pointer()
-        .border_b_1()
-        .border_color(p.c(&p.border_subtle))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            let cur = CODE_CELL_OPEN_OVERRIDES.with(|m| m.borrow().get(&toggle_key).copied()).unwrap_or(default_open_prop);
-            let next = !cur;
-            CODE_CELL_OPEN_OVERRIDES.with(|m| { m.borrow_mut().insert(toggle_key.clone(), next); });
-            let in_set = this.expanded_blocks.contains(&toggle_key);
-            if next != in_set { this.toggle_block(&toggle_key, cx); }
-            cx.notify();
+        .when(code_open || output_open, |b| b.border_b_1().border_color(p.c(&p.border_subtle)))
+        .on_click(cx.listener(move |_this, _, _, cx| {
+            primary_for_bar(_this, cx);
         }))
-        .child(icon(chevron, 12., p.c(&p.text_muted)))
+        // Code-specific toggle (chevron + Python badge): toggles code area only.
         .child(
             div()
+                .id(SharedString::from(format!("code-toggle-{}", card_key)))
+                .debug_selector({
+                    let d = format!("code-toggle-debug-{}", card_key);
+                    move || d.clone()
+                })
                 .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |_this, _, _, cx| {
+                    let cur = resolve_code_cell_open(&code_chevron_key, code_default, false);
+                    let next = !cur.code_open;
+                    set_code_cell_code_open(&code_chevron_key, code_default, next, true);
+                    if !next && !code_default {
+                        // In collapsed-default mode keep the pair consistent when collapsing via chevron.
+                        set_code_cell_output_open(&code_chevron_key, code_default, false);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .child(icon(chevron, 12., p.c(&p.text_muted)))
+                .child(icon(status_icon, 11., status_color))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .line_height(px(14.))
+                        .text_color(p.c(&p.text_muted))
+                        .child("Python"),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .font_family(MONO_FONT)
                 .text_size(px(10.5))
                 .line_height(px(14.))
-                .text_color(p.c(&p.text_muted))
-                .child("Python"),
+                .text_color(if c.status == "error" { p.c(&p.diff_del_text) } else { p.c(&p.text_secondary) })
+                .child(code_summary.clone()),
         );
 
-    // Variable badges removed from header: variables are now inline interactive tokens in the code body.
-    toolbar = toolbar.child(div().flex_1().min_w(px(4.)));
+    // Right-side metadata: duration, code line count, concise output brief.
+    let mut meta = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .font_family(MONO_FONT)
+        .text_size(px(10.))
+        .line_height(px(14.));
 
-    toolbar = toolbar
-        .child(
+    if !output_brief.is_empty() {
+        meta = meta.child(
+            div()
+                .max_w(px(220.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_color(if c.status == "error" { p.c(&p.diff_del_text) } else { p.c(&p.text_muted) })
+                .child(format!("\u{2193} {}", output_brief)),
+        );
+    }
+    if non_empty_lines > 0 && !code_default {
+        meta = meta.child(
             div()
                 .flex_shrink_0()
-                .font_family(MONO_FONT)
-                .text_size(px(10.))
-                .line_height(px(14.))
+                .text_color(p.c(&p.text_faint))
+                .child(format!("\u{2191} {} lines", non_empty_lines)),
+        );
+    }
+    if !c.duration.trim().is_empty() && c.duration.trim() != "--" {
+        meta = meta.child(
+            div()
+                .flex_shrink_0()
                 .text_color(p.c(&p.text_faint))
                 .child(c.duration.clone()),
-        )
-        .child(icon(status_icon, 12., status_color));
+        );
+    }
+    toolbar = toolbar.child(meta);
 
     // Code body with fold thresholds
     let trimmed_code = c.code.trim_end_matches(['\n', '\r']);
@@ -961,7 +1293,7 @@ pub fn code_cell_card(
         Ellipsis,
     }
 
-    let rows: Vec<RowItem> = if is_expanded || total <= 24 {
+    let rows: Vec<RowItem> = if full_code || total <= 24 {
         all_lines.iter().cloned().map(RowItem::Line).collect()
     } else if total <= 80 {
         let mut v = Vec::with_capacity(12);
@@ -1021,19 +1353,38 @@ pub fn code_cell_card(
                 );
             }
             RowItem::Ellipsis => {
+                let more_count = total.saturating_sub(code_row_idx).max(1);
+                let ck_more = card_key.clone();
+                let cd_open = crate::components::code_display_prefs::code_expanded_by_default();
+                let lbl_more = format!("... (click to show all {} lines)", total);
                 code_col = code_col.child(
                     div()
+                        .id(SharedString::from(format!("code-more-{}-{}", card_key, code_row_idx)))
                         .w_full()
-                        .h(px(18.))
+                        .min_h(px(20.))
+                        .cursor_pointer()
                         .overflow_hidden()
-                        .text_color(p.c(&p.text_faint))
-                        .child("..."),
+                        .text_color(p.c(&p.accent))
+                        .hover(|s| s.bg(p.c(&p.bg_hover)))
+                        .on_mouse_down(gpui_kit::MouseButton::Left, move |_ev, _w, cx| {
+                            CODE_CELL_SPLIT_OPEN.with(|m| {
+                                let mut st = m.borrow_mut().get(&ck_more).copied().unwrap_or_else(|| CodeCellOpenState::from_default(cd_open));
+                                st.code_open = true;
+                                st.full_code = true;
+                                st.code_explicit = true;
+                                m.borrow_mut().insert(ck_more.clone(), st);
+                            });
+                            let _ = more_count;
+                            cx.refresh_windows();
+                            cx.stop_propagation();
+                        })
+                        .child(lbl_more),
                 );
             }
         }
     }
 
-    // Build card shell (no on_click on outer card or code area)
+    // Build card shell. Never render an empty code box (`code_col` requires `has_code`).
     let mut card = div()
         .w_full()
         .min_w_0()
@@ -1043,12 +1394,18 @@ pub fn code_cell_card(
         .border_1()
         .border_color(p.c(&p.border_subtle))
         .flex()
-        .flex_col()
-        .child(toolbar)
-        .child(code_col);
+        .flex_col();
+
+    let show_toolbar = code_open || !code_default;
+    if show_toolbar {
+        card = card.child(toolbar);
+        if code_open && has_code {
+            card = card.child(code_col);
+        }
+    }
 
     // Receipt / output footer
-    if is_expanded {
+    if output_open {
         let mut out_col = div()
             .w_full()
             .min_w_0()
@@ -1226,7 +1583,12 @@ pub fn code_cell_card(
             }
         }
 
-        if has_result {
+        let res_trim = c.result.trim();
+        let out_trim = stdout_ref.trim();
+        let result_dup_in_stdout = has_stdout && !res_trim.is_empty()
+            && (res_trim == out_trim || out_trim.contains(res_trim)
+                || out_trim.split_whitespace().collect::<Vec<_>>().join(" ").contains(&res_trim.split_whitespace().collect::<Vec<_>>().join(" ")));
+        if has_result && !result_dup_in_stdout {
             let rv = crate::components::rich_value::RichValue::from_text_repr(&c.result);
             if rv.is_structured() {
                 let rv_state = crate::components::rich_value::RichViewState::new(format!("cell-res-{}", card_key));
@@ -1297,24 +1659,95 @@ pub fn code_cell_card(
         }
 
         card = card.child(out_col);
-    } else {
-        // Compact single-line execution receipt when collapsed (never multi-line or overflowing code area).
-        let preview_text = code_cell_receipt_preview(&c.stdout, &c.result, &c.stderr, &c.status);
+    }
+
+    // Compact single-line execution receipt:
+    // - Mode 2 (`code_default == true`): shown as the collapsed row when code is closed, or as a
+    //   preview line beneath code when output is closed. Row click toggles OUTPUT only.
+    // - Mode 1 (`code_default == false`): only reached if code chevron toggled state independently;
+    //   its row click expands both code and output together.
+    if code_default && (!code_open || !output_open) {
+        let preview_text = if !output_brief.is_empty() {
+            output_brief.clone()
+        } else {
+            code_cell_receipt_preview(&c.stdout, &c.result, &c.stderr, &c.status)
+        };
+        let receipt_chev = if code_open { "chevron-down" } else { "chevron-right" };
+        let toggle_key_r = receipt_key.clone();
+        let code_chev_key_r = card_key.clone();
+        let summary_r = code_summary.clone();
         let mut receipt = div()
+            .id(SharedString::from(format!("code-receipt-{}", card_key)))
+            .debug_selector({
+                let d = format!("code-receipt-debug-{}", card_key);
+                move || d.clone()
+            })
             .w_full()
             .min_w_0()
-            .h(px(24.))
+            .h(px(28.))
             .flex_shrink_0()
             .px(px(12.))
-            .border_t_1()
-            .border_color(p.c(&p.border_subtle))
+            .cursor_pointer()
+            .when(code_open || output_open, |b| b.border_t_1().border_color(p.c(&p.border_subtle)))
             .flex()
             .items_center()
             .gap(px(8.))
             .overflow_hidden()
             .whitespace_nowrap()
             .text_size(px(10.5))
-            .text_color(p.c(&p.text_muted));
+            .text_color(p.c(&p.text_muted))
+            .on_click(cx.listener(move |_this, _, _, cx| {
+                let cur = resolve_code_cell_open(&toggle_key_r, code_default, false);
+                if !code_default && !cur.code_open {
+                    set_code_cell_code_open(&toggle_key_r, code_default, true, true);
+                    set_code_cell_output_open(&toggle_key_r, code_default, true);
+                } else {
+                    set_code_cell_output_open(&toggle_key_r, code_default, !cur.output_open);
+                }
+                cx.notify();
+            }))
+            // Code chevron button inside collapsed row: toggles code only.
+            .child(
+                div()
+                    .id(SharedString::from(format!("code-receipt-code-btn-{}", card_key)))
+                    .debug_selector({
+                        let d = format!("code-receipt-code-btn-debug-{}", card_key);
+                        move || d.clone()
+                    })
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_this, _, _, cx| {
+                        let cur = resolve_code_cell_open(&code_chev_key_r, code_default, false);
+                        let next = !cur.code_open;
+                        set_code_cell_code_open(&code_chev_key_r, code_default, next, true);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(icon(receipt_chev, 11., p.c(&p.text_muted)))
+                    .child(icon(status_icon, 11., status_color))
+                    .child(
+                        div()
+                            .text_color(p.c(&p.text_muted))
+                            .child("Python"),
+                    ),
+            );
+
+        if !summary_r.is_empty() {
+            receipt = receipt.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .font_family(MONO_FONT)
+                    .text_color(p.c(&p.text_secondary))
+                    .child(summary_r),
+            );
+        }
 
         if c.status == "running" {
             let dur_trim = c.duration.trim();
@@ -1329,23 +1762,32 @@ pub fn code_cell_card(
                     .text_color(p.c(&p.running))
                     .child(running_label),
             );
+        } else if !c.duration.trim().is_empty() && c.duration.trim() != "--" {
+            receipt = receipt.child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(MONO_FONT)
+                    .text_size(px(10.))
+                    .text_color(p.c(&p.text_faint))
+                    .child(c.duration.clone()),
+            );
         }
 
         if !preview_text.is_empty() {
             receipt = receipt.child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(16.))
+                    .flex_shrink_0()
+                    .max_w(px(260.))
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .font_family(MONO_FONT)
+                    .text_size(px(10.))
                     .text_color(if c.status == "error" {
                         p.c(&p.diff_del_text)
                     } else {
                         p.c(&p.text_muted)
                     })
-                    .child(preview_text),
+                    .child(format!("| 输出: {}", preview_text)),
             );
         }
 
@@ -1554,32 +1996,21 @@ impl Element for InlineVarCodeLine {
 
         let mouse_down_pending = PENDING_CODE_VAR_CLICK.with(|s| s.borrow().is_some());
         if !mouse_down_pending {
-        if let Some((_, var_name)) = hovered_var.as_ref() {
-            let tip_text = crate::components::code_vars::peek_snapshot_value_text(var_name);
-            let view = INLINE_TOOLTIP_VIEW_CACHE.with(|cache| {
-                let mut c = cache.borrow_mut();
-                if let Some((ref cached_text, ref cached_view)) = *c {
-                    if cached_text == &tip_text {
-                        return cached_view.clone();
-                    }
-                }
-                let v = gpui_kit::component::tooltip::Tooltip::new(tip_text.clone()).build(window, cx);
-                *c = Some((tip_text, v.clone()));
-                v
-            });
-            let expected_key = (self.card_key.clone(), line_no, hovered_var.as_ref().unwrap().0.start, hovered_var.as_ref().unwrap().0.end);
-            let tooltip_mouse_pos = window.mouse_position();
-            window.set_tooltip(AnyTooltip {
-                view,
-                mouse_position: tooltip_mouse_pos,
-                check_visible_and_update: std::rc::Rc::new(move |_tip_bounds, _window, _cx| {
-
-                    CODE_VAR_HOVER_STATE.with(|s| {
-                        s.borrow().as_ref().map(|(ck, ln, st, en, _)| ck == &expected_key.0 && *ln == expected_key.1 && *st == expected_key.2 && *en == expected_key.3).unwrap_or(false)
-                    })
-                }),
-            });
-        }
+            if let Some((r, var_name)) = hovered_var.as_ref() {
+                let tip_text = crate::components::code_vars::hover_tooltip_text_with_app(cx, self.session_idx, var_name);
+                crate::components::inline_var_tooltip::set_inline_var_tooltip(
+                    self.card_key.clone(),
+                    line_no,
+                    r.start,
+                    r.end,
+                    var_name.clone(),
+                    tip_text,
+                    window,
+                    cx,
+                );
+            } else {
+                crate::components::inline_var_tooltip::clear_inline_var_tooltip();
+            }
         }
 
         InlineVarCodePrepaint {
@@ -1896,6 +2327,59 @@ pub fn diff_card(p: &ThemePalette, c: &DiffProps) -> impl IntoElement {
 #[cfg(test)]
 mod inline_output_tests {
     use crate::components::rich_value::{analyze_stdout, OutputSegment};
+    use super::{bash_command_summary, code_cell_code_summary, resolve_code_cell_open};
+
+    #[test]
+    fn bash_command_summary_extracts_commands_and_escapes() {
+        assert_eq!(
+            bash_command_summary(r#"bash("rg -rn \"foo\" src")"#).as_deref(),
+            Some(r#"bash: rg -rn "foo" src"#)
+        );
+        assert_eq!(
+            bash_command_summary("h = await bash(f'ls -la {dir}')").as_deref(),
+            Some("bash: ls -la {dir}")
+        );
+        assert_eq!(
+            bash_command_summary("out = bash('echo hello\\nworld')").as_deref(),
+            Some("bash: echo hello world")
+        );
+        assert_eq!(bash_command_summary("my_bash_helper(1)\nprint(2)"), None);
+        // Truncation to <= 80 chars inside `bash: ...` command portion
+        let long = format!("bash(\"{}\")", "a".repeat(120));
+        let s = bash_command_summary(&long).unwrap();
+        assert!(s.starts_with("bash: "));
+        assert_eq!(s.chars().count(), 6 + 80, "command summary truncated to 80 chars: {}", s);
+    }
+
+    #[test]
+    fn code_cell_summary_handles_empty_code_with_output() {
+        assert_eq!(
+            code_cell_code_summary("", true, "ok"),
+            "Executed Python cell (code not in snapshot)"
+        );
+        assert_eq!(
+            code_cell_code_summary("# comment\n\ns = open(path).read()", false, "ok"),
+            "s = open(path).read()"
+        );
+    }
+
+    #[test]
+    fn resolve_code_cell_open_separates_modes_and_forces_explicit_expanded() {
+        // Clean keys unique to this test
+        let k1 = "test-cell-open-mode-collapsed-default";
+        let st = resolve_code_cell_open(k1, false, false);
+        assert!(!st.code_open && !st.output_open, "collapsed default starts as one line");
+
+        let k2 = "test-cell-open-mode-expanded-default";
+        let st2 = resolve_code_cell_open(k2, true, false);
+        assert!(st2.code_open && !st2.output_open, "expanded default starts with code open only");
+
+        // Explicit global expansion (c.expanded == true) forces both sections open.
+        let st3 = resolve_code_cell_open(k1, false, true);
+        assert!(st3.code_open && st3.output_open);
+        let st4 = resolve_code_cell_open(k1, false, false);
+        assert!(st4.code_open && st4.output_open, "after c.expanded clears, state persists cleanly");
+    }
 
     #[test]
     fn stdout_plain_text_has_no_wrap_arrow_glyph_or_corner_icon() {
@@ -2026,6 +2510,152 @@ mod inline_output_tests {
                 });
             });
             let _ = found_ck;
+        }
+
+        #[gpui_kit::test]
+        fn code_cell_two_mode_collapse_and_expand_interaction(cx: &mut TestAppContext) {
+            use crate::components::code_display_prefs::set_test_code_expanded_default;
+            use crate::components::cards::resolve_code_cell_open;
+            cx.update(|cx: &mut gpui_kit::App| {
+                crate::load_fonts_for_test(cx);
+                crate::register_test_assets(cx);
+                gpui_kit::init(cx);
+            });
+
+            // --- Mode 1: code_expanded_by_default() == false ---
+            set_test_code_expanded_default(Some(false));
+            let (app_ent, mut wcx) = cx.add_window_view(|w, cx| {
+                w.activate_window();
+                PrimeAgentApp::new(w, cx)
+            });
+            crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_ent.downgrade()));
+
+            let ck_slot = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+            let ck_slot_c = ck_slot.clone();
+            wcx.update(|_w, cx| {
+                app_ent.update(cx, |a, cx| {
+                    let mut s = AgentSessionData::new_pending("root", "C:\\test-work");
+                    s.role = AgentRole::Root;
+                    s.status = AgentStatus::Idle;
+                    s.blocks = vec![Block::CodeCell {
+                        code: "out = bash(\"rg -rn foo src\")\nprint(out)".to_string(),
+                        status: "ok".to_string(),
+                        duration: "0.36s".to_string(),
+                        result: "".to_string(),
+                        stdout: "13092".to_string(),
+                        stderr: "".to_string(),
+                        internal_tools: Vec::new(),
+                        persistent_vars: Vec::new(),
+                    }];
+                    a.sessions = vec![s];
+                    a.focus_agent_idx = 0;
+                    a.verbosity = crate::components::verbosity::Verbosity::Details;
+                    a.expanded_blocks.clear();
+                    cx.notify();
+                });
+            });
+            for _ in 0..4 {
+                wcx.update(|w, cx| crate::test_redraw(w, cx));
+                wcx.run_until_parked();
+            }
+            wcx.simulate_resize(size(px(1000.), px(900.)));
+            wcx.update(|w, cx| crate::test_redraw(w, cx));
+            wcx.run_until_parked();
+
+            // Find card_key by probing bar selectors via known session leaf id
+            let leaf_id: String = wcx.update(|_w, cx| app_ent.read_with(cx, |a, _| {
+                fn first_conv(n: &crate::state::TileNode) -> String {
+                    match n {
+                        crate::state::TileNode::Leaf { id, pane_type: crate::state::PaneType::Conversation, .. } => id.clone(),
+                        crate::state::TileNode::Leaf { .. } => String::new(),
+                        crate::state::TileNode::Split { first, second, .. } => {
+                            let l = first_conv(first);
+                            if !l.is_empty() { l } else { first_conv(second) }
+                        }
+                    }
+                }
+                first_conv(&a.bundle.trees[a.preset_idx])
+            }));
+            let ck = format!("{}:0", leaf_id);
+            *ck_slot_c.borrow_mut() = ck.clone();
+
+            let bar_sel: &'static str = Box::leak(format!("code-bar-debug-{}", ck).into_boxed_str());
+            let line1_sel: &'static str = Box::leak(format!("code-line-sel-{}-1", ck).into_boxed_str());
+            assert!(wcx.debug_bounds(bar_sel).is_some(), "collapsed-mode bar must render");
+            assert!(wcx.debug_bounds(line1_sel).is_none(), "Mode 1 must start with code hidden (one compact line)");
+            assert!(wcx.debug_bounds(Box::leak(format!("code-receipt-debug-{}", ck).into_boxed_str())).is_none(), "Mode 1 must render ONLY the one header line, no extra receipt row");
+
+            // Click the bar -> expands BOTH code and output
+            let bb = wcx.debug_bounds(bar_sel).unwrap();
+            let click = point(bb.origin.x + px(200.0), bb.origin.y + bb.size.height / 2.0);
+            wcx.simulate_mouse_move(click, None, Modifiers::default());
+            wcx.run_until_parked();
+            wcx.simulate_mouse_down(click, MouseButton::Left, Modifiers::default());
+            wcx.run_until_parked();
+            wcx.simulate_mouse_up(click, MouseButton::Left, Modifiers::default());
+            for _ in 0..3 {
+                wcx.run_until_parked();
+                wcx.update(|w, cx| crate::test_redraw(w, cx));
+            }
+            assert!(wcx.debug_bounds(line1_sel).is_some(), "click in Mode 1 expands code block");
+            let st_after1 = resolve_code_cell_open(&ck, false, false);
+            assert!(st_after1.code_open && st_after1.output_open, "Mode 1 click opens both code and output state");
+
+            // --- Mode 2: code_expanded_by_default() == true ---
+            set_test_code_expanded_default(Some(true));
+            wcx.update(|_w, cx| {
+                app_ent.update(cx, |a, cx| {
+                    a.sessions[0].blocks = vec![Block::CodeCell {
+                        code: "x = 1\ny = 2".to_string(),
+                        status: "ok".to_string(),
+                        duration: "1ms".to_string(),
+                        result: "".to_string(),
+                        stdout: "ok-out".to_string(),
+                        stderr: "".to_string(),
+                        internal_tools: Vec::new(),
+                        persistent_vars: Vec::new(),
+                    }];
+                    a.expanded_blocks.clear();
+                    cx.notify();
+                });
+            });
+            for _ in 0..4 {
+                wcx.update(|w, cx| crate::test_redraw(w, cx));
+                wcx.run_until_parked();
+            }
+            // Key in layout is leaf:0 again; find its bar
+            let ck2_real = ck.clone();
+            let line2_sel: &'static str = Box::leak(format!("code-line-sel-{}-1", ck2_real).into_boxed_str());
+            assert!(wcx.debug_bounds(line2_sel).is_some(), "Mode 2 starts with code open");
+
+            // Click bar to collapse code (output also closes, leaving single receipt row)
+            let bb2 = wcx.debug_bounds(bar_sel).unwrap();
+            let c2 = point(bb2.origin.x + px(200.0), bb2.origin.y + bb2.size.height / 2.0);
+            wcx.simulate_mouse_down(c2, MouseButton::Left, Modifiers::default());
+            wcx.simulate_mouse_up(c2, MouseButton::Left, Modifiers::default());
+            for _ in 0..3 {
+                wcx.run_until_parked();
+                wcx.update(|w, cx| crate::test_redraw(w, cx));
+            }
+            assert!(wcx.debug_bounds(line2_sel).is_none(), "Mode 2 click collapses code to one line");
+            let rc_sel: &'static str = Box::leak(format!("code-receipt-debug-{}", ck2_real).into_boxed_str());
+            assert!(wcx.debug_bounds(rc_sel).is_some(), "Mode 2 collapsed row renders receipt row");
+
+            // Click collapsed receipt row -> expands OUTPUT (and per spec output opens; code stays closed or per row design)
+            let rb = wcx.debug_bounds(rc_sel).unwrap();
+            let rpos = point(rb.origin.x + rb.size.width - px(30.0), rb.origin.y + rb.size.height / 2.0);
+            wcx.simulate_mouse_move(rpos, None, Modifiers::default());
+            wcx.run_until_parked();
+            wcx.simulate_mouse_down(rpos, MouseButton::Left, Modifiers::default());
+            wcx.simulate_mouse_up(rpos, MouseButton::Left, Modifiers::default());
+            for _ in 0..3 {
+                wcx.run_until_parked();
+                wcx.update(|w, cx| crate::test_redraw(w, cx));
+            }
+            let out_state = resolve_code_cell_open(&ck2_real, true, false);
+            assert!(out_state.output_open, "Mode 2 collapsed row click opens output");
+
+            set_test_code_expanded_default(None);
         }
 
         fn card_key_for_leaf(lid: &str, idx: usize) -> String {

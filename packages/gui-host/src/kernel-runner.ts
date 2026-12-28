@@ -347,6 +347,73 @@ const INSPECT_HELPERS_PY = `
         return s
 `;
 
+/**
+ * Shared transport wrapper for GUI inspect Python snippets.
+ *
+ * Daemon `execute_python` caps `stdout` at 65,536 characters (see DEFAULT_MAX_OUTPUT_CHARS in
+ * repl-manager.ts). A large namespace (200+ variables, rich previews or image/HTML payloads)
+ * therefore loses its closing `__PA_JSON_END__` marker and surfaces as `python_error`.
+ *
+ * Transport order:
+ * 1. `rlm.emit` / `repl.emit` with a custom display MIME (`application/vnd.prime-agent.inspect+json`):
+ *    the host kernel client collects attachments on a separate array from stdout, with a 10 MB
+ *    per-attachment cap and 16 MB protocol frame cap. Small payloads ride one attachment.
+ * 2. Oversized payloads (>3 MB base64) are zlib+base64 compressed into 512 KB chunks and emitted via
+ *    individual display events, so every protocol frame stays small and well below frame limits.
+ * 3. Fallback when `emit` is unavailable: write base64 chunks to stdout as small individual lines
+ *    (<16 KB each) with end markers per chunk, avoiding a single oversized stdout line and allowing
+ *    partial reassembly as long as the 64 KiB stdout budget holds.
+ */
+export const INSPECT_TRANSPORT_MIME = "application/vnd.prime-agent.inspect+json";
+
+const INSPECT_TRANSPORT_PY = `
+def __pa_emit_payload__(__pa_text__):
+    import base64 as __pa_b64, zlib as __pa_zlib
+    __pa_raw__ = __pa_text__.encode("utf-8")
+    __pa_b64s__ = __pa_b64.b64encode(__pa_raw__).decode("ascii")
+    try:
+        try:
+            from rlm import emit as __pa_emit__
+        except Exception:
+            from rlm.repl import emit as __pa_emit__
+    except Exception:
+        __pa_emit__ = None
+    if __pa_emit__ is not None:
+        try:
+            __pa_outer__ = "application/vnd.prime-agent.attachment+json"
+            if len(__pa_b64s__) <= 3000000:
+                __pa_emit__({__pa_outer__: {
+                    "mime_type": "application/vnd.prime-agent.inspect+json",
+                    "data": __pa_b64s__,
+                }})
+                return
+            __pa_comp__ = __pa_b64.b64encode(__pa_zlib.compress(__pa_raw__, 6)).decode("ascii")
+            if len(__pa_comp__) <= 3000000:
+                __pa_emit__({__pa_outer__: {
+                    "mime_type": "application/vnd.prime-agent.inspect+json",
+                    "data": __pa_comp__,
+                    "path": "__pa_compressed_zlib_b64__",
+                }})
+                return
+            __pa_chunk_size__ = 512 * 1024
+            __pa_total__ = (__pa_comp__ + __pa_chunk_size__ - 1) // __pa_chunk_size__
+            for __pa_idx__ in range(__pa_total__):
+                __pa_emit__({__pa_outer__: {
+                    "mime_type": "application/vnd.prime-agent.inspect+json",
+                    "data": __pa_comp__[__pa_idx__ * __pa_chunk_size__:(__pa_idx__ + 1) * __pa_chunk_size__],
+                    "path": f"__pa_chunk__:{__pa_idx__}:{__pa_total__}",
+                }})
+            return
+        except Exception:
+            pass
+    __pa_step__ = 12 * 1024
+    __pa_parts__ = [__pa_b64s__[__pa_i__:__pa_i__ + __pa_step__] for __pa_i__ in range(0, len(__pa_b64s__), __pa_step__)]
+    print("__PA_B64_BEGIN__" + str(len(__pa_parts__)))
+    for __pa_p__ in __pa_parts__:
+        print("__PA_B64_PART__" + __pa_p__)
+    print("__PA_B64_END__")
+`;
+
 export function buildInspectListCode(): string {
 	return `def __pa_gui_run__():
 ${INSPECT_HELPERS_PY}
@@ -374,8 +441,9 @@ ${INSPECT_HELPERS_PY}
             _size = None
         _out.append({"name": _k, "type": _type_str, "typeName": _type_str, "reprPreview": _preview(_v), "shape": _shape(_v), "size": _size, "kind": _var_kind(_v, _mod, _typ)})
     return json.dumps(_out, ensure_ascii=False)
+${INSPECT_TRANSPORT_PY}
 try:
-    print("__PA_JSON_BEGIN__" + __pa_gui_run__() + "__PA_JSON_END__")
+    __pa_emit_payload__(__pa_gui_run__())
 finally:
     globals().pop("__pa_gui_run__", None)
 `;
@@ -437,8 +505,9 @@ ${INSPECT_HELPERS_PY}
         except Exception:
             _res["value"] = _preview(_v)
     return json.dumps(_res, ensure_ascii=False)
+${INSPECT_TRANSPORT_PY}
 try:
-    print("__PA_JSON_BEGIN__" + __pa_gui_run__() + "__PA_JSON_END__")
+    __pa_emit_payload__(__pa_gui_run__())
 finally:
     globals().pop("__pa_gui_run__", None)
 `;
@@ -647,8 +716,9 @@ ${INSPECT_DETAIL_HELPERS_PY}
         except Exception as _e:
             return json.dumps({"error": f"{type(_e).__name__}: {_e}", "name": _target}, ensure_ascii=False)
     return json.dumps(_inspect_var(_target, _v), ensure_ascii=False)
+${INSPECT_TRANSPORT_PY}
 try:
-    print("__PA_JSON_BEGIN__" + __pa_gui_detail__() + "__PA_JSON_END__")
+    __pa_emit_payload__(__pa_gui_detail__())
 finally:
     globals().pop("__pa_gui_detail__", None)
 `;

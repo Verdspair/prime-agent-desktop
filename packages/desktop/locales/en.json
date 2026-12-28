@@ -633,5 +633,6 @@
   "settings.appearance.expand_code": "Expand code blocks by default",
   "settings.appearance.expand_code_desc": "Show full Python code inside tool cards by default. When off (default), cards stay collapsed like the TUI showing only concise output metadata.",
   "settings.appearance.expand_code_off": "Collapsed by default (TUI)",
-  "settings.appearance.expand_code_on": "Expanded by default"
+  "settings.appearance.expand_code_on": "Expanded by default",
+  "settings.tab.about": "About"
 }

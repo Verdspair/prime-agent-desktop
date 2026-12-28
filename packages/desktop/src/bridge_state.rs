@@ -69,6 +69,7 @@ pub struct BridgeController {
     pub last_inspect: Arc<Mutex<Instant>>,
     pub inspect_attach_pending: Arc<Mutex<std::collections::HashSet<String>>>,
     pub stop: Arc<AtomicBool>,
+    pub spawned_children: Arc<Mutex<Vec<Child>>>,
     pub worker_started: AtomicBool,
     /// Pending async RPC request id -> operation tag (e.g. `inspect.list:<sid>`, `inspect.eval`, `inspect.detail:<name>`, `models.list`, `history:<sid>`).
     pub pending_ops: Arc<Mutex<HashMap<String, String>>>,
@@ -99,6 +100,7 @@ impl BridgeController {
             last_inspect: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(10))),
             inspect_attach_pending: Arc::new(Mutex::new(std::collections::HashSet::new())),
             stop: Arc::new(AtomicBool::new(false)),
+            spawned_children: Arc::new(Mutex::new(Vec::new())),
             worker_started: AtomicBool::new(false),
             pending_ops: Arc::new(Mutex::new(HashMap::new())),
             session_list_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -148,6 +150,18 @@ impl BridgeController {
             Err(e) => {
                 log_bridge(&format!("send_request {} failed: {}", method, e));
                 None
+            }
+        }
+    }
+
+
+    /// Kill only the gui-host child processes spawned by this controller.
+    pub fn kill_spawned_children_now(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Ok(mut children) = self.spawned_children.lock() {
+            for mut c in children.drain(..) {
+                let _ = c.kill();
+                let _ = c.wait();
             }
         }
     }
@@ -373,7 +387,7 @@ impl BridgeController {
         }
         self.set_state(BridgeConnectionState::Connecting);
         let ctrl = Arc::clone(self);
-        let spawned_children: Arc<Mutex<Vec<Child>>> = Arc::new(Mutex::new(Vec::new()));
+        let spawned_children: Arc<Mutex<Vec<Child>>> = self.spawned_children.clone();
         let child_handle = spawned_children.clone();
         let ctrl_for_thread = ctrl.clone();
         std::thread::Builder::new()
@@ -439,6 +453,19 @@ fn resolve_script_path() -> Option<std::path::PathBuf> {
     None
 }
 
+
+fn resolve_packaged_cli_entry() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join("runtime").join("dist").join("bundle").join("cli.js");
+            if bundled.exists() { return bundled.to_string_lossy().into_owned(); }
+            let plain = dir.join("runtime").join("dist").join("cli.js");
+            if plain.exists() { return plain.to_string_lossy().into_owned(); }
+        }
+    }
+    DEFAULT_CLI_ENTRY.to_string()
+}
+
 fn spawn_gui_host_child(children: &Arc<Mutex<Vec<Child>>>) -> Result<(), String> {
     // Avoid spawning duplicates if a gui-host pipe is already listening.
     if BridgeClient::connect(DESKTOP_PIPE_NAME).is_ok() {
@@ -461,7 +488,7 @@ fn spawn_gui_host_child(children: &Arc<Mutex<Vec<Child>>>) -> Result<(), String>
         .env("PA_DESKTOP_AGENT_DIR", &desktop_agent_dir)
         .env("PRIME_AGENT_CODING_AGENT_DIR", &desktop_agent_dir)
         .env("PRIME_AGENT_SESSION_DIR", desktop_agent_dir.join("sessions"))
-        .env("PA_CLI_ENTRY", std::env::var("PA_CLI_ENTRY").unwrap_or_else(|_| DEFAULT_CLI_ENTRY.into()))
+        .env("PA_CLI_ENTRY", std::env::var("PA_CLI_ENTRY").unwrap_or_else(|_| resolve_packaged_cli_entry()))
         .env("PYTHONUTF8", "1")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -501,7 +528,7 @@ fn run_connection_loop(ctrl: &Arc<BridgeController>, children: &Arc<Mutex<Vec<Ch
                 log_bridge("connected to gui-host pipe");
                 // Register this pipe connection with GuiCommandRelay so Python `gui` commands
                 // are pushed to this Rust desktop client (`gui.command` notifications).
-                let _ = client.send_request("gui.registerDesktop", json!({ "label": "pa-gui-proto-gpui" }));
+                let _ = client.send_request("gui.registerDesktop", json!({ "label": "prime-agent-desktop-gpui" }));
                 let cwd = std::env::current_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "C:\\Users\\nkanf".into());
                 match client.call_blocking("daemon.connect", json!({ "cwd": cwd }), Duration::from_secs(90)) {
                     Ok(res) => {
@@ -938,11 +965,14 @@ fn convert_history_message_into(msg: &Value, out: &mut Vec<Block>, lookup: Optio
             let stdout = details.get("stdout").and_then(Value::as_str).map(|s| s.to_string())
                 .unwrap_or_else(|| if tname == "ipython" { String::new() } else { content_text(&content) });
             let stderr = details.get("stderr").and_then(Value::as_str).unwrap_or("").to_string();
-            let result_text = details.get("result").and_then(Value::as_str).map(|s| s.to_string())
+            let raw_result = details.get("result").and_then(Value::as_str).map(|s| s.to_string())
                 .or_else(|| details.get("resultRepr").and_then(Value::as_str).map(|s| s.to_string()))
                 .unwrap_or_else(|| {
-                    if tname == "ipython" { content_text(&content) } else { String::new() }
+                    if tname == "ipython" && details.get("stdout").is_none() { content_text(&content) } else { String::new() }
                 });
+            let result_text = if tname == "ipython" {
+                crate::protocol::dedup_code_cell_result(Some(raw_result), &stdout).unwrap_or_default()
+            } else { raw_result };
             let duration_ms = details.get("durationMs").and_then(Value::as_f64).map(|d| d as u64);
             let dur_label = format_duration_ms(duration_ms);
             let status = if is_error || details.get("status").and_then(Value::as_str) == Some("error") { "error" } else { "ok" }.to_string();
@@ -1249,6 +1279,35 @@ fn convert_history_blocks_with_lookup(result: &Value, lookup: Option<&SessionLoo
     all_blocks
 }
 
+/// Merge incoming CodeCell stdout/result into existing values without losing non-empty
+/// output on partial updates, and strip any result text already rendered via stdout.
+fn merge_code_cell_output_fields(
+    prev_stdout: &str,
+    prev_result: &str,
+    stdout: Option<String>,
+    result: Option<String>,
+) -> (String, String) {
+    let merged_stdout = match stdout.filter(|s| !s.trim().is_empty()) {
+        Some(s) => {
+            // Avoid duplicating when an update resends cumulative text we already hold.
+            if prev_stdout.trim().is_empty() || prev_stdout.trim() == s.trim() || s.trim().starts_with(prev_stdout.trim()) {
+                s
+            } else if prev_stdout.trim().ends_with(s.trim()) {
+                prev_stdout.to_string()
+            } else {
+                s
+            }
+        }
+        None => prev_stdout.to_string(),
+    };
+    let merged_result = result
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| prev_result.to_string());
+    let clean_result = crate::protocol::dedup_code_cell_result(Some(merged_result), &merged_stdout)
+        .unwrap_or_default();
+    (merged_stdout, clean_result)
+}
+
 fn apply_message_block(blocks: &mut Vec<Block>, b: MessageBlock, lookup: &SessionLookup) {
     match b {
         MessageBlock::UserText { text, .. } => {
@@ -1283,9 +1342,10 @@ fn apply_message_block(blocks: &mut Vec<Block>, b: MessageBlock, lookup: &Sessio
         MessageBlock::CodeCell { code, status, duration_ms, result, stdout, stderr, persistent_vars, .. } => {
             let dur = format_duration_ms(duration_ms);
             let pv = resolve_cell_persistent_vars(&persistent_vars, &code);
+            let (so_m, rs_m) = merge_code_cell_output_fields("", "", stdout, result);
             blocks.push(Block::CodeCell {
                 code, status, duration: dur,
-                stdout: stdout.unwrap_or_default(), result: result.unwrap_or_default(),
+                stdout: so_m, result: rs_m,
                 stderr: stderr.unwrap_or_default(), internal_tools: Vec::new(),
                 persistent_vars: pv,
             });
@@ -1390,6 +1450,18 @@ fn apply_protocol_updates(
                                     }
                                     _ => None,
                                 })
+                            }).or_else(|| {
+                                // Supplement-only completion (`code` empty, no args) after a cell was already closed:
+                                // merge into a recent CodeCell that shows the same stdout instead of pushing a blank-code duplicate card.
+                                if code.trim().is_empty() {
+                                    if let Some(so_ref) = stdout.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                        return session.blocks.iter().enumerate().rev().take(4).find_map(|(ix, b)| match b {
+                                            Block::CodeCell { stdout: existing_so, .. } if existing_so.trim() == so_ref => Some(ix),
+                                            _ => None,
+                                        });
+                                    }
+                                }
+                                None
                             });
                             let target_ix = existing.unwrap_or(session.blocks.len());
                             if !tool_call_id.is_empty() {
@@ -1401,11 +1473,16 @@ fn apply_protocol_updates(
                                 else if cs == "running" && !prev_dur.is_empty() { prev_dur }
                                 else { format_duration_ms(None) };
                             let pv = resolve_cell_persistent_vars(&persistent_vars, &code);
+                            let (prev_so, prev_rs) = existing.map(|ix| match &session.blocks[ix] {
+                                Block::CodeCell { stdout: pso, result: prs, .. } => (pso.as_str(), prs.as_str()),
+                                _ => ("", ""),
+                            }).unwrap_or(("", ""));
+                            let (so_m, rs_m) = merge_code_cell_output_fields(prev_so, prev_rs, stdout, result);
                             let cell = Block::CodeCell {
                                 code: if code.is_empty() { existing.map(|ix| match &session.blocks[ix] { Block::CodeCell { code: oc, .. } => oc.clone(), _ => String::new() }).unwrap_or_default() } else { code },
                                 status: cs,
                                 duration: dur,
-                                stdout: stdout.unwrap_or_default(), result: result.unwrap_or_default(),
+                                stdout: so_m, result: rs_m,
                                 stderr: stderr.unwrap_or_default(), internal_tools: Vec::new(),
                                 persistent_vars: pv,
                             };
@@ -1450,8 +1527,20 @@ fn apply_protocol_updates(
                             if status != "running" && (duration.is_empty() || duration == "..." || duration == "--") {
                                 *duration = format_duration_ms(None);
                             }
-                            if let Some(out_txt) = output.as_deref().filter(|s| !s.is_empty()) {
-                                if *rs != out_txt { *rs = out_txt.to_string(); }
+                            if let Some(out_txt) = output.as_deref().filter(|s| !s.trim().is_empty()) {
+                                if _so.trim().is_empty() && (status == "running" || !is_error) {
+                                    // Pure print/stdout payload with no separate result field: keep stdout populated, avoid duplicating in result.
+                                    if rs.is_empty() {
+                                        *_so = out_txt.to_string();
+                                    } else {
+                                        *rs = out_txt.to_string();
+                                    }
+                                } else if let Some(dedup) = crate::protocol::dedup_code_cell_result(Some(out_txt.to_string()), _so) {
+                                    *rs = dedup;
+                                }
+                            }
+                            if rs.trim() == _so.trim() && !_so.trim().is_empty() {
+                                rs.clear();
                             }
                             if is_error && !rs.is_empty() && !se.contains(rs.as_str()) {
                                 *se = rs.clone();
@@ -1717,14 +1806,8 @@ fn map_inspect_vars(value: &Value) -> Option<Vec<VarNode>> {
             .or_else(|| v.get("preview").and_then(Value::as_str)).unwrap_or("").to_string();
         let shape = v.get("shape").and_then(Value::as_str).unwrap_or("");
         let size_hint = if !shape.is_empty() { shape.to_string() } else { String::new() };
-        let dirty_kind = if v.get("added").and_then(Value::as_bool).unwrap_or(false) {
-            Some("added".to_string())
-        } else if v.get("modified").and_then(Value::as_bool).unwrap_or(false) {
-            Some("modified".to_string())
-        } else {
-            None
-        };
         let children = extract_detail_children(v);
+        let dirty_kind = None;
         out.push(VarNode { name, type_name: ty, preview, children, size_hint, dirty_kind });
     }
     Some(out)
@@ -2288,6 +2371,14 @@ fn request_stats_for_sid(app: &PrimeAgentApp, sid: &str) {
 /// Non-blocking event pump called from `PrimeAgentApp::render` and from the timer in `start_for_app`.
 pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<PrimeAgentApp>) -> bool {
     crate::components::code_vars::update_peek_snapshot(app);
+    for (agent_idx, var_name) in crate::components::code_vars::take_pending_inspect_refresh() {
+        if let Some(sid) = app.session_id_for_agent(agent_idx) {
+            if let Some(ctrl) = app.bridge.as_ref() {
+                ctrl.request_inspect_refresh_for(&sid);
+            }
+        }
+        app.request_inspect_detail_for(agent_idx, &var_name, cx);
+    }
     let events = {
         let Some(ctrl) = app.bridge.as_ref() else { return false; };
         let Some(client) = ctrl.get_client() else { return false; };
@@ -2364,12 +2455,15 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                         let prev_pv = ix_opt.map(|ix| match &session.blocks[ix] { Block::CodeCell { persistent_vars, .. } => persistent_vars.clone(), _ => Vec::new() }).unwrap_or_default();
                         let pv = resolve_cell_persistent_vars(&extract_persistent_vars_from_value(&result), &code_s);
                         let pv = if !pv.is_empty() { pv } else { prev_pv };
+                        let exec_stdout = result.get("stdout").and_then(Value::as_str).unwrap_or("").to_string();
+                        let exec_raw_result = result.get("result").and_then(Value::as_str).or_else(|| result.get("resultRepr").and_then(Value::as_str)).map(str::to_string);
+                        let exec_result = crate::protocol::dedup_code_cell_result(exec_raw_result, &exec_stdout).unwrap_or_default();
                         let cell = Block::CodeCell {
                             code: code_s,
                             status: st_s,
                             duration: format!("{:.2}s", dur_ms),
-                            stdout: result.get("stdout").and_then(Value::as_str).unwrap_or("").to_string(),
-                            result: result.get("result").and_then(Value::as_str).or_else(|| result.get("resultRepr").and_then(Value::as_str)).unwrap_or("").to_string(),
+                            stdout: exec_stdout,
+                            result: exec_result,
                             stderr: stderr_s,
                             internal_tools: Vec::new(),
                             persistent_vars: pv,
@@ -2527,10 +2621,17 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                             let sid_opt = tag_sid_opt.or_else(|| resp_sid.clone()).or_else(|| fallback_idx.and_then(|i| session_id_of_slot(app, i)));
                             if let Some(sid) = sid_opt {
                                 if let Some(vars) = map_inspect_vars(&result) {
-                                    app.vars_by_session.insert(sid.clone(), vars.clone());
-                                    // Write ONLY to the slot whose session id matches `sid`; never trust a positional index when sid differs.
                                     if let Some(idx) = session_index_by_sid(app, &sid) {
-                                        app.sessions[idx].vars = vars;
+                                        let merged = crate::components::inspect::merge_root_vars(app.vars_for_agent(idx), vars);
+                                        let aliases = app.session_id_aliases_for(idx);
+                                        for key in &aliases {
+                                            app.vars_by_session.insert(key.clone(), merged.clone());
+                                        }
+                                        app.vars_by_session.insert(sid.clone(), merged.clone());
+                                        app.sessions[idx].vars = merged;
+                                        for a in &aliases { app.vars_dirty_sids.remove(a); }
+                                    } else {
+                                        app.vars_by_session.insert(sid.clone(), vars);
                                     }
                                     app.vars_dirty_sids.remove(&sid);
                                     if let Some(ctrl) = app.bridge.as_ref() {
@@ -3655,10 +3756,12 @@ fn supplement_tool_result_updates(inner_ev: &Value, updates: &mut Vec<ProtocolUp
         .or_else(|| msg.get("durationMs").and_then(Value::as_u64));
     let stdout = details.get("stdout").and_then(Value::as_str).map(|s| s.to_string()).filter(|s| !s.is_empty());
     let stderr = details.get("stderr").and_then(Value::as_str).map(|s| s.to_string()).filter(|s| !s.is_empty());
+    // `message.content` is the combined tool text (stdout + stderr + result). Never fall back to it
+    // for `result` when `details.result` / `resultRepr` is absent: doing so duplicates `stdout`.
     let result_text = details.get("result").and_then(Value::as_str)
         .or_else(|| details.get("resultRepr").and_then(Value::as_str)).map(|s| s.to_string())
         .or_else(|| {
-            if is_ipy {
+            if !is_ipy {
                 msg.get("content").and_then(|c| {
                     if let Some(s) = c.as_str() { return Some(s.to_string()); }
                     if let Some(arr) = c.as_array() {
@@ -3669,6 +3772,8 @@ fn supplement_tool_result_updates(inner_ev: &Value, updates: &mut Vec<ProtocolUp
                 })
             } else { None }
         });
+    let stdout_for_dedup = stdout.clone().unwrap_or_default();
+    let result_text = crate::protocol::dedup_code_cell_result(result_text, &stdout_for_dedup);
     if is_ipy {
         let cell = MessageBlock::CodeCell {
             code: String::new(),
@@ -4217,8 +4322,8 @@ mod group_a_tests {
             ]
         });
         let mapped = map_inspect_vars(&v).unwrap();
-        assert_eq!(mapped[0].dirty_kind.as_deref(), Some("added"));
-        assert_eq!(mapped[1].dirty_kind.as_deref(), Some("modified"));
+        assert_eq!(mapped[0].dirty_kind.as_deref(), None);
+        assert_eq!(mapped[1].dirty_kind.as_deref(), None);
         assert_eq!(mapped[2].dirty_kind, None);
         assert!(mapped[0].children.is_empty());
 
@@ -4279,8 +4384,108 @@ mod group_a_tests {
         assert!(matches!(cells[1], Block::CodeCell { code, status, stdout, .. } if code == "r1 = {'x': 2}" && status == "ok" && stdout == "second\n"));
         assert!(!blocks.iter().any(|b| matches!(b, Block::UserText { text, .. } if text.contains("python-skills-unavailable") || text.contains("harness-digest"))));
     }
-}
 
+
+    #[test]
+    fn code_cell_merge_keeps_nonempty_stdout_and_dedups_result() {
+        // New stdout empty -> preserve existing non-empty stdout.
+        let (so, rs) = merge_code_cell_output_fields("hello\n", "", None, Some("hello".to_string()));
+        assert_eq!(so, "hello\n");
+        assert!(rs.is_empty(), "duplicate result must be removed, got {rs:?}");
+
+        // Pure expression result preserved when stdout empty.
+        let (so2, rs2) = merge_code_cell_output_fields("", "", None, Some("42".to_string()));
+        assert_eq!(so2, "");
+        assert_eq!(rs2, "42");
+
+        // Mixed outputs: distinct stdout and result both kept.
+        let (so3, rs3) = merge_code_cell_output_fields("a\n", "", Some("".to_string()), Some("42".to_string()));
+        assert_eq!(so3, "a\n");
+        assert_eq!(rs3, "42");
+    }
+
+    #[test]
+    fn code_cell_stream_updates_do_not_duplicate_stdout_and_result() {
+        let mut session = AgentSessionData::new_pending("sess-dedup", "C:/tmp");
+        let lookup = SessionLookup::default();
+        let skey = "sess-dedup-key";
+
+        // 1) start
+        let start_updates = convert_session_event_for(&json!({
+            "type": "tool_execution_start",
+            "toolCallId": "tc-br-dedup-1",
+            "toolName": "ipython",
+            "args": { "code": "report_path = 'a.md'" }
+        }), Some(skey));
+        apply_protocol_updates(skey, &mut session, start_updates, &lookup);
+
+        // 2) streaming update with stdout only
+        let prog_updates = convert_session_event_for(&json!({
+            "type": "tool_execution_update",
+            "toolCallId": "tc-br-dedup-1",
+            "toolName": "ipython",
+            "partialResult": { "details": { "stdout": "Report written: C:/a.md bytes: 20399\n" } }
+        }), Some(skey));
+        apply_protocol_updates(skey, &mut session, prog_updates, &lookup);
+
+        // 3) end where details.result duplicates stdout and content_text also equals it
+        let txt = "Report written: C:/a.md bytes: 20399";
+        let end_updates = convert_session_event_for(&json!({
+            "type": "tool_execution_end",
+            "toolCallId": "tc-br-dedup-1",
+            "toolName": "ipython",
+            "isError": false,
+            "result": {
+                "content": [{ "type": "text", "text": txt }],
+                "details": { "status": "ok", "stdout": format!("{txt}\n"), "result": txt }
+            }
+        }), Some(skey));
+        apply_protocol_updates(skey, &mut session, end_updates, &lookup);
+
+        // 4) message_end supplement arriving after tool_execution_end (cache consumed -> supplement path).
+        let mut supp = Vec::new();
+        supplement_tool_result_updates(&json!({
+            "type": "message_end",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "tc-br-dedup-1",
+                "toolName": "ipython",
+                "isError": false,
+                "content": [{ "type": "text", "text": txt }],
+                "details": { "status": "ok", "stdout": format!("{txt}\n") }
+            }
+        }), &mut supp);
+        assert_eq!(supp.len(), 1);
+        apply_protocol_updates(skey, &mut session, supp, &lookup);
+
+        let cells: Vec<&Block> = session.blocks.iter().filter(|b| matches!(b, Block::CodeCell { .. })).collect();
+        assert_eq!(cells.len(), 1, "expected one merged CodeCell after supplement, got {cells:?}");
+        // Also verify a late supplement with a missing cache/tool mapping does not push a blank-code duplicate card.
+        let mut supp_late = Vec::new();
+        supplement_tool_result_updates(&json!({
+            "type": "message_end",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "tc-br-dedup-late",
+                "toolName": "ipython",
+                "isError": false,
+                "content": [{ "type": "text", "text": txt }],
+                "details": { "status": "ok", "stdout": format!("{txt}\n") }
+            }
+        }), &mut supp_late);
+        apply_protocol_updates(skey, &mut session, supp_late, &lookup);
+        let cells = session.blocks.iter().filter(|b| matches!(b, Block::CodeCell { .. })).collect::<Vec<_>>();
+        assert_eq!(cells.len(), 1, "late supplement must merge into existing cell, got {cells:?}");
+        match cells[0] {
+            Block::CodeCell { status, stdout, result, .. } => {
+                assert_eq!(status, "ok");
+                assert!(stdout.contains(txt), "stdout must remain populated: {stdout:?}");
+                assert!(result.trim().is_empty(), "result must not repeat stdout, got {result:?}");
+            }
+            _ => unreachable!(),
+        }
+    }
+}
 
 #[cfg(test)]
 mod inspect_path_tests {

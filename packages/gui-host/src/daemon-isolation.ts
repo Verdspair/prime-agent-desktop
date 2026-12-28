@@ -49,6 +49,19 @@ export function desktopDaemonEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv 
 	env.PRIME_AGENT_CODING_AGENT_DIR = agentDir;
 	env.PRIME_AGENT_SESSION_DIR = join(agentDir, "sessions");
 	env.PA_DESKTOP_AGENT_DIR = agentDir;
+
+	// Never let the desktop daemon share/bootstrap the host CLI's kernel-venv: both daemons
+	// ship slightly different `prime-agent-runtime` hashes and would otherwise race to wipe
+	// `kernel-venv` (unlink python.exe -> EPERM when any kernel process is running).
+	const desktopRoot = join(homedir(), ".local", "share", "prime-agent-desktop");
+	const desktopVenv = baseEnv.PRIME_AGENT_KERNEL_VENV && baseEnv.PRIME_AGENT_KERNEL_VENV.toLowerCase().includes("prime-agent-desktop")
+		? baseEnv.PRIME_AGENT_KERNEL_VENV
+		: join(desktopRoot, "kernel-venv");
+	const desktopPy = join(desktopVenv, "Scripts", "python.exe");
+	if (existsSync(desktopPy)) {
+		env.PRIME_AGENT_KERNEL_VENV = desktopVenv;
+		env.PRIME_AGENT_KERNEL_PYTHON = desktopPy;
+	}
 	return env;
 }
 

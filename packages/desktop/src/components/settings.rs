@@ -78,25 +78,9 @@ impl Default for SettingsState {
 
 
 
-const TAB_I18N_KEYS: [&str; 7] = [
+const TAB_I18N_KEYS: [&str; 8] = ["settings.tab.general", "settings.tab.appearance", "settings.tab.model", "settings.tab.agents", "settings.tab.daemons", "settings.tab.layout", "settings.tab.shortcuts", "settings.tab.about"];
 
-    "settings.tab.general",
-
-    "settings.tab.appearance",
-
-    "settings.tab.model",
-
-    "settings.tab.agents",
-
-    "settings.tab.daemons",
-
-    "settings.tab.layout",
-
-    "settings.tab.shortcuts",
-
-];
-
-const TAB_ICONS: [&str; 7] = ["sliders", "palette", "cpu", "branch", "layers", "folder", "command"];
+const TAB_ICONS: [&str; 8] = ["sliders", "palette", "cpu", "branch", "layers", "folder", "command", "prime-butterfly"];
 
 
 
@@ -551,6 +535,7 @@ fn render_appearance(
         .child(crate::components::settings_real::render_appearance_prefs_real_section(app, &rc, cx))
 
         .child(render_code_expand_default_card(c, cx))
+        .child(render_path_pills_card(c, cx))
 
         .child(render_sidebar_click_card(c, cx))
 
@@ -1892,6 +1877,61 @@ fn render_sidebar_metric_card(c: &PaletteColors, cx: &mut Context<PrimeAgentApp>
 
 
 
+fn render_path_pills_card(c: &PaletteColors, cx: &mut Context<PrimeAgentApp>) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let _ = cx;
+    let cur_on = crate::components::path_pills::path_pills_enabled();
+    let off_bg = if !cur_on { c.accent } else { c.bg_hover };
+    let off_fg = if !cur_on { c.bg_base } else { c.text_primary };
+    let on_bg = if cur_on { c.accent } else { c.bg_hover };
+    let on_fg = if cur_on { c.bg_base } else { c.text_primary };
+
+    div()
+        .id("appearance-path-pills-card")
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded(px(6.))
+        .bg(c.bg_card)
+        .border_1()
+        .border_color(c.border_subtle)
+        .child(
+            div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(c.text_primary)
+                .child("Render file paths as clickable pills"),
+        )
+        .child(
+            div().text_size(px(10.5)).text_color(c.text_muted)
+                .child("Turn file and folder paths in messages into clickable capsules that open in File Explorer (enabled by default)."),
+        )
+        .child(
+            div().w_full().flex().flex_row().gap_2()
+                .child(
+                    div()
+                        .id("path-pills-enabled-on")
+                        .cursor_pointer()
+                        .px_2p5().py_1().rounded(px(4.)).bg(on_bg).text_size(px(11.)).text_color(on_fg)
+                        .on_mouse_down(MouseButton::Left, |_ev, _w, cx: &mut gpui_kit::App| {
+                            crate::components::path_pills::set_path_pills_enabled(true, cx);
+                            cx.stop_propagation();
+                        })
+                        .child("Enabled"),
+                )
+                .child(
+                    div()
+                        .id("path-pills-enabled-off")
+                        .cursor_pointer()
+                        .px_2p5().py_1().rounded(px(4.)).bg(off_bg).text_size(px(11.)).text_color(off_fg)
+                        .on_mouse_down(MouseButton::Left, |_ev, _w, cx: &mut gpui_kit::App| {
+                            crate::components::path_pills::set_path_pills_enabled(false, cx);
+                            cx.stop_propagation();
+                        })
+                        .child("Disabled"),
+                ),
+        )
+}
+
 fn render_sidebar_click_card(c: &PaletteColors, cx: &mut Context<PrimeAgentApp>) -> gpui_kit::Div {
 
     use crate::components::interaction_prefs::{self, SidebarClickAction};
@@ -2212,7 +2252,15 @@ fn render_tab_content(
 
         5 => render_layout(app, c, cx).into_any_element(),
 
-        _ => render_shortcuts(c).into_any_element(),
+        6 => render_shortcuts(c).into_any_element(),
+
+        _ => {
+
+            let p = app.theme();
+
+            crate::components::app_updater::render_about_section(p, cx)
+
+        },
 
     };
 

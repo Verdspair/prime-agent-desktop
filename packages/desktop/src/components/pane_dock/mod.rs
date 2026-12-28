@@ -1,6 +1,6 @@
 //! Self-contained Pane Dock component (split-tree docking, splitters, zoom, drop preview and undo).
 //!
-//! Public surface used by the host (`pa-gui-proto`):
+//! Public surface used by the host (`prime-agent-desktop`):
 //! - Field on `PrimeAgentApp`: `pub pane_dock: PaneDockController`
 //! - Workspace body: `pane_dock::render_workspace(self, &tree, cx)` (renders Split tree and event/measure layer)
 //! - Model/keyboard commands: `app.dock_apply_command(...)` (shares Reducer and `layout_history` with mouse drags)

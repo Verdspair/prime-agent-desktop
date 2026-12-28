@@ -10,6 +10,8 @@ impl Render for PrimeAgentApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::bridge_state::pump_bridge_events(self, cx);
         crate::ui_orchestrator::tick_ui_orchestrator(self, cx);
+        crate::components::background_tasks_panel::pump_background_tasks_actions(self, cx);
+        crate::components::app_updater::pump_app_updater(self, cx);
         crate::components::model_selector::drain_model_selector_actions(self, cx);
         for action in crate::components::rename_modal::take_rename_actions() {
             match action {
@@ -119,6 +121,7 @@ impl Render for PrimeAgentApp {
             }))
             .child(crate::components::theme_canvas::render_theme_background_fill(&p))
             .child(titlebar::render_titlebar(&p, cx))
+            .when_some(crate::components::app_updater::render_update_banner(&p, cx), |d, el| d.child(el))
             .child(
                 div().flex_1().w_full().min_w_0().min_h_0().overflow_hidden()
                     .flex().flex_row()
@@ -151,6 +154,11 @@ impl Render for PrimeAgentApp {
             .children(gui_overlays.into_iter().rev())
             .when(crate::components::image_view::OPEN_IMAGE_MODAL.with(|m| m.borrow().is_some()), |d| { if let Some(el) = crate::components::image_view::render_image_lightbox(self, cx) { d.child(el) } else { d } })
             .children(crate::ui_orchestrator::render_ui_orchestrator_overlays(self, cx))
+            .when(crate::components::background_tasks_panel::is_background_tasks_panel_open(), |d| {
+                d.child(crate::components::background_tasks_panel::render_background_tasks_overlay(
+                    self, self.focus_agent_idx, &self.theme().clone(), cx,
+                ))
+            })
             .children(crate::components::chat_interaction::render_chat_context_menu(self, "", &p, cx).into_iter())
             .when(crate::components::rename_modal::rename_modal_is_open(), |d| { if let Some(el) = crate::components::rename_modal::render_rename_modal(self, cx) { d.child(el) } else { d } })
             .children(crate::components::session_manager_modal::render_session_manager_modal(_window, cx))

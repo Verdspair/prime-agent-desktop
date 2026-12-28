@@ -204,6 +204,11 @@ fn render_markdown_impl(
             col = col.child(apply_block_spacing(el, node, is_first, is_last));
         }
     }
+    if crate::components::path_pills::path_pill_context_menu_is_open() {
+        if let Some(menu_el) = crate::components::path_pills::render_path_pill_context_menu(p) {
+            return div().w_full().min_w_0().child(col).child(menu_el).into_any_element();
+        }
+    }
     col.into_any_element()
 }
 
@@ -958,7 +963,7 @@ struct InlineStyle {
     link: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct InlineBuffer {
     text: String,
     // (range, style, font_family_override)
@@ -1179,6 +1184,9 @@ fn clean_inline_html(s: &str) -> String {
 
 fn render_inline_element(inline: InlineBuffer, ctx: &RenderCtx<'_>, align: TextAlign) -> gpui_kit::Div {
     let dbg_id = format!("md-body-{}-{}", ctx.id_prefix, MD_SEG_SEQ.with(|c| c.get()));
+    let body = build_inline_or_path_pills(&inline, ctx, align);
+    let block_key = ctx.id_prefix.clone();
+    let text_ctx = inline.text.clone();
     div()
         .debug_selector(move || dbg_id)
         .w_full()
@@ -1189,7 +1197,127 @@ fn render_inline_element(inline: InlineBuffer, ctx: &RenderCtx<'_>, align: TextA
         .text_color(ctx.base_color)
         .text_align(align)
         .cursor_text()
-        .child(build_styled_or_interactive(inline, ctx))
+        .on_mouse_down(MouseButton::Right, move |ev: &gpui_kit::MouseDownEvent, _w, cx| {
+            if crate::components::path_pills::path_pill_context_menu_is_open() {
+                return;
+            }
+            crate::components::chat_interaction::open_context_menu_for_block(
+                &block_key,
+                &block_key,
+                &text_ctx,
+                f32::from(ev.position.x),
+                f32::from(ev.position.y),
+                0,
+                None,
+            );
+            cx.stop_propagation();
+        })
+        .child(body)
+}
+
+/// When path pills are enabled and at least one real local path is present in the inline text,
+/// split the inline buffer into Text spans (preserving inline highlights / code fonts) and
+/// clickable path capsules laid out in a wrapping row.
+fn build_inline_or_path_pills(
+    inline: &InlineBuffer,
+    ctx: &RenderCtx<'_>,
+    align: TextAlign,
+) -> AnyElement {
+    if !crate::components::path_pills::path_pills_enabled() {
+        return build_styled_or_interactive(inline.clone(), ctx);
+    }
+    use crate::components::path_pills::PathTextSegment;
+    let segs = crate::components::path_pills::split_inline_text_into_path_segments(&inline.text);
+    if !segs.iter().any(|s| matches!(s, PathTextSegment::Path { .. })) {
+        return build_styled_or_interactive(inline.clone(), ctx);
+    }
+
+    let row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(px(0.))
+        .text_size(px(ctx.body_size))
+        .line_height(px(ctx.line_height))
+        .text_color(ctx.base_color)
+        .text_align(align);
+
+    let sel_bg = ctx.p.c(&ctx.p.accent).alpha(0.38);
+    let group_key = ctx.id_prefix.clone();
+    let cwd_hint = std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned());
+    let mut row = row;
+    let mut byte_cursor = 0usize;
+    let mut seg_ord = 0usize;
+
+    for (idx, seg) in segs.into_iter().enumerate() {
+        match seg {
+            PathTextSegment::Text(t) => {
+                let start = byte_cursor;
+                let end = start + t.len();
+                byte_cursor = end;
+                if t.is_empty() {
+                    continue;
+                }
+                let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+                let mut fonts: Vec<(Range<usize>, SharedString)> = Vec::new();
+                for (range, st) in &inline.spans {
+                    let a = range.start.max(start);
+                    let b = range.end.min(end);
+                    if a >= b || b > inline.text.len() {
+                        continue;
+                    }
+                    if let Some(h) = st.to_highlight(ctx) {
+                        let local = (a - start)..(b - start);
+                        if let Some(last) = highlights.last_mut() {
+                            if last.0.end == local.start && last.1 == h {
+                                last.0.end = local.end;
+                                continue;
+                            }
+                        }
+                        highlights.push((local, h));
+                    }
+                    if st.code {
+                        fonts.push(((a - start)..(b - start), SharedString::new_static(MONO_FONT)));
+                    }
+                }
+                let ord = next_md_seg_ord();
+                let seg_id = format!("{}-pillseg-{}-{}", ctx.id_prefix, idx, ord);
+                let sel = crate::components::chat_interaction::SelectableText::new(
+                    &t,
+                    &ctx.id_prefix,
+                    &ctx.id_prefix,
+                    0,
+                    None,
+                    sel_bg,
+                    highlights,
+                )
+                .with_group_key(group_key.clone())
+                .with_segment_id(seg_id, ord)
+                .with_font_family_overrides(fonts);
+                row = row.child(div().min_w_0().max_w_full().child(sel));
+            }
+            PathTextSegment::Path { full_path, display, is_dir } => {
+                byte_cursor += full_path.len();
+                let pill_id = format!("{}-pathpill-{}", ctx.id_prefix, seg_ord);
+                seg_ord += 1;
+                let app_cwd = cwd_hint.as_deref();
+                row = row.child(crate::components::path_pills::render_path_pill(
+                    pill_id,
+                    &full_path,
+                    &display,
+                    is_dir,
+                    ctx.body_size,
+                    ctx.p,
+                    app_cwd,
+                ));
+            }
+        }
+    }
+
+    row.into_any_element()
 }
 
 fn build_styled_or_interactive(inline: InlineBuffer, ctx: &RenderCtx<'_>) -> AnyElement {
@@ -1235,6 +1363,9 @@ fn build_styled_or_interactive(inline: InlineBuffer, ctx: &RenderCtx<'_>) -> Any
             let key_ctx = block_key.clone();
             let text_ctx = inline.text.clone();
             move |ev: &gpui_kit::MouseDownEvent, _w, cx| {
+                if crate::components::path_pills::path_pill_context_menu_is_open() {
+                    return;
+                }
                 crate::components::chat_interaction::open_context_menu_for_block(&key_ctx, &key_ctx, &text_ctx, f32::from(ev.position.x), f32::from(ev.position.y), 0, None);
                 cx.stop_propagation();
             }

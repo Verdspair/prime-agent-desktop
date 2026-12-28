@@ -1156,9 +1156,15 @@ fn open_saved_session_path_with_split(this: &mut PrimeAgentApp, path: &str, spli
     // Background wake RPC (never blocks UI thread).
     if let Some(b) = this.bridge.as_ref() {
         if b.current_state().is_connected() {
+            let mut open_params = serde_json::json!({ "sessionPath": path_trim, "setPrimary": !split });
+            if let Some(meta) = find_saved_item_by_path(&path_trim) {
+                if !meta.cwd.trim().is_empty() {
+                    open_params["cwd"] = serde_json::json!(meta.cwd);
+                }
+            }
             b.send_rpc_tracked(
                 "session.open",
-                serde_json::json!({ "sessionPath": path_trim, "setPrimary": !split }),
+                open_params,
                 Some("sidebar.session.open".to_string()),
             );
         } else {
@@ -1243,6 +1249,11 @@ pub fn click_session_optimistic_with(app: &mut PrimeAgentApp, idx: usize, split:
             let mut params = serde_json::json!({ "setPrimary": !split });
             if let Some(sf) = session_file.clone().filter(|s| !s.is_empty()) {
                 params["sessionPath"] = serde_json::json!(sf);
+                if let Some(meta) = find_saved_item_by_path(&sf) {
+                    if !meta.cwd.trim().is_empty() {
+                        params["cwd"] = serde_json::json!(meta.cwd);
+                    }
+                }
             }
             if let Some(sid_v) = sid.clone().filter(|s| !s.is_empty()) {
                 params["activeSessionId"] = serde_json::json!(sid_v.clone());

@@ -21,12 +21,28 @@ fn prefs_file_path() -> Option<std::path::PathBuf> {
 }
 
 pub fn code_expanded_by_default() -> bool {
+    #[cfg(test)]
+    {
+        return TEST_OVERRIDE_TLS.with(|t| t.get()).unwrap_or(true);
+    }
+    #[allow(unreachable_code)]
     CODE_EXPAND_DEFAULT.with(|c| {
         if let Some(v) = c.get() { return v; }
         let v = read_from_disk().unwrap_or(false);
         c.set(Some(v));
         v
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_OVERRIDE_TLS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_code_expanded_default(v: Option<bool>) {
+    CODE_EXPAND_DEFAULT.with(|c| c.set(None));
+    TEST_OVERRIDE_TLS.with(|t| t.set(v));
 }
 
 fn read_from_disk() -> Option<bool> {

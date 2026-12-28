@@ -358,12 +358,19 @@ pub fn build_trace_nodes(blocks: &[Block]) -> Vec<TraceNode> {
                     _ if !stderr.trim().is_empty() => "error",
                     _ => "idle",
                 };
-                let subtitle = if code.trim().is_empty() && !internal_tools.is_empty() {
-                    format!(
-                        "{} internal tool call{}",
-                        internal_tools.len(),
-                        if internal_tools.len() == 1 { "" } else { "s" }
-                    )
+                let subtitle = if code.trim().is_empty() {
+                    if let Some((label, summary)) = internal_tools.first() {
+                        let cmd = cards::bash_command_summary(summary).unwrap_or_else(|| first_line_snippet(summary, 60));
+                        if internal_tools.len() > 1 {
+                            format!("{} (+{} internal tool calls)", cmd, internal_tools.len() - 1)
+                        } else if summary.trim().is_empty() {
+                            label.clone()
+                        } else {
+                            cmd
+                        }
+                    } else {
+                        "Python execution (code not in snapshot)".to_string()
+                    }
                 } else {
                     first_line_snippet(code, 72)
                 };
@@ -1538,6 +1545,18 @@ pub fn render_trace_panel(
             cx,
             move |_this, cx| {
                 WATERFALL_VIEW_MODE.with(|f| f.set(!f.get()));
+                cx.notify();
+            },
+        ))
+        .child(toolbar_icon_btn(
+            format!("trace-bg-tasks-{}", agent_idx),
+            "layers",
+            p.c(&p.text_muted),
+            p.c(&p.bg_hover),
+            "Background tasks (running, cron, heartbeat)",
+            cx,
+            move |_this, cx| {
+                crate::components::background_tasks_panel::toggle_background_tasks_panel();
                 cx.notify();
             },
         ))

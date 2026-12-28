@@ -43,3 +43,9 @@ pub mod i18n_labels;
 pub mod code_display_prefs;
 pub mod paste_attachments;
 pub mod pane_local_state;
+
+pub mod path_pills;
+pub mod background_tasks_panel;
+pub mod inline_var_tooltip;
+pub mod app_updater;
+pub mod graph_perf;
