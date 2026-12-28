@@ -222,27 +222,26 @@ fn type_badge(p: &ThemePalette, type_name: &str) -> gpui_kit::Div {
     } else {
         p.c(&p.warning)
     };
-    let layout = crate::components::inspect_view_model::FixedColumnLayout::default();
-    let label = layout.format_badge_label(type_name);
-    let badge_w = layout.badge_col_w.max(110.0);
-    // Fixed outer slot width so badge never pushes neighboring columns regardless of type length.
+    let label = if type_name.chars().count() > 11 {
+        format!("{}...", type_name.chars().take(9).collect::<String>())
+    } else {
+        type_name.to_string()
+    };
+    // Fixed outer slot (left-aligned) + compact inner pill that hugs its own text (never stretched).
     div()
-        .w(px(badge_w))
+        .w(px(88.))
         .flex_shrink_0()
         .flex()
-        .justify_end()
+        .items_center()
         .child(
             div()
-                .w(px(badge_w - 8.0))
-                .px(px(4.))
+                .px(px(5.))
                 .py(px(0.5))
-                .rounded(px(3.))
+                .rounded(px(4.))
                 .bg(alpha_color(col, 0.12))
                 .text_size(px(9.5))
                 .font_family(FONT_MONO)
                 .text_color(col)
-                .text_right()
-                .truncate()
                 .child(label),
         )
 }
@@ -273,34 +272,28 @@ fn structural_summary(v: &VarNode) -> String {
     let t = v.type_name.to_ascii_lowercase();
     let sh = v.size_hint.trim();
     if t.contains("dataframe") {
-        return sh.replace("items", "x");
+        let pv = v.preview.trim();
+        return if !pv.is_empty() { pv.to_string() } else { sh.replace("items", "rows") };
     }
     if t.starts_with("dict") || t.starts_with("set") {
-        if sh.contains("key") { return sh.to_string(); }
         if !sh.is_empty() { return sh.to_string(); }
-        return format!("{} keys", v.children.len());
+        return format!("{} items", v.children.len());
     }
     if t.starts_with("list") || t.starts_with("tuple") {
-        if sh.contains("item") {
-            let n: String = sh.chars().take_while(|c| c.is_ascii_digit()).collect();
-            return format!("len={}", n);
-        }
         if !sh.is_empty() { return sh.to_string(); }
-        return format!("len={}", v.children.len());
+        return format!("{} items", v.children.len());
     }
-    if t.starts_with("str") {
-        let cleaned = v.preview.trim_matches(|c| c == '\'' || c == '"');
-        let len = cleaned.chars().count();
-        if cleaned.chars().count() <= 22 { return format!("\"{}\"", cleaned); }
-        let short: String = cleaned.chars().take(18).collect();
-        return format!("\"{}...\" {}", short, len);
-    }
-    if !sh.is_empty() { return sh.to_string(); }
+    // Scalars & strings: show the value preview itself (compact, single line, clean quotes).
     let pv = v.preview.trim();
-    if pv.chars().count() > 22 {
-        format!("{}...", pv.chars().take(20).collect::<String>())
+    let cleaned = if t.starts_with("str") {
+        pv.trim_matches(|c| c == '\'' || c == '"')
     } else {
-        pv.to_string()
+        pv
+    };
+    if cleaned.chars().count() > 36 {
+        format!("{}...", cleaned.chars().take(34).collect::<String>())
+    } else {
+        cleaned.to_string()
     }
 }
 
@@ -1239,14 +1232,14 @@ fn render_var_row(
         .child(type_badge(p, &v.type_name))
         .child(
             div()
-                .w(px(168.))
+                .w(px(210.))
                 .flex_shrink_0()
                 .truncate()
-                .text_right()
+                .text_left()
                 .text_size(px(10.))
                 .font_family(FONT_MONO)
                 .text_color(text_secondary)
-                .child(crate::components::inspect_view_model::FixedColumnLayout::default().truncate_preview(&summary, 168.0)),
+                .child(summary),
         );
 
     let pin_root = root_name.to_string();
@@ -1737,7 +1730,37 @@ fn inspect_result_channel() -> &'static (std::sync::mpsc::Sender<InspectFetchRes
     })
 }
 
-/// Pure throttle decision helper (unit-testable without timers).
+thread_local! {
+    static LAST_CELL_END_PULL_AT: std::cell::RefCell<HashMap<String, std::time::Instant>> = std::cell::RefCell::new(HashMap::new());
+    static ALREADY_ATTEMPTED_LOAD: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// On-change trigger for Inspect: called ONLY when a Python cell actually finished executing.
+/// Coalesces rapid back-to-back completions per session (min 2.0s spacing).
+pub(crate) fn notify_cell_finished(_app: &PrimeAgentApp, sid: &str) -> bool {
+    if sid.trim().is_empty() { return false; }
+    let now = std::time::Instant::now();
+    let mut allow = false;
+    LAST_CELL_END_PULL_AT.with(|m| {
+        let mut map = m.borrow_mut();
+        if map.len() > 256 { map.clear(); }
+        let due = map.get(sid).map(|prev| now.duration_since(*prev).as_millis() >= 2000).unwrap_or(true);
+        if due {
+            map.insert(sid.to_string(), now);
+            allow = true;
+        }
+    });
+    ALREADY_ATTEMPTED_LOAD.with(|s| { s.borrow_mut().insert(sid.to_string()); });
+    allow
+}
+
+fn has_attempted_initial_load(aliases: &[String]) -> bool {
+    ALREADY_ATTEMPTED_LOAD.with(|s| {
+        let set = s.borrow();
+        aliases.iter().any(|a| set.contains(a))
+    })
+}
+
 pub(crate) fn inspect_refresh_due(
     last: Option<std::time::Instant>,
     now: std::time::Instant,
@@ -1849,45 +1872,41 @@ fn fetch_namespace_blocking(client: std::sync::Arc<crate::bridge_client::BridgeC
     if sid.trim().is_empty() {
         return None;
     }
-    let timeout = std::time::Duration::from_secs(INSPECT_FETCH_TIMEOUT_SECS);
-    let mut pages_data: Vec<Vec<VarNode>> = Vec::new();
-    let mut start = 0usize;
-    let mut pages = 0usize;
-    while pages < INSPECT_MAX_PAGES {
-        pages += 1;
-        let code = build_compact_inspect_page_code(start, INSPECT_PAGE_SIZE);
-        let params = serde_json::json!({
-            "sessionId": sid,
-            "code": code,
-            "silent": true,
-            "timeoutMs": INSPECT_FETCH_TIMEOUT_SECS * 1000,
-        });
-        let res = match client.call_blocking("python.exec", params, timeout) {
-            Ok(v) => v,
-            Err(_) => return None,
-        };
-        if res.get("error").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
-            return None;
-        }
-        let stdout = res.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
-        let (total, page_vars) = parse_inspect_page_stdout(stdout)?;
-        if page_vars.is_empty() {
-            break;
-        }
-        // Advance by the requested window size, not by filtered `page_vars.len()`:
-        // `parse_inspect_page_stdout` skips filtered names (e.g. `__pa_*`), so advancing by filtered
-        // length could re-read overlapping windows and spin. Dedup in `merge_fetched_pages` absorbs overlap.
-        let raw_len = page_vars.len();
-        pages_data.push(page_vars);
-        start = start.saturating_add(INSPECT_PAGE_SIZE);
-        if start >= total || raw_len == 0 {
-            break;
-        }
-    }
-    if pages_data.is_empty() {
+    // Single on-change RPC to `inspect.list` (uses attachment transport on the bridge side).
+    // Replaces the old 12-page `python.exec` loop that executed 12 separate Python cells per poll
+    // and caused heavy kernel I/O and namespace churn.
+    let params = serde_json::json!({ "sessionId": sid });
+    let res = match client.call_blocking("inspect.list", params, std::time::Duration::from_secs(15)) {
+        Ok(v) => v,
+        Err(_) => return None,
+    };
+    if res.get("error").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
         return None;
     }
-    Some(merge_fetched_pages(pages_data))
+    let arr = res.get("variables")?.as_array()?;
+    let mut out: Vec<VarNode> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in arr {
+        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        if name.is_empty() || name.starts_with("__pa_") || !seen.insert(name.clone()) {
+            continue;
+        }
+        let type_name = item.get("type").or_else(|| item.get("typeName")).and_then(|v| v.as_str()).unwrap_or("object").to_string();
+        let preview = item.get("reprPreview").or_else(|| item.get("preview")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let shape = item.get("shape").and_then(|v| v.as_str()).unwrap_or("");
+        let size_hint = if !shape.is_empty() {
+            shape.to_string()
+        } else if let Some(n) = item.get("size").and_then(|v| v.as_u64()) {
+            format!("{} items", n)
+        } else {
+            String::new()
+        };
+        let dirty_kind = None;
+        let children = Vec::new();
+        out.push(VarNode { name, type_name, preview, children, size_hint, dirty_kind });
+        if out.len() >= 2000 { break; }
+    }
+    Some(out)
 }
 
 fn mark_inspect_dirty_clear(app: &mut PrimeAgentApp, keys: &[String]) {
@@ -2095,15 +2114,16 @@ pub(crate) fn request_namespace_fetch(app: &PrimeAgentApp, agent_idx: usize, for
         INSPECT_LAST_FETCH_AT.with(|m| {
             let mut map = m.borrow_mut();
             if !allowed {
-                let last = map.get(&sid).copied().or_else(|| {
-                    aliases.iter().filter_map(|a| map.get(a).copied()).max()
-                });
+                // Strict on-change policy (lazy refresh, NO timer polling): non-force requests only fire
+                // on initial view open when never loaded yet, or when a local mutation marked dirty.
                 let dirty = app.vars_dirty_sids.contains(&sid) || aliases.iter().any(|a| app.vars_dirty_sids.contains(a));
-                allowed = inspect_refresh_due(last, now, app.vars_for_agent(agent_idx).is_empty(), dirty, INSPECT_AUTO_IDLE_INTERVAL_SECS);
+                let missing_initial = app.vars_for_agent(agent_idx).is_empty() && !has_attempted_initial_load(&aliases);
+                allowed = dirty || missing_initial;
             }
             if allowed {
                 for k in std::iter::once(&sid).chain(aliases.iter()) {
                     map.insert(k.clone(), now);
+                    ALREADY_ATTEMPTED_LOAD.with(|s| { s.borrow_mut().insert(k.clone()); });
                 }
             }
         });

@@ -2540,7 +2540,7 @@ fn request_stats_for_sid(app: &PrimeAgentApp, sid: &str) {
     ctrl.send_rpc_tracked("session.stats", json!({ "sessionId": sid }), Some(format!("stats:{}", sid)));
 }
 
-const PUMP_TIME_BUDGET: Duration = Duration::from_millis(4);
+const PUMP_TIME_BUDGET: Duration = Duration::from_millis(8);
 const PUMP_MAX_NON_DELTA_PER_TICK: usize = 512;
 
 thread_local! {
@@ -2680,6 +2680,34 @@ fn resolve_delta_conv_key(app: &PrimeAgentApp, data: &Value, session_id: Option<
     app.active_session_id.as_deref().map(|s| canonical_session_id(app, s)).unwrap_or_else(|| "__default__".to_string())
 }
 
+/// Classify whether an event is live streaming output or turn lifecycle that must be rendered immediately.
+fn is_realtime_stream_event(ev: &BridgeEvent) -> bool {
+    match ev {
+        BridgeEvent::Disconnected(_) | BridgeEvent::Connected | BridgeEvent::Response { .. } => true,
+        BridgeEvent::Notification { event, data, .. } => {
+            // Session state / turn / python lifecycle must never wait behind backlog
+            if matches!(
+                event.as_str(),
+                "session.closed" | "session.replaced" | "daemon.ready" | "daemon.disconnected"
+            ) {
+                return true;
+            }
+            let inner = borrow_inner_session_event(data);
+            let t = inner.get("type").and_then(Value::as_str).unwrap_or("");
+            if is_text_or_thinking_delta_ev(ev) {
+                return true;
+            }
+            matches!(
+                t,
+                "message_start" | "message_end" | "agent_start" | "agent_end" | "agent_settled"
+                    | "turn_start" | "turn_end"
+                    | "tool_execution_start" | "tool_execution_end"
+                    | "user_python_start" | "user_python_output" | "user_python_end"
+            )
+        }
+    }
+}
+
 #[derive(Default)]
 struct DeltaCoalescer {
     groups: Vec<(usize, String, bool, usize, String)>,
@@ -2784,7 +2812,18 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
     let polled: Vec<BridgeEvent> = {
         let client = app.bridge.as_ref().and_then(|ctrl| ctrl.get_client());
         match client {
-            Some(c) => c.poll_events(),
+            Some(c) => {
+                // Drain a generous batch (up to 8192) so a burst of waking/history events cannot
+                // sit ahead of live deltas in the mpsc channel (500-cap caused multi-second latency
+                // on waking long-context sessions!).
+                let mut v = c.poll_events_limit(8192);
+                // Also do one more pull if still full, to catch real-time deltas behind a big burst
+                if v.len() >= 8192 {
+                    let extra = c.poll_events_limit(4096);
+                    if !extra.is_empty() { v.extend(extra); }
+                }
+                v
+            }
             None => Vec::new(),
         }
     };
@@ -2815,11 +2854,26 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
         }
     }
 
-    let mut work: std::collections::VecDeque<BridgeEvent> = {
-        let mut v = take_deferred_batch();
-        v.extend(polled);
-        v.into()
-    };
+    // Priority-lane separation: real-time stream deltas and turn/tool lifecycle boundaries must NEVER
+    // queue behind thousands of waking/history non-delta events (root cause of waking-session stream stall).
+    let mut deferred_old = take_deferred_batch();
+    let mut all_incoming: Vec<BridgeEvent> = Vec::with_capacity(deferred_old.len() + polled.len());
+    all_incoming.append(&mut deferred_old);
+    all_incoming.extend(polled);
+
+    let mut realtime_lane: std::collections::VecDeque<BridgeEvent> = std::collections::VecDeque::new();
+    let mut backlog_lane: std::collections::VecDeque<BridgeEvent> = std::collections::VecDeque::new();
+    for ev in all_incoming {
+        if is_realtime_stream_event(&ev) {
+            realtime_lane.push_back(ev);
+        } else {
+            backlog_lane.push_back(ev);
+        }
+    }
+    // Process realtime lane FIRST, then process as many non-realtime events from backlog as fit in budget.
+    let realtime_count = realtime_lane.len();
+    let mut work: std::collections::VecDeque<BridgeEvent> = realtime_lane;
+    work.extend(backlog_lane);
     let mut coalescer = DeltaCoalescer::default();
     let mut non_delta_count: usize = 0usize;
 
@@ -2831,8 +2885,9 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
 
     while let Some(ev) = work.pop_front() {
         stats.examined += 1;
-        // Budget check (checked every 32 events to keep overhead near zero).
-        if budgeted && (stats.examined & 31 == 0) {
+        // Realtime stream events bypass time budget so tokens never stall during waking bursts.
+        let ev_is_realtime = is_realtime_stream_event(&ev);
+        if !ev_is_realtime && budgeted && (stats.examined & 31 == 0) {
             if pump_t0.elapsed() >= PUMP_TIME_BUDGET {
                 flush_deltas!();
                 stash_deferred_events(std::iter::once(ev).chain(work.into_iter()));
@@ -2840,7 +2895,7 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                 break;
             }
         }
-        if budgeted && non_delta_count >= PUMP_MAX_NON_DELTA_PER_TICK {
+        if !ev_is_realtime && budgeted && non_delta_count >= PUMP_MAX_NON_DELTA_PER_TICK {
             flush_deltas!();
             stash_deferred_events(std::iter::once(ev).chain(work.into_iter()));
             break;
@@ -2879,7 +2934,7 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
 
         // Non-delta boundary: flush buffered deltas first to preserve cross-block/event ordering.
         flush_deltas!();
-        non_delta_count += 1;
+        if !ev_is_realtime { non_delta_count += 1; }
         stats.processed += 1;
         let __ev_kind_key = match &ev {
             BridgeEvent::Disconnected(_) => "disconnected".to_string(),
@@ -3123,7 +3178,7 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                             let err_s: String = error.clone().or_else(|| backend_err.map(|s| s.to_string())).unwrap_or_default();
                             if let Some(sid) = tag_sid_opt.clone().or_else(|| fallback_idx.and_then(|i| session_id_of_slot(app, i))) {
                                 // Fetch failed (kernel error or attach error): never wipe existing cached vars with [].
-                                app.vars_dirty_sids.insert(sid);
+                                // Keep previous vars on transient failure; retry on next on-change event or manual refresh.
                             }
                             if err_s.contains("session_not_found") || err_s.contains("Session is not attached") {
                                 let req_sid = tag_sid_opt.or_else(|| fallback_idx.and_then(|i| session_id_of_slot(app, i)));
@@ -3427,7 +3482,7 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                             app.inspect_state.editing_var = None;
                             app.inspect_state.confirm_delete = None;
                             if let Some(sid) = session_id_of_slot(app, target_idx) {
-                                app.vars_dirty_sids.insert(sid);
+                                // Keep previous vars on transient failure; retry on next on-change event or manual refresh.
                             }
                             app.request_inspect_refresh_for(target_idx, cx);
                         }
@@ -3439,7 +3494,7 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                         __ev_changed = true;
                     } else if tag.starts_with("inspect.assign:") || tag.starts_with("inspect.delete:") {
                             if let Some(sid) = session_id_of_slot(app, app.inspect_state.target_agent_idx.unwrap_or(app.focus_agent_idx)) {
-                                app.vars_dirty_sids.insert(sid);
+                                // Keep previous vars on transient failure; retry on next on-change event or manual refresh.
                             }
                         }
                         if tag.starts_with("model.set:") || tag.starts_with("thinking.set:") {
@@ -3549,11 +3604,22 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                             request_stats_for_sid(app, sid);
                         }
                         __ev_changed = true;
-                    } else if ev_type == "tool_execution_end" || ev_type == "message_end" {
-                        if let Some(sid) = &canonical_sid {
-                            if let Some(ctrl) = app.bridge.as_ref() {
-                                ctrl.request_inspect_refresh_for(sid);
+                    } else if ev_type == "tool_execution_end" || ev_type == "message_end" || ev_type == "user_python_end" {
+                        if ev_type != "message_end" || false {
+                            // (message_end without a python tool execution must never re-pull Inspect)
+                        }
+                        if ev_type == "tool_execution_end" || ev_type == "user_python_end" {
+                            if let Some(sid) = &canonical_sid {
+                                // Debounced on-change refresh: only once per python execution end.
+                                let should_pull = crate::components::inspect::notify_cell_finished(app, sid);
+                                if should_pull {
+                                    if let Some(ctrl) = app.bridge.as_ref() {
+                                        ctrl.request_inspect_refresh_for(sid);
+                                    }
+                                }
                             }
+                        }
+                        if let Some(sid) = &canonical_sid {
                             request_stats_for_sid(app, sid);
                         }
                     }
@@ -4144,12 +4210,8 @@ pub fn sync_app_connection(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<P
         if should_list {
             request_sessions_refresh(app, false);
         }
-        let inspect_due = ctrl.last_inspect.lock().map(|t| t.elapsed() >= Duration::from_secs(8)).unwrap_or(false);
-        if inspect_due {
-            if let Some(sid) = session_id_of_slot(app, app.inspect_state.target_agent_idx.unwrap_or(app.focus_agent_idx)) {
-                ctrl.request_inspect_refresh_for(&sid);
-            }
-        }
+        // On-change policy: do NOT poll Inspect namespaces on a timer. Inspecting triggers only on
+        // cell execution end / variable edit / delete / manual refresh.
         let stats_due = ctrl.last_stats_refresh.lock().map(|t| t.elapsed() >= Duration::from_secs(5)).unwrap_or(false);
         if stats_due {
             if let Ok(mut t) = ctrl.last_stats_refresh.lock() { *t = Instant::now(); }
@@ -5752,5 +5814,35 @@ mod stream_perf_stress_tests {
         assert_eq!(merge_stream_or_snapshot("hello ", "hello world"), "hello world");
         assert_eq!(merge_stream_or_snapshot("hello ", "world"), "hello world");
         assert_eq!(merge_stream_or_snapshot("hello world", "world"), "hello world");
+    }
+}
+
+
+#[cfg(all(test, feature = "test-support"))]
+mod priority_lane_stream_tests {
+    use super::*;
+
+    #[test]
+    fn realtime_events_bypass_backlog_priority() {
+        let delta_ev = BridgeEvent::Notification {
+            event: "session.event".into(),
+            session_id: Some("act-wake".into()),
+            data: serde_json::json!({ "type": "message_update", "assistantMessageEvent": { "type": "text_delta", "delta": "hi" } }),
+        };
+        assert!(is_realtime_stream_event(&delta_ev));
+
+        let hist_meta = BridgeEvent::Notification {
+            event: "session.event".into(),
+            session_id: Some("act-wake".into()),
+            data: serde_json::json!({ "type": "custom_history_meta", "payload": 123 }),
+        };
+        assert!(!is_realtime_stream_event(&hist_meta));
+
+        let msg_start = BridgeEvent::Notification {
+            event: "session.event".into(),
+            session_id: Some("act-wake".into()),
+            data: serde_json::json!({ "type": "message_start", "message": { "role": "assistant" } }),
+        };
+        assert!(is_realtime_stream_event(&msg_start));
     }
 }

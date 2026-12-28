@@ -389,3 +389,50 @@ mod tests {
         assert_eq!(verb_anchor_for("leaf-b"), Some((500.0, 40.0)));
     }
 }
+
+
+thread_local! {
+    static LAST_VIEWPORT_W: std::cell::RefCell<std::collections::HashMap<String, f32>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Track pane viewport width changes (divider drag / window resize).
+/// Returns true when width changed compared to the previous frame.
+pub fn record_viewport_width_change(leaf_id: &str, width_px: f32) -> bool {
+    if width_px <= 1.0 { return false; }
+    LAST_VIEWPORT_W.with(|m| {
+        let mut map = m.borrow_mut();
+        if map.len() > 256 { map.clear(); }
+        match map.get(leaf_id) {
+            Some(prev) if (*prev - width_px).abs() > 0.5 => {
+                map.insert(leaf_id.to_string(), width_px);
+                true
+            }
+            None => {
+                map.insert(leaf_id.to_string(), width_px);
+                false
+            }
+            _ => false,
+        }
+    })
+}
+
+
+thread_local! {
+    static DIVIDER_RESIZE_LAST_AT: std::cell::RefCell<std::collections::HashMap<String, std::time::Instant>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Mark that this leaf's pane width just changed (divider drag / resize). Scroll events arriving
+/// within 300ms of a width change are layout reflow adjustments, not user scroll intent.
+pub fn mark_divider_resize_activity(leaf_id: &str) {
+    DIVIDER_RESIZE_LAST_AT.with(|m| {
+        let mut map = m.borrow_mut();
+        if map.len() > 256 { map.clear(); }
+        map.insert(leaf_id.to_string(), std::time::Instant::now());
+    });
+}
+
+pub fn is_divider_resize_active(leaf_id: &str) -> bool {
+    DIVIDER_RESIZE_LAST_AT.with(|m| {
+        m.borrow().get(leaf_id).map(|t| t.elapsed().as_millis() < 300).unwrap_or(false)
+    })
+}

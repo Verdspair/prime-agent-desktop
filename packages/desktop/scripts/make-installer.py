@@ -27,6 +27,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,9 @@ import zipfile
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_TEMPLATE = SCRIPT_DIR / "installer.nsi.in"
 DEFAULT_ICON = SCRIPT_DIR.parent / "assets" / "icon.ico"
+DEFAULT_HELPER = SCRIPT_DIR / "installer-helper.ps1"
+DEFAULT_WELCOME_BMP = SCRIPT_DIR / "installer-art" / "welcome-side.bmp"
+DEFAULT_HEADER_BMP = SCRIPT_DIR / "installer-art" / "header-banner.bmp"
 APP_NAME = "Prime Agent Desktop"
 ASSET_ARCH = "win-x64"
 
@@ -76,8 +80,8 @@ def find_makensis(explicit: str | None) -> Path:
     )
 
 
-def nsis_quote_path(p: Path) -> str:
-    s = str(p.resolve())
+def nsis_quote_path(p: Path | str) -> str:
+    s = str(p) if str(p).startswith("\\\\?\\") else str(Path(p).resolve())
     if '"' in s or "$" in s:
         raise ValueError(f"Path contains characters unsupported by NSIS string literal: {s!r}")
     return s
@@ -165,6 +169,75 @@ def extract_zip_payload(zip_path: Path, work_dir: Path) -> Path:
     return resolve_payload_root(extract_to)
 
 
+
+def _write_bmp24(path: Path, width: int, height: int, pixel_fn) -> None:
+    """Write a 24-bit uncompressed BMP without external dependencies."""
+    row_bytes = width * 3
+    padded = (row_bytes + 3) & ~3
+    img_size = padded * height
+    header_size = 54
+    with path.open("wb") as f:
+        f.write(b"BM")
+        f.write(struct.pack("<IHHI", header_size + img_size, 0, 0, header_size))
+        f.write(struct.pack("<IiiHHIIiiII", 40, width, height, 1, 24, 0, img_size, 2835, 2835, 0, 0))
+        for y in range(height - 1, -1, -1):
+            row = bytearray()
+            for x in range(width):
+                r, g, b = pixel_fn(x, y)
+                row.extend((int(b) & 255, int(g) & 255, int(r) & 255))
+            row.extend(b"\x00" * (padded - row_bytes))
+            f.write(row)
+
+
+def _generate_fallback_art(work: Path) -> tuple[Path, Path]:
+    """Generate brand-purple gradient BMPs when installer-art BMPs are not checked in."""
+    import math
+
+    def lerp(a: float, b: float, t: float) -> float:
+        return a + (b - a) * t
+
+    def side_px(x: int, y: int):
+        t = y / 313.0
+        r = lerp(24, 76, t)
+        g = lerp(23, 29, t)
+        b = lerp(59, 149, t)
+        # Soft purple glow near bottom center
+        dx, dy = (x - 82) / 70.0, (y - 260) / 65.0
+        glow = max(0.0, 1.0 - (dx * dx + dy * dy))
+        r = min(255, r + 65 * glow)
+        g = min(255, g + 20 * glow)
+        b = min(255, b + 45 * glow)
+        return r, g, b
+
+    def header_px(x: int, y: int):
+        t = x / 149.0
+        if y >= 55:
+            return (109, 40, 217)
+        return (int(lerp(245, 255, t)), int(lerp(243, 255, t)), int(lerp(255, 255, t)))
+
+    side_path = work / "welcome-side.bmp"
+    header_path = work / "header-banner.bmp"
+    _write_bmp24(side_path, 164, 314, side_px)
+    _write_bmp24(header_path, 150, 57, header_px)
+    return side_path, header_path
+
+
+def validate_bmp24(path: Path, expected_w: int, expected_h: int) -> None:
+    if not path.is_file():
+        raise FileNotFoundError(f"Brand art BMP not found: {path}")
+    with path.open("rb") as f:
+        hdr = f.read(54)
+    if len(hdr) < 54 or hdr[:2] != b"BM":
+        raise ValueError(f"Not a BMP file: {path}")
+    off = struct.unpack_from("<I", hdr, 10)[0]
+    dib_size, w, h, planes, bpp, comp = struct.unpack_from("<IiiHHI", hdr, 14)
+    if dib_size < 40 or (abs(w), abs(h)) != (expected_w, expected_h) or bpp != 24 or comp != 0:
+        raise ValueError(
+            f"Invalid BMP format for {path}: size={w}x{h}, bpp={bpp}, compression={comp}; "
+            f"expected {expected_w}x{expected_h} 24-bit uncompressed BMP"
+        )
+
+
 def render_nsi(
     template_text: str,
     *,
@@ -172,6 +245,10 @@ def render_nsi(
     payload_root: Path,
     icon_path: Path,
     out_exe: Path,
+    helper_path: Path,
+    welcome_bmp: Path,
+    header_bmp: Path,
+    compressor: str = "lzma",
 ) -> str:
     replacements = {
         "@APP_VERSION@": version,
@@ -179,6 +256,10 @@ def render_nsi(
         "@PAYLOAD_DIR_NSI@": nsis_quote_path(payload_root),
         "@APP_ICON_PATH@": nsis_quote_path(icon_path),
         "@OUT_FILE_NSI@": nsis_quote_path(out_exe),
+        "@HELPER_PATH_NSI@": nsis_quote_path(helper_path),
+        "@WELCOME_BITMAP_NSI@": nsis_quote_path(welcome_bmp),
+        "@HEADER_BITMAP_NSI@": nsis_quote_path(header_bmp),
+        "@COMPRESSOR@": compressor,
     }
     rendered = template_text
     for token, value in replacements.items():
@@ -208,6 +289,9 @@ def build_installer(args: argparse.Namespace) -> Path:
 
     template_path = Path(args.template).resolve() if args.template else DEFAULT_TEMPLATE.resolve()
     template_text = template_path.read_text(encoding="utf-8")
+    helper_path = Path(args.helper).resolve() if getattr(args, "helper", None) else DEFAULT_HELPER.resolve()
+    if not helper_path.is_file():
+        raise FileNotFoundError(f"Installer helper script not found: {helper_path}")
 
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -237,12 +321,30 @@ def build_installer(args: argparse.Namespace) -> Path:
             ignore=("uninstall.exe", "*.tmp"),
         )
 
+        welcome_arg = Path(args.welcome_bmp).resolve() if getattr(args, "welcome_bmp", None) else DEFAULT_WELCOME_BMP.resolve()
+        header_arg = Path(args.header_bmp).resolve() if getattr(args, "header_bmp", None) else DEFAULT_HEADER_BMP.resolve()
+        if welcome_arg.is_file() and header_arg.is_file():
+            welcome_bmp, header_bmp = welcome_arg, header_arg
+        else:
+            welcome_bmp, header_bmp = _generate_fallback_art(work)
+        validate_bmp24(welcome_bmp, 164, 314)
+        validate_bmp24(header_bmp, 150, 57)
+
+        # Use extended-length prefix for compile-time source enumeration so >260 char
+        # staging paths (deep node_modules) never fail inside makensis. NSIS stores only
+        # relative payload paths inside the package, so installed paths stay clean.
+        clean_payload_nsi = "\\\\?\\" + str(clean_payload.resolve())
+
         nsi_text = render_nsi(
             template_text,
             version=version,
-            payload_root=clean_payload,
+            payload_root=clean_payload_nsi,
             icon_path=icon,
             out_exe=out_exe,
+            helper_path=helper_path,
+            welcome_bmp=welcome_bmp,
+            header_bmp=header_bmp,
+            compressor=getattr(args, "compressor", "lzma") or "lzma",
         )
 
         nsi_out_dir = Path(args.out_dir).resolve() if args.keep_nsi else work
@@ -254,11 +356,13 @@ def build_installer(args: argparse.Namespace) -> Path:
         print(f"[make-installer] makensis     : {makensis}")
         print(f"[make-installer] payload      : {clean_payload}")
         print(f"[make-installer] icon         : {icon}")
+        print(f"[make-installer] compressor   : {getattr(args, 'compressor', 'lzma') or 'lzma'} (non-solid)")
+        print(f"[make-installer] brand art    : {welcome_bmp} | {header_bmp}")
         print(f"[make-installer] nsi script   : {nsi_path}")
         print(f"[make-installer] output exe   : {out_exe}")
 
         proc = subprocess.run(
-            [str(makensis), "/V3", str(nsi_path)],
+            [str(makensis), "/V3", "/WX", str(nsi_path)],
             cwd=str(work),
             text=True,
             stdout=subprocess.PIPE,
@@ -296,6 +400,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--icon", default=None, help="Override icon.ico path (defaults to packages/desktop/assets/icon.ico)")
     p.add_argument("--template", default=None, help="Override installer.nsi.in template path")
     p.add_argument("--keep-nsi", action="store_true", help="Write the generated .nsi script next to --out-dir")
+    p.add_argument("--compressor", choices=["lzma", "zlib"], default="lzma",
+                   help="NSIS compressor (non-solid): lzma = smallest (~78 MB, ~150s); zlib = fast build (~31s, ~99 MB)")
+    p.add_argument("--helper", default=None, help="Override installer-helper.ps1 path")
+    p.add_argument("--welcome-bmp", default=None, help="Override 164x314 24-bit welcome side BMP")
+    p.add_argument("--header-bmp", default=None, help="Override 150x57 24-bit header BMP")
     p.add_argument("--json-out", default=None, help="Optional JSON file path for sha256/size metadata")
     p.add_argument("--timeout", type=int, default=900, help="makensis timeout in seconds (default: 900)")
     return p

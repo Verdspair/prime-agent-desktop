@@ -1,117 +1,697 @@
-; NSIS 3 Modern UI 2 installer template for Prime Agent Desktop.
+; Prime Agent Desktop modern NSIS MUI2 installer template.
 ; Rendered by packages/desktop/scripts/make-installer.py (tokens look like @APP_VERSION@).
 
 Unicode true
-SetCompressor /SOLID lzma
-SetCompressorDictSize 64
+SetCompressor @COMPRESSOR@
+!if "@COMPRESSOR@" == "lzma"
+  SetCompressorDictSize 8
+!endif
+SetDatablockOptimize on
+SetOverwrite on
+XPStyle on
 
 !define APP_NAME "Prime Agent Desktop"
 !define APP_EXE "prime-agent-desktop.exe"
 !define APP_VBS "Prime Agent Desktop.vbs"
 !define APP_ICON "@APP_ICON_PATH@"
 !define PAYLOAD_DIR "@PAYLOAD_DIR_NSI@"
+!define HELPER_PATH "@HELPER_PATH_NSI@"
+!define WELCOME_BITMAP "@WELCOME_BITMAP_NSI@"
+!define HEADER_BITMAP "@HEADER_BITMAP_NSI@"
 !define APP_VERSION "@APP_VERSION@"
 !define OUT_FILE "@OUT_FILE_NSI@"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Prime Agent Desktop"
-
-!include "MUI2.nsh"
-!include "LogicLib.nsh"
-!include "FileFunc.nsh"
-!include "x64.nsh"
+!define PREF_KEY "Software\Prime Agent Desktop"
 
 Name "${APP_NAME}"
 OutFile "${OUT_FILE}"
 InstallDir "$LOCALAPPDATA\Programs\Prime Agent Desktop"
 InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
 RequestExecutionLevel user
+BrandingText "Prime Agent Desktop"
+SetFont "Microsoft YaHei UI" 9
 
 Icon "${APP_ICON}"
 UninstallIcon "${APP_ICON}"
-BrandingText "nkanf-dev"
 
 VIProductVersion "@VERSION_QUAD@"
 VIAddVersionKey "ProductName" "${APP_NAME}"
-VIAddVersionKey "FileDescription" "Prime Agent Desktop Installer"
+VIAddVersionKey "FileDescription" "Prime Agent Desktop Setup"
 VIAddVersionKey "CompanyName" "nkanf-dev"
-VIAddVersionKey "FileVersion" "${APP_VERSION}"
-VIAddVersionKey "ProductVersion" "${APP_VERSION}"
+VIAddVersionKey "FileVersion" "@VERSION_QUAD@"
+VIAddVersionKey "ProductVersion" "@VERSION_QUAD@"
 VIAddVersionKey "LegalCopyright" "Copyright (c) Prime Agent contributors"
 
+!include "MUI2.nsh"
+!include "LogicLib.nsh"
+!include "FileFunc.nsh"
+!include "x64.nsh"
+!include "nsDialogs.nsh"
+!include "WinMessages.nsh"
+
+!define MUI_CUSTOMFUNCTION_GUIINIT OnGuiInitCustom
+!define MUI_CUSTOMFUNCTION_UNGUIINIT un.OnGuiInitCustom
 !define MUI_ICON "${APP_ICON}"
 !define MUI_UNICON "${APP_ICON}"
+!define MUI_HEADERIMAGE
+!define MUI_HEADERIMAGE_BITMAP "${HEADER_BITMAP}"
+!define MUI_UNHEADERIMAGE_BITMAP "${HEADER_BITMAP}"
+!define MUI_HEADERIMAGE_STRETCH FitControl
+!define MUI_WELCOMEFINISHPAGE_BITMAP "${WELCOME_BITMAP}"
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP "${WELCOME_BITMAP}"
+!define MUI_WELCOMEFINISHPAGE_BITMAP_STRETCH FitControl
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP_STRETCH FitControl
+!define MUI_BGCOLOR "FFFFFF"
+!define MUI_TEXTCOLOR "1E1B4B"
+!define MUI_INSTFILESPAGE_COLORS "FFFFFF 1E1B4B"
+!define MUI_INSTFILESPAGE_PROGRESSBAR "smooth colored"
 !define MUI_ABORTWARNING
+!define MUI_CUSTOMFUNCTION_ABORT OnUserAbortCustom
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
-!define MUI_FINISHPAGE_RUN_TEXT "Launch ${APP_NAME} now"
+!define MUI_FINISHPAGE_RUN_TEXT "$(L_FinishRun)"
+!define MUI_FINISHPAGE_BUTTON "$(L_FinishButton)"
 !define MUI_FINISHPAGE_NOREBOOTSUPPORT
 
-!insertmacro MUI_PAGE_WELCOME
-!insertmacro MUI_PAGE_DIRECTORY
+; Runtime-updated text variables for finish pages (declared before page macros expand them)
+Var FinishPageText
+Var UnFinishPageText
+
+Page custom SetupPage SetupPageLeave
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW InstFilesShow
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_TEXT "$FinishPageText"
+!define MUI_FINISHPAGE_TITLE "$(L_FinishTitle)"
 !insertmacro MUI_PAGE_FINISH
 
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.ConfirmShow
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE un.ConfirmLeave
 !insertmacro MUI_UNPAGE_CONFIRM
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.InstFilesShow
 !insertmacro MUI_UNPAGE_INSTFILES
+!define MUI_UNFINISHPAGE_TEXT "$UnFinishPageText"
+!define MUI_UNFINISHPAGE_TITLE "$(L_UnTitle)"
 !insertmacro MUI_UNPAGE_FINISH
 
 !insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "SimpChinese"
 
-Function IsAppRunning
-    ; Exit code 0 = running, 1 = not running. PowerShell Get-Process is locale-independent.
-    nsExec::Exec 'powershell.exe -NoProfile -WindowStyle Hidden -Command "if (Get-Process -Name prime-agent-desktop -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"'
+LangString ^Branding ${LANG_ENGLISH} "Prime Agent Desktop"
+LangString ^Branding ${LANG_SIMPCHINESE} "Prime Agent Desktop"
+
+LangString L_SetupTitle ${LANG_ENGLISH} "Install Prime Agent Desktop"
+LangString L_SetupTitle ${LANG_SIMPCHINESE} "安装 Prime Agent Desktop"
+LangString L_SetupSubtitle ${LANG_ENGLISH} "Version ${APP_VERSION}  |  Local per-user install, no admin prompt"
+LangString L_SetupSubtitle ${LANG_SIMPCHINESE} "版本 ${APP_VERSION}  |  本地用户目录安装，无需管理员权限"
+LangString L_QuickRadio ${LANG_ENGLISH} "Quick install (recommended)"
+LangString L_QuickRadio ${LANG_SIMPCHINESE} "一键快速安装（推荐）"
+LangString L_CustomRadio ${LANG_ENGLISH} "Custom install location"
+LangString L_CustomRadio ${LANG_SIMPCHINESE} "自定义安装位置"
+LangString L_BrowseButton ${LANG_ENGLISH} "Browse..."
+LangString L_BrowseButton ${LANG_SIMPCHINESE} "浏览..."
+LangString L_DesktopCheck ${LANG_ENGLISH} "Create desktop shortcut"
+LangString L_DesktopCheck ${LANG_SIMPCHINESE} "创建桌面快捷方式"
+LangString L_KeepDataNote ${LANG_ENGLISH} "Upgrade or repair keeps your sessions and settings."
+LangString L_KeepDataNote ${LANG_SIMPCHINESE} "升级或修复重装均保留您的会话记录和设置。"
+LangString L_FreshNote ${LANG_ENGLISH} "One click to install. No PATH changes, no background services."
+LangString L_FreshNote ${LANG_SIMPCHINESE} "一键完成安装，不修改 PATH，不添加系统服务。"
+LangString L_ExistingNote ${LANG_ENGLISH} "Version $ExistingVersion detected. Continue to repair or upgrade in place."
+LangString L_ExistingNote ${LANG_SIMPCHINESE} "检测到已安装版本 $ExistingVersion。点击继续将修复或升级安装，所有设置保持不变。"
+LangString L_RepairRun ${LANG_ENGLISH} "Repair / Install"
+LangString L_RepairRun ${LANG_SIMPCHINESE} "立即修复 / 安装"
+LangString L_InstallNow ${LANG_ENGLISH} "Install now"
+LangString L_InstallNow ${LANG_SIMPCHINESE} "立即安装"
+LangString L_BrowseTitle ${LANG_ENGLISH} "Choose Prime Agent Desktop install folder"
+LangString L_BrowseTitle ${LANG_SIMPCHINESE} "选择 Prime Agent Desktop 安装文件夹"
+
+LangString L_FinishTitle ${LANG_ENGLISH} "Installation complete"
+LangString L_FinishTitle ${LANG_SIMPCHINESE} "安装完成"
+LangString L_FinishText ${LANG_ENGLISH} "Prime Agent Desktop ${APP_VERSION} is installed.$\r$\n$\r$\nYour sessions and settings are stored in your user profile and were not changed."
+LangString L_FinishText ${LANG_SIMPCHINESE} "Prime Agent Desktop ${APP_VERSION} 已安装完成。$\r$\n$\r$\n您的会话记录和设置保存在用户目录中，升级或重装不会清除它们。"
+LangString L_FinishRun ${LANG_ENGLISH} "Launch Prime Agent Desktop now"
+LangString L_FinishRun ${LANG_SIMPCHINESE} "立即启动 Prime Agent Desktop"
+LangString L_FinishButton ${LANG_ENGLISH} "Finish"
+LangString L_FinishButton ${LANG_SIMPCHINESE} "完成"
+
+LangString L_ErrNotX64 ${LANG_ENGLISH} "This installer requires a 64-bit Windows system."
+LangString L_ErrNotX64 ${LANG_SIMPCHINESE} "此安装程序需要 64 位 Windows 系统。"
+LangString L_ErrAnotherInstance ${LANG_ENGLISH} "Another Prime Agent Desktop installer is already running. Please close it first."
+LangString L_ErrAnotherInstance ${LANG_SIMPCHINESE} "另一个 Prime Agent Desktop 安装程序正在运行，请先关闭它再继续。"
+LangString L_ErrUnsafePath ${LANG_ENGLISH} "This folder cannot be used:$\r$\n$\r$\n$INSTDIR$\r$\n$\r$\nPlease avoid drive roots (C:\), Windows system folders, Desktop root, or very long paths."
+LangString L_ErrUnsafePath ${LANG_SIMPCHINESE} "无法使用此安装路径：$\r$\n$\r$\n$INSTDIR$\r$\n$\r$\n请避免选择磁盘根目录（如 C:\）、Windows 系统目录、桌面根目录，或过长的路径。"
+LangString L_WarnNonEmpty ${LANG_ENGLISH} "The selected folder is not empty and does not appear to contain Prime Agent Desktop:$\r$\n$\r$\n$INSTDIR$\r$\n$\r$\nInstalling here will mix application files with other files. Continue anyway?"
+LangString L_WarnNonEmpty ${LANG_SIMPCHINESE} "所选文件夹不为空，且看起来不是 Prime Agent Desktop 的安装目录：$\r$\n$\r$\n$INSTDIR$\r$\n$\r$\n继续安装会将程序文件与其他文件混在一起，确定要继续吗？"
+LangString L_ErrHelperMissing ${LANG_ENGLISH} "Setup helper script could not be loaded. Please re-download the installer."
+LangString L_ErrHelperMissing ${LANG_SIMPCHINESE} "无法加载安装辅助脚本，请重新下载安装包。"
+LangString L_StillRunning ${LANG_ENGLISH} "Some Prime Agent Desktop background processes could not be closed automatically.$\r$\n$\r$\nPlease close Prime Agent Desktop and retry."
+LangString L_StillRunning ${LANG_SIMPCHINESE} "部分 Prime Agent Desktop 后台进程未能自动关闭。$\r$\n$\r$\n请关闭 Prime Agent Desktop 后重试。"
+LangString L_RetryClose ${LANG_ENGLISH} "Retry"
+LangString L_RetryClose ${LANG_SIMPCHINESE} "重试"
+LangString L_Cancel ${LANG_ENGLISH} "Cancel"
+LangString L_Cancel ${LANG_SIMPCHINESE} "取消"
+LangString L_AbortText ${LANG_ENGLISH} "Are you sure you want to quit setup? Unfinished changes will be rolled back."
+LangString L_AbortText ${LANG_SIMPCHINESE} "确定要退出安装程序吗？未完成的修改将自动回滚。"
+
+LangString L_InstFilesSub ${LANG_ENGLISH} "Installing files. Existing critical files are backed up automatically."
+LangString L_InstFilesSub ${LANG_SIMPCHINESE} "正在写入文件，安装器会自动备份旧版关键文件。"
+LangString L_StageClose ${LANG_ENGLISH} "Checking and closing running app processes..."
+LangString L_StageClose ${LANG_SIMPCHINESE} "正在检查并关闭正在运行的应用进程..."
+LangString L_StageBackup ${LANG_ENGLISH} "Backing up existing critical files to temporary backup folder..."
+LangString L_StageBackup ${LANG_SIMPCHINESE} "正在将旧版关键文件备份到临时目录..."
+LangString L_StageExtract ${LANG_ENGLISH} "Extracting application and runtime files..."
+LangString L_StageExtract ${LANG_SIMPCHINESE} "正在解压应用程序与运行时文件..."
+LangString L_StageVerify ${LANG_ENGLISH} "Verifying installation integrity..."
+LangString L_StageVerify ${LANG_SIMPCHINESE} "正在校验安装文件完整性..."
+LangString L_StageShortcuts ${LANG_ENGLISH} "Creating shortcuts and registering uninstall info..."
+LangString L_StageShortcuts ${LANG_SIMPCHINESE} "正在创建快捷方式并写入卸载信息..."
+LangString L_StageRollback ${LANG_ENGLISH} "Install failed. Restoring backed-up files..."
+LangString L_StageRollback ${LANG_SIMPCHINESE} "安装失败，正在从备份恢复旧版文件..."
+LangString L_InstallFailed ${LANG_ENGLISH} "Installation could not complete. Previous files were restored where possible."
+LangString L_InstallFailed ${LANG_SIMPCHINESE} "安装未能完成，已尽可能恢复原有文件。"
+
+LangString L_UnTitle ${LANG_ENGLISH} "Uninstall Prime Agent Desktop"
+LangString L_UnTitle ${LANG_SIMPCHINESE} "卸载 Prime Agent Desktop"
+LangString L_UnConfirmTop ${LANG_ENGLISH} "Uninstall Prime Agent Desktop from the following folder:"
+LangString L_UnConfirmTop ${LANG_SIMPCHINESE} "将从以下文件夹卸载 Prime Agent Desktop："
+LangString L_UnWipeCheckbox ${LANG_ENGLISH} "Also delete all user data (sessions, settings, kernel venv)"
+LangString L_UnWipeCheckbox ${LANG_SIMPCHINESE} "同时删除所有用户数据（会话、设置、Python 环境）"
+LangString L_UnKeepNote ${LANG_ENGLISH} "By default your sessions and settings are kept."
+LangString L_UnKeepNote ${LANG_SIMPCHINESE} "默认保留您的会话记录与设置。"
+LangString L_UnDataKept ${LANG_ENGLISH} "Prime Agent Desktop has been removed.$\r$\n$\r$\nYour sessions, settings, and Python environment were preserved at:$\r$\n$PROFILE\.local\share\prime-agent-desktop$\r$\n$\r$\nYou can reinstall at any time to pick up where you left off."
+LangString L_UnDataKept ${LANG_SIMPCHINESE} "Prime Agent Desktop 已卸载完成。$\r$\n$\r$\n您的会话记录、设置和 Python 环境已保留在：$\r$\n$PROFILE\.local\share\prime-agent-desktop$\r$\n$\r$\n以后重新安装即可继续使用原有会话。"
+LangString L_UnDataDeleted ${LANG_ENGLISH} "Prime Agent Desktop and its user data have been removed."
+LangString L_UnDataDeleted ${LANG_SIMPCHINESE} "Prime Agent Desktop 及其用户数据已全部删除。"
+
+!undef MUI_ABORTWARNING_TEXT
+!define MUI_ABORTWARNING_TEXT "$(L_AbortText)"
+!undef MUI_UNABORTWARNING_TEXT
+!define MUI_UNABORTWARNING_TEXT "$(L_AbortText)"
+
+!define MUI_UNCONFIRMPAGE_TEXT_TOP "$(L_UnConfirmTop)"
+
+Var RadioQuick
+Var RadioCustom
+Var DirEditBox
+Var BrowseButton
+Var DesktopCheckBox
+Var NoteLabel
+Var FontTitle
+Var FontBody
+Var FontSmall
+Var WizardImgCtl
+Var WizardImgHandle
+
+Var DesktopShortcutChoice
+Var SavedDesktopPref
+Var ExistingVersion
+Var ExistingInstallDir
+Var AutoCloseFlag
+Var UpdateFlag
+Var NoDesktopFlag
+Var DidBackup
+Var RollbackDone
+Var InstallSucceeded
+Var BackupDir
+Var MutexHandle
+Var MutexLastError
+Var HelperScript
+
+Var UnDataCheckBox
+Var UnDataFlag
+
+; Helper to check if needle ($FlagNeedle) occurs in haystack ($FlagHaystack) -> $HasFlagResult (1 or 0)
+Var FlagHaystack
+Var FlagNeedle
+Var HasFlagResult
+Function HasFlag
+    Push $0
+    Push $1
+    Push $2
+    Push $3
+    StrLen $0 $FlagNeedle
+    StrCpy $1 0
+    loop_start:
+        StrCpy $2 $FlagHaystack $0 $1
+        StrCmp $2 "" not_found
+        StrCmp $2 $FlagNeedle found
+        IntOp $1 $1 + 1
+        Goto loop_start
+    found:
+        StrCpy $HasFlagResult "1"
+        Goto done
+    not_found:
+        StrCpy $HasFlagResult "0"
+    done:
+        Pop $3
+        Pop $2
+        Pop $1
+        Pop $0
+FunctionEnd
+
+Function PrepareHelper
+    ; Extract embedded helper to plugin temp dir (once per installer process)
+    ${If} $HelperScript == ""
+        InitPluginsDir
+        SetOutPath "$PLUGINSDIR"
+        File "/oname=$PLUGINSDIR\installer-helper.ps1" "${HELPER_PATH}"
+        StrCpy $HelperScript "$PLUGINSDIR\installer-helper.ps1"
+    ${EndIf}
+    ${IfNot} ${FileExists} "$HelperScript"
+        ${IfNot} ${Silent}
+            MessageBox MB_ICONSTOP "$(L_ErrHelperMissing)"
+        ${EndIf}
+        SetErrorLevel 12
+        Quit
+    ${EndIf}
+FunctionEnd
+
+Var HelperArgs
+Function RunHelperArgs
+    ; Args passed in $HelperArgs; result exit code in $R0 and combined stdout in $R1
+    ${IfNot} ${FileExists} "$HelperScript"
+        StrCpy $R0 "127"
+        StrCpy $R1 "helper-missing"
+        DetailPrint "$R1"
+        Return
+    ${EndIf}
+    nsExec::ExecToStack /TIMEOUT=120000 '"$WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$HelperScript" $HelperArgs'
     Pop $R0
+    Pop $R1
+    DetailPrint "$R1"
 FunctionEnd
 
-Function un.IsAppRunning
-    nsExec::Exec 'powershell.exe -NoProfile -WindowStyle Hidden -Command "if (Get-Process -Name prime-agent-desktop -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"'
-    Pop $R0
+Function RunCloseWithFeedback
+    ; Returns $R0 exit code ("0" ok, non-zero still running)
+    ${If} ${Silent}
+        StrCpy $HelperArgs '-Action CloseProcesses -InstallDir "$INSTDIR" -TimeoutSeconds 5'
+        Call RunHelperArgs
+        ${If} $R0 != "0"
+            ; One retry pass with longer timeout
+            StrCpy $HelperArgs '-Action CloseProcesses -InstallDir "$INSTDIR" -TimeoutSeconds 8'
+            Call RunHelperArgs
+        ${EndIf}
+    ${Else}
+        retry_close:
+        DetailPrint "$(L_StageClose)"
+        StrCpy $HelperArgs '-Action CloseProcesses -InstallDir "$INSTDIR" -TimeoutSeconds 5'
+        Call RunHelperArgs
+        ${If} $R0 != "0"
+            MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(L_StillRunning)" /SD IDCANCEL IDRETRY retry_close
+            ; User cancelled -> return 1
+            StrCpy $R0 "1"
+        ${EndIf}
+    ${EndIf}
 FunctionEnd
 
-Function EnsureAppClosed
-  retry_prompt:
-    Call IsAppRunning
-    StrCmp $R0 "1" 0 closed_ok
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Prime Agent Desktop is currently running.$\r$\n$\r$\nPlease close Prime Agent Desktop, then click Retry.$\r$\n(Click Cancel to abort.)" IDRETRY retry_prompt
-    Abort
-  closed_ok:
+Function RunBackup
+    StrCpy $BackupDir "$TEMP\PrimeAgentDesktop-Backup-${APP_VERSION}"
+    DetailPrint "$(L_StageBackup)"
+    StrCpy $HelperArgs '-Action Backup -InstallDir "$INSTDIR" -BackupDir "$BackupDir"'
+    Call RunHelperArgs
+    StrCpy $DidBackup "1"
 FunctionEnd
 
-Function un.EnsureAppClosed
-  un_retry_prompt:
-    Call un.IsAppRunning
-    StrCmp $R0 "1" 0 un_closed_ok
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Prime Agent Desktop is currently running.$\r$\n$\r$\nPlease close Prime Agent Desktop, then click Retry.$\r$\n(Click Cancel to abort.)" IDRETRY un_retry_prompt
-    Abort
-  un_closed_ok:
+Function RunRollbackIfNeeded
+    ${If} $DidBackup == "1"
+    ${AndIf} $InstallSucceeded != "1"
+    ${AndIf} $RollbackDone != "1"
+        StrCpy $RollbackDone "1"
+        DetailPrint "$(L_StageRollback)"
+        StrCpy $HelperArgs '-Action Rollback -InstallDir "$INSTDIR" -BackupDir "$BackupDir"'
+        Call RunHelperArgs
+    ${EndIf}
+FunctionEnd
+
+Function AcquireMutex
+    System::Call 'kernel32::CreateMutexW(i 0, i 1, t "Local\PrimeAgentDesktopSetupMutex") i.r0'
+    Pop $MutexHandle
+    System::Call 'kernel32::GetLastError() i.r0'
+    Pop $MutexLastError
+    ${If} $MutexLastError == 183
+        ${IfNot} ${Silent}
+            MessageBox MB_ICONSTOP "$(L_ErrAnotherInstance)"
+        ${EndIf}
+        SetErrorLevel 15
+        Abort
+    ${EndIf}
+FunctionEnd
+
+Function ReleaseMutex
+    ${If} $MutexHandle != ""
+        System::Call 'kernel32::CloseHandle(i $MutexHandle) i.r0'
+        StrCpy $MutexHandle ""
+    ${EndIf}
+FunctionEnd
+
+Function OnGuiInitCustom
+    ; Microsoft YaHei UI on outer header controls (set in all modes)
+    CreateFont $R1 "Microsoft YaHei UI" 13 700
+    GetDlgItem $R2 $HWNDPARENT 1037
+    SendMessage $R2 ${WM_SETFONT} $R1 1
+    SetCtlColors $R2 "1E1B4B" "FFFFFF"
+    GetDlgItem $R2 $HWNDPARENT 1038
+    SetCtlColors $R2 "64748B" "FFFFFF"
+FunctionEnd
+
+Function un.OnGuiInitCustom
+    CreateFont $R1 "Microsoft YaHei UI" 13 700
+    GetDlgItem $R2 $HWNDPARENT 1037
+    SendMessage $R2 ${WM_SETFONT} $R1 1
+    SetCtlColors $R2 "1E1B4B" "FFFFFF"
+    GetDlgItem $R2 $HWNDPARENT 1038
+    SetCtlColors $R2 "64748B" "FFFFFF"
+FunctionEnd
+
+Function .onGUIEnd
+    Call ReleaseMutex
 FunctionEnd
 
 Function .onInit
+    SetShellVarContext current
     ${IfNot} ${RunningX64}
-        MessageBox MB_ICONSTOP "This installer requires a 64-bit Windows system."
+        ${IfNot} ${Silent}
+            MessageBox MB_ICONSTOP "$(L_ErrNotX64)"
+        ${EndIf}
+        SetErrorLevel 16
         Abort
     ${EndIf}
-    Call EnsureAppClosed
+
+    ${GetParameters} $R0
+    StrCpy $AutoCloseFlag "0"
+    StrCpy $UpdateFlag "0"
+    StrCpy $NoDesktopFlag "0"
+    StrCpy $DidBackup "0"
+    StrCpy $RollbackDone "0"
+    StrCpy $InstallSucceeded "0"
+    StrCpy $MutexHandle ""
+
+    ${GetOptions} $R0 "/UPDATE=" $R1
+    IfErrors 0 +3
+        ClearErrors
+        Goto check_autoclose
+    ${If} $R1 == "1"
+        StrCpy $UpdateFlag "1"
+    ${EndIf}
+    check_autoclose:
+    StrCpy $FlagHaystack $R0
+    StrCpy $FlagNeedle "/AUTOCLOSE"
+    Call HasFlag
+    ${If} $HasFlagResult == "1"
+        StrCpy $AutoCloseFlag "1"
+    ${EndIf}
+    StrCpy $FlagNeedle "/NO_DESKTOP_SHORTCUT"
+    Call HasFlag
+    ${If} $HasFlagResult == "1"
+        StrCpy $NoDesktopFlag "1"
+    ${EndIf}
+
+    ${If} $UpdateFlag == "1"
+    ${OrIf} $AutoCloseFlag == "1"
+        StrCpy $AutoCloseFlag "1"
+        SetSilent silent
+    ${EndIf}
+
+    Call AcquireMutex
+    Call PrepareHelper
+
+    ; Read existing install info and shortcut preference
+    ReadRegStr $ExistingInstallDir HKCU "${UNINSTALL_KEY}" "InstallLocation"
+    ReadRegStr $ExistingVersion HKCU "${UNINSTALL_KEY}" "DisplayVersion"
+    ReadRegDWORD $SavedDesktopPref HKCU "${PREF_KEY}" "CreateDesktopShortcut"
+    ${If} $SavedDesktopPref == ""
+        StrCpy $SavedDesktopPref "1"
+    ${EndIf}
+    StrCpy $DesktopShortcutChoice $SavedDesktopPref
+
+    ; Default directory: NSIS /D= wins if passed, else previous install location, else standard per-user path
+    StrCpy $FlagHaystack $R0
+    StrCpy $FlagNeedle "/D="
+    Call HasFlag
+    ${If} $HasFlagResult != "1"
+        ${If} $ExistingInstallDir != ""
+            StrCpy $INSTDIR $ExistingInstallDir
+        ${Else}
+            StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Prime Agent Desktop"
+        ${EndIf}
+    ${EndIf}
+
+    StrCpy $FinishPageText "$(L_FinishText)"
+
+    ; In silent / update / autoclose mode validate path non-interactively and refuse unsafe/foreign non-empty targets
+    ${If} ${Silent}
+        StrCpy $HelperArgs '-Action ValidatePath -InstallDir "$INSTDIR"'
+        Call RunHelperArgs
+        ${If} $R0 != "0"
+            SetErrorLevel 11
+            Abort
+        ${EndIf}
+    ${EndIf}
+FunctionEnd
+
+Function OnRadioToggle
+    ${NSD_GetState} $RadioQuick $R0
+    ${If} $R0 == ${BST_CHECKED}
+        EnableWindow $DirEditBox 0
+        EnableWindow $BrowseButton 0
+    ${Else}
+        EnableWindow $DirEditBox 1
+        EnableWindow $BrowseButton 1
+        ${NSD_SetFocus} $DirEditBox
+    ${EndIf}
+FunctionEnd
+
+Function OnBrowseDir
+    ${NSD_GetText} $DirEditBox $R0
+    nsDialogs::SelectFolderDialog "$(L_BrowseTitle)" $R0
+    Pop $R0
+    ${If} $R0 != "error"
+        ${NSD_SetText} $DirEditBox $R0
+    ${EndIf}
+FunctionEnd
+
+Function SetupPage
+    ${If} ${Silent}
+        Abort
+    ${EndIf}
+    LockWindow on
+    nsDialogs::Create 1044
+    Pop $R0
+    ${If} $R0 == error
+        LockWindow off
+        Abort
+    ${EndIf}
+    SetCtlColors $R0 "" "FFFFFF"
+
+    ; Purple brand side image (modern-wizard.bmp copied by MUI2 from MUI_WELCOMEFINISHPAGE_BITMAP)
+    ${NSD_CreateBitmap} 0u 0u 109u 193u ""
+    Pop $R1
+    StrCpy $WizardImgCtl $R1
+    !insertmacro MUI_INTERNAL_FULLWINDOW_LOADWIZARDIMAGE "" $WizardImgCtl "$PLUGINSDIR\modern-wizard.bmp" $WizardImgHandle
+
+    CreateFont $FontTitle "Microsoft YaHei UI" 15 700
+    CreateFont $FontBody "Microsoft YaHei UI" 11 400
+    CreateFont $FontSmall "Microsoft YaHei UI" 10 400
+
+    ; Title
+    ${NSD_CreateLabel} 120u 9u 195u 22u "$(L_SetupTitle)"
+    Pop $R1
+    SendMessage $R1 ${WM_SETFONT} $FontTitle 1
+    SetCtlColors $R1 "1E1B4B" "FFFFFF"
+
+    ; Subtitle
+    ${NSD_CreateLabel} 120u 33u 195u 14u "$(L_SetupSubtitle)"
+    Pop $R1
+    SendMessage $R1 ${WM_SETFONT} $FontSmall 1
+    SetCtlColors $R1 "64748B" "FFFFFF"
+
+    ; Radio: Quick install
+    ${NSD_CreateFirstRadioButton} 120u 52u 195u 12u "$(L_QuickRadio)"
+    Pop $RadioQuick
+    SendMessage $RadioQuick ${WM_SETFONT} $FontBody 1
+    SetCtlColors $RadioQuick "1E1B4B" "FFFFFF"
+    ${NSD_SetState} $RadioQuick ${BST_CHECKED}
+    ${NSD_OnClick} $RadioQuick OnRadioToggle
+
+    ; Radio: Custom location
+    ${NSD_CreateRadioButton} 120u 68u 195u 12u "$(L_CustomRadio)"
+    Pop $RadioCustom
+    SendMessage $RadioCustom ${WM_SETFONT} $FontBody 1
+    SetCtlColors $RadioCustom "1E1B4B" "FFFFFF"
+    ${NSD_OnClick} $RadioCustom OnRadioToggle
+
+    ; Directory input + Browse button
+    ${NSD_CreateText} 120u 83u 160u 14u "$INSTDIR"
+    Pop $DirEditBox
+    SendMessage $DirEditBox ${WM_SETFONT} $FontBody 1
+    EnableWindow $DirEditBox 0
+
+    ${NSD_CreateBrowseButton} 283u 82u 32u 15u "$(L_BrowseButton)"
+    Pop $BrowseButton
+    SendMessage $BrowseButton ${WM_SETFONT} $FontSmall 1
+    EnableWindow $BrowseButton 0
+    ${NSD_OnClick} $BrowseButton OnBrowseDir
+
+    ; Desktop shortcut checkbox
+    ${NSD_CreateCheckBox} 120u 104u 195u 12u "$(L_DesktopCheck)"
+    Pop $DesktopCheckBox
+    SendMessage $DesktopCheckBox ${WM_SETFONT} $FontBody 1
+    SetCtlColors $DesktopCheckBox "1E1B4B" "FFFFFF"
+    ${If} $DesktopShortcutChoice == "1"
+    ${AndIf} $NoDesktopFlag != "1"
+        ${NSD_SetState} $DesktopCheckBox ${BST_CHECKED}
+    ${EndIf}
+
+    ; Status note label (existing version repair hint or clean install hint)
+    ${NSD_CreateLabel} 120u 122u 195u 40u "$(L_FreshNote)"
+    Pop $NoteLabel
+    SendMessage $NoteLabel ${WM_SETFONT} $FontSmall 1
+    SetCtlColors $NoteLabel "64748B" "FFFFFF"
+    ${If} $ExistingVersion != ""
+        ${NSD_SetText} $NoteLabel "$(L_ExistingNote)"
+        SetCtlColors $NoteLabel "6D28D9" "FFFFFF"
+        GetDlgItem $R1 $HWNDPARENT 1
+        SendMessage $R1 ${WM_SETTEXT} 0 "STR:$(L_RepairRun)"
+    ${Else}
+        GetDlgItem $R1 $HWNDPARENT 1
+        SendMessage $R1 ${WM_SETTEXT} 0 "STR:$(L_InstallNow)"
+    ${EndIf}
+
+    Call muiPageLoadFullWindow
+    LockWindow off
+    nsDialogs::Show
+    Call muiPageUnloadFullWindow
+    ${NSD_FreeImage} $WizardImgHandle
+FunctionEnd
+
+Function SetupPageLeave
+    ${NSD_GetState} $RadioQuick $R0
+    ${If} $R0 == ${BST_CHECKED}
+        StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Prime Agent Desktop"
+        ; If an existing version was installed in a different custom location, switching to Quick install changes target intentionally.
+    ${Else}
+        ${NSD_GetText} $DirEditBox $INSTDIR
+    ${EndIf}
+    ${NSD_GetState} $DesktopCheckBox $R1
+    ${If} $R1 == ${BST_CHECKED}
+        StrCpy $DesktopShortcutChoice "1"
+    ${Else}
+        StrCpy $DesktopShortcutChoice "0"
+    ${EndIf}
+
+    ; Validate path via helper
+    StrCpy $HelperArgs '-Action ValidatePath -InstallDir "$INSTDIR"'
+    Call RunHelperArgs
+    ${If} $R0 == "0"
+        Return
+    ${EndIf}
+
+    ${If} $R0 == "12"
+        MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "$(L_WarnNonEmpty)" IDYES warn_accepted
+        Abort
+        warn_accepted:
+        StrCpy $HelperArgs '-Action ValidatePath -InstallDir "$INSTDIR" -AllowNonEmptyForeign'
+        Call RunHelperArgs
+        ${If} $R0 == "0"
+            Return
+        ${EndIf}
+    ${EndIf}
+    MessageBox MB_ICONSTOP "$(L_ErrUnsafePath)"
+    Abort
+FunctionEnd
+
+Function InstFilesShow
+    SetCtlColors $mui.InstFilesPage.Text "1E1B4B" "FFFFFF"
+FunctionEnd
+
+Function OnUserAbortCustom
+    Call RunRollbackIfNeeded
+FunctionEnd
+
+Function .onInstFailed
+    Call RunRollbackIfNeeded
 FunctionEnd
 
 Section "Prime Agent Desktop" SEC_MAIN
     SectionIn RO
+    SetShellVarContext current
+    SetOverwrite on
 
+    ; 1. Close running processes inside target dir only (never host daemons or python)
+    Call RunCloseWithFeedback
+    ${If} $R0 != "0"
+        SetErrorLevel 20
+        Abort "$(L_StillRunning)"
+    ${EndIf}
+
+    ; 2. Backup existing critical files before touching anything
+    Call RunBackup
+    ${If} $R0 != "0"
+        SetErrorLevel 13
+        Abort "Backup failed; nothing was modified."
+    ${EndIf}
+
+    ; 3. Extract payload (helper itself is never placed into InstallDir)
+    DetailPrint "$(L_StageExtract)"
     SetOutPath "$INSTDIR"
+    ClearErrors
     File /r "${PAYLOAD_DIR}\*"
+    IfErrors extract_failed
 
-    ; Shortcuts point directly at the GUI exe (windows_subsystem = windows, icon embedded via winresource).
-    ; At startup the Rust GUI checks the bridge pipe and spawns gui-host with full env itself (bridge_state.rs).
-    CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
+    ; 4. Verify critical files and manifest version
+    DetailPrint "$(L_StageVerify)"
+    StrCpy $HelperArgs '-Action VerifyInstall -InstallDir "$INSTDIR" -ExpectedVersion "${APP_VERSION}"'
+    Call RunHelperArgs
+    ${If} $R0 != "0"
+        Goto extract_failed
+    ${EndIf}
+    Goto install_payload_ok
+
+    extract_failed:
+        Call RunRollbackIfNeeded
+        SetErrorLevel 1
+        Abort "$(L_InstallFailed)"
+
+    install_payload_ok:
+    ; 5. Shortcuts (GUI exe directly, icon from assets\icon.ico if present)
+    StrCpy $R2 "$INSTDIR\${APP_EXE}"
+    ${If} ${FileExists} "$INSTDIR\assets\icon.ico"
+        StrCpy $R3 "$INSTDIR\assets\icon.ico"
+    ${Else}
+        StrCpy $R3 "$INSTDIR\${APP_EXE}"
+    ${EndIf}
+
+    DetailPrint "$(L_StageShortcuts)"
     CreateDirectory "$SMPROGRAMS\${APP_NAME}"
-    CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
+    CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$R3" 0
     CreateShortcut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\uninstall.exe" 0
+
+    ${If} $NoDesktopFlag == "1"
+        Goto skip_desktop_shortcut
+    ${EndIf}
+
+    ${If} ${Silent}
+        ; Silent / update: honor saved shortcut preference, default create
+        ${If} $SavedDesktopPref == "0"
+            Goto skip_desktop_shortcut
+        ${EndIf}
+        CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$R3" 0
+    ${Else}
+        ${If} $DesktopShortcutChoice == "1"
+            WriteRegDWORD HKCU "${PREF_KEY}" "CreateDesktopShortcut" 1
+            CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$R3" 0
+        ${Else}
+            WriteRegDWORD HKCU "${PREF_KEY}" "CreateDesktopShortcut" 0
+            Delete "$DESKTOP\${APP_NAME}.lnk"
+        ${EndIf}
+    ${EndIf}
+    skip_desktop_shortcut:
 
     WriteUninstaller "$INSTDIR\uninstall.exe"
 
+    ; 6. Uninstall registry entries
     ${GetSize} "$INSTDIR" "/S=0K" $R5 $R6 $R7
-
     WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME}"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${APP_VERSION}"
-    WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\${APP_EXE},0"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$R3,0"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "nkanf-dev"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
@@ -120,49 +700,111 @@ Section "Prime Agent Desktop" SEC_MAIN
     WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
     WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
     WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" $R5
+
+    StrCpy $InstallSucceeded "1"
 SectionEnd
 
+; ---------------- Uninstaller ----------------
+
+Function un.AcquireMutex
+    System::Call 'kernel32::CreateMutexW(i 0, i 1, t "Local\PrimeAgentDesktopUninstallMutex") i.r0'
+    Pop $R7
+    System::Call 'kernel32::GetLastError() i.r0'
+    Pop $R8
+    ${If} $R8 == 183
+        ${IfNot} ${Silent}
+            MessageBox MB_ICONSTOP "$(L_ErrAnotherInstance)"
+        ${EndIf}
+        SetErrorLevel 15
+        Abort
+    ${EndIf}
+FunctionEnd
+
 Function un.onInit
-    Call un.EnsureAppClosed
+    SetShellVarContext current
+    StrCpy $UnDataFlag "0"
+    StrCpy $UnFinishPageText "$(L_UnDataKept)"
+    ; Uninstall always removes the directory that contains uninstall.exe (no stale registry surprise)
+    StrCpy $INSTDIR $EXEDIR
+
+    Call un.AcquireMutex
+    InitPluginsDir
+    SetOutPath "$PLUGINSDIR"
+    File "/oname=$PLUGINSDIR\installer-helper.ps1" "${HELPER_PATH}"
+    StrCpy $HelperScript "$PLUGINSDIR\installer-helper.ps1"
+FunctionEnd
+
+Function un.onUninstSuccess
+    ${If} $UnDataFlag == "1"
+        ${IfNot} ${Silent}
+            StrCpy $UnFinishPageText "$(L_UnDataDeleted)"
+        ${EndIf}
+    ${EndIf}
+FunctionEnd
+
+Function un.ConfirmShow
+    ${NSD_CreateCheckBox} 0u 112u 100% 12u "$(L_UnWipeCheckbox)"
+    Pop $UnDataCheckBox
+    ${NSD_SetState} $UnDataCheckBox ${BST_UNCHECKED}
+    SetCtlColors $UnDataCheckBox "1E1B4B" "FFFFFF"
+    ${NSD_CreateLabel} 0u 130u 100% 12u "$(L_UnKeepNote)"
+    Pop $R0
+    SetCtlColors $R0 "64748B" "FFFFFF"
+FunctionEnd
+
+Function un.ConfirmLeave
+    ${NSD_GetState} $UnDataCheckBox $R0
+    ${If} $R0 == ${BST_CHECKED}
+        StrCpy $UnDataFlag "1"
+    ${Else}
+        StrCpy $UnDataFlag "0"
+    ${EndIf}
+FunctionEnd
+
+Function un.InstFilesShow
 FunctionEnd
 
 Section "Uninstall"
-    ; Default: keep user data (~/.local/share/prime-agent-desktop and %LOCALAPPDATA%\Prime Agent Desktop).
-    ; Wipe only when user explicitly confirms Yes, or when silent uninstall is given /DATA.
-    StrCpy $R9 "0"
-    IfSilent silent_uninstall 0
+    SetShellVarContext current
 
-    MessageBox MB_YESNO|MB_ICONQUESTION "Also delete user data (sessions, settings, and kernel venv)?$\r$\n$\r$\nDefault is No: your sessions and kernel venv are kept." IDYES ask_wipe IDNO do_uninstall
-  ask_wipe:
-    StrCpy $R9 "1"
-    Goto do_uninstall
-
-  silent_uninstall:
-    ; Silent uninstall never deletes user data (QuietUninstallString stays non-destructive).
-    StrCpy $R9 "0"
-
-  do_uninstall:
-    Delete "$DESKTOP\${APP_NAME}.lnk"
-    RMDir /r "$SMPROGRAMS\${APP_NAME}"
-
-    ; Remove only known payload paths so unrelated user files in $INSTDIR survive unless full wipe was chosen.
-    ${If} $R9 == "1"
-        RMDir /r "$PROFILE\.local\share\prime-agent-desktop"
-        RMDir /r "$LOCALAPPDATA\Prime Agent Desktop"
-        RMDir /r "$INSTDIR"
-    ${Else}
-        Delete "$INSTDIR\${APP_EXE}"
-        Delete "$INSTDIR\${APP_VBS}"
-        Delete "$INSTDIR\prime-agent-gui-host.mjs"
-        Delete "$INSTDIR\prime-agent-gui-host.cmd"
-        Delete "$INSTDIR\start-prime-agent-desktop.cmd"
-        Delete "$INSTDIR\bundle-manifest.json"
-        RMDir /r "$INSTDIR\runtime"
-        RMDir /r "$INSTDIR\node_modules"
-        RMDir /r "$INSTDIR\assets"
-        ; Remove uninstaller last (copies itself to TEMP automatically in NSIS).
-        RMDir "$INSTDIR"
+    ; Close only processes belonging to $INSTDIR (never host daemons or python)
+    ${If} ${FileExists} "$PLUGINSDIR\installer-helper.ps1"
+        nsExec::ExecToStack '"$WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "$PLUGINSDIR\installer-helper.ps1" -Action CloseProcesses -InstallDir "$INSTDIR" -TimeoutSeconds 5'
+        Pop $R0
+        Pop $R1
+        DetailPrint $R1
     ${EndIf}
 
+    Delete /REBOOTOK "$DESKTOP\${APP_NAME}.lnk"
+    RMDir /r /REBOOTOK "$SMPROGRAMS\${APP_NAME}"
+
+    ; Remove known program payload paths; non-recursive RMDir on $INSTDIR protects any foreign user files
+    Delete /REBOOTOK "$INSTDIR\${APP_EXE}"
+    Delete /REBOOTOK "$INSTDIR\${APP_VBS}"
+    Delete /REBOOTOK "$INSTDIR\prime-agent-gui-host.mjs"
+    Delete /REBOOTOK "$INSTDIR\prime-agent-gui-host.cmd"
+    Delete /REBOOTOK "$INSTDIR\start-prime-agent-desktop.cmd"
+    Delete /REBOOTOK "$INSTDIR\bundle-manifest.json"
+    RMDir /r /REBOOTOK "$INSTDIR\runtime"
+    RMDir /r /REBOOTOK "$INSTDIR\node_modules"
+    RMDir /r /REBOOTOK "$INSTDIR\assets"
+
     DeleteRegKey HKCU "${UNINSTALL_KEY}"
+
+    ; Silent uninstall (/S) NEVER deletes user data
+    ${If} $UnDataFlag == "1"
+    ${AndIfNot} ${Silent}
+        RMDir /r /REBOOTOK "$PROFILE\.local\share\prime-agent-desktop"
+        RMDir /r /REBOOTOK "$LOCALAPPDATA\Prime Agent Desktop"
+        DeleteRegKey HKCU "${PREF_KEY}"
+        StrCpy $UnFinishPageText "$(L_UnDataDeleted)"
+    ${EndIf}
+
+    ; Remove uninstaller last (NSIS copies itself to TEMP automatically to run)
+    Delete "$INSTDIR\uninstall.exe"
+    RMDir "$INSTDIR"
 SectionEnd
+
+Function un.onGUIEnd
+    System::Call 'kernel32::CloseHandle(i $R7) i.r0'
+FunctionEnd
