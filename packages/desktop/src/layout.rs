@@ -1197,3 +1197,128 @@ pub fn preset_tree_is_modified(app: &PrimeAgentApp) -> bool {
 }
 
 
+
+
+/// Visible error & recovery banner shown below the title bar whenever an isolated error occurred.
+/// Never silently hides errors: the user sees what happened and can click Attempt Recovery,
+/// Copy Details, or Dismiss.
+pub fn render_error_recovery_banner(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgentApp>) -> Option<gpui_kit::AnyElement> {
+    let items = crate::diagnostics::soft_error_snapshot();
+    let active: Vec<_> = items.into_iter().filter(|e| !e.recovered).collect();
+    if active.is_empty() {
+        return None;
+    }
+    let p = app.theme().clone();
+    let first = &active[0];
+    let mut summary_short: String = first.summary.chars().take(140).collect();
+    if first.summary.chars().count() > 140 { summary_short.push_str("..."); }
+
+    let details_for_copy = active.iter().map(|e| format!("{}\n{}", e.summary, e.details)).collect::<Vec<_>>().join("\n\n");
+
+    Some(
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .px_3p5()
+            .py_1p5()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .bg(alpha_color_bg(&p, 0.14))
+            .border_b_1()
+            .border_color(p.c(&p.warning))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .flex_1()
+                    .child(icon("activity", 13., p.c(&p.warning))) // fallback icon below if info missing
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(p.c(&p.text_primary))
+                            .child(format!("Recovered from error: {}", summary_short)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("err-banner-recover-btn")
+                            .cursor_pointer()
+                            .px_2p5()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .bg(p.c(&p.warning))
+                            .text_size(px(11.))
+                            .text_color(p.c(&p.bg_base))
+                            .child("Attempt Recovery")
+                            .on_click(cx.listener(move |this, _, _w, cx| {
+                                // Real recovery action: clear cached view faults, re-request history & state
+                                crate::diagnostics::mark_soft_errors_recovered();
+                                let idx = this.focus_agent_idx.min(this.sessions.len().saturating_sub(1));
+                                if let Some(sid) = this.session_id_for_agent(idx) {
+                                    if let Some(b) = this.bridge.as_ref() {
+                                        b.send_rpc_tracked("session.history", serde_json::json!({ "sessionId": sid }), Some(format!("history:{}", sid)));
+                                        b.send_rpc_tracked("sessions.list", serde_json::json!({ "refresh": true }), Some("sessions.list.refresh".to_string()));
+                                    }
+                                }
+                                crate::diagnostics::dismiss_all_soft_error_notices();
+                                cx.notify();
+                                cx.refresh_windows();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("err-banner-copy-btn")
+                            .cursor_pointer()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(p.c(&p.border_subtle))
+                            .text_size(px(11.))
+                            .text_color(p.c(&p.text_primary))
+                            .child("Copy Error Info")
+                            .on_click(cx.listener(move |_this, _, _, cx| {
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(details_for_copy.clone()));
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("err-banner-dismiss-btn")
+                            .cursor_pointer()
+                            .px_2()
+                            .py_0p5()
+                            .text_size(px(11.))
+                            .text_color(p.c(&p.text_muted))
+                            .child("Dismiss")
+                            .on_click(cx.listener(move |_this, _, _, cx| {
+                                crate::diagnostics::mark_soft_errors_recovered();
+                                crate::diagnostics::dismiss_all_soft_error_notices();
+                                cx.notify();
+                                cx.refresh_windows();
+                            })),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
+fn alpha_color_bg(p: &crate::theme::ThemePalette, a: f32) -> gpui_kit::Hsla {
+    let mut c = p.c(&p.warning);
+    c.a = a;
+    c
+}

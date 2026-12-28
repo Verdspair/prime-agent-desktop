@@ -121,6 +121,7 @@ impl Render for PrimeAgentApp {
             }))
             .child(crate::components::theme_canvas::render_theme_background_fill(&p))
             .child(titlebar::render_titlebar(&p, cx))
+            .when_some(crate::layout::render_error_recovery_banner(self, cx), |d, el| d.child(el))
             .when_some(crate::components::app_updater::render_update_banner(&p, cx), |d, el| d.child(el))
             .child(
                 div().flex_1().w_full().min_w_0().min_h_0().overflow_hidden()

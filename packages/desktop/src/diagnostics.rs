@@ -740,6 +740,13 @@ where
                 }
             }
             record_breadcrumb("self-heal", &summary);
+            // Push a VISIBLE self-healing notice (throttled per key: only surface user-visible banner
+            // when the same issue repeats or affects rendering, so transient one-offs still show once
+            // with a small dismissible/recoverable notice rather than hiding errors).
+            push_visible_soft_error(
+                &format!("Recovered from a temporary error ({}): {}", category, short_msg),
+                &format!("{}\nAutomatic recovery is active. Click 'Attempt Recovery' to force refresh and reload views.", summary),
+            );
             if need_fallback {
                 HealOutcome::FallbackRecommended { summary }
             } else {
@@ -796,85 +803,111 @@ impl ExpiringLease {
     }
 }
 
-/// Disk-persisted restart ledger: survives process exit. Limits automatic relaunch to 3 times
-/// per 10 minutes to prevent infinite crash-restart loops.
-const MAX_FATAL_RELAUNCHES_PER_10MIN: usize = 3;
+/// Track a non-fatal error for in-app self-healing dialog display (shows a visible banner/modal
+/// with error details and an explicit "Attempt Recovery" action button).
+#[derive(Clone, Debug, Serialize)]
+pub struct SoftErrorNotice {
+    pub unix_ms: u64,
+    pub summary: String,
+    pub details: String,
+    pub recovered: bool,
+}
+
+fn soft_error_list() -> &'static Mutex<Vec<SoftErrorNotice>> {
+    static L: OnceLock<Mutex<Vec<SoftErrorNotice>>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn push_visible_soft_error(summary: &str, details: &str) {
+    let mut items = lock_unpoison(soft_error_list());
+    items.retain(|e| now_ms().saturating_sub(e.unix_ms) < 10 * 60 * 1000);
+    let mut notice = SoftErrorNotice {
+        unix_ms: now_ms(),
+        summary: summary.to_string(),
+        details: details.to_string(),
+        recovered: false,
+    };
+    // Dedup identical summaries within 5s (update text instead of stacking)
+    if let Some(last) = items.iter_mut().rev().find(|e| e.summary == notice.summary && now_ms().saturating_sub(e.unix_ms) < 5000) {
+        last.details = notice.details.clone();
+        last.recovered = false;
+        return;
+    }
+    notice.summary = redact_text(&notice.summary);
+    notice.details = redact_text(&notice.details);
+    items.push(notice);
+    if items.len() > 16 {
+        items.remove(0);
+    }
+}
+
+pub fn soft_error_snapshot() -> Vec<SoftErrorNotice> {
+    lock_unpoison(soft_error_list()).iter().rev().take(5).cloned().collect()
+}
+
+pub fn mark_soft_errors_recovered() {
+    let mut items = lock_unpoison(soft_error_list());
+    for it in items.iter_mut() { it.recovered = true; }
+}
+
+pub fn dismiss_all_soft_error_notices() {
+    lock_unpoison(soft_error_list()).clear();
+}
+
+/// Show a VISIBLE native Windows error dialog (never silent!) with three choices:
+/// - Yes: Relaunch / restart the application (attempt recovery)
+/// - No: Open the crash logs folder
+/// - Cancel: Close dialog (leave process state as-is)
+/// Uses a standalone helper process so it works even when the main GUI event loop is wedged.
 static FATAL_RELAUNCH_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn restart_ledger_path() -> PathBuf {
-    crash_reports_dir().join("restart-ledger.json")
-}
-
-fn fatal_relaunch_allowed() -> bool {
-    let path = restart_ledger_path();
-    let now_ms = now_ms();
-    let mut times: Vec<u64> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<u64>>(&s).ok())
-        .unwrap_or_default();
-    times.retain(|t| now_ms.saturating_sub(*t) < 10 * 60 * 1000);
-    if times.len() >= MAX_FATAL_RELAUNCHES_PER_10MIN {
-        let _ = std::fs::write(&path, serde_json::to_string(&times).unwrap_or_else(|_| "[]".into()));
-        return false;
-    }
-    times.push(now_ms);
-    let _ = std::fs::write(&path, serde_json::to_string(&times).unwrap_or_else(|_| "[]".into()));
-    true
-}
-
-/// Called ONLY from the global unhandled panic hook (never from self-healing `run_guarded` scopes).
-/// Tries to auto-restart a fresh GUI process via a detached helper script after a short delay
-/// (up to 3 times per 10 minutes). When threshold is exceeded, shows a native Windows MessageBox
-/// with the crash log folder path so the user is never left staring at a silently dead app.
-pub fn handle_fatal_panic_relaunch() {
-    use std::sync::atomic::Ordering;
-    if FATAL_RELAUNCH_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+pub fn show_fatal_error_dialog_and_offer_recovery(panic_summary: &str) {
+    if FATAL_RELAUNCH_IN_PROGRESS.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    if !fatal_relaunch_allowed() {
-        show_native_crash_message_box();
-        return;
-    }
-    // Spawn a tiny detached helper script that waits ~1.5s for this process to exit, then
-    // relaunches the installed `Prime Agent Desktop.vbs` (or exe directly as fallback).
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(_) => return,
     };
-    if let Some(dir) = exe.parent() {
-        let vbs = dir.join("Prime Agent Desktop.vbs");
-        let helper_dir = std::env::temp_dir().join("prime-agent-relaunch");
-        let _ = std::fs::create_dir_all(&helper_dir);
-        let script_path = helper_dir.join(format!("relaunch-{}.cmd", now_ms()));
-        let launch_line = if vbs.exists() {
-            format!("start \"\" wscript.exe \"{}\"", vbs.to_string_lossy())
-        } else {
-            format!("start \"\" \"{}\"", exe.to_string_lossy())
-        };
-        let script = format!(
-            "@echo off\r\nping 127.0.0.1 -n 3 >nul\r\n{}\r\n(goto) 2>nul & del /f /q \"%~f0\"\r\n",
-            launch_line
-        );
-        if std::fs::write(&script_path, script.as_bytes()).is_ok() {
-            let vbs_launcher = script_path.with_extension("vbs");
-            let vbs_body = format!(
-                "CreateObject(\"WScript.Shell\").Run \"cmd.exe /d /c \"\"\" & \"{}\" & \"\"\"\", 0, False\r\n",
-                script_path.to_string_lossy().replace('/', "\\")
-            );
-            let _ = std::fs::write(&vbs_launcher, vbs_body.as_bytes());
-            let mut cmd = std::process::Command::new("wscript.exe");
-            cmd.arg(&vbs_launcher);
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000);
-            }
-            let _ = cmd.spawn();
-        }
+    let dir = exe.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let vbs = format!("{}\\Prime Agent Desktop.vbs", dir);
+    let log_dir = crash_reports_dir().to_string_lossy().into_owned();
+
+    // Write a small dedicated PowerShell script that pops a WinForms MessageBox with explicit buttons
+    // (Yes = restart app attempt recovery, No = open logs folder, Cancel = close) in a separate process.
+    let ps_path = std::env::temp_dir().join(format!("pa-error-dialog-{}.ps1", now_ms()));
+    let esc = |s: &str| s.replace('\'', "''");
+    let body_preview: String = panic_summary.lines().take(8).collect::<Vec<_>>().join("\n");
+    let ps_script = format!(
+        "$ErrorActionPreference='SilentlyContinue'\n\
+         Add-Type -AssemblyName System.Windows.Forms | Out-Null\n\
+         Add-Type -AssemblyName System.Drawing | Out-Null\n\
+         $msg = @'\nPrime Agent Desktop hit a panic error.\n\n{msg}\n\n[Yes] Attempt Recovery & Restart App\n[No] Open Crash Logs Folder\n[Cancel] Close (keep current window if still responsive)\n'@\n\
+         $res = [System.Windows.Forms.MessageBox]::Show($msg, 'Prime Agent Desktop - Error & Recovery', [System.Windows.Forms.MessageBoxButtons]::YesNoCancel, [System.Windows.Forms.MessageBoxIcon]::Error, [System.Windows.Forms.MessageBoxDefaultButton]::Button1)\n\
+         if ($res -eq 'Yes') {{\n\
+             if (Test-Path '{vbs}') {{ Start-Process wscript.exe -ArgumentList '\"{vbs}\"' }} else {{ Start-Process '{exe}' }}\n\
+         }} elseif ($res -eq 'No') {{\n\
+             Start-Process explorer.exe -ArgumentList '\"{logdir}\"'\n\
+         }}\n\
+         Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n",
+        msg = esc(&body_preview),
+        vbs = esc(&vbs),
+        exe = esc(&exe.to_string_lossy()),
+        logdir = esc(&log_dir),
+    );
+    let _ = std::fs::write(&ps_path, ps_script.as_bytes());
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &ps_path.to_string_lossy()]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    let _ = cmd.spawn();
 }
 
-fn show_native_crash_message_box() {
+/// Fallback simple native MessageBox (synchronous, inside current process) when spawning helper fails.
+pub fn show_native_fatal_error_box(panic_summary: &str) {
     #[cfg(target_os = "windows")]
     unsafe {
         use std::os::windows::ffi::OsStrExt;
@@ -883,15 +916,60 @@ fn show_native_crash_message_box() {
             fn MessageBoxW(hwnd: *mut std::ffi::c_void, text: *const u16, caption: *const u16, utype: u32) -> i32;
         }
         let to_wide = |s: &str| -> Vec<u16> { std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect() };
-        let dir = crash_reports_dir();
-        let text = format!(
-            "Prime Agent Desktop encountered a fatal error and automatic recovery was paused after repeated crashes.\n\nCrash logs have been saved to:\n{}\n\nOpen Settings > About > Export Error Logs (.zip) to share the diagnostic bundle with the developer.",
-            dir.to_string_lossy()
+        let msg: String = panic_summary.lines().take(8).collect::<Vec<_>>().join("\n");
+        let full = format!(
+            "Prime Agent Desktop hit an error:\n\n{}\n\nClick OK to attempt automatic recovery (restart), or Cancel to close.",
+            msg
         );
-        let tw = to_wide(&text);
-        let cw = to_wide("Prime Agent Desktop - Crash Report Saved");
-        let _ = MessageBoxW(std::ptr::null_mut(), tw.as_ptr(), cw.as_ptr(), 0x10); // MB_ICONERROR
+        let tw = to_wide(&full);
+        let cw = to_wide("Prime Agent Desktop - Error & Recovery");
+        // MB_OKCANCEL | MB_ICONERROR = 0x1 | 0x10 = 0x11; IDOK = 1
+        let clicked = MessageBoxW(std::ptr::null_mut(), tw.as_ptr(), cw.as_ptr(), 0x11);
+        if clicked == 1 {
+            let exe = std::env::current_exe().ok();
+            if let Some(exe) = exe {
+                let dir = exe.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                let vbs = format!("{}\\Prime Agent Desktop.vbs", dir);
+                if std::path::Path::new(&vbs).exists() {
+                    let mut c = std::process::Command::new("wscript.exe");
+                    c.arg(&vbs);
+                    use std::os::windows::process::CommandExt;
+                    c.creation_flags(0x0800_0000);
+                    let _ = c.spawn();
+                } else {
+                    use std::os::windows::process::CommandExt;
+                    let mut c = std::process::Command::new(&exe);
+                    c.creation_flags(0x0800_0000);
+                    let _ = c.spawn();
+                }
+            }
+        }
     }
+}
+
+/// Called ONLY from the global unhandled panic hook (never from self-healing `run_guarded` scopes).
+/// Shows a VISIBLE error dialog with recovery options. Never silently restarts.
+
+fn read_latest_panic_excerpt(max_chars: usize) -> String {
+    let mut all_txt = String::new();
+    for p in panic_log_paths() {
+        all_txt.push_str(&read_tail(&p, 200 * 1024));
+    }
+    let block = match all_txt.rfind("=== PANIC ") {
+        Some(i) => &all_txt[i..],
+        None => all_txt.as_str(),
+    };
+    let mut out: String = block.chars().take(max_chars).collect();
+    if out.trim().is_empty() {
+        out = "A fatal error occurred in the application.".to_string();
+    }
+    out
+}
+
+pub fn handle_fatal_panic_relaunch() {
+    let latest = read_latest_panic_excerpt(1800);
+    // Launch out-of-process dialog first so the user sees it immediately.
+    show_fatal_error_dialog_and_offer_recovery(&latest);
 }
 
 #[cfg(test)]

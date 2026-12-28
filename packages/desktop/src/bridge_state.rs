@@ -5172,12 +5172,21 @@ pub fn start_for_app(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<PrimeAg
         loop {
             let bg = async_cx.background_executor().clone();
             bg.timer(Duration::from_millis(30)).await;
-            let alive = weak.update(async_cx, |app, cx| {
-                let _ = crate::diagnostics::run_guarded("bridge-pump-tick-body", "pump-tick", || {
+            let alive_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                weak.update(async_cx, |app, cx| {
                     crate::bridge_state::sync_app_connection(app, cx);
                     let _ = crate::bridge_state::pump_bridge_events(app, cx);
-                });
-            });
+                })
+            }));
+            // Self-healing: if App is temporarily borrowed (e.g. re-entrant Windows message pump),
+            // skip this tick instead of panicking across GPUI's extern "system" callback.
+            let alive = match alive_res {
+                Ok(v) => v,
+                Err(_) => {
+                    crate::diagnostics::append_event_log("pump-reentrant-skip", "Skipped bridge tick while App was borrowed");
+                    Ok(())
+                }
+            };
             if alive.is_err() {
                 ctrl.stop.store(true, Ordering::Relaxed);
                 break;

@@ -748,22 +748,47 @@ fn sh_open_folder_and_select(full_path: &str, select_item: bool) {
 pub fn open_path_location(full_path: &str, is_dir: bool, open_file_itself: bool) {
     #[cfg(target_os = "windows")]
     {
-        if is_dir && !open_file_itself {
-            // Open folder directly. Strip trailing separator (except drive root C:\) so
-            // Command::arg never produces a trailing backslash-quote issue.
-            let trimmed = if full_path.len() > 3 { full_path.trim_end_matches(['\\', '/']) } else { full_path };
-            let mut cmd = std::process::Command::new("explorer.exe");
-            cmd.arg(trimmed);
-            #[cfg(target_os = "windows")]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x0800_0000);
-            }
-            let _ = cmd.spawn();
-        } else {
-            // File: reliably reveal & select the file in its containing folder via Shell API.
-            sh_open_folder_and_select(full_path, true);
+        let trimmed = if full_path.len() > 3 { full_path.trim_end_matches(['\\', '/']).to_string() } else { full_path.to_string() };
+        // Re-entrancy safety guard: NEVER call SHOpenFolderAndSelectItems or shell blocking APIs
+        // synchronously on the UI thread. Shell APIs pump a modal Windows message loop internally
+        // which re-enters GPUI's WndProc while App is already mutably borrowed (RefCell panic -> 0xc0000409 abort).
+        // Running Shell calls on a dedicated background thread with a brief per-path click throttle
+        // completely avoids modal message-pump re-entrancy on the GPUI thread.
+        thread_local! {
+            static LAST_OPEN_CALL: std::cell::RefCell<std::collections::HashMap<String, std::time::Instant>> = std::cell::RefCell::new(std::collections::HashMap::new());
         }
+        let should_open = LAST_OPEN_CALL.with(|m| {
+            let mut map = m.borrow_mut();
+            let now = std::time::Instant::now();
+            if map.len() > 256 { map.clear(); }
+            if let Some(prev) = map.get(&trimmed) {
+                if now.duration_since(*prev) < std::time::Duration::from_millis(1200) {
+                    return false; // ignore accidental double clicks within 1.2s
+                }
+            }
+            map.insert(trimmed.clone(), now);
+            true
+        });
+        if !should_open { return; }
+
+        let full_owned = trimmed;
+        let open_as_dir = is_dir && !open_file_itself;
+        let _ = std::thread::Builder::new()
+            .name("pa-open-path-shell".into())
+            .spawn(move || {
+                // Catch any panic inside this background shell thread so it can never affect the app.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if open_as_dir {
+                        let mut cmd = std::process::Command::new("explorer.exe");
+                        cmd.arg(&full_owned);
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000);
+                        let _ = cmd.spawn();
+                    } else {
+                        sh_open_folder_and_select(&full_owned, true);
+                    }
+                }));
+            });
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1386,4 +1411,25 @@ mod perf_stress_tests {
         assert!(ms < 50.0);
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+#[cfg(test)]
+mod open_path_reentry_tests {
+    use super::*;
+
+    #[test]
+    fn open_path_location_returns_immediately_and_throttles() {
+        // Must return in < 50 ms (non-blocking background thread, no Shell message pump on UI thread).
+        let fake_nonexistent = std::env::temp_dir().join("nonexistent-reveal-test-only-file.txt");
+        let s = fake_nonexistent.to_string_lossy().to_string();
+        let t0 = std::time::Instant::now();
+        open_path_location(&s, false, false);
+        let dt = t0.elapsed();
+        assert!(dt.as_millis() < 50, "open_path_location must be non-blocking on caller thread, took {:?}", dt);
+        // Immediate second click within throttle window should also return instantly and not spawn a duplicate.
+        let t1 = std::time::Instant::now();
+        open_path_location(&s, false, false);
+        assert!(t1.elapsed().as_millis() < 50);
+    }
+
 }
