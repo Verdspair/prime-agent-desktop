@@ -1,12 +1,17 @@
 # Prime Agent Desktop
 
-**Version 0.9.8-desktop-2** | Native GPU desktop client for [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent)
+**Version 0.9.8-desktop-3** | Native GPU desktop client for [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent)
 
 Prime Agent Desktop is a native, GPU-rendered desktop client built on the official Prime Agent TypeScript monorepo. The interface is written in **Rust + GPUI**: no Electron, no Chromium process tree, and no WebView2 runtime. It communicates with the Prime Agent TypeScript daemon over a local Windows Named Pipe bridge, so sessions, subagents, Python cells, and kernel variables belong to a real Prime Agent daemon and persistent IPython kernels.
 
 ![Prime Agent Desktop workspace](docs/screenshots/01-main-workspace.png)
 
 ## Highlights
+
+- **Self-healing rendering and poison-pill isolation**: a panic inside any single message block, card, or bridge event is caught and skipped on that frame (with automatic retry on the next frame), so one malformed block never crashes the whole window. Persistent poison-pill events are quarantined and logged rather than looping.
+- **Diagnostics bundle export and one-click GitHub Issue reporting**: Settings > About now includes a **Diagnostics & Crash Reports** card. It exports a redacted `.zip` error bundle (structured `report.json`, `panic.log`, `bridge.log`, recent action breadcrumbs, system info) to the Desktop and reveals it in Explorer. **Report Issue on GitHub** opens a pre-filled issue page and also copies the full report to the clipboard. Global panic hooks now append full symbolized backtraces instead of overwriting logs.
+- **Streaming performance and live Python output**: bridge pump coalesces token deltas with a 4 ms frame budget and stops forced 33 fps redraws when idle; Markdown rendering uses AST and streaming prefix caching (~10x faster streaming parses); path pills cache existence checks with zero disk IO on warm frames and skip unreachable UNC network paths; inline code variable lookup uses HashSet caching. Live Python `stdout` from `user_python_output` and tool progress now streams into the running code cell and auto-expands its output pane.
+- **Workspace and layout stability**: conversation history renders a windowed tail (500 blocks by default, click **Load earlier history** to expand, Ctrl+F widens automatically); Inspect uses fixed-width tracks for type badges and previews to eliminate horizontal column jitter and suppresses floating-point tail-number repaint loops.
 
 - **Native GPU rendering and custom chrome**: self-drawn title bar, bundled Maple Mono NF CN typography, custom SVG icon set, and dark / light theme palettes.
 - **Agents as first-class citizens**: project-grouped topology sidebar for parent and spawned child agents, context menus, Spawn cards with task previews, and inline Agent Message cards with jump actions.
@@ -81,11 +86,11 @@ Build the portable release zip (bundles the executable, assets, fonts, `gui-host
 node packages/desktop/scripts/pack-portable.mjs
 ```
 
-Output: `packages/desktop/release/prime-agent-desktop-0.9.8-desktop-2-win-x64.zip`.
+Output: `packages/desktop/release/prime-agent-desktop-0.9.8-desktop-3-win-x64.zip`.
 
 ## Running from the portable zip
 
-1. Download `prime-agent-desktop-0.9.8-desktop-2-win-x64.zip` from GitHub Releases and extract it.
+1. Download `prime-agent-desktop-0.9.8-desktop-3-win-x64.zip` from GitHub Releases and extract it.
 2. Run `start-prime-agent-desktop.cmd` (starts `prime-agent-gui-host` on `\\.\pipe\prime-agent-gui-desktop` and launches `prime-agent-desktop.exe`).
 3. Keep `assets/`, `prime-agent-gui-host.mjs`, and `runtime/` next to the executable.
 

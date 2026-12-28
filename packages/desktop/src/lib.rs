@@ -1,4 +1,5 @@
 pub mod split_interaction;
+pub mod diagnostics;
 pub mod tile_ops;
 pub mod agent_gui;
 pub mod protocol;
@@ -247,12 +248,24 @@ fn apply_native_window_branding(window: &gpui_kit::Window) {
     }
 }
 
+/// Install the global panic hook once (append-only crash log with location, message, thread, and backtrace).
+/// Safe to call from both `main.rs` and `run_native()`: never clobbers an already-installed hook.
+pub fn install_crash_panic_hook() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let msg = crate::diagnostics::format_panic_report(info);
+                crate::diagnostics::record_breadcrumb("panic", &msg.lines().nth(2).unwrap_or("panic").to_string());
+                crate::diagnostics::append_panic_logs(&msg);
+                eprintln!("{}", msg);
+            }));
+        }));
+    });
+}
+
 pub fn run_native() {
-    std::panic::set_hook(Box::new(|info| {
-        let msg = format!("PANIC {:?}: {}", info.location(), info);
-        let _ = std::fs::write(std::env::temp_dir().join("prime-agent-desktop-panic.log"), &msg);
-        eprintln!("{}", msg);
-    }));
+    install_crash_panic_hook();
     let app = gpui_kit::application();
     app.with_assets(gpui_kit::assets::Assets).run(move |cx| {
         load_fonts(cx);

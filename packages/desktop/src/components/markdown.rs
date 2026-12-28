@@ -14,8 +14,9 @@
 //!   panic on rare inputs, see wooorm/markdown-rs#275) with a plain-text
 //!   paragraph fallback so the UI never crashes or loses text.
 
-use std::cell::Cell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::ops::Range;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, OnceLock};
@@ -171,11 +172,14 @@ fn render_markdown_impl(
         None => p.c(&p.text_primary),
     };
 
-    let root_children: Vec<Node> = parse_markdown_ast(markdown_text);
+    let (prefix_children, body_children) = parse_markdown_for_render(markdown_text);
 
     let mut definitions = HashMap::new();
     let mut footnotes = HashMap::new();
-    collect_definitions(&root_children, &mut definitions, &mut footnotes);
+    if let Some(pnodes) = &prefix_children {
+        collect_definitions(pnodes, &mut definitions, &mut footnotes);
+    }
+    collect_definitions(&body_children, &mut definitions, &mut footnotes);
 
     let ctx = RenderCtx {
         id_prefix: id_prefix.to_string(),
@@ -190,8 +194,11 @@ fn render_markdown_impl(
     };
 
     // Filter pure definition nodes (already indexed) and empty whitespace-only wrappers.
-    let renderable: Vec<&Node> = root_children
-        .iter()
+    let renderable: Vec<&Node> = prefix_children
+        .as_deref()
+        .into_iter()
+        .flatten()
+        .chain(body_children.iter())
         .filter(|n| !matches!(n, Node::Definition(_) | Node::Toml(_) | Node::Yaml(_) | Node::MdxjsEsm(_)))
         .collect();
 
@@ -214,9 +221,20 @@ fn render_markdown_impl(
 
 /// Parse GFM markdown into mdast block nodes with panic guard, currency-safe
 /// math post-processing and fallback plain-text recovery.
+/// Exact-input results are cached (LRU, 8 entries) so re-rendering unchanged
+/// messages never re-parses the AST.
 pub(crate) fn parse_markdown_ast(markdown_text: &str) -> Vec<Node> {
-    let opts = gfm_parse_options();
-    let parsed = catch_unwind(AssertUnwindSafe(|| markdown::to_mdast(markdown_text, &opts)));
+    if let Some(hit) = md_full_cache_get(markdown_text) {
+        return hit.as_ref().clone();
+    }
+    let nodes = parse_markdown_ast_uncached(markdown_text);
+    let arc = Arc::new(nodes);
+    md_full_cache_put(markdown_text, arc.clone());
+    arc.as_ref().clone()
+}
+
+fn parse_markdown_ast_uncached(markdown_text: &str) -> Vec<Node> {
+    let parsed = with_gfm_parse_options(|opts| catch_unwind(AssertUnwindSafe(|| markdown::to_mdast(markdown_text, opts))));
     let mut root_children: Vec<Node> = match parsed {
         Ok(Ok(Node::Root(root))) => root.children,
         Ok(Ok(other)) => vec![other],
@@ -226,20 +244,214 @@ pub(crate) fn parse_markdown_ast(markdown_text: &str) -> Vec<Node> {
     root_children
 }
 
-fn gfm_parse_options() -> ParseOptions {
-    let constructs = Constructs {
-        math_flow: true,
-        math_text: true,
-        ..Constructs::gfm()
-    };
-    ParseOptions {
-        constructs,
-        // Single dollars enabled; currency false positives are filtered
-        // post-parse using source offsets in `sanitize_math_nodes` (pandoc rule).
-        math_text_single_dollar: true,
-        gfm_strikethrough_single_tilde: true,
-        ..ParseOptions::default()
+fn parse_markdown_root_arc(markdown_text: &str) -> Arc<Vec<Node>> {
+    if let Some(hit) = md_full_cache_get(markdown_text) {
+        return hit;
     }
+    let arc = Arc::new(parse_markdown_ast_uncached(markdown_text));
+    md_full_cache_put(markdown_text, arc.clone());
+    arc
+}
+
+thread_local! {
+    static MD_FULL_CACHE: RefCell<Vec<(Arc<str>, Arc<Vec<Node>>)>> = const { RefCell::new(Vec::new()) };
+    static MD_STREAM_PREFIX: RefCell<Option<(Arc<str>, Arc<Vec<Node>>)>> = const { RefCell::new(None) };
+}
+
+fn md_full_cache_get(text: &str) -> Option<Arc<Vec<Node>>> {
+    if text.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    MD_FULL_CACHE.with(|c| {
+        let mut v = c.borrow_mut();
+        if let Some(idx) = v.iter().position(|(k, _)| k.as_ref() == text) {
+            let entry = v.remove(idx);
+            let res = entry.1.clone();
+            v.push(entry);
+            Some(res)
+        } else {
+            None
+        }
+    })
+}
+
+fn md_full_cache_put(text: &str, nodes: Arc<Vec<Node>>) {
+    if text.len() > 4 * 1024 * 1024 {
+        return;
+    }
+    MD_FULL_CACHE.with(|c| {
+        let mut v = c.borrow_mut();
+        if let Some(idx) = v.iter().position(|(k, _)| k.as_ref() == text) {
+            v.remove(idx);
+        }
+        v.push((Arc::from(text), nodes));
+        while v.len() > 8 {
+            v.remove(0);
+        }
+    });
+}
+
+/// Find a CommonMark-safe split byte offset for streaming prefix reuse:
+/// - preceded by a blank line (`\n\n`),
+/// - immediately followed by a top-level ATX heading (`## ...`),
+/// - no unclosed code fence or math block before the split,
+/// - no link/footnote reference definitions anywhere (those apply document-wide).
+fn find_stable_prefix_split(text: &str) -> Option<usize> {
+    if text.len() < 8192 {
+        return None;
+    }
+    for line in text.split('\n') {
+        let t = line.trim_start_matches(' ');
+        if t.starts_with('[') && (t.contains("]:") || t.contains("] :")) {
+            return None;
+        }
+    }
+    let mut in_fence: Option<(u8, usize)> = None;
+    let mut math_open = false;
+    let mut prev_blank: Option<usize> = None; // byte start of the next line after a blank line
+    let mut best_split: Option<usize> = None;
+    let mut pos = 0usize;
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let line_start = pos;
+        pos += raw_line.len() + 1;
+
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        if indent <= 3 {
+            let fb = trimmed.as_bytes();
+            if !math_open {
+                if let Some((ch, open_n)) = in_fence {
+                    let n = fb.iter().take_while(|&&b| b == ch).count();
+                    if n >= open_n && trimmed.get(n..).map(|s| s.trim().is_empty()).unwrap_or(false) {
+                        in_fence = None;
+                    }
+                } else if fb.starts_with(b"$$") {
+                    // Single-line $$...$$ closes itself on the same line.
+                    if !(fb.len() >= 4 && trimmed.trim_end().ends_with("$$") && !trimmed.trim_end().ends_with("\\$")) {
+                        math_open = true;
+                    }
+                } else if fb.starts_with(b"```") {
+                    let n = fb.iter().take_while(|&&b| b == b'`').count();
+                    in_fence = Some((b'`', n));
+                } else if fb.starts_with(b"~~~") {
+                    let n = fb.iter().take_while(|&&b| b == b'~').count();
+                    in_fence = Some((b'~', n));
+                }
+            } else if fb.starts_with(b"$$") {
+                math_open = false;
+            }
+        }
+
+        if prev_blank == Some(line_start) && is_atx_heading_line(line) {
+            if in_fence.is_none() && !math_open && line_start >= 2048 && text.len() - line_start <= 64 * 1024 {
+                best_split = Some(line_start);
+            }
+        }
+        if trimmed.trim().is_empty() {
+            prev_blank = Some(pos);
+        } else {
+            prev_blank = None;
+        }
+    }
+    best_split
+}
+
+fn tail_src_line_offset(prefix: &str) -> usize {
+    prefix.bytes().filter(|&b| b == b'\n').count()
+}
+
+fn shift_positions(nodes: &mut [Node], byte_off: usize, line_off: usize) {
+    if byte_off == 0 && line_off == 0 {
+        return;
+    }
+    for n in nodes.iter_mut() {
+        if let Some(pos) = n.position_mut() {
+            pos.start.offset += byte_off;
+            pos.end.offset += byte_off;
+            pos.start.line += line_off;
+            pos.end.line += line_off;
+        }
+        if let Some(children) = n.children_mut() {
+            shift_positions(children, byte_off, line_off);
+        }
+    }
+}
+
+fn is_atx_heading_line(line: &str) -> bool {
+    let t = line.trim_start_matches(' ');
+    if line.len() - t.len() > 3 {
+        return false;
+    }
+    let hashes = t.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return false;
+    }
+    t.as_bytes()
+        .get(hashes)
+        .map(|b| *b == b' ' || *b == b'\t')
+        .unwrap_or(true)
+}
+
+/// Return (cached stable prefix nodes, tail/full nodes). Never clones prefix AST.
+fn parse_markdown_for_render(markdown_text: &str) -> (Option<Arc<Vec<Node>>>, Arc<Vec<Node>>) {
+    if let Some(hit) = md_full_cache_get(markdown_text) {
+        return (None, hit);
+    }
+    if let Some(split) = find_stable_prefix_split(markdown_text) {
+        let prefix_src = &markdown_text[..split];
+        let tail_src = &markdown_text[split..];
+        let prefix_cached = MD_STREAM_PREFIX.with(|c| {
+            let slot = c.borrow();
+            if let Some((src, nodes)) = slot.as_ref() {
+                if src.as_ref() == prefix_src {
+                    return Some(nodes.clone());
+                }
+            }
+            None
+        });
+        let prefix_nodes = match prefix_cached {
+            Some(nodes) => nodes,
+            None => {
+                let nodes = Arc::new(parse_markdown_ast_uncached(prefix_src));
+                MD_STREAM_PREFIX.with(|c| {
+                    *c.borrow_mut() = Some((Arc::from(prefix_src), nodes.clone()));
+                });
+                nodes
+            }
+        };
+        let mut tail_vec = parse_markdown_ast_uncached(tail_src);
+        let line_off = tail_src_line_offset(prefix_src);
+        shift_positions(&mut tail_vec, split, line_off);
+        let tail_nodes = Arc::new(tail_vec);
+        return (Some(prefix_nodes), tail_nodes);
+    }
+    (None, Arc::new(parse_markdown_ast_uncached(markdown_text)))
+}
+
+thread_local! {
+    static GFM_PARSE_OPTS: std::cell::OnceCell<ParseOptions> = const { std::cell::OnceCell::new() };
+}
+
+fn with_gfm_parse_options<T>(f: impl FnOnce(&ParseOptions) -> T) -> T {
+    GFM_PARSE_OPTS.with(|cell| {
+        let opts = cell.get_or_init(|| {
+            let constructs = Constructs {
+                math_flow: true,
+                math_text: true,
+                ..Constructs::gfm()
+            };
+            ParseOptions {
+                constructs,
+                // Single dollars enabled; currency false positives are filtered
+                // post-parse using source offsets in `sanitize_math_nodes` (pandoc rule).
+                math_text_single_dollar: true,
+                gfm_strikethrough_single_tilde: true,
+                ..ParseOptions::default()
+            }
+        });
+        f(opts)
+    })
 }
 
 fn plain_fallback_root(text: &str) -> Node {
@@ -317,7 +529,7 @@ fn sanitize_math_nodes(nodes: &mut Vec<Node>, source: &str) {
                     if !single {
                         true
                     } else {
-                        let inner = if raw.len() >= 2 { &raw[1..raw.len() - 1] } else { "" };
+                        let inner = if raw.len() >= 2 { raw.get(1..raw.len() - 1).unwrap_or("") } else { "" };
                         let val_ok = !inner.is_empty()
                             && inner.chars().next().map(|c| !c.is_whitespace()).unwrap_or(false)
                             && inner.chars().last().map(|c| !c.is_whitespace()).unwrap_or(false);
@@ -1266,7 +1478,7 @@ fn build_inline_or_path_pills(
                 for (range, st) in &inline.spans {
                     let a = range.start.max(start);
                     let b = range.end.min(end);
-                    if a >= b || b > inline.text.len() {
+                    if a >= b || b > inline.text.len() || !inline.text.is_char_boundary(a) || !inline.text.is_char_boundary(b) {
                         continue;
                     }
                     if let Some(h) = st.to_highlight(ctx) {
@@ -1326,7 +1538,7 @@ fn build_styled_or_interactive(inline: InlineBuffer, ctx: &RenderCtx<'_>) -> Any
     let mut fonts: Vec<(Range<usize>, SharedString)> = Vec::new();
 
     for (range, st) in &inline.spans {
-        if range.start >= range.end || range.end > inline.text.len() {
+        if range.start >= range.end || range.end > inline.text.len() || !inline.text.is_char_boundary(range.start) || !inline.text.is_char_boundary(range.end) {
             continue;
         }
         if let Some(h) = st.to_highlight(ctx) {
@@ -1787,7 +1999,13 @@ fn highlight_code_line(
             i += 1;
             while i < len {
                 if bytes[i] == b'\\' {
-                    i = (i + 2).min(len);
+                    // Skip backslash plus the next whole character (never split UTF-8).
+                    let next_len = line
+                        .get(i + 1..)
+                        .and_then(|s| s.chars().next())
+                        .map(|c| c.len_utf8())
+                        .unwrap_or(1);
+                    i = (i + 1 + next_len).min(len);
                     continue;
                 }
                 if bytes[i] == quote {
@@ -1818,7 +2036,7 @@ fn highlight_code_line(
             while i < len && is_ident_byte(bytes[i]) {
                 i += 1;
             }
-            let word = &line[start..i];
+            let word = line.get(start..i).unwrap_or("");
             let is_kw = if lang == LangKind::Sql {
                 lang.keywords().iter().any(|k| k.eq_ignore_ascii_case(word))
             } else {
@@ -1839,9 +2057,20 @@ fn highlight_code_line(
             continue;
         }
 
-        i += 1;
+        if b >= 0x80 {
+            let step = line
+                .get(i..)
+                .and_then(|s| s.chars().next())
+                .map(|c| c.len_utf8())
+                .unwrap_or(1);
+            i = (i + step).min(len);
+        } else {
+            i += 1;
+        }
     }
 
+    // Guarantee every highlight range is aligned to UTF-8 char boundaries.
+    out.retain(|(r, _)| line.is_char_boundary(r.start) && line.is_char_boundary(r.end));
     out
 }
 
@@ -1919,21 +2148,21 @@ fn latex_to_unicode(src: &str) -> String {
 
 fn replace_frac_once(s: &str) -> Option<String> {
     let idx = s.find("\\frac")?;
-    let after = &s[idx + 5..];
+    let after = s.get(idx + 5..)?;
     let (num, rest1) = extract_braced(after)?;
     let (den, rest2) = extract_braced(rest1)?;
     let new_s = format!("{}/{}", num, den);
-    let consumed = s.len() - rest2.len();
-    Some(format!("{}{}{}", &s[..idx], new_s, &s[consumed..]))
+    let consumed = s.len().checked_sub(rest2.len())?;
+    Some(format!("{}{}{}", s.get(..idx)?, new_s, s.get(consumed..)?))
 }
 
 fn replace_sqrt_once(s: &str) -> Option<String> {
     let idx = s.find("\\sqrt")?;
-    let after = &s[idx + 5..];
+    let after = s.get(idx + 5..)?;
     let (body, rest) = extract_braced(after)?;
     let new_s = format!("√({})", body);
-    let consumed = s.len() - rest.len();
-    Some(format!("{}{}{}", &s[..idx], new_s, &s[consumed..]))
+    let consumed = s.len().checked_sub(rest.len())?;
+    Some(format!("{}{}{}", s.get(..idx)?, new_s, s.get(consumed..)?))
 }
 
 fn extract_braced(s: &str) -> Option<(String, &str)> {
@@ -1948,7 +2177,7 @@ fn extract_braced(s: &str) -> Option<(String, &str)> {
         } else if ch == '}' {
             depth -= 1;
             if depth == 0 {
-                return Some((t[1..i].to_string(), &t[i + 1..]));
+                return Some((t.get(1..i)?.to_string(), t.get(i + 1..)?));
             }
         }
     }
@@ -2184,5 +2413,129 @@ mod ui_smoke_tests {
             let el3 = super::super::thinking_block::thinking_block("smoke-key", rich, true, &p, cx);
             let _ = (el1, el2, el3);
         });
+    }
+}
+
+
+#[cfg(test)]
+mod stress_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn markdown_giant_streaming_perf_and_cache() {
+        let mut base = String::new();
+        base.push_str("# 巨型文档标题 🚀\n\n");
+        for s in 0..40 {
+            base.push_str(&format!("## 第 {} 节 性能测试 🧪\n\n", s));
+            for _ in 0..8 {
+                base.push_str("这是一段包含 **粗体中文**、`inline_code`、*斜体*、$\\alpha + \\beta$ 公式以及 [链接](https://example.com) 的正文内容，用来模拟真实的长回复流式输出。🎉🎉🎉\n\n");
+            }
+            base.push_str(&format!("```rust\nfn section_{}() -> usize {{ let 变量 = {}; 变量 }}\n\n```\n\n", s, s));
+        }
+        let t0 = Instant::now();
+        let full = parse_markdown_ast(&base);
+        let full_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // Warm repeated render of identical full AST cache.
+        let t1 = Instant::now();
+        for _ in 0..100 {
+            let _ = md_full_cache_get(&base).expect("cached full AST");
+        }
+        let cached100_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        // Streaming tail growth after last section heading: stable prefix must be reused.
+        let mut stream_text = String::new();
+        let split_idx = base.rfind("\n## ").unwrap();
+        stream_text.push_str(&base[..split_idx]);
+        stream_text.push_str("\n\n## 流式进行中 🌊\n\n");
+        let t2 = Instant::now();
+        for step in 1..=100 {
+            stream_text.push_str("中文流式片段 🚀 与未闭合 **加粗 [链接](https://x\n");
+            let (prefix, tail) = parse_markdown_for_render(&stream_text);
+            assert!(prefix.is_some(), "expected stable prefix cache to engage on frame {}", step);
+            assert!(!tail.is_empty());
+        }
+        let stream100_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        // Verify incremental parse matches full uncached parse on a completed doc with headings and fences.
+        let mut completed = base.clone();
+        completed.push_str("\n## 最后一节 ✅\n\n结尾中文文本与 Emoji 🎊 **粗体** `code`。\n\n```python\nprint('ok 中文')\n```\n");
+        let (p_opt, tail) = parse_markdown_for_render(&completed);
+        let mut inc: Vec<Node> = match p_opt {
+            Some(pn) => pn.as_ref().clone(),
+            None => Vec::new(),
+        };
+        inc.extend(tail.iter().cloned());
+        let full_ref = parse_markdown_ast_uncached(&completed);
+        assert_eq!(format!("{:?}", inc), format!("{:?}", full_ref), "incremental AST must match full AST");
+
+        // Compare 10 full uncached parses of a comparable size (scaled to 100 frames).
+        let t3 = Instant::now();
+        for _ in 0..10 {
+            let _ = parse_markdown_ast_uncached(&completed);
+        }
+        let full10_ms = t3.elapsed().as_secs_f64() * 1000.0;
+        let est_full100_ms = full10_ms * 10.0;
+        println!(
+            "markdown giant perf (chars={}): single full parse={:.3} ms, est full-reparse 100 frames={:.3} ms, full-cache 100 hits={:.3} ms, incremental stream 100 frames={:.3} ms (speedup {:.1}x), top blocks={}",
+            base.chars().count(),
+            full_ms,
+            est_full100_ms,
+            cached100_ms,
+            stream100_ms,
+            est_full100_ms / stream100_ms.max(0.001),
+            full.len()
+        );
+        assert!(cached100_ms < 10.0, "100 full-cache hits too slow: {}", cached100_ms);
+        assert!(stream100_ms < est_full100_ms * 0.5, "incremental streaming should beat full re-parse by >2x");
+    }
+
+    #[test]
+    fn markdown_utf8_byte_streaming_and_malformed_no_panic() {
+        let sample = concat!(
+            "中文段落 🚀🎉👨‍👩‍👧‍👦 测试 **粗体未闭合 *斜体 `code 未闭合 $数学公式 未闭合\n\n",
+            "[畸形链接](https://example.com/路径中文字符 🚀 [未闭合引用][missing]\n\n",
+            "$$E = mc^2 + \\frac{中文字符 🚀}{\\sqrt{分母 🎉}}\n\n",
+            "```python\n# 注释中文 🚀 未闭合字符串 \"\\中文字符 🎉\n```\n\n",
+            "| 中文 🚀 | 列2 |\n| :--- | ---: |\n| 😀😀 | $5 和 $10 以及 5$10 |\n"
+        );
+        let bytes = sample.as_bytes();
+        let mut seed: u64 = 12345678901234567;
+        let mut next_r = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..120 {
+            let mut acc: Vec<u8> = Vec::new();
+            let mut pos = 0usize;
+            while pos < bytes.len() {
+                let n = 1 + (next_r() % 3) as usize;
+                let end = (pos + n).min(bytes.len());
+                acc.extend_from_slice(&bytes[pos..end]);
+                pos = end;
+                if let Ok(s) = std::str::from_utf8(&acc) {
+                    let _ = parse_markdown_ast(s);
+                    let _ = latex_to_unicode(s);
+                    for line in s.split('\n') {
+                        let mut st = HlState::default();
+                        let colors = HlColors {
+                            kw: Hsla { h: 0.0, s: 0.0, l: 0.0, a: 1.0 },
+                            string: Hsla { h: 0.0, s: 0.0, l: 0.0, a: 1.0 },
+                            num: Hsla { h: 0.0, s: 0.0, l: 0.0, a: 1.0 },
+                            comment: Hsla { h: 0.0, s: 0.0, l: 0.0, a: 1.0 },
+                            func: Hsla { h: 0.0, s: 0.0, l: 0.0, a: 1.0 },
+                        };
+                        let spans = highlight_code_line(line, LangKind::Python, &mut st, &colors);
+                        for (r, _) in spans {
+                            assert!(line.is_char_boundary(r.start) && line.is_char_boundary(r.end));
+                            assert!(line.get(r).is_some());
+                        }
+                    }
+                }
+            }
+        }
     }
 }

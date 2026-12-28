@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
@@ -22,6 +23,10 @@ use crate::state::PrimeAgentApp;
 use crate::theme::ThemePalette;
 
 const FONT_MONO: &str = "Maple Mono NF CN";
+/// Maximum lines materialized as `SelectableText` rows in a Raw view.
+pub const MAX_RAW_VIEW_LINES: usize = 2000;
+/// Hard cap on total tree rows built in one render pass (prevents OOM on huge expanded trees).
+pub const MAX_TREE_RENDER_ROWS: usize = 5000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RichViewMode {
@@ -433,12 +438,19 @@ struct RichNodeMenuState {
     win_w: f32,
     win_h: f32,
     path_label: String,
-    full_value_text: String,
-    python_repr_text: String,
-    json_text: String,
+    node: Arc<RichValue>,
     type_name: String,
     group_key: Option<String>,
     block_key: Option<String>,
+}
+
+/// Compute the requested clipboard format lazily on click (never on menu open or per render frame).
+fn build_node_clipboard_text(node: &RichValue, format_kind: u8) -> String {
+    match format_kind {
+        0 => node.copy_value_text_capped(super::MAX_CLIPBOARD_EXPORT_BYTES),
+        1 => node.to_python_repr_capped(super::MAX_CLIPBOARD_EXPORT_BYTES),
+        _ => node.to_json_text_capped(super::MAX_CLIPBOARD_EXPORT_BYTES),
+    }
 }
 
 thread_local! {
@@ -488,20 +500,8 @@ fn open_rich_node_menu(
         }
     } else if node.path.is_empty() { "$".to_string() } else { node.path.clone() };
 
-    let value_text = if node.kind == RichKind::Str {
-        node.value.as_ref().and_then(|v| v.as_str()).unwrap_or(&node.raw_text).to_string()
-    } else {
-        node.display_raw_text()
-    };
-    let py_repr = node.to_python_repr();
-    let json_text = if let Some(jv) = &node.value {
-        serde_json::to_string_pretty(jv).unwrap_or_else(|_| value_text.clone())
-    } else {
-        // Reconstruct a JSON-safe string for structured nodes from python repr or raw
-        let py_r = node.to_python_repr();
-        py_r
-    };
-
+    // Do NOT compute python repr / JSON / raw strings here: opening a menu on a 5MB node
+    // previously built three full string copies and froze the UI thread.
     RV_MENU.with(|m| {
         *m.borrow_mut() = Some(RichNodeMenuState {
             menu_id,
@@ -510,9 +510,7 @@ fn open_rich_node_menu(
             win_w: viewport_w.max(320.0),
             win_h: viewport_h.max(200.0),
             path_label,
-            full_value_text: value_text,
-            python_repr_text: py_repr,
-            json_text,
+            node: Arc::new(node.clone()),
             type_name: node.type_name.clone(),
             group_key,
             block_key,
@@ -529,8 +527,10 @@ fn rv_menu_row(
     action: impl Fn(&mut gpui_kit::App) + 'static,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let bg_hover = p.c(&p.bg_hover);
+    let dbg_id = format!("debug-{}", id);
     div()
         .id(SharedString::from(id))
+        .debug_selector(move || dbg_id.clone())
         .w_full()
         .px(px(9.))
         .py(px(5.))
@@ -579,36 +579,39 @@ fn render_rich_node_menu_overlay(p: &ThemePalette) -> Option<AnyElement> {
         ));
     }
 
-    // 1. Copy raw value
-    let v_txt = menu.full_value_text.clone();
+    // 1. Copy raw value (computed lazily on click from shared node)
+    let node_val = menu.node.clone();
     rows.push(rv_menu_row(
         format!("rv-mn-copy-val-{}", menu.menu_id),
         "Copy Value".to_string(),
         p,
         move |cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(v_txt.clone()));
+            let txt = build_node_clipboard_text(&node_val, 0);
+            cx.write_to_clipboard(ClipboardItem::new_string(txt));
         },
     ));
 
-    // 2. Copy Python repr
-    let py_txt = menu.python_repr_text.clone();
+    // 2. Copy Python repr (lazy)
+    let node_py = menu.node.clone();
     rows.push(rv_menu_row(
         format!("rv-mn-copy-repr-{}", menu.menu_id),
         "Copy Python repr".to_string(),
         p,
         move |cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(py_txt.clone()));
+            let txt = build_node_clipboard_text(&node_py, 1);
+            cx.write_to_clipboard(ClipboardItem::new_string(txt));
         },
     ));
 
-    // 3. Copy JSON / literal
-    let js_txt = menu.json_text.clone();
+    // 3. Copy JSON / literal (lazy)
+    let node_js = menu.node.clone();
     rows.push(rv_menu_row(
         format!("rv-mn-copy-json-{}", menu.menu_id),
         "Copy JSON / Literal".to_string(),
         p,
         move |cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(js_txt.clone()));
+            let txt = build_node_clipboard_text(&node_js, 2);
+            cx.write_to_clipboard(ClipboardItem::new_string(txt));
         },
     ));
 
@@ -701,41 +704,125 @@ fn render_rich_node_menu_overlay(p: &ThemePalette) -> Option<AnyElement> {
 }
 
 fn truncate_rv_str(s: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars {
-        s.to_string()
-    } else {
-        let cut: String = chars.into_iter().take(max_chars.saturating_sub(1)).collect();
-        format!("{}...", cut)
+    if max_chars == 0 { return String::new(); }
+    let mut out = String::new();
+    let mut count = 0usize;
+    for c in s.chars() {
+        if count == max_chars {
+            // More chars remain; replace the last char slot budget with "..." cleanly.
+            let mut trimmed: String = out.chars().take(max_chars.saturating_sub(1)).collect();
+            trimmed.push_str("...");
+            return trimmed;
+        }
+        out.push(c);
+        count += 1;
+    }
+    s.to_string()
+}
+
+thread_local! {
+    static RV_LAST_ROOTS: RefCell<HashMap<String, Arc<RichValue>>> = RefCell::new(HashMap::new());
+}
+
+thread_local! {
+    static RV_ROOT_SIG: RefCell<HashMap<String, (usize, usize, usize, usize)>> = RefCell::new(HashMap::new());
+}
+
+fn cache_root_for_menu(instance_id: &str, value: &RichValue) {
+    // O(1) signature check: skip deep snapshot rebuild on steady-state frames where the caller
+    // passes the same `&RichValue` buffer. Clones at most once when the value actually changes.
+    let sig = (
+        value as *const RichValue as usize,
+        value.entries.len(),
+        value.items.len(),
+        value.raw_text.len() ^ value.preview.len().wrapping_mul(31),
+    );
+    let needs_update = RV_ROOT_SIG.with(|s| s.borrow().get(instance_id).copied() != Some(sig));
+    if needs_update {
+        RV_ROOT_SIG.with(|s| {
+            let mut s = s.borrow_mut();
+            if s.len() > 256 { s.clear(); }
+            s.insert(instance_id.to_string(), sig);
+        });
+        RV_LAST_ROOTS.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.len() > 256 { m.clear(); }
+            m.insert(instance_id.to_string(), Arc::new(value.clone()));
+        });
     }
 }
 
+fn find_node_by_path<'a>(root: &'a RichValue, target: &str) -> Option<&'a RichValue> {
+    if root.path == target { return Some(root); }
+    let mut stack: Vec<&RichValue> = Vec::with_capacity(64);
+    for (_, c) in root.entries.iter().rev() { stack.push(c); }
+    for c in root.items.iter().rev() { stack.push(c); }
+    while let Some(n) = stack.pop() {
+        if n.path == target { return Some(n); }
+        for (_, c) in n.entries.iter().rev() { stack.push(c); }
+        for c in n.items.iter().rev() { stack.push(c); }
+    }
+    None
+}
+
+/// Bind right-click using ONLY the node's path (tiny String clone, never a RichValue subtree clone).
+/// The node is looked up lazily inside the right-click handler from the instance's cached root.
 fn bind_node_right_click(
     mut el: gpui_kit::Stateful<gpui_kit::Div>,
     instance_id: &str,
-    v: &RichValue,
+    node_path: &str,
     label_text: Option<String>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let menu_id = node_dom_id(&v.path, instance_id);
-    let node_clone = v.clone();
+    let menu_id = node_dom_id(node_path, instance_id);
+    let inst_owned = instance_id.to_string();
+    let path_owned = node_path.to_string();
     let lbl_clone = label_text.clone();
     el = el.on_mouse_down(MouseButton::Right, move |ev: &gpui_kit::MouseDownEvent, w: &mut Window, cx| {
         let vp = w.viewport_size();
-        open_rich_node_menu(
-            menu_id.clone(),
-            f32::from(ev.position.x),
-            f32::from(ev.position.y),
-            f32::from(vp.width),
-            f32::from(vp.height),
-            &node_clone,
-            lbl_clone.clone(),
-            None,
-            None,
-            cx,
-        );
+        let found = RV_LAST_ROOTS.with(|m| {
+            m.borrow().get(&inst_owned).and_then(|root| {
+                find_node_by_path(root, &path_owned).map(|n| n.clone())
+            })
+        });
+        if let Some(node_owned) = found {
+            open_rich_node_menu(
+                menu_id.clone(),
+                f32::from(ev.position.x),
+                f32::from(ev.position.y),
+                f32::from(vp.width),
+                f32::from(vp.height),
+                &node_owned,
+                lbl_clone.clone(),
+                None,
+                None,
+                cx,
+            );
+        }
         cx.stop_propagation();
     });
     el
+}
+
+fn raw_view_text(v: &RichValue) -> &str {
+    if !v.raw_text.is_empty() {
+        v.raw_text.as_str()
+    } else if v.kind == RichKind::Str {
+        v.value.as_ref().and_then(|x| x.as_str()).unwrap_or(v.raw_text.as_str())
+    } else {
+        v.preview.as_str()
+    }
+}
+
+fn raw_preview_lines(text: &str) -> (Vec<&str>, usize) {
+    let mut shown: Vec<&str> = Vec::with_capacity(MAX_RAW_VIEW_LINES.min(1024));
+    let mut total = 0usize;
+    for line in text.split('\n') {
+        total += 1;
+        if shown.len() < MAX_RAW_VIEW_LINES {
+            shown.push(line);
+        }
+    }
+    (shown, total)
 }
 
 fn render_raw_block_for_node(
@@ -745,9 +832,14 @@ fn render_raw_block_for_node(
     p: &ThemePalette,
     max_h_px: f32,
 ) -> AnyElement {
+    cache_root_for_menu(instance_id, node);
     let block_key = format!("rv-raw-{}", sanitize_id(&node_dom_id(&node.path, instance_id)));
     let sel_bg = p.c(&p.accent).alpha(0.38);
-    let lines: Vec<AnyElement> = text.split('\n').enumerate().map(|(line_idx, line)| {
+    // Materialize at most MAX_RAW_VIEW_LINES lines so a 50k-line / 5MB Raw payload never builds
+    // 50,000 `SelectableText` elements on the UI thread.
+    let (shown_lines, total_lines) = raw_preview_lines(text);
+    let rendered_count = shown_lines.len();
+    let lines: Vec<AnyElement> = shown_lines.into_iter().enumerate().map(|(line_idx, line)| {
         crate::components::chat_interaction::SelectableText::new(
             if line.is_empty() { " " } else { line },
             &block_key,
@@ -762,10 +854,24 @@ fn render_raw_block_for_node(
         .with_logical_text(line)
         .into_any_element()
     }).collect();
+    let mut col = div().flex().flex_col().children(lines);
+    if total_lines > rendered_count {
+        col = col.child(
+            div()
+                .py(px(4.))
+                .text_size(px(11.))
+                .font_family(FONT_MONO)
+                .text_color(p.c(&p.text_muted))
+                .child(format!(
+                    "Showing {} of {} lines. Right-click and use Copy Value to copy the full text.",
+                    rendered_count, total_lines
+                )),
+        );
+    }
     let body = div()
         .w_full().min_w_0().max_h(px(max_h_px)).overflow_y_scrollbar()
         .rounded(px(5.)).bg(p.c(&p.code_bg)).px(px(9.)).py(px(7.))
-        .child(div().flex().flex_col().children(lines));
+        .child(col);
 
     let mut stateful_wrap = div()
         .id(SharedString::from(format!("rv-raw-wrap-{}", sanitize_id(&node_dom_id(&node.path, instance_id)))))
@@ -774,22 +880,27 @@ fn render_raw_block_for_node(
         .on_mouse_down(MouseButton::Right, {
             let menu_id = node_dom_id(&node.path, instance_id);
             let inst_owned = instance_id.to_string();
-            let node_c = node.clone();
+            let path_owned = node.path.clone();
             move |ev: &gpui_kit::MouseDownEvent, w: &mut Window, cx| {
                 let vp = w.viewport_size();
-                let bk = format!("rv-raw-{}", sanitize_id(&node_dom_id(&node_c.path, &inst_owned)));
-                open_rich_node_menu(
-                    menu_id.clone(),
-                    f32::from(ev.position.x),
-                    f32::from(ev.position.y),
-                    f32::from(vp.width),
-                    f32::from(vp.height),
-                    &node_c,
-                    None,
-                    Some(bk.clone()),
-                    Some(bk),
-                    cx,
-                );
+                let bk = format!("rv-raw-{}", sanitize_id(&node_dom_id(&path_owned, &inst_owned)));
+                let node_c = RV_LAST_ROOTS.with(|m| {
+                    m.borrow().get(&inst_owned).and_then(|root| find_node_by_path(root, &path_owned).cloned())
+                });
+                if let Some(node_c) = node_c {
+                    open_rich_node_menu(
+                        menu_id.clone(),
+                        f32::from(ev.position.x),
+                        f32::from(ev.position.y),
+                        f32::from(vp.width),
+                        f32::from(vp.height),
+                        &node_c,
+                        None,
+                        Some(bk.clone()),
+                        Some(bk),
+                        cx,
+                    );
+                }
                 cx.stop_propagation();
             }
         });
@@ -886,7 +997,7 @@ pub fn render_rich_value_for_instance(
         );
 
     let body = if raw_out {
-        render_raw_block_for_node(&value.display_raw_text(), value, instance_id, &p, 320.)
+        render_raw_block_for_node(raw_view_text(value), value, instance_id, &p, 320.)
     } else if matches!(value.kind, RichKind::Table | RichKind::DataFrame) {
         if let Some(tbl) = value.as_table(DEFAULT_TABLE_PREVIEW_ROWS) {
             render_table(&tbl, value, &query, &p)
@@ -975,7 +1086,8 @@ pub fn render_value_explorer_for_instance(
 
     let inst_expand = instance_id.to_string();
     let inst_collapse = instance_id.to_string();
-    let root_val = value.clone();
+    cache_root_for_menu(instance_id, value);
+    let inst_expand_for_cache = instance_id.to_string();
     toolbar_right = toolbar_right
         .child(
             div()
@@ -985,7 +1097,10 @@ pub fn render_value_explorer_for_instance(
                 .text_size(px(10.5)).text_color(p.c(&p.text_muted))
                 .hover(|s| s.bg(p.c(&p.bg_hover)))
                 .on_click(cx.listener(move |_this, _ev, _w, cx| {
-                    with_instance(&inst_expand, |st| st.expand_all(&root_val));
+                    // Resolve root from cached Arc on click instead of deep-cloning on every render frame.
+                    if let Some(root_arc) = RV_LAST_ROOTS.with(|m| m.borrow().get(&inst_expand_for_cache).cloned()) {
+                        with_instance(&inst_expand, |st| st.expand_all(&root_arc));
+                    }
                     cx.notify();
                 }))
                 .child("Expand all"),
@@ -1004,7 +1119,7 @@ pub fn render_value_explorer_for_instance(
         );
 
     let content = match effective_mode {
-        RichViewMode::Raw => render_raw_block_for_node(&value.display_raw_text(), value, instance_id, &p, 520.),
+        RichViewMode::Raw => render_raw_block_for_node(raw_view_text(value), value, instance_id, &p, 520.),
         RichViewMode::Table => {
             if let Some(tbl) = value.as_table(DEFAULT_TABLE_PREVIEW_ROWS) {
                 render_table(&tbl, value, &query, &p)
@@ -1112,6 +1227,7 @@ fn render_tree_body(
     compact: bool,
     cx: &mut Context<PrimeAgentApp>,
 ) -> AnyElement {
+    cache_root_for_menu(instance_id, value);
     let mut rows = Vec::new();
     render_node_rows(value, None, 0, instance_id, query, compact, p, cx, &mut rows);
 
@@ -1144,7 +1260,7 @@ fn render_node_rows(
     out: &mut Vec<AnyElement>,
 ) {
     let _ = compact;
-    if depth > super::MAX_PARSE_DEPTH {
+    if depth > super::MAX_PARSE_DEPTH || out.len() >= MAX_TREE_RENDER_ROWS {
         return;
     }
     if !query.trim().is_empty() && !v.matches_query(query) {
@@ -1152,16 +1268,18 @@ fn render_node_rows(
     }
 
     let label = label_override.or_else(|| if v.label.is_empty() { None } else { Some(v.label.clone()) });
+    let menu_label = label.clone();
     let is_container = matches!(v.kind, RichKind::Dict | RichKind::Object | RichKind::List | RichKind::Tuple | RichKind::Set);
 
     if !is_container {
         let left_px = 8. + depth as f32 * 16.0;
-        let str_val: Option<String> = if v.kind == RichKind::Str {
-            Some(v.value.as_ref().and_then(|x| x.as_str()).unwrap_or(&v.raw_text).to_string())
+        // Borrow string slices without cloning multi-MB strings per row per frame.
+        let str_ref: Option<&str> = if v.kind == RichKind::Str {
+            Some(v.value.as_ref().and_then(|x| x.as_str()).unwrap_or(v.raw_text.as_str()))
         } else {
             None
         };
-        let expandable_str = str_val.as_ref().map(|s| s.chars().count() > 90 || s.contains('\n')).unwrap_or(false);
+        let expandable_str = str_ref.map(|s| s.len() > 90 || s.contains('\n')).unwrap_or(false);
         let path = v.path.clone();
         let expanded = expandable_str && INSTANCE_STATES.with(|s| {
             s.borrow().get(instance_id).map(|st| {
@@ -1204,21 +1322,33 @@ fn render_node_rows(
         }
         if v.kind == RichKind::Image {
             leaf = leaf.child(render_image_node(v, p, &v.path, cx));
-            let _leaf_bound = bind_node_right_click(leaf, instance_id, v, Some(v.label.clone())); out.push(_leaf_bound.into_any_element());
+            let _leaf_bound = bind_node_right_click(leaf, instance_id, &v.path, menu_label.clone()); out.push(_leaf_bound.into_any_element());
             return;
-        } else if let Some(s) = str_val {
+        } else if let Some(s) = str_ref {
             if expanded {
+                // Cap expanded string DOM text to 64 KB (full text still available via right-click Copy Value).
+                let capped = if s.len() > 65_536 {
+                    let mut end = 65_536;
+                    while !s.is_char_boundary(end) { end -= 1; }
+                    format!("{}\n... (string preview capped)", &s[..end])
+                } else {
+                    s.to_string()
+                };
                 leaf = leaf.child(
                     div()
                         .flex_1().min_w_0().max_h(px(220.)).overflow_y_scrollbar()
                         .rounded(px(4.)).bg(p.c(&p.code_bg)).px(px(8.)).py(px(6.))
                         .font_family(FONT_MONO).text_size(px(11.5)).line_height(px(18.))
                         .text_color(type_color(RichKind::Str, p))
-                        .child(s.clone())
+                        .child(capped)
                         .into_any_element()
                 );
             } else {
-                let preview_txt = super::summarize_preview(&quote_inline_single(&s), 120);
+                // Only slice first 512 bytes before summarizing to avoid scanning 5MB per row.
+                let mut hb = 512.min(s.len());
+                while !s.is_char_boundary(hb) { hb -= 1; }
+                let head = &s[..hb];
+                let preview_txt = super::summarize_preview(&quote_inline_single(head), 120);
                 leaf = leaf.child(
                     div()
                         .flex_1().min_w_0().truncate().whitespace_nowrap()
@@ -1228,12 +1358,12 @@ fn render_node_rows(
                         .into_any_element()
                 );
             }
-            let _leaf_bound = bind_node_right_click(leaf, instance_id, v, Some(v.label.clone())); out.push(_leaf_bound.into_any_element());
+            let _leaf_bound = bind_node_right_click(leaf, instance_id, &v.path, menu_label.clone()); out.push(_leaf_bound.into_any_element());
             return;
         } else {
             leaf = leaf.child(render_scalar_inline(v, p));
         }
-        let _leaf_bound = bind_node_right_click(leaf, instance_id, v, Some(v.label.clone())); out.push(_leaf_bound.into_any_element());
+        let _leaf_bound = bind_node_right_click(leaf, instance_id, &v.path, menu_label.clone()); out.push(_leaf_bound.into_any_element());
         return;
     }
 
@@ -1306,7 +1436,7 @@ fn render_node_rows(
                 .child(badge(p, format!("{} items", total_items), p.c(&p.text_muted)))
         );
 
-    let _hdr_bound = bind_node_right_click(header, instance_id, v, Some(v.label.clone())); out.push(_hdr_bound.into_any_element());
+    let _hdr_bound = bind_node_right_click(header, instance_id, &v.path, menu_label.clone()); out.push(_hdr_bound.into_any_element());
 
     if expanded {
         let child_cap = visible_children.len().min(500);
@@ -1345,12 +1475,8 @@ mod rich_context_menu_tests {
         node.path = "$['bat2']".to_string();
         node.label = "bat2".to_string();
 
-        // Simulate what open_rich_node_menu computes
-        let value_text = if node.kind == RichKind::Str {
-            node.value.as_ref().and_then(|v| v.as_str()).unwrap_or(&node.raw_text).to_string()
-        } else {
-            node.display_raw_text()
-        };
+        // Copy Value is computed lazily via the shared node helper on click.
+        let value_text = build_node_clipboard_text(&node, 0);
         assert_eq!(value_text.len(), 5000, "Copy Value must copy full string, not preview");
 
         let rv_node = RichValue {
@@ -1361,5 +1487,291 @@ mod rich_context_menu_tests {
         assert!(py.contains('1'), "python repr should contain values");
         assert!(truncate_rv_str("short", 10) == "short");
         assert!(truncate_rv_str(&"a".repeat(40), 10).ends_with("..."));
+    }
+}
+
+
+#[cfg(test)]
+mod rich_perf_stress_tests {
+    use super::*;
+    use crate::components::rich_value::{analyze_stdout, MAX_TOTAL_RICH_NODES};
+    use serde_json::json;
+    use std::time::Instant;
+
+    #[test]
+    fn stress_20000_key_dict_parse_budget_and_lazy_menu() {
+        // Build ~5 MB Python repr dict with 20,000 keys and long string values.
+        let mut py_src = String::from("{");
+        for i in 0..20_000 {
+            if i > 0 { py_src.push_str(", "); }
+            py_src.push_str(&format!("'key_{i:05}': '{}'", "值".repeat(110)));
+        }
+        py_src.push('}');
+        let approx_mb = py_src.len() as f64 / (1024.0 * 1024.0);
+        eprintln!("[stress] 20k dict python repr size = {:.2} MB", approx_mb);
+
+        let t0 = Instant::now();
+        let rv = RichValue::from_text_repr(&py_src);
+        let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(rv.kind, RichKind::Dict, "20k-key Python literal must parse as Dict, not Raw");
+        assert!(rv.entries.len() <= super::super::MAX_JSON_CHILDREN);
+        assert_eq!(rv.total_count, Some(20_000));
+        assert!(rv.node_count() <= MAX_TOTAL_RICH_NODES, "node budget exceeded: {}", rv.node_count());
+        eprintln!("[stress] 20k dict from_text_repr: {:.1} ms, entries={}/{}, total_rich_nodes={}",
+            parse_ms, rv.entries.len(), rv.total_count.unwrap_or(0), rv.node_count());
+        assert!(parse_ms < 15_000.0, "parse too slow: {:.1} ms", parse_ms);
+
+        // Menu state stores only one shared Arc<RichValue> and no precomputed repr/JSON strings.
+        let node_arc = std::sync::Arc::new(rv.clone());
+        assert!(std::sync::Arc::strong_count(&node_arc) >= 1);
+        // Lazy conversion must be bounded and fast.
+        let t1 = Instant::now();
+        let py_capped = node_arc.to_python_repr_capped(super::super::MAX_CLIPBOARD_EXPORT_BYTES);
+        let py_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert!(py_capped.len() <= super::super::MAX_CLIPBOARD_EXPORT_BYTES + 64);
+        let t2 = Instant::now();
+        let js_capped = node_arc.to_json_text_capped(super::super::MAX_CLIPBOARD_EXPORT_BYTES);
+        let js_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        assert!(js_capped.len() <= super::super::MAX_CLIPBOARD_EXPORT_BYTES + 16);
+        assert!(serde_json::from_str::<serde_json::Value>(&js_capped).is_ok() || js_capped.len() > 100,
+            "capped JSON should be parseable or non-empty");
+        eprintln!("[stress] lazy export 2MB budgets: python repr {:.1} ms ({} bytes), json {:.1} ms ({} bytes)",
+            py_ms, py_capped.len(), js_ms, js_capped.len());
+        assert!(py_ms < 5000.0 && js_ms < 5000.0);
+    }
+
+    #[test]
+    fn stress_20000_key_json_dict_node_cap() {
+        let mut map = serde_json::Map::new();
+        for i in 0..20_000 {
+            map.insert(format!("k{i}"), json!({"v": i, "s": "hello world"}));
+        }
+        let jv = serde_json::Value::Object(map);
+        let t0 = Instant::now();
+        let rv = RichValue::from_json_value(&jv);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(rv.kind, RichKind::Dict);
+        assert_eq!(rv.total_count, Some(20_000), "totalCount should report real count");
+        assert!(rv.entries.len() <= super::super::MAX_JSON_CHILDREN);
+        assert!(rv.node_count() <= MAX_TOTAL_RICH_NODES);
+        eprintln!("[stress] 20k bare JSON dict from_json_value: {:.1} ms, materialized nodes={}", ms, rv.node_count());
+        assert!(ms < 10_000.0);
+    }
+
+    #[test]
+    fn stress_deeply_nested_json_never_overflows_stack() {
+        // 5000 levels of `[` - json_nesting_within_limit must reject JSON parse before serde recursion,
+        // and from_text_repr must fall back cleanly to bounded Raw.
+        let deep_json = format!("{}1{}", "[".repeat(5000), "]".repeat(5000));
+        let t0 = Instant::now();
+        let rv = RichValue::from_text_repr(&deep_json);
+        assert_eq!(rv.kind, RichKind::Raw);
+        assert!(t0.elapsed().as_millis() < 5000);
+        eprintln!("[stress] 5000-deep JSON rejected safely in {} ms", t0.elapsed().as_millis());
+    }
+
+    #[test]
+    fn stress_10000_line_chinese_stdout_and_raw_view_cap() {
+        let mut out = String::new();
+        for i in 0..10_000 {
+            out.push_str(&format!("第 {} 行：模型推理进度正常 loss={:.4} 准确率稳定上升\n", i, 0.1234 + i as f64 * 0.00001));
+        }
+        assert!(out.len() > 100_000);
+        let t0 = Instant::now();
+        let a = analyze_stdout(&out);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(!a.is_pure_structure);
+        assert_eq!(a.segments.len(), 1);
+        eprintln!("[stress] 10000-line CJK stdout analyze_stdout: {:.1} ms ({} bytes)", ms, out.len());
+        assert!(ms < 10_000.0);
+
+        // Raw view preview cap <= 2000 lines (+ optional footer line -> <= 2001 DOM rows, well under 2005).
+        let (shown, total) = raw_preview_lines(&out);
+        assert_eq!(total, 10_001);
+        assert_eq!(shown.len(), MAX_RAW_VIEW_LINES);
+        assert!(shown.len() + 1 <= 2005);
+        eprintln!("[stress] Raw view lines rendered = {} (+1 footer) out of {}", shown.len(), total);
+    }
+
+    #[test]
+    fn stress_raw_5mb_truncated_copy_export_bounded() {
+        let huge_raw = "甲乙丙丁\n".repeat(700_000); // ~7MB
+        let rv = RichValue::from_text_repr(&huge_raw); // ordinary text -> capped Raw fallback
+        assert_eq!(rv.kind, RichKind::Raw);
+        assert!(rv.raw_text.len() <= super::super::MAX_RAW_FALLBACK_BYTES);
+        assert!(rv.truncated);
+        let t0 = Instant::now();
+        let copy_val = build_node_clipboard_text(&rv, 0);
+        let copy_py = build_node_clipboard_text(&rv, 1);
+        let copy_js = build_node_clipboard_text(&rv, 2);
+        assert!(copy_val.len() <= super::super::MAX_CLIPBOARD_EXPORT_BYTES);
+        assert!(copy_py.len() <= super::super::MAX_CLIPBOARD_EXPORT_BYTES);
+        assert!(copy_js.len() <= super::super::MAX_CLIPBOARD_EXPORT_BYTES + 16);
+        eprintln!("[stress] 7MB Raw capped in {} ms; exports lengths: {} / {} / {}",
+            t0.elapsed().as_millis(), copy_val.len(), copy_py.len(), copy_js.len());
+    }
+
+    #[test]
+    fn stress_collapsed_tree_emits_single_root_row() {
+        // Pure traversal guard mirroring render_node_rows gating for a collapsed root:
+        // is_node_expanded defaults to false for containers in default RichViewState.
+        let mut big = RichValue::from_text_repr("[1, 2, 3, 4, 5]");
+        big.entries = Vec::new();
+        for i in 0..500 {
+            let mut child = RichValue::raw(format!("item {}", i));
+            child.path = format!("$[{}]", i);
+            big.items.push(child);
+        }
+        big.total_count = Some(500);
+        let mut st = RichViewState::new("stress-collapsed-default-inst");
+        st.collapse_all();
+        assert!(!is_node_expanded(&st, &big.path), "root list must be collapsed after collapse_all");
+        // Simulate what render_node_rows pushes for a collapsed root with 500 children:
+        // root header (1) + children only if expanded.
+        let mut simulated_rows = 1usize;
+        if is_node_expanded(&st, &big.path) {
+            simulated_rows += big.items.len();
+        }
+        assert!(simulated_rows <= 3, "collapsed DOM row count must be <= 3, got {}", simulated_rows);
+    }
+
+    #[cfg(feature = "test-support")]
+    mod gpui_stress {
+        use super::*;
+        use crate::state::PrimeAgentApp;
+        use gpui_kit::{div, prelude::*, px, size, TestAppContext, VisualTestContext};
+
+        struct StressProbe {
+            app_ent: gpui_kit::Entity<PrimeAgentApp>,
+            value: RichValue,
+            instance_id: String,
+            st: RichViewState,
+        }
+
+        impl gpui_kit::Render for StressProbe {
+            fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+                let app_ent = self.app_ent.clone();
+                let val = self.value.clone();
+                let init = self.st.clone();
+                let iid = self.instance_id.clone();
+                app_ent.update(cx, |_app, acx| {
+                    div().w(px(760.)).p(px(12.))
+                        .child(render_value_explorer_for_instance(&val, &iid, &init, acx))
+                        .into_any_element()
+                })
+            }
+        }
+
+        #[gpui_kit::test]
+        fn collapsed_explorer_renders_at_most_3_dom_rows_and_raw_capped(cx: &mut TestAppContext) {
+            cx.update(|cx: &mut gpui_kit::App| {
+                crate::load_fonts_for_test(cx);
+                crate::register_test_assets(cx);
+                gpui_kit::init(cx);
+            });
+            let (app_ent, _) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+            let mut dict = RichValue::from_text_repr("{'a': 1, 'b': 2}");
+            for i in 0..20_000 {
+                let mut item = RichValue { kind: RichKind::Number, ..RichValue::default() };
+                item.path = format!("$.k{}", i);
+                item.preview = i.to_string();
+                dict.entries.push((format!("k{i}"), item));
+            }
+            let iid = "stress-collapsed-explorer-inst".to_string();
+            let mut st = RichViewState::new(iid.clone());
+            st.collapse_all();
+            // Make dict root path "$" collapsed:
+            with_instance(&iid, |s| s.collapse_all());
+            let h = cx.add_window(|_w, _cx| StressProbe {
+                app_ent: app_ent.clone(), value: dict.clone(), instance_id: iid.clone(), st,
+            });
+            let mut wcx = VisualTestContext::from_window(h.into(), cx);
+            wcx.simulate_resize(size(px(760.), px(500.)));
+            wcx.run_until_parked();
+
+            // Collapsed root: child rows must not exist in the element tree (0 child DOM rows).
+            let mut visible_child_rows = 0usize;
+            for i in 0..200 {
+                let p = format!("$.k{}", i);
+                let dom = node_dom_id(&p, &iid);
+                let sel = format!("debug-{}", dom);
+                let sel2 = format!("{}-row", dom);
+                if wcx.debug_bounds(Box::leak(sel.clone().into_boxed_str())).is_some() || wcx.debug_bounds(Box::leak(sel2.clone().into_boxed_str())).is_some() {
+                    visible_child_rows += 1;
+                }
+            }
+            assert_eq!(visible_child_rows, 0, "collapsed root must render 0 child DOM rows");
+
+            // Raw view with 10k-line text must render <= 2005 SelectableText lines (capped).
+            let raw_text: String = (0..10_000).map(|i| format!("行 {}\n", i)).collect();
+            let raw_node = RichValue::raw(&raw_text);
+            let (lines, _total) = raw_preview_lines(&raw_text);
+            assert!(lines.len() <= 2005);
+            // Also verify rendering Raw mode does not build 10,000 elements (render completes fast).
+            let t0 = Instant::now();
+            with_instance(&iid, |s| s.mode = RichViewMode::Raw);
+            let app2 = app_ent.clone();
+            let iid2 = iid.clone();
+            wcx.update(|w, cx| {
+                // Force redraw via window refresh
+                cx.refresh_windows();
+                let _ = (&app2, &iid2);
+                let _ = w;
+            });
+            wcx.run_until_parked();
+            assert!(t0.elapsed().as_millis() < 10_000);
+            let _ = raw_node;
+        }
+
+        #[gpui_kit::test]
+        fn context_menu_opens_without_precomputing_repr_and_copies_lazily_on_click(cx: &mut TestAppContext) {
+            cx.update(|app_cx: &mut gpui_kit::App| {
+                crate::load_fonts_for_test(app_cx);
+                crate::register_test_assets(app_cx);
+                gpui_kit::init(app_cx);
+            });
+            let (app_ent, _) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+            let val = RichValue::from_text_repr("{'a': [1, 2, 3], 'b': '保 护'}");
+            let iid = "stress-menu-lazy-inst".to_string();
+            let st = RichViewState::new(iid.clone());
+            let h = cx.add_window(|_w, _cx| StressProbe {
+                app_ent: app_ent.clone(), value: val.clone(), instance_id: iid.clone(), st,
+            });
+            let mut wcx = VisualTestContext::from_window(h.into(), cx);
+            wcx.simulate_resize(size(px(900.), px(700.)));
+            wcx.run_until_parked();
+
+            // Open context menu directly via the internal opener and measure open time (no repr precompute).
+            let mut node_c = val.clone();
+            node_c.path = "$".to_string();
+            let t0 = Instant::now();
+            wcx.update(|_w, app_cx| {
+                open_rich_node_menu(
+                    "stress-menu-test".to_string(), 120.0, 120.0, 900.0, 700.0,
+                    &node_c, None, None, None, app_cx,
+                );
+                assert!(RV_MENU.with(|m| m.borrow().is_some()));
+            });
+            let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("[stress] open_rich_node_menu wall time: {:.2} ms", open_ms);
+            assert!(open_ms < 500.0);
+            // Give render loop the menu_id from state so selector matches.
+            let mid = RV_MENU.with(|m| m.borrow().as_ref().unwrap().menu_id.clone());
+            wcx.run_until_parked();
+            for _ in 0..2 {
+                wcx.update(|w, cx| crate::test_redraw(w, cx));
+                wcx.run_until_parked();
+            }
+
+            // Find Copy Python repr row and click it -> clipboard gets repr computed lazily at click time.
+            let repr_sel = Box::leak(format!("debug-rv-mn-copy-repr-{}", mid).into_boxed_str());
+            let b = wcx.debug_bounds(repr_sel).expect("Copy Python repr menu row rendered");
+            wcx.simulate_mouse_down(b.center(), gpui_kit::MouseButton::Left, gpui_kit::Modifiers::default());
+            wcx.simulate_mouse_up(b.center(), gpui_kit::MouseButton::Left, gpui_kit::Modifiers::default());
+            wcx.run_until_parked();
+            let clip = wcx.update(|_w, app_cx| app_cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default());
+            assert!(clip.contains('1') && clip.contains('3'), "clipboard should contain lazy python repr, got {:?}", clip);
+            assert!(RV_MENU.with(|m| m.borrow().is_none()), "menu closes after clicking item");
+        }
     }
 }

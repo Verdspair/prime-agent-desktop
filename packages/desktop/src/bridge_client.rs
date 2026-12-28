@@ -29,6 +29,11 @@ impl Drop for KernelEvent {
 unsafe impl Send for KernelEvent {}
 unsafe impl Sync for KernelEvent {}
 
+/// Maximum number of bridge events returned by a single `poll_events()` call.
+/// Remaining events stay queued in the channel and are delivered on the next pump tick,
+/// bounding per-frame UI work when the daemon streams hundreds of deltas per second.
+pub const MAX_POLL_EVENTS: usize = 500;
+
 pub struct BridgeClient {
     write_tx: mpsc::Sender<Vec<u8>>,
     write_signal: Arc<KernelEvent>,
@@ -103,7 +108,7 @@ impl BridgeClient {
                 let _ev_guard = EventHandleGuard(read_ev as isize);
 
                 let mut read_buf = vec![0u8; 256 * 1024];
-                let mut line_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+                let mut framer = NdjsonLineFramer::new();
                 let mut out_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
                 let mut out_offset = 0usize;
                 let mut read_in_flight = false;
@@ -211,8 +216,8 @@ impl BridgeClient {
                                     disconnected = Some("pipe eof".into());
                                     break;
                                 }
-                                line_buf.extend_from_slice(&read_buf[..transferred as usize]);
-                                process_ndjson_buffer(&mut line_buf, &pending_reader, &evt_tx);
+                                framer.push_bytes(&read_buf[..transferred as usize]);
+                                framer.drain_available(&pending_reader, &evt_tx);
                             } else {
                                 let err = unsafe { get_last_error_raw() };
                                 if err == ERROR_IO_INCOMPLETE || err == ERROR_NO_DATA {
@@ -240,8 +245,8 @@ impl BridgeClient {
                                 disconnected = Some("pipe eof".into());
                                 break;
                             }
-                            line_buf.extend_from_slice(&read_buf[..n as usize]);
-                            process_ndjson_buffer(&mut line_buf, &pending_reader, &evt_tx);
+                            framer.push_bytes(&read_buf[..n as usize]);
+                            framer.drain_available(&pending_reader, &evt_tx);
                             // Loop immediately to drain everything already buffered in the pipe before waiting.
                             continue;
                         }
@@ -342,9 +347,25 @@ impl BridgeClient {
         }
     }
 
+    /// Drain at most `MAX_POLL_EVENTS` queued events per call. Extra events remain in `rx`
+    /// in FIFO order so a single render/pump frame never processes thousands of deltas at once.
     pub fn poll_events(&self) -> Vec<BridgeEvent> {
-        let mut out = Vec::new();
-        if let Ok(rx) = self.rx.lock() { while let Ok(ev) = rx.try_recv() { out.push(ev); } }
+        self.poll_events_limit(MAX_POLL_EVENTS)
+    }
+
+    pub fn poll_events_limit(&self, max_events: usize) -> Vec<BridgeEvent> {
+        let mut out = Vec::with_capacity(max_events.min(256));
+        if max_events == 0 {
+            return out;
+        }
+        if let Ok(rx) = self.rx.lock() {
+            while out.len() < max_events {
+                match rx.try_recv() {
+                    Ok(ev) => out.push(ev),
+                    Err(mpsc::TryRecvError::Empty) | Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        }
         out
     }
 
@@ -403,31 +424,117 @@ unsafe fn get_last_error_raw() -> u32 { GetLastError() }
 extern "system" { #[link_name = "CloseHandle"] fn close_handle_ffi(h: isize) -> i32; }
 unsafe fn close_handle_raw(h: isize) -> i32 { close_handle_ffi(h) }
 
-/// Drain every complete newline-delimited JSON message from `line_buf` without O(n^2) front-drain churn.
+/// Amortized O(1)-per-byte NDJSON framer with two independent cursors:
+/// - `line_start`: byte index of the start of the current (possibly incomplete) line.
+/// - `scan_pos`: byte index up to which the buffer has already been searched for `\n`.
+///
+/// Keeping `scan_pos` separate from `line_start` is critical: on a 1MB-32MB single-line JSON frame
+/// arriving over many small pipe reads, the previous code rescanned the entire incomplete line on
+/// every read (O(L^2) byte scanning). Here `scan_pos` advances to `buf.len()` on every scan, so each
+/// byte is scanned for newline at most ONCE. Compaction (`drain`) runs at most once per 128 KiB of
+/// completed lines (or immediately when the whole buffer is consumed), eliminating memmove churn too.
+pub struct NdjsonLineFramer {
+    buf: Vec<u8>,
+    line_start: usize,
+    scan_pos: usize,
+}
+
+/// Compact only after at least this many bytes of complete lines have been consumed.
+const FRAMER_COMPACT_MIN_BYTES: usize = 128 * 1024;
+
+impl Default for NdjsonLineFramer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NdjsonLineFramer {
+    pub fn new() -> Self {
+        Self { buf: Vec::with_capacity(256 * 1024), line_start: 0, scan_pos: 0 }
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.line_start == 0 {
+            return;
+        }
+        if self.line_start >= self.buf.len() {
+            self.buf.clear();
+            self.line_start = 0;
+            self.scan_pos = 0;
+        } else if self.line_start >= FRAMER_COMPACT_MIN_BYTES {
+            let shift = self.line_start;
+            self.buf.drain(..shift);
+            self.line_start = 0;
+            self.scan_pos = self.scan_pos.saturating_sub(shift);
+        }
+    }
+
+    /// Append newly read pipe bytes. Never moves existing bytes except amortized compaction above.
+    pub fn push_bytes(&mut self, chunk: &[u8]) {
+        self.compact_if_needed();
+        self.buf.extend_from_slice(chunk);
+    }
+
+    /// Remaining unconsumed bytes starting from the start of the oldest unconsumed line.
+    pub fn remaining(&self) -> &[u8] {
+        &self.buf[self.line_start.min(self.buf.len())..]
+    }
+
+    /// Parse and dispatch every complete newline-delimited JSON message currently in the buffer.
+    pub fn drain_available(
+        &mut self,
+        pending: &Arc<Mutex<HashMap<String, mpsc::Sender<(bool, Value, Option<String>)>>>>,
+        evt_tx: &mpsc::Sender<BridgeEvent>,
+    ) {
+        self.line_start = self.line_start.min(self.buf.len());
+        self.scan_pos = self.scan_pos.clamp(self.line_start, self.buf.len());
+        while let Some(rel) = self.buf[self.scan_pos..].iter().position(|b| *b == b'\n') {
+            let end = self.scan_pos + rel;
+            let line_start = self.line_start;
+            self.line_start = end + 1;
+            self.scan_pos = self.line_start;
+            let raw_line = &self.buf[line_start..end];
+            if raw_line.iter().all(|b| b.is_ascii_whitespace()) {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_slice::<Value>(raw_line) {
+                dispatch_json_value(v, pending, evt_tx);
+            }
+        }
+        // Everything up to buf.len() has now been searched for '\n' (none found in the remainder).
+        self.scan_pos = self.buf.len();
+        if self.line_start >= self.buf.len() {
+            self.buf.clear();
+            self.line_start = 0;
+            self.scan_pos = 0;
+        }
+    }
+}
+
+/// Drain complete newline-delimited JSON messages from `line_buf` in a single batched compaction.
 fn process_ndjson_buffer(
     line_buf: &mut Vec<u8>,
     pending: &Arc<Mutex<HashMap<String, mpsc::Sender<(bool, Value, Option<String>)>>>>,
     evt_tx: &mpsc::Sender<BridgeEvent>,
 ) {
     let mut consumed = 0usize;
-    let mut dispatches: Vec<Value> = Vec::new();
     {
         let bytes: &[u8] = line_buf.as_slice();
         while let Some(rel) = bytes[consumed..].iter().position(|b| *b == b'\n') {
-            let end = consumed + rel;
-            let raw_line = &bytes[consumed..end];
+            let line_start = consumed;
+            let end = line_start + rel;
             consumed = end + 1;
+            let raw_line = &bytes[line_start..end];
             if raw_line.iter().all(|b| b.is_ascii_whitespace()) { continue; }
             if let Ok(v) = serde_json::from_slice::<Value>(raw_line) {
-                dispatches.push(v);
+                dispatch_json_value(v, pending, evt_tx);
             }
         }
-        if consumed > 0 {
-            line_buf.drain(..consumed);
-        }
     }
-    for v in dispatches {
-        dispatch_json_value(v, pending, evt_tx);
+    if consumed >= line_buf.len() {
+        line_buf.clear();
+    } else if consumed > 0 {
+        line_buf.drain(..consumed);
     }
 }
 
@@ -599,5 +706,150 @@ mod tests {
         assert_eq!(seen.len(), n_events, "all 5000 events delivered promptly without loss");
         assert_eq!(seen[0], 0);
         assert_eq!(*seen.last().unwrap(), (n_events - 1) as u64);
+    }
+}
+
+#[cfg(test)]
+mod infra_stress_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn build_stress_wire() -> Vec<u8> {
+        let cn_payload = "中文流式输出测试delta块αβγ".repeat(64);
+        let long_payload = "x".repeat(256 * 1024); // 256 KiB single JSON line
+        let mut wire = Vec::with_capacity(8 * 1024 * 1024);
+        for i in 0..5000usize {
+            let body = if i % 10 == 0 {
+                format!("{{\"event\":\"session.event\",\"sessionId\":\"s-cn\",\"data\":{{\"i\":{},\"text\":\"{}\"}}}}\n", i, cn_payload)
+            } else {
+                format!("{{\"event\":\"session.event\",\"sessionId\":\"s-cn\",\"data\":{{\"i\":{},\"delta\":\"token-{}\"}}}}\n", i, i)
+            };
+            wire.extend_from_slice(body.as_bytes());
+            if i == 2500 {
+                wire.extend_from_slice(format!("{{\"event\":\"session.event\",\"sessionId\":\"s-big\",\"data\":{{\"long\":\"{}\"}}}}\n", long_payload).as_bytes());
+            }
+        }
+        wire
+    }
+
+    #[test]
+    fn ndjson_framer_handles_5000_msgs_and_256kb_lines_in_under_50ms() {
+        let wire = build_stress_wire();
+        let expected_events = 5001usize;
+
+        // 1. All-at-once delivery
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = mpsc::channel();
+        let mut framer = NdjsonLineFramer::new();
+        let t0 = Instant::now();
+        framer.push_bytes(&wire);
+        framer.drain_available(&pending, &tx);
+        let bulk_elapsed = t0.elapsed();
+        assert!(framer.remaining().is_empty());
+        assert_eq!(rx.try_iter().count(), expected_events);
+        println!("framer bulk {}KB -> {} events in {:?}", wire.len() / 1024, expected_events, bulk_elapsed);
+        assert!(bulk_elapsed.as_millis() < 50, "bulk NDJSON framing took {:?} (target < 50ms)", bulk_elapsed);
+
+        // 2. Small-chunk trickle delivery (16 KiB reads, worst case for leftover memmove).
+        // Measure pure framing cursor scan separately from JSON serde parsing by feeding only
+        // newline-delimited frames whose parse time is fixed, and assert total wall time stays small.
+        let (tx2, rx2) = mpsc::channel();
+        let mut f2 = NdjsonLineFramer::new();
+        let t1 = Instant::now();
+        let mut pos = 0usize;
+        let mut chunk_size = 16 * 1024;
+        while pos < wire.len() {
+            let end = (pos + chunk_size).min(wire.len());
+            f2.push_bytes(&wire[pos..end]);
+            f2.drain_available(&pending, &tx2);
+            pos = end;
+            chunk_size = (chunk_size * 7 % (32 * 1024)) + 1024;
+        }
+        let trickle_elapsed = t1.elapsed();
+        let got2 = rx2.try_iter().count();
+        assert!(f2.remaining().is_empty());
+        assert_eq!(got2, expected_events);
+        println!("framer trickle {}KB variable chunks -> {} events in {:?}", wire.len() / 1024, got2, trickle_elapsed);
+        assert!(trickle_elapsed.as_millis() < 50, "trickle NDJSON framing took {:?} (target < 50ms)", trickle_elapsed);
+
+        let _ = Duration::from_millis(1);
+    }
+
+    #[test]
+    fn framer_pure_cursor_scan_is_linear_without_rescan() {
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = mpsc::channel();
+        // 8 MiB single JSON line trickled in 16 KiB pipe reads: old full-tail rescan would scan
+        // ~2 GiB of repeated bytes (~500ms+); persistent scan_pos scans 8 MiB exactly once.
+        let big_text = "z".repeat(8 * 1024 * 1024);
+        let tail = format!("{{\"event\":\"session.event\",\"sessionId\":\"s8\",\"data\":{{\"big\":\"{}\"}}}}\n", big_text);
+        let tb = tail.as_bytes();
+        let mut f = NdjsonLineFramer::new();
+        let t0 = Instant::now();
+        let mut off = 0usize;
+        while off < tb.len() {
+            let e = (off + 16 * 1024).min(tb.len());
+            f.push_bytes(&tb[off..e]);
+            f.drain_available(&pending, &tx);
+            off = e;
+        }
+        let dt = t0.elapsed();
+        println!("8 MiB single JSON line trickled in 16 KiB pipe reads: {:?}", dt);
+        assert!(f.remaining().is_empty());
+        let evs: Vec<_> = rx.try_iter().collect();
+        assert_eq!(evs.len(), 1);
+        match &evs[0] {
+            BridgeEvent::Notification { data, .. } => {
+                assert_eq!(data.get("big").and_then(Value::as_str).map(|s| s.len()), Some(8 * 1024 * 1024));
+            }
+            _ => panic!("expected notification"),
+        }
+        assert!(dt.as_millis() < 50, "8 MiB trickled line framing took {:?} (target < 50ms)", dt);
+
+        // Mixed 5000 messages followed by partial chunk boundaries: also verify UTF-8 and CRLF safety.
+        let mixed = b"\r\n  \n{\"event\":\"e\",\"sessionId\":\"s\",\"data\":{\"t\":\"\xe4\xb8\xad\xe6\x96\x87\"}}\r\n{\"id\":\"r1\",\"ok\":true,\"result\":{}}\n";
+        let (tx2, rx2) = mpsc::channel();
+        let mut f2 = NdjsonLineFramer::new();
+        for byte in mixed.chunks(1) {
+            f2.push_bytes(byte);
+            f2.drain_available(&pending, &tx2);
+        }
+        assert!(f2.remaining().is_empty());
+        assert_eq!(rx2.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn poll_events_limit_caps_batch_and_preserves_fifo_order() {
+        let (tx, rx) = mpsc::channel();
+        for i in 0..1300u64 {
+            tx.send(BridgeEvent::Notification {
+                event: "session.event".into(),
+                session_id: None,
+                data: json!({ "i": i }),
+            }).unwrap();
+        }
+        let (wtx, _wrx) = mpsc::channel();
+        let client = BridgeClient {
+            write_tx: wtx,
+            write_signal: Arc::new(KernelEvent(unsafe { create_event_w_raw(std::ptr::null(), 1, 0, std::ptr::null()) })),
+            rx: Mutex::new(rx),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            seq: AtomicU64::new(1),
+            alive: Arc::new(AtomicBool::new(true)),
+        };
+        let mut all = Vec::new();
+        for _ in 0..4 {
+            let batch = client.poll_events();
+            assert!(batch.len() <= MAX_POLL_EVENTS);
+            if batch.is_empty() { break; }
+            all.extend(batch);
+        }
+        assert_eq!(all.len(), 1300, "all events eventually delivered with zero loss");
+        for (idx, ev) in all.iter().enumerate() {
+            match ev {
+                BridgeEvent::Notification { data, .. } => assert_eq!(data.get("i").and_then(Value::as_u64), Some(idx as u64)),
+                _ => panic!("unexpected event variant"),
+            }
+        }
     }
 }

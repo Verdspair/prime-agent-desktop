@@ -1,0 +1,805 @@
+//! Independent crash & panic diagnostics: breadcrumbs, redacted log bundles, and one-click GitHub Issue reporting.
+//!
+//! Design notes (researched from Zed / VS Code / Sentry practices):
+//! - Never overwrite previous crash logs: append-only rotating-safe log files under `%LOCALAPPDATA%\Prime Agent Desktop\crash-reports`
+//!   with fallback to `%TEMP%` (works even if the install folder is read-only).
+//! - Keep a thread-safe ring buffer of the last 32 user/action breadcrumbs so a crash report explains WHAT led to it.
+//! - Redact PII (user profile folder name, API tokens such as sk-*, ghp_*, bearer tokens) before exporting or opening GitHub.
+//! - Never panic inside panic handling or diagnostics collection: all file/process operations are best-effort.
+//!
+//! No emoji and no middle-dot characters are used in any user-facing strings.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use serde_json::json;
+
+pub const GITHUB_ISSUES_NEW_URL: &str = "https://github.com/nkanf-dev/prime-agent-desktop/issues/new";
+
+/// Max URL length we pass to `cmd /c start` for a pre-filled GitHub issue (Windows safe margin).
+pub const MAX_ISSUE_URL_LEN: usize = 6400;
+const MAX_BREADCRUMBS: usize = 32;
+const LOG_TAIL_BYTES: u64 = 200 * 1024; // 200 KB per log tail in export bundles
+
+#[derive(Clone, Serialize)]
+pub struct Breadcrumb {
+    pub unix_ms: u64,
+    pub category: String,
+    pub summary: String,
+}
+
+struct CrumbRing {
+    items: VecDeque<Breadcrumb>,
+}
+
+fn crumb_ring() -> &'static Mutex<CrumbRing> {
+    static RING: OnceLock<Mutex<CrumbRing>> = OnceLock::new();
+    RING.get_or_init(|| Mutex::new(CrumbRing { items: VecDeque::new() }))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn now_secs() -> u64 {
+    now_ms() / 1000
+}
+
+fn format_local_timestamp() -> String {
+    let secs = now_secs();
+    let days = secs / 86400;
+    let tod = secs % 86400;
+    let (h, m, s) = (tod / 3600, (tod % 3600) / 60, tod % 60);
+    // Days since 1970-01-01 -> civil date (Howard Hinnant's algorithm)
+    let z = days as i64 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mth = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if mth <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", year, mth, d, h, m, s)
+}
+
+fn compact_stamp() -> String {
+    format_local_timestamp().replace(['-', ' '], "").replace(':', "")
+}
+
+/// Record a short breadcrumb for crash forensics (cheap and thread-safe, non-panicking).
+pub fn record_breadcrumb(category: &str, summary: &str) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Ok(mut r) = crumb_ring().lock() {
+            let crumb = Breadcrumb {
+                unix_ms: now_ms(),
+                category: category.to_string(),
+                summary: redact_text(&summary.chars().take(220).collect::<String>()),
+            };
+            if r.items.len() >= MAX_BREADCRUMBS {
+                r.items.pop_front();
+            }
+            r.items.push_back(crumb);
+        }
+    }));
+}
+
+fn breadcrumbs_snapshot() -> Vec<Breadcrumb> {
+    crumb_ring()
+        .lock()
+        .map(|r| r.items.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Replace user folder names and obvious API tokens with placeholders before sharing logs.
+pub fn redact_text(input: &str) -> String {
+    let mut out = input.to_string();
+
+    // Redact C:\Users\<name> and C:/Users/<name> and /Users/<name>
+    for prefix in ["C:\\Users\\", "c:\\users\\", "C:/Users/", "/Users/"] {
+        let mut search_from = 0usize;
+        while let Some(pos) = out[search_from..].find(prefix) {
+            let start = search_from + pos + prefix.len();
+            let tail = &out[start..];
+            let end_rel = tail
+                .find(|c: char| c == '\\' || c == '/' || c.is_whitespace() || c == '"' || c == '\'')
+                .unwrap_or(tail.len());
+            let name = &tail[..end_rel];
+            if !name.is_empty() && name != "<user>" {
+                out.replace_range(start..start + end_rel, "<user>");
+                search_from = start + "<user>".len();
+            } else {
+                search_from = start + 1;
+            }
+        }
+    }
+
+    // Redact common token prefixes: sk-, ghp_, github_pat_, xoxb-
+    for tok_prefix in ["sk-", "ghp_", "github_pat_", "xoxb-"] {
+        let mut from = 0usize;
+        while let Some(pos) = out[from..].find(tok_prefix) {
+            let s = from + pos;
+            let tail = &out[s..];
+            let end = tail
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                .unwrap_or(tail.len());
+            if end > tok_prefix.len() + 8 {
+                out.replace_range(s..s + end, &format!("{}<redacted>", tok_prefix));
+                from = s + tok_prefix.len() + 10;
+            } else {
+                from = s + tok_prefix.len();
+            }
+        }
+    }
+    out
+}
+
+fn crash_reports_dir() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let dir = PathBuf::from(local).join("Prime Agent Desktop").join("crash-reports");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
+    let fallback = std::env::temp_dir().join("prime-agent-desktop-crash-reports");
+    let _ = std::fs::create_dir_all(&fallback);
+    fallback
+}
+
+pub fn panic_log_paths() -> Vec<PathBuf> {
+    let mut v = vec![
+        crash_reports_dir().join("panic.log"),
+        std::env::temp_dir().join("prime-agent-desktop-panic.log"),
+    ];
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let p = dir.join("panic-crash.log");
+            if p.exists() {
+                v.push(p);
+            }
+        }
+    }
+    v
+}
+
+/// Extract the real panic payload string (avoid Debug macro wrappers).
+pub fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+pub fn format_panic_report(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let loc = info
+        .location()
+        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_else(|| "<unknown location>".to_string());
+    let msg = panic_payload_message(info.payload());
+    let th = std::thread::current();
+    let tname = th.name().unwrap_or("<unnamed>");
+    let bt = std::backtrace::Backtrace::force_capture().to_string();
+    let crumbs = breadcrumbs_snapshot();
+    let mut crumb_lines = String::new();
+    for c in crumbs.iter().rev().take(12).rev() {
+        crumb_lines.push_str(&format!("  - [{}] {}\n", c.category, c.summary));
+    }
+    format!(
+        "=== PANIC {} unix={} thread={} ({:?}) ===\nlocation: {}\nmessage: {}\nrecent breadcrumbs:\n{}backtrace:\n{}\n\n",
+        format_local_timestamp(), now_secs(), tname, th.id(), loc, msg, crumb_lines, bt
+    )
+}
+
+pub fn append_panic_logs(report: &str) {
+    let redacted = redact_text(report);
+    for path in panic_log_paths() {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = f.write_all(redacted.as_bytes());
+            let _ = f.flush();
+        }
+    }
+}
+
+/// Best-effort synchronous app logging (non-panic events such as bridge disconnects or caught errors).
+pub fn append_event_log(category: &str, detail: &str) {
+    let line = format!("[{}] [{}] {}\n", format_local_timestamp(), category, redact_text(detail));
+    let dir = crash_reports_dir();
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("events.log")) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+fn read_tail(path: &Path, max_bytes: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let start = len.saturating_sub(max_bytes);
+        let _ = f.seek(SeekFrom::Start(start));
+        let mut buf = Vec::new();
+        if let Ok(n) = f.take(max_bytes).read_to_end(&mut buf) {
+            let mut s = String::from_utf8_lossy(&buf[..n]).into_owned();
+            if start > 0 {
+                if let Some(nl) = s.find('\n') { s = s[nl + 1..].to_string(); }
+            }
+            return redact_text(&s);
+        }
+    }
+    String::new()
+}
+
+fn find_bridge_log() -> Option<PathBuf> {
+    let p = std::env::temp_dir().join("pa-gui-bridge.log");
+    if p.exists() { Some(p) } else { None }
+}
+
+fn system_info_text(app_version: &str) -> String {
+    let user_name = std::env::var("USERNAME").unwrap_or_else(|_| "<unknown>".into());
+    let computer = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "<unknown>".into());
+    let proc_count = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let mut s = String::new();
+    s.push_str(&format!("App Version: {}\n", app_version));
+    s.push_str(&format!("OS: Windows (arch={})\n", std::env::consts::ARCH));
+    s.push_str(&format!("Logical CPUs: {}\n", proc_count));
+    s.push_str(&format!("Process PID: {}\n", std::process::id()));
+    s.push_str(&format!("Time: {}\n", format_local_timestamp()));
+    s.push_str(&format!("Report generated for: {} at {}\n", user_name, computer));
+    s
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportOutcome {
+    pub zip_path: String,
+    pub report_dir: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+fn run_powershell_no_window(script: &str, timeout_secs: u64) -> Result<String, String> {
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    // Run via child + poll loop with timeout so diagnostics never hang forever.
+    let mut child = cmd.spawn().map_err(|e| format!("failed to spawn powershell: {e}"))?;
+    let t0 = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                let mut out = String::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
+                }
+                return Ok(out);
+            }
+            Ok(None) => {
+                if t0.elapsed().as_secs() >= timeout_secs {
+                    let _ = child.kill();
+                    return Err("Compress-Archive timed out".into());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            Err(e) => return Err(format!("try_wait failed: {e}")),
+        }
+    }
+}
+
+/// Build report.json and sidecar logs into a fresh folder and zip it via PowerShell Compress-Archive.
+/// Returns the created zip path. Runs synchronously; callers should run on a background thread.
+pub fn export_error_bundle_sync(
+    custom_note: &str,
+    extra_context: &serde_json::Value,
+    app_version: &str,
+) -> Result<ExportOutcome, String> {
+    record_breadcrumb("export", "User exported error log bundle");
+    let stamp = compact_stamp();
+    let base_dir = crash_reports_dir().join(format!("error-report-{}", stamp));
+    std::fs::create_dir_all(&base_dir).map_err(|e| format!("create dir failed: {e}"))?;
+
+    let mut all_panic_text = String::new();
+    for p in panic_log_paths() {
+        all_panic_text.push_str(&read_tail(&p, LOG_TAIL_BYTES));
+    }
+    let crumbs = breadcrumbs_snapshot();
+    let crumbs_json = serde_json::to_string_pretty(&crumbs).unwrap_or_else(|_| "[]".into());
+
+    // Extract the latest panic block (between last "=== PANIC " and end)
+    let last_panic_block = match all_panic_text.rfind("=== PANIC ") {
+        Some(idx) => &all_panic_text[idx..],
+        None => all_panic_text.as_str(),
+    };
+    let last_message = last_panic_block
+        .lines()
+        .find_map(|l| l.strip_prefix("message: ").map(|s| s.trim().to_string()))
+        .unwrap_or_else(|| "No fatal panic recorded (soft error or manual diagnostics export)".to_string());
+
+    let report_json = json!({
+        "schema_version": 1,
+        "exported_at": format_local_timestamp(),
+        "app_version": app_version,
+        "target": "x86_64-pc-windows-msvc",
+        "pid": std::process::id(),
+        "custom_note": custom_note,
+        "latest_panic_message": last_message,
+        "breadcrumbs": serde_json::from_str::<serde_json::Value>(&crumbs_json).unwrap_or(json!([])),
+        "context": extra_context,
+        "latest_panic_excerpt": last_panic_block,
+    });
+    std::fs::write(base_dir.join("report.json"), redact_text(&serde_json::to_string_pretty(&report_json).unwrap_or_default()))
+        .map_err(|e| format!("write report.json failed: {e}"))?;
+    std::fs::write(base_dir.join("panic.log"), if all_panic_text.is_empty() { "(no panic.log records found)\n".to_string() } else { all_panic_text })
+        .map_err(|e| format!("write panic.log failed: {e}"))?;
+    std::fs::write(base_dir.join("breadcrumbs.json"), crumbs_json)
+        .map_err(|e| format!("write breadcrumbs failed: {e}"))?;
+    std::fs::write(base_dir.join("system-info.txt"), system_info_text(app_version))
+        .map_err(|e| format!("write system-info failed: {e}"))?;
+
+    if let Some(blog) = find_bridge_log() {
+        let tail = read_tail(&blog, LOG_TAIL_BYTES);
+        if !tail.is_empty() {
+            let _ = std::fs::write(base_dir.join("bridge.log"), tail);
+        }
+    }
+    let ev_tail = read_tail(&crash_reports_dir().join("events.log"), LOG_TAIL_BYTES);
+    if !ev_tail.is_empty() {
+        let _ = std::fs::write(base_dir.join("events.log"), ev_tail);
+    }
+
+    // Export to Desktop when available, else crash_reports_dir
+    let out_dir = std::env::var_os("USERPROFILE")
+        .map(|u| PathBuf::from(u).join("Desktop"))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(crash_reports_dir);
+    let zip_path = out_dir.join(format!("prime-agent-desktop-error-report-{}.zip", stamp));
+    let ps = format!(
+        "$ErrorActionPreference='Stop'; Compress-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+        ps_escape(&base_dir.to_string_lossy()),
+        ps_escape(&zip_path.to_string_lossy())
+    );
+    run_powershell_no_window(&ps, 30)?;
+    if !zip_path.exists() {
+        return Err("Compress-Archive completed but zip file was not created".into());
+    }
+    Ok(ExportOutcome {
+        zip_path: zip_path.to_string_lossy().into_owned(),
+        report_dir: base_dir.to_string_lossy().into_owned(),
+        ok: true,
+        message: format!("Exported error bundle: {}", zip_path.to_string_lossy()),
+    })
+}
+
+fn ps_escape(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+/// Reveal the exported zip file in Explorer (selected) using native Shell API (reliable on Win11).
+pub fn reveal_in_explorer(path: &str) {
+    crate::components::path_pills::open_path_location(path, false, false);
+}
+
+/// Open the crash reports folder in Explorer.
+pub fn open_crash_logs_folder() {
+    let dir = crash_reports_dir().to_string_lossy().into_owned();
+    crate::components::path_pills::open_path_location(&dir, true, false);
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3 / 2);
+    for b in s.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(*b as char),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+/// Build a pre-filled GitHub Issue URL plus a full Markdown body (for clipboard backup when URL is truncated).
+pub fn build_github_issue_payload(
+    app_version: &str,
+    custom_note: &str,
+    extra_context: &serde_json::Value,
+) -> (String, String, bool) {
+    let mut all_panic_text = String::new();
+    for p in panic_log_paths() {
+        all_panic_text.push_str(&read_tail(&p, 120 * 1024));
+    }
+    let last_block = match all_panic_text.rfind("=== PANIC ") {
+        Some(idx) => &all_panic_text[idx..],
+        None => all_panic_text.as_str(),
+    };
+    let has_panic = !all_panic_text.trim().is_empty();
+
+    let first_msg = last_block
+        .lines()
+        .find_map(|l| l.strip_prefix("message: ").map(|s| s.trim().to_string()))
+        .unwrap_or_else(|| "Diagnostics report / error report".to_string());
+    let title_short: String = redact_text(&first_msg).chars().take(90).collect();
+
+    let crumbs = breadcrumbs_snapshot();
+    let mut crumb_md = String::new();
+    for c in crumbs.iter().rev().take(15).rev() {
+        crumb_md.push_str(&format!("- `{}`: {}\n", c.category, c.summary));
+    }
+    let bt = last_block.lines().skip_while(|l| !l.starts_with("backtrace:")).collect::<Vec<_>>().join("\n");
+    let bt_capped: String = bt.chars().take(6000).collect();
+    let ctx_str = serde_json::to_string_pretty(extra_context).unwrap_or_default();
+
+    let full_body = format!(
+        "### Environment\n- Version: {}\n- OS: Windows x64\n- Time: {}\n\n### Notes\n{}\n\n### Context\n```json\n{}\n```\n\n### Recent Actions (breadcrumbs)\n{}\n\n<details>\n<summary>Latest panic / error details</summary>\n\n```\n{}\n```\n</details>\n",
+        app_version, format_local_timestamp(), if custom_note.trim().is_empty() { "(user did not add a note)" } else { custom_note }, ctx_str, crumb_md, redact_text(if last_block.is_empty() { "(no fatal panic log found)" } else { last_block })
+    );
+    let _ = bt_capped;
+
+    let title = if has_panic {
+        format!("[Crash Report] {}", title_short)
+    } else {
+        format!("[Bug Report] {} - {}", app_version, redact_text(&title_short)).chars().take(100).collect::<String>()
+    };
+
+    // Fit URL within MAX_ISSUE_URL_LEN by truncating body if needed
+    let mut body_for_url = full_body.clone();
+    let mut truncated = false;
+    loop {
+        let url = format!(
+            "{}?title={}&body={}",
+            GITHUB_ISSUES_NEW_URL,
+            url_encode(&title),
+            url_encode(&body_for_url)
+        );
+        if url.len() <= MAX_ISSUE_URL_LEN || body_for_url.chars().count() < 300 {
+            let clipped_note = if truncated {
+                "\n\n> Note: Stack log truncated to fit URL limit. The full report has been copied to your clipboard. Please paste it here or attach the exported zip file.\n"
+            } else {
+                ""
+            };
+            return (url, format!("{}{}", full_body, clipped_note), truncated);
+        }
+        truncated = true;
+        let cur_chars: Vec<char> = body_for_url.chars().collect();
+        let next_len = cur_chars.len() * 4 / 5;
+        body_for_url = cur_chars.into_iter().take(next_len).collect::<String>() + "\n... (truncated)";
+    }
+}
+
+/// Open the pre-filled GitHub issue in the default browser without spawning a visible console window.
+pub fn open_github_issue_url(url: &str) {
+    let mut cmd = std::process::Command::new("cmd.exe");
+    cmd.args(["/c", "start", "", url]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let _ = cmd.spawn();
+}
+
+/// Check whether any crash reports exist on disk (to show a gentle hint in Settings > About).
+pub fn has_crash_history() -> bool {
+    for p in panic_log_paths() {
+        if p.exists() && p.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+            return true;
+        }
+    }
+    false
+}
+
+/// UI state store for Settings > About Diagnostics card actions.
+#[derive(Default, Clone)]
+pub struct DiagnosticsUiState {
+    pub busy_exporting: bool,
+    pub last_status_message: String,
+    pub last_exported_zip: Option<String>,
+    pub last_full_issue_body: String,
+    pub dismiss_crash_hint: bool,
+}
+
+fn diag_ui() -> &'static Mutex<DiagnosticsUiState> {
+    static D: OnceLock<Mutex<DiagnosticsUiState>> = OnceLock::new();
+    D.get_or_init(|| Mutex::new(DiagnosticsUiState::default()))
+}
+
+pub fn diagnostics_ui_snapshot() -> DiagnosticsUiState {
+    diag_ui().lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+/// Trigger background export and write status into DiagnosticsUiState. Returns immediately.
+pub fn start_export_error_bundle(app_version: &str, note: &str, extra_context: serde_json::Value) {
+    {
+        if let Ok(mut g) = diag_ui().lock() {
+            if g.busy_exporting { return; }
+            g.busy_exporting = true;
+            g.last_status_message = "Exporting error log bundle...".to_string();
+        }
+    }
+    let ver = app_version.to_string();
+    let note_s = note.to_string();
+    std::thread::spawn(move || {
+        let res = export_error_bundle_sync(&note_s, &extra_context, &ver);
+        if let Ok(mut g) = diag_ui().lock() {
+            g.busy_exporting = false;
+            match res {
+                Ok(out) => {
+                    g.last_exported_zip = Some(out.zip_path.clone());
+                    g.last_status_message = out.message;
+                    reveal_in_explorer(&out.zip_path);
+                }
+                Err(e) => {
+                    g.last_status_message = format!("Export failed: {}", e);
+                    append_event_log("export-error", &e);
+                }
+            }
+        }
+    });
+}
+
+/// Prepare GitHub issue URL + full body for clipboard, write clipboard via closure (so GPUI clipboard context works), then open browser.
+pub fn prepare_github_issue_for_ui(
+    app_version: &str,
+    note: &str,
+    extra_context: serde_json::Value,
+) -> (String, String) {
+    let (url, body, truncated) = build_github_issue_payload(app_version, note, &extra_context);
+    if let Ok(mut g) = diag_ui().lock() {
+        g.last_full_issue_body = body.clone();
+        g.last_status_message = if truncated {
+            "Issue page opened; full report copied to clipboard (URL was shortened). Paste it into the issue.".to_string()
+        } else {
+            "GitHub Issue page opened with pre-filled details.".to_string()
+        };
+    }
+    open_github_issue_url(&url);
+    (url, body)
+}
+
+pub fn dismiss_crash_history_hint() {
+    if let Ok(mut g) = diag_ui().lock() {
+        g.dismiss_crash_hint = true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Self-healing primitives: error-boundary isolation, poison-pill skip, circuit breaker
+// ---------------------------------------------------------------------------
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+struct FaultRecord {
+    window_start: Instant,
+    failures_in_window: u32,
+    last_summary: String,
+    last_at: Instant,
+    total_failures: u64,
+}
+
+fn fault_map() -> &'static Mutex<HashMap<String, FaultRecord>> {
+    static M: OnceLock<Mutex<HashMap<String, FaultRecord>>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+const FAULT_WINDOW_SECS: u64 = 30;
+const FAULT_QUARANTINE_THRESHOLD: u32 = 12;
+
+/// Outcome of a self-healing guarded operation.
+#[derive(Debug, PartialEq, Eq)]
+pub enum HealOutcome<T> {
+    Ok(T),
+    /// Transient failure: skipped once, next frame will retry normally (self-heals).
+    TransientRetry { summary: String },
+    /// Persistent failure (>= threshold failures inside window): skip rendering heavy view this time,
+    /// caller should render a cheap fallback (plain text / summary) instead of crashing.
+    FallbackRecommended { summary: String },
+}
+
+/// Run a fallible UI/render/queue closure with panic isolation and poison-pill suppression.
+/// - Never propagates panic across GPUI FFI boundaries.
+/// - Records breadcrumbs and deduplicated fault stats automatically.
+/// - Returns `FallbackRecommended` only when the same `key` repeatedly panics (poison-pill guard).
+pub fn run_guarded<T, F>(key: &str, category: &str, f: F) -> HealOutcome<T>
+where
+    F: FnOnce() -> T,
+{
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    match res {
+        Ok(v) => {
+            // On success after prior failures, heal/reset record so recovery is natural.
+            if let Ok(mut m) = fault_map().lock() {
+                if let Some(rec) = m.get_mut(key) {
+                    if rec.failures_in_window > 0 && rec.last_at.elapsed() < Duration::from_secs(10) {
+                        rec.failures_in_window = rec.failures_in_window.saturating_sub(1);
+                    }
+                }
+            }
+            HealOutcome::Ok(v)
+        }
+        Err(payload) => {
+            let msg = panic_payload_message(payload.as_ref());
+            let short_msg = redact_text(&msg.chars().take(200).collect::<String>());
+            let summary = format!("{}: {}", key, short_msg);
+            let mut need_fallback = false;
+            if let Ok(mut m) = fault_map().lock() {
+                let now = Instant::now();
+                let rec = m.entry(key.to_string()).or_insert_with(|| FaultRecord {
+                    window_start: now,
+                    failures_in_window: 0,
+                    last_summary: String::new(),
+                    last_at: now,
+                    total_failures: 0,
+                });
+                if now.duration_since(rec.window_start) > Duration::from_secs(FAULT_WINDOW_SECS) {
+                    rec.window_start = now;
+                    rec.failures_in_window = 0;
+                }
+                rec.failures_in_window += 1;
+                rec.total_failures += 1;
+                rec.last_at = now;
+                rec.last_summary = summary.clone();
+                need_fallback = rec.failures_in_window >= FAULT_QUARANTINE_THRESHOLD;
+
+                // Log first failure and every threshold multiple only (prevent log flooding)
+                let n = rec.failures_in_window;
+                if n == 1 || n % FAULT_QUARANTINE_THRESHOLD == 0 {
+                    append_event_log(
+                        if need_fallback { "quarantined" } else { category },
+                        &format!("key={} count={} {}", key, n, short_msg),
+                    );
+                }
+            }
+            record_breadcrumb("self-heal", &summary);
+            if need_fallback {
+                HealOutcome::FallbackRecommended { summary }
+            } else {
+                HealOutcome::TransientRetry { summary }
+            }
+        }
+    }
+}
+
+/// Circuit breaker for automatic restarts / reconnect loops: allows at most `max_attempts`
+/// within `window`, preventing infinite crash-restart loops.
+pub struct RestartCircuitBreaker {
+    attempts: VecDeque<Instant>,
+    max_attempts: usize,
+    window: Duration,
+}
+
+impl RestartCircuitBreaker {
+    pub fn new(max_attempts: usize, window_secs: u64) -> Self {
+        Self {
+            attempts: VecDeque::new(),
+            max_attempts,
+            window: Duration::from_secs(window_secs),
+        }
+    }
+
+    pub fn try_acquire(&mut self, now: Instant) -> bool {
+        while let Some(&front) = self.attempts.front() {
+            if now.duration_since(front) > self.window {
+                self.attempts.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.attempts.len() >= self.max_attempts {
+            return false;
+        }
+        self.attempts.push_back(now);
+        true
+    }
+}
+
+/// In-flight operation lease with automatic expiry (prevents stuck flags when responses get lost).
+pub struct ExpiringLease {
+    expires_at: Instant,
+}
+
+impl ExpiringLease {
+    pub fn new(timeout_secs: u64) -> Self {
+        Self { expires_at: Instant::now() + Duration::from_secs(timeout_secs) }
+    }
+    pub fn is_active(&self) -> bool {
+        Instant::now() < self.expires_at
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_text_hides_user_profile_and_tokens() {
+        let input = r"C:\Users\alice\project\file.rs token=sk-1234567890abcdefghijkl ghp_abcdefgh12345678";
+        let out = redact_text(input);
+        assert!(out.contains(r"C:\Users\<user>\project\file.rs"), "profile name redacted: {out}");
+        assert!(!out.contains("alice"), "username removed: {out}");
+        assert!(!out.contains("sk-1234567890abcdefghijkl"), "sk token redacted: {out}");
+        assert!(!out.contains("ghp_abcdefgh12345678"), "ghp token redacted: {out}");
+    }
+
+    #[test]
+    fn breadcrumbs_ring_caps_and_orders() {
+        for i in 0..40 {
+            record_breadcrumb("test", &format!("step {}", i));
+        }
+        let snap = breadcrumbs_snapshot();
+        assert!(snap.len() <= MAX_BREADCRUMBS);
+        assert!(snap.last().unwrap().summary.contains("step 39"));
+    }
+
+    #[test]
+    fn github_issue_payload_url_is_bounded_and_encoded() {
+        let (url, body, _trunc) = build_github_issue_payload("0.9.8-desktop-3", "test note", &json!({"k": "v"}));
+        assert!(url.starts_with(GITHUB_ISSUES_NEW_URL));
+        assert!(url.len() <= MAX_ISSUE_URL_LEN + 64, "url len {} exceeds budget", url.len());
+        assert!(body.contains("test note"));
+        assert!(url.contains("body="));
+    }
+
+    #[test]
+    fn self_healing_transient_recovers_and_quarantines_persistent() {
+        let key = format!("ut-heal-{}", now_ms());
+        // 1 transient failure -> TransientRetry
+        let r1 = run_guarded(&key, "ut", || -> u32 { panic!("temporary glitch") });
+        assert!(matches!(r1, HealOutcome::TransientRetry { .. }));
+        // Subsequent success -> Ok, heals record
+        let r2 = run_guarded(&key, "ut", || 42u32);
+        assert_eq!(r2, HealOutcome::Ok(42));
+        // Push past threshold with failures
+        let mut saw_fallback = false;
+        for _ in 0..20 {
+            let r = run_guarded(&key, "ut", || -> u32 { panic!("persistent poison pill") });
+            if matches!(r, HealOutcome::FallbackRecommended { .. }) {
+                saw_fallback = true;
+                break;
+            }
+        }
+        assert!(saw_fallback, "repeated poison pill must trigger quarantine fallback");
+    }
+
+    #[test]
+    fn restart_circuit_breaker_stops_infinite_loops() {
+        let mut cb = RestartCircuitBreaker::new(3, 60);
+        let now = Instant::now();
+        assert!(cb.try_acquire(now));
+        assert!(cb.try_acquire(now));
+        assert!(cb.try_acquire(now));
+        assert!(!cb.try_acquire(now), "4th restart inside window must be blocked");
+        let later = now + Duration::from_secs(61);
+        assert!(cb.try_acquire(later), "after window expires restart allowed again");
+    }
+
+    #[test]
+    fn test_export_error_bundle_creates_valid_zip() {
+        let res = export_error_bundle_sync("unit-test export check", &json!({"source": "unit_test"}), "0.9.8-desktop-3-test");
+        assert!(res.is_ok(), "export must succeed: {:?}", res.err());
+        let out = res.unwrap();
+        assert!(Path::new(&out.zip_path).exists(), "zip must exist");
+        assert!(Path::new(&out.zip_path).metadata().unwrap().len() > 200, "zip must not be empty");
+        let base = PathBuf::from(&out.report_dir);
+        assert!(base.join("report.json").exists(), "report.json exists");
+        assert!(base.join("panic.log").exists(), "panic.log exists");
+        assert!(base.join("breadcrumbs.json").exists(), "breadcrumbs exists");
+        let rj = std::fs::read_to_string(base.join("report.json")).unwrap();
+        assert!(rj.contains("unit-test export check"), "custom note preserved in report.json");
+        let _ = std::fs::remove_file(&out.zip_path);
+        let _ = std::fs::remove_dir_all(&out.report_dir);
+    }
+}

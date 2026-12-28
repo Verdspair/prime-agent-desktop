@@ -1,6 +1,6 @@
 [package]
 name = "prime-agent-desktop"
-version = "0.9.8-desktop-2"
+version = "0.9.8-desktop-3"
 edition = "2021"
 
 [lib]

@@ -182,7 +182,7 @@ fn ensure_cs_input_in_app(window: &mut Window, cx: &mut App) -> Option<Entity<In
 }
 
 pub fn chat_search_is_open(leaf_id: &str) -> bool {
-    CS_UI.with(|u| u.borrow().open_for_leaf.as_deref() == Some(leaf_id))
+    CS_UI.with(|u| u.try_borrow().ok().map(|b| b.open_for_leaf.as_deref() == Some(leaf_id)).unwrap_or(false))
 }
 
 pub fn toggle_chat_search_for_leaf(leaf_id: &str, cx: &mut Context<PrimeAgentApp>) {
@@ -265,7 +265,7 @@ pub fn close_chat_search(cx: &mut Context<PrimeAgentApp>) {
 
 pub fn active_search_query_for_leaf(leaf_id: &str) -> String {
     CS_UI.with(|u| {
-        let b = u.borrow();
+        let Ok(b) = u.try_borrow() else { return String::new(); };
         if b.open_for_leaf.as_deref() == Some(leaf_id) {
             b.per_leaf.get(leaf_id).map(|s| s.query.clone()).unwrap_or_default()
         } else {
@@ -276,7 +276,7 @@ pub fn active_search_query_for_leaf(leaf_id: &str) -> String {
 
 pub fn active_selected_match_for_leaf(leaf_id: &str) -> Option<usize> {
     CS_UI.with(|u| {
-        let b = u.borrow();
+        let b = u.try_borrow().ok()?;
         if b.open_for_leaf.as_deref() == Some(leaf_id) {
             b.per_leaf.get(leaf_id).and_then(|s| s.matches.get(s.selected_match).copied())
         } else {
@@ -287,15 +287,20 @@ pub fn active_selected_match_for_leaf(leaf_id: &str) -> Option<usize> {
 
 /// Selected match ordinal (0-based) and total matches for the search bar label and scroll sync.
 pub fn selected_match_ordinal_for_leaf(leaf_id: &str) -> usize {
-    CS_UI.with(|u| u.borrow().per_leaf.get(leaf_id).map(|s| s.selected_match).unwrap_or(0))
+    CS_UI.with(|u| u.try_borrow().ok().and_then(|b| b.per_leaf.get(leaf_id).map(|s| s.selected_match)).unwrap_or(0))
 }
 
 /// Find case-insensitive match ranges in original string byte coordinates (char-boundary safe).
 pub fn find_text_match_ranges(text: &str, query: &str) -> Vec<Range<usize>> {
-    if query.trim().is_empty() || text.is_empty() {
+    find_text_match_ranges_with_needle(text, query, &query.trim().to_lowercase())
+}
+
+/// Same as `find_text_match_ranges`, but reuses an already-lowercased needle so callers that scan
+/// many segments in one frame do not reallocate the needle per segment.
+pub fn find_text_match_ranges_with_needle(text: &str, raw_query: &str, needle: &str) -> Vec<Range<usize>> {
+    if raw_query.trim().is_empty() || needle.is_empty() || text.is_empty() {
         return Vec::new();
     }
-    let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return Vec::new();
     }
@@ -428,17 +433,26 @@ fn block_search_text(b: &crate::mock::Block) -> String {
 /// Compute all match block indices for the query on this leaf. Stored per-leaf so multiple
 /// conversation panes never overwrite each other's navigation targets.
 pub fn compute_matches_for_leaf(leaf_id: &str, blocks: &[crate::mock::Block]) -> Vec<usize> {
-    let q = active_search_query_for_leaf(leaf_id).trim().to_lowercase();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        compute_matches_for_leaf_inner(leaf_id, blocks)
+    })).unwrap_or_default()
+}
+
+fn compute_matches_for_leaf_inner(leaf_id: &str, blocks: &[crate::mock::Block]) -> Vec<usize> {
+    let raw_q = active_search_query_for_leaf(leaf_id);
+    let q = raw_q.trim().to_lowercase();
     if chat_search_is_open(leaf_id) {
-        crate::components::code_vars::set_global_search_query(&active_search_query_for_leaf(leaf_id));
+        crate::components::code_vars::set_global_search_query(&raw_q);
     } else {
         crate::components::code_vars::set_global_search_query("");
     }
     if q.is_empty() {
         CS_UI.with(|u| {
-            let mut b = u.borrow_mut();
-            let st = b.per_leaf.entry(leaf_id.to_string()).or_default();
-            st.matches.clear();
+            if let Ok(mut b) = u.try_borrow_mut() {
+                if let Some(st) = b.per_leaf.get_mut(leaf_id) {
+                    st.matches.clear();
+                }
+            }
         });
         return Vec::new();
     }
@@ -449,11 +463,14 @@ pub fn compute_matches_for_leaf(leaf_id: &str, blocks: &[crate::mock::Block]) ->
         }
     }
     CS_UI.with(|u| {
-        let mut b = u.borrow_mut();
-        let st = b.per_leaf.entry(leaf_id.to_string()).or_default();
-        st.matches = matches.clone();
-        if st.selected_match >= matches.len() && !matches.is_empty() {
-            st.selected_match = 0;
+        if let Ok(mut b) = u.try_borrow_mut() {
+            let st = b.per_leaf.entry(leaf_id.to_string()).or_default();
+            st.matches = matches.clone();
+            if matches.is_empty() {
+                st.selected_match = 0;
+            } else if st.selected_match >= matches.len() {
+                st.selected_match = 0;
+            }
         }
     });
     matches
@@ -471,24 +488,24 @@ pub fn search_highlights_for_text(
     normal_bg: gpui_kit::Hsla,
     selected_bg: gpui_kit::Hsla,
 ) -> (Vec<(Range<usize>, gpui_kit::HighlightStyle)>, Vec<(Range<usize>, gpui_kit::HighlightStyle)>) {
-    let (query, selected_block_key, is_open) = CS_UI.with(|u| {
-        let b = u.borrow();
+    let (needle, selected_block_key, is_open) = CS_UI.with(|u| {
+        let Ok(b) = u.try_borrow() else { return (String::new(), String::new(), false); };
         let open = b.open_for_leaf.clone();
         let q = open.as_ref()
             .and_then(|lid| b.per_leaf.get(lid))
-            .map(|s| s.query.trim().to_string())
+            .map(|s| s.query.trim().to_lowercase())
             .unwrap_or_default();
         let sel_bidx = open.as_ref()
             .and_then(|lid| b.per_leaf.get(lid))
             .and_then(|s| s.matches.get(s.selected_match).copied())
-            .map(|bidx| open.as_ref().map(|lid| format!("{}:{}", lid, bidx)).unwrap_or_default())
+            .and_then(|bidx| open.as_ref().map(|lid| format!("{}:{}", lid, bidx)))
             .unwrap_or_default();
         (q, sel_bidx, open.is_some())
     });
-    if !is_open || query.is_empty() || text.is_empty() {
+    if !is_open || needle.is_empty() || text.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let ranges = find_text_match_ranges(text, &query);
+    let ranges = find_text_match_ranges_with_needle(text, &needle, &needle);
     if ranges.is_empty() {
         return (Vec::new(), Vec::new());
     }
@@ -614,81 +631,91 @@ pub fn attach_chat_search_to_column(
     let block_to_child = block_child_ordinal_map(blocks, show_thinking);
     let lid = leaf_id.to_string();
     col.on_children_prepainted(move |children_bounds: Vec<gpui_kit::Bounds<gpui_kit::Pixels>>, window: &mut Window, cx: &mut App| {
-        if !chat_search_is_open(&lid) {
-            return;
-        }
-        let query = active_search_query_for_leaf(&lid);
-        if query.trim().is_empty() {
-            return;
-        }
-        let (pending_scroll, target_block) = CS_UI.with(|u| {
-            let b = u.borrow();
-            let st = b.per_leaf.get(&lid);
-            let pending = st.map(|s| s.pending_scroll).unwrap_or(false);
-            let sel = st.and_then(|s| s.matches.get(s.selected_match).copied());
-            (pending, sel)
-        });
-        let Some(sel_bidx) = target_block else { return; };
-        let target_ord = block_to_child.get(&sel_bidx).copied().or_else(|| {
-            // Fallback for a block hidden by verbosity: nearest mapped child.
-            block_to_child.get(&sel_bidx.saturating_sub(1)).copied()
-                .or_else(|| block_to_child.values().min().copied())
-        });
-        let Some(child_ord) = target_ord else { return; };
-        let Some(cb) = children_bounds.get(child_ord).copied() else { return; };
+        // SAFETY / PANIC BOUNDARY: this callback runs inside GPUI's prepaint phase, which is invoked
+        // from a Win32 `extern "system"` window procedure (`window_procedure`). Any unwind escaping
+        // into Windows calls `std::process::abort` (0xc0000409). Catch everything and never borrow
+        // CS_UI, ScrollHandle or PANE_LOCAL across calls that might borrow them re-entrantly.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if !chat_search_is_open(&lid) {
+                return;
+            }
+            let query = active_search_query_for_leaf(&lid);
+            if query.trim().is_empty() {
+                return;
+            }
 
-        let handle = crate::components::pane_local_state::scroll_handle_for(&lid);
-        let vb = handle.bounds();
-        if vb.size.height <= px(0.) || vb.size.width <= px(0.) {
-            return;
-        }
-
-        let cur_off_y = f32::from(handle.offset().y);
-        let mut shift_y = 0.0f32;
-        if pending_scroll {
-            let max_y = f32::from(handle.max_offset().y).max(0.0);
-            let vh = f32::from(vb.size.height);
-            let ch = f32::from(cb.size.height);
-            let rel_top = f32::from(cb.origin.y - vb.origin.y);
-            let desired_rel_top = if ch < vh - 48.0 {
-                (vh - ch) * 0.5
-            } else {
-                20.0
-            };
-            let want_delta = desired_rel_top - rel_top;
-            let new_off_y = (cur_off_y + want_delta).clamp(-max_y, 0.0);
-            shift_y = new_off_y - cur_off_y;
-            handle.set_offset(gpui_kit::point(px(0.), px(new_off_y)));
-            crate::components::pane_local_state::set_scroll_follow_bottom(&lid, false);
-            crate::components::pane_local_state::set_scroll_up_intent(&lid, false);
-            crate::components::pane_local_state::set_scroll_jump_requested(&lid, false);
-            CS_UI.with(|u| {
-                if let Some(st) = u.borrow_mut().per_leaf.get_mut(&lid) {
+            // Snapshot (and take ownership of clearing pending_scroll) inside a single short
+            // RefCell borrow that is dropped BEFORE touching ScrollHandle / pane_local_state / Window.
+            // Also avoid re-applying the same pending scroll on subsequent frames while auto-scroll or
+            // user scroll is still settling (previously re-triggered window.on_next_frame loops).
+            let (pending_scroll, target_block) = CS_UI.with(|u| {
+                let Ok(mut b) = u.try_borrow_mut() else { return (false, None); };
+                if let Some(st) = b.per_leaf.get_mut(&lid) {
+                    let p = st.pending_scroll;
                     st.pending_scroll = false;
+                    (p, st.matches.get(st.selected_match).copied())
+                } else {
+                    (false, None)
                 }
             });
-            window.on_next_frame(|window, _cx| window.refresh());
-        }
+            let Some(sel_bidx) = target_block else { return; };
+            let target_ord = block_to_child.get(&sel_bidx).copied().or_else(|| {
+                block_to_child.get(&sel_bidx.saturating_sub(1)).copied()
+                    .or_else(|| block_to_child.values().min().copied())
+            });
+            let Some(child_ord) = target_ord else { return; };
+            let Some(cb) = children_bounds.get(child_ord).copied() else { return; };
 
-        // Draw highlight box for the selected block at its (post-scroll) screen position.
-        let x0 = cb.origin.x - px(3.);
-        let y0 = cb.origin.y + px(shift_y) - px(3.);
-        let w = cb.size.width + px(6.);
-        let h = cb.size.height + px(6.);
-        let box_bounds = gpui_kit::Bounds { origin: gpui_kit::point(x0, y0), size: gpui_kit::size(w, h) };
-        if box_bounds.intersect(&vb).size.width > px(0.) && box_bounds.intersect(&vb).size.height > px(0.) {
-            let mask = Some(window.content_mask());
-            let mut outline = div()
-                .w(w)
-                .h(h)
-                .rounded(px(6.))
-                .bg(accent.alpha(0.10))
-                .border_1()
-                .border_color(accent.alpha(0.95))
-                .into_any_element();
-            outline.request_layout(window, cx);
-            window.defer_draw(outline, box_bounds.origin, 50, mask);
-        }
+            let handle = crate::components::pane_local_state::scroll_handle_for(&lid);
+            let vb = handle.bounds();
+            if vb.size.height <= px(0.) || vb.size.width <= px(0.) {
+                return;
+            }
+
+            let cur_off_y = f32::from(handle.offset().y);
+            let mut shift_y = 0.0f32;
+            if pending_scroll {
+                let max_y = f32::from(handle.max_offset().y).max(0.0);
+                let vh = f32::from(vb.size.height);
+                let ch = f32::from(cb.size.height);
+                let rel_top = f32::from(cb.origin.y - vb.origin.y);
+                let desired_rel_top = if ch < vh - 48.0 { (vh - ch) * 0.5 } else { 20.0 };
+                let want_delta = desired_rel_top - rel_top;
+                let new_off_y = (cur_off_y + want_delta).clamp(-max_y, 0.0);
+                shift_y = new_off_y - cur_off_y;
+                if (new_off_y - cur_off_y).abs() > 0.25 {
+                    handle.set_offset(gpui_kit::point(px(0.), px(new_off_y)));
+                }
+                crate::components::pane_local_state::set_scroll_follow_bottom(&lid, false);
+                crate::components::pane_local_state::set_scroll_up_intent(&lid, false);
+                crate::components::pane_local_state::set_scroll_jump_requested(&lid, false);
+                window.on_next_frame(|window, _cx| window.refresh());
+            }
+
+            // Draw highlight box for the selected block at its (post-scroll) screen position.
+            let x0 = cb.origin.x - px(3.);
+            let y0 = cb.origin.y + px(shift_y) - px(3.);
+            let w = cb.size.width + px(6.);
+            let h = cb.size.height + px(6.);
+            if w <= px(0.) || h <= px(0.) {
+                return;
+            }
+            let box_bounds = gpui_kit::Bounds { origin: gpui_kit::point(x0, y0), size: gpui_kit::size(w, h) };
+            let inter = box_bounds.intersect(&vb);
+            if inter.size.width > px(0.) && inter.size.height > px(0.) {
+                let mask = Some(window.content_mask());
+                let mut outline = div()
+                    .w(w)
+                    .h(h)
+                    .rounded(px(6.))
+                    .bg(accent.alpha(0.10))
+                    .border_1()
+                    .border_color(accent.alpha(0.95))
+                    .into_any_element();
+                outline.request_layout(window, cx);
+                window.defer_draw(outline, box_bounds.origin, 50, mask);
+            }
+        }));
     })
 }
 
@@ -757,21 +784,21 @@ pub fn render_chat_search_bar(
             div().id(SharedString::from(format!("cs-prev-{}", leaf_id))).cursor_pointer().px_1p5().py(px(2.)).rounded(px(4.))
                 .hover(move |s| s.bg(p.c(&p.bg_hover)))
                 .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Previous match (Shift+Enter)").build(w, cx))
-                .on_click(cx.listener(move |_this, _, _, cx| { cx.stop_propagation(); step_match_for_leaf(&lid_prev, -1, cx); }))
+                .on_click(cx.listener(move |_this, _, _, cx| { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { cx.stop_propagation(); step_match_for_leaf(&lid_prev, -1, cx); })); }))
                 .child(icon("chevron-left", 11., p.c(&p.text_secondary)))
         )
         .child(
             div().id(SharedString::from(format!("cs-next-{}", leaf_id))).cursor_pointer().px_1p5().py(px(2.)).rounded(px(4.))
                 .hover(move |s| s.bg(p.c(&p.bg_hover)))
                 .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Next match (Enter)").build(w, cx))
-                .on_click(cx.listener(move |_this, _, _, cx| { cx.stop_propagation(); step_match_for_leaf(&lid_next, 1, cx); }))
+                .on_click(cx.listener(move |_this, _, _, cx| { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { cx.stop_propagation(); step_match_for_leaf(&lid_next, 1, cx); })); }))
                 .child(icon("chevron-right", 11., p.c(&p.text_secondary)))
         )
         .child(
             div().id(SharedString::from(format!("cs-close-{}", leaf_id))).cursor_pointer().px_1p5().py(px(2.)).rounded(px(4.))
                 .hover(move |s| s.bg(p.c(&p.bg_hover)))
                 .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Close search (Esc)").build(w, cx))
-                .on_click(cx.listener(move |_this, _, w: &mut Window, cx| { close_chat_search_in_window(w, cx); cx.stop_propagation(); }))
+                .on_click(cx.listener(move |_this, _, w: &mut Window, cx| { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { close_chat_search_in_window(w, cx); cx.stop_propagation(); })); }))
                 .child(icon("x", 12., p.c(&p.text_muted)))
         )
         .into_any_element()
@@ -1102,4 +1129,120 @@ mod chat_search_column_runtime_tests {
         });
         let _ = view;
     }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod chat_search_stress_tests {
+    use super::*;
+    use crate::mock::Block;
+    use std::time::Instant;
+
+    fn cs_stress_reset() {
+        CS_UI.with(|u| {
+            u.borrow_mut().open_for_leaf = None;
+            u.borrow_mut().per_leaf.clear();
+            u.borrow_mut().input = None;
+        });
+        crate::components::code_vars::set_global_search_query("");
+    }
+
+    #[test]
+    fn cs_ui_reentrant_borrow_does_not_panic_highlight_or_prepaint() {
+        cs_stress_reset();
+        CS_UI.with(|u| {
+            u.borrow_mut().open_for_leaf = Some("reentrant-leaf".into());
+            u.borrow_mut().per_leaf.insert("reentrant-leaf".into(), LeafSearchState {
+                query: "needle".into(),
+                selected_match: 0,
+                matches: vec![0],
+                pending_scroll: false,
+            });
+        });
+        // Simulate an outer CS_UI immutable borrow held while compute_highlights / search_highlights_for_text runs.
+        CS_UI.with(|outer| {
+            let _held = outer.borrow();
+            let (n, s) = search_highlights_for_text("a needle in text", "reentrant-leaf:0", "reentrant-leaf", gpui_kit::red(), gpui_kit::red());
+            // try_borrow of RefCell fails when mutable borrowed, succeeds for shared; verify no panic under mutable borrow:
+            assert!(n.len() + s.len() >= 1);
+        });
+        CS_UI.with(|outer| {
+            let _held_mut = outer.borrow_mut();
+            let (n, s) = search_highlights_for_text("a needle in text", "reentrant-leaf:0", "reentrant-leaf", gpui_kit::red(), gpui_kit::red());
+            assert!(n.is_empty() && s.is_empty(), "try_borrow safely yields empty during mutable reentrancy instead of panicking");
+        });
+        cs_stress_reset();
+    }
+
+    #[test]
+    fn find_text_match_ranges_handles_256kb_chinese_and_overlap() {
+        let text = format!("{}needle中文needle{}", "中".repeat(20_000), "needle".repeat(5000));
+        let q = "NEEDLE";
+        let t0 = Instant::now();
+        let ranges = find_text_match_ranges(&text, q);
+        let elapsed = t0.elapsed();
+        assert_eq!(ranges.len(), 5002);
+        for r in &ranges {
+            assert_eq!(&text[r.clone()], "needle");
+            assert!(text.is_char_boundary(r.start) && text.is_char_boundary(r.end));
+        }
+        println!("256KB highlight match scan: {:?} ({} matches)", elapsed, ranges.len());
+        assert!(elapsed.as_millis() < 50, "match scan too slow: {:?}", elapsed);
+    }
+
+    #[test]
+    fn compute_matches_and_highlights_over_1000_blocks_fast() {
+        cs_stress_reset();
+        CS_UI.with(|u| {
+            let mut b = u.borrow_mut();
+            b.open_for_leaf = Some("perf-leaf".into());
+            b.per_leaf.insert("perf-leaf".into(), LeafSearchState {
+                query: "needle".into(),
+                selected_match: 0,
+                matches: Vec::new(),
+                pending_scroll: false,
+            });
+        });
+        let blocks: Vec<Block> = (0..1000).map(|i| {
+            Block::AssistantText { text: format!("第 {} 行内容 needle 更多中文描述文本 lorem ipsum dolor sit amet", i).repeat(12) }
+        }).collect();
+        let t0 = Instant::now();
+        for _ in 0..20 {
+            let m = compute_matches_for_leaf("perf-leaf", &blocks);
+            assert_eq!(m.len(), 1000);
+            for i in 0..1000 {
+                let txt = format!("第 {} 行内容 needle 更多中文描述文本 lorem ipsum dolor sit amet", i).repeat(12);
+                let (n, s) = search_highlights_for_text(&txt, &format!("perf-leaf:{}", i), "perf-leaf", gpui_kit::red(), gpui_kit::red());
+                assert_eq!(n.len() + s.len(), 12);
+            }
+        }
+        let dt = t0.elapsed();
+        println!("20 rounds x (1000-block match + 1000 highlight segments): {:?}", dt);
+        assert!(dt.as_millis() < 5000);
+        cs_stress_reset();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn open_chat_search_in_window_for_stress_test(leaf_id: &str, query: &str) {
+    CS_UI.with(|u| {
+        let mut b = u.borrow_mut();
+        b.open_for_leaf = Some(leaf_id.to_string());
+        b.per_leaf.insert(leaf_id.to_string(), LeafSearchState {
+            query: query.to_string(),
+            selected_match: 0,
+            matches: vec![0],
+            pending_scroll: false,
+        });
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn close_chat_search_for_stress_test() {
+    CS_UI.with(|u| {
+        let mut b = u.borrow_mut();
+        b.open_for_leaf = None;
+        b.per_leaf.clear();
+        b.input = None;
+    });
+    crate::components::code_vars::set_global_search_query("");
 }

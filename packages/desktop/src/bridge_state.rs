@@ -66,6 +66,9 @@ pub struct BridgeController {
     pub session_ids: Arc<Mutex<HashMap<usize, String>>>,
     pub active_session_id: Arc<Mutex<Option<String>>>,
     pub pending_cells: Arc<Mutex<HashMap<String, PendingCell>>>,
+    /// Persistent toolCallId -> (toolName, code/command) cache so tool_execution_end / toolResult
+    /// never lose the original cell code even if protocol's temporary args cache was consumed.
+    pub tool_code_by_id: Arc<Mutex<HashMap<String, (String, String)>>>,
     pub last_inspect: Arc<Mutex<Instant>>,
     pub inspect_attach_pending: Arc<Mutex<std::collections::HashSet<String>>>,
     pub stop: Arc<AtomicBool>,
@@ -97,6 +100,7 @@ impl BridgeController {
             session_ids: Arc::new(Mutex::new(HashMap::new())),
             active_session_id: Arc::new(Mutex::new(None)),
             pending_cells: Arc::new(Mutex::new(HashMap::new())),
+            tool_code_by_id: Arc::new(Mutex::new(HashMap::new())),
             last_inspect: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(10))),
             inspect_attach_pending: Arc::new(Mutex::new(std::collections::HashSet::new())),
             stop: Arc::new(AtomicBool::new(false)),
@@ -766,7 +770,7 @@ pub fn convert_history_message(msg: &Value) -> Vec<Block> {
 
 fn convert_history_message_with_lookup(msg: &Value, lookup: Option<&SessionLookup>) -> Vec<Block> {
     let mut out: Vec<Block> = Vec::new();
-    convert_history_message_into(msg, &mut out, lookup);
+    convert_history_message_into(msg, &mut out, lookup, None);
     out
 }
 
@@ -801,7 +805,7 @@ fn is_internal_harness_custom_type(ct: &str) -> bool {
         || c.starts_with("python-state")
 }
 
-fn convert_history_message_into(msg: &Value, out: &mut Vec<Block>, lookup: Option<&SessionLookup>) {
+fn convert_history_message_into(msg: &Value, out: &mut Vec<Block>, lookup: Option<&SessionLookup>, slot_key: Option<&str>) {
     let role_for_filter = msg.get("role").and_then(Value::as_str).unwrap_or("");
     let ct_for_filter = msg.get("customType").and_then(Value::as_str).unwrap_or("");
     if is_internal_harness_custom_type(ct_for_filter) {
@@ -911,11 +915,18 @@ fn convert_history_message_into(msg: &Value, out: &mut Vec<Block>, lookup: Optio
                         "toolCall" | "tool_call" => {
                             let tname = c.get("name").and_then(Value::as_str)
                                 .or_else(|| c.get("toolName").and_then(Value::as_str)).unwrap_or("tool");
+                            let tc_id = c.get("id").and_then(Value::as_str).unwrap_or("");
                             let args = c.get("arguments").cloned().or_else(|| c.get("args").cloned()).unwrap_or(Value::Null);
-                            if tname == "ipython" || tname == "bash" {
-                                let code = args.get("code").and_then(Value::as_str)
-                                    .or_else(|| args.get("command").and_then(Value::as_str))
-                                    .map(|s| s.to_string())
+                            if let Some(code) = tool_args_code(tname, Some(&args)) {
+                                let sk = slot_key.unwrap_or("__default__").to_string();
+                                HISTORY_LAST_TOOL_CODE.with(|h| {
+                                    let mut hm = h.borrow_mut();
+                                    if hm.len() > 8192 { hm.clear(); }
+                                    hm.insert((sk, tc_id.to_string()), (tname.to_string(), code));
+                                });
+                            }
+                            if tname == "ipython" || tname == "bash" || tname == "python" {
+                                let code = tool_args_code(tname, Some(&args))
                                     .unwrap_or_else(|| value_to_display_string(&args));
                                 let pv = crate::state::extract_code_assigned_vars(&code);
                                 out.push(Block::CodeCell {
@@ -933,12 +944,7 @@ fn convert_history_message_into(msg: &Value, out: &mut Vec<Block>, lookup: Optio
                                     if let Some(Block::CodeCell { internal_tools, .. }) = out.last_mut() {
                                         internal_tools.push((tname.to_string(), summary));
                                     } else {
-                                        out.push(Block::CodeCell {
-                                            code: String::new(), status: "running".into(), duration: "--".into(),
-                                            stdout: String::new(), result: String::new(), stderr: String::new(),
-                                            internal_tools: vec![(tname.to_string(), summary)],
-                                            persistent_vars: Vec::new(),
-                                        });
+                                        out.push(Block::AssistantText { text: format!("[{}] {}", tname, summary) });
                                     }
                                 }
                             }
@@ -977,9 +983,19 @@ fn convert_history_message_into(msg: &Value, out: &mut Vec<Block>, lookup: Optio
             let dur_label = format_duration_ms(duration_ms);
             let status = if is_error || details.get("status").and_then(Value::as_str) == Some("error") { "error" } else { "ok" }.to_string();
 
-            // Find the matching open tool cell (most recent running CodeCell) to merge output into.
-            // Never merge non-cell tool results into an ipython code cell's stdout.
-            let open_idx = out.iter().rposition(|b| matches!(b, Block::CodeCell { status, code, .. } if status == "running" && (tname == "ipython" || tname == "bash" || code.is_empty())));
+            let tc_id_for_cell = m.get("toolCallId").and_then(Value::as_str).unwrap_or("");
+            let cached_code = history_tool_code_lookup(slot_key, tc_id_for_cell, tname);
+            let resolved_code = cached_code.as_ref().map(|(_, code)| code.clone()).unwrap_or_default();
+            // Find the matching open tool cell: exact code match first, then most recent running cell.
+            let is_py_tool = matches!(tname, "ipython" | "python" | "repl");
+            let open_idx = if is_py_tool || tname == "bash" {
+                if !resolved_code.is_empty() {
+                    out.iter().rposition(|b| matches!(b, Block::CodeCell { status, code, .. } if status == "running" && code == &resolved_code))
+                        .or_else(|| out.iter().rposition(|b| matches!(b, Block::CodeCell { status, .. } if status == "running")))
+                } else {
+                    out.iter().rposition(|b| matches!(b, Block::CodeCell { status, .. } if status == "running"))
+                }
+            } else { None };
             if let Some(ix) = open_idx {
                 if let Block::CodeCell { code: cell_code, status: st, duration, stdout: so, result: rs, stderr: se, persistent_vars, .. } = &mut out[ix] {
                     *st = status;
@@ -1010,7 +1026,10 @@ fn convert_history_message_into(msg: &Value, out: &mut Vec<Block>, lookup: Optio
             } else if (tname == "ipython" || tname == "bash" || is_error)
                 && !(stdout.trim().is_empty() && stderr.trim().is_empty() && result_text.trim().is_empty() && !is_error)
             {
-                let fallback_code = if !is_error { String::new() } else { String::new() };
+                let fallback_code = if !resolved_code.is_empty() { resolved_code } else {
+                    let t = content_text(&content);
+                    if is_error && !t.is_empty() { t.chars().take(120).collect::<String>() } else { String::new() }
+                };
                 out.push(Block::CodeCell {
                     code: fallback_code, status, duration: dur_label,
                     stdout, result: result_text, stderr, internal_tools: Vec::new(),
@@ -1092,10 +1111,10 @@ fn content_text(content: &Value) -> String {
 
 /// Convert a full history payload (`{messages: [...]}` or raw array) into a Vec of Blocks.
 pub fn convert_history_blocks(result: &Value) -> Vec<Block> {
-    convert_history_blocks_with_lookup(result, None)
+    convert_history_blocks_with_lookup(result, None, None)
 }
 
-fn convert_history_blocks_with_lookup(result: &Value, lookup: Option<&SessionLookup>) -> Vec<Block> {
+fn convert_history_blocks_with_lookup(result: &Value, lookup: Option<&SessionLookup>, slot_key: Option<&str>) -> Vec<Block> {
     let msgs: Vec<&Value> = if let Some(arr) = result.as_array() {
         arr.iter().collect()
     } else if let Some(arr) = result.get("messages").and_then(Value::as_array) {
@@ -1144,6 +1163,7 @@ fn convert_history_blocks_with_lookup(result: &Value, lookup: Option<&SessionLoo
         }
     }
 
+    backfill_history_tool_codes(&msgs, slot_key);
     let mut consumed_tool_results: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut open_cell_by_tool_id: HashMap<String, usize> = HashMap::new();
     for m in &msgs {
@@ -1177,10 +1197,20 @@ fn convert_history_blocks_with_lookup(result: &Value, lookup: Option<&SessionLoo
                             let tname = c.get("name").and_then(Value::as_str)
                                 .or_else(|| c.get("toolName").and_then(Value::as_str)).unwrap_or("tool");
                             let args = c.get("arguments").cloned().or_else(|| c.get("args").cloned()).unwrap_or(Value::Null);
-                            if tname == "ipython" || tname == "bash" {
-                                let code = args.get("code").and_then(Value::as_str)
-                                    .or_else(|| args.get("command").and_then(Value::as_str))
-                                    .map(|s| s.to_string())
+                            if let Some(code) = tool_args_code(tname, Some(&args)) {
+                                if !tc_id.is_empty() {
+                                    if let Some(sk) = slot_key {
+                                        remember_session_tool_code(sk, &tc_id, tname, Some(&args));
+                                    }
+                                    HISTORY_LAST_TOOL_CODE.with(|h| {
+                                        let mut hm = h.borrow_mut();
+                                        if hm.len() > 8192 { hm.clear(); }
+                                        hm.insert((slot_key.unwrap_or("__default__").to_string(), tc_id.to_string()), (tname.to_string(), code));
+                                    });
+                                }
+                            }
+                            if tname == "ipython" || tname == "bash" || tname == "python" {
+                                let code = tool_args_code(tname, Some(&args))
                                     .unwrap_or_else(|| value_to_display_string(&args));
                                 let pv = crate::state::extract_code_assigned_vars(&code);
                                 // If matching toolResult exists, pair immediately into one complete cell.
@@ -1192,7 +1222,7 @@ fn convert_history_blocks_with_lookup(result: &Value, lookup: Option<&SessionLoo
                                         internal_tools: Vec::new(), persistent_vars: pv.clone(),
                                     };
                                     tmp.push(seed);
-                                    convert_history_message_into(tr, &mut tmp, lookup);
+                                    convert_history_message_into(tr, &mut tmp, lookup, slot_key);
                                     consumed_tool_results.insert(tc_id.clone());
                                     for b in tmp {
                                         all_blocks.push(b);
@@ -1215,12 +1245,7 @@ fn convert_history_blocks_with_lookup(result: &Value, lookup: Option<&SessionLoo
                                     if let Some(Block::CodeCell { internal_tools, .. }) = all_blocks.last_mut() {
                                         internal_tools.push((tname.to_string(), summary));
                                     } else {
-                                        all_blocks.push(Block::CodeCell {
-                                            code: String::new(), status: "running".into(), duration: "--".into(),
-                                            stdout: String::new(), result: String::new(), stderr: String::new(),
-                                            internal_tools: vec![(tname.to_string(), summary)],
-                                            persistent_vars: Vec::new(),
-                                        });
+                                        all_blocks.push(Block::AssistantText { text: format!("[{}] {}", tname, summary) });
                                     }
                                 }
                             }
@@ -1249,7 +1274,7 @@ fn convert_history_blocks_with_lookup(result: &Value, lookup: Option<&SessionLoo
             if !tc_id.is_empty() && known_tool_call_ids.contains(&tc_id) && !open_cell_by_tool_id.contains_key(&tc_id) {
                 // Matched a non-ipython toolCall: emit compact summary / diffs / images without touching open python cells.
                 let mut tmp: Vec<Block> = Vec::new();
-                convert_history_message_into(inner, &mut tmp, lookup);
+                convert_history_message_into(inner, &mut tmp, lookup, slot_key);
                 // Strip CodeCells (avoid merging into unrelated running cell); keep diffs/images/messages.
                 all_blocks.extend(tmp.into_iter().filter(|b| !matches!(b, Block::CodeCell { .. })));
                 consumed_tool_results.insert(tc_id);
@@ -1261,19 +1286,19 @@ fn convert_history_blocks_with_lookup(result: &Value, lookup: Option<&SessionLoo
                         // `convert_history_message_into` takes `&mut Vec<Block>` so run on a 1-cell vec and copy back:
                         let mut one = vec![all_blocks[ix].clone()];
                         // Find whether merge consumed it (status changed or len grew)
-                        convert_history_message_into(inner, &mut one, lookup);
+                        convert_history_message_into(inner, &mut one, lookup, slot_key);
                         all_blocks[ix] = one[0].clone();
                         consumed_tool_results.insert(tc_id.clone());
                         continue;
                     }
                 }
             }
-            convert_history_message_into(inner, &mut all_blocks, lookup);
+            convert_history_message_into(inner, &mut all_blocks, lookup, slot_key);
             continue;
         }
 
         let mut tmp: Vec<Block> = Vec::new();
-        convert_history_message_into(inner, &mut tmp, lookup);
+        convert_history_message_into(inner, &mut tmp, lookup, slot_key);
         all_blocks.extend(tmp);
     }
     all_blocks
@@ -1380,6 +1405,142 @@ fn push_dedup_tool_images(blocks: &mut Vec<Block>, images: &[crate::protocol::Im
     }
 }
 
+
+
+fn history_tool_code_lookup(slot_key: Option<&str>, tc_id: &str, _tool_name: &str) -> Option<(String, String)> {
+    if let Some(key) = slot_key {
+        if let Some(pair) = session_cached_tool_code(key, tc_id) {
+            return Some(pair);
+        }
+    }
+    // Also check thread-local fallback keyed by toolCallId for single-message conversions.
+    HISTORY_LAST_TOOL_CODE.with(|c| {
+        c.borrow().get(&(slot_key.unwrap_or("__default__").to_string(), tc_id.to_string())).cloned()
+    })
+}
+
+thread_local! {
+    static HISTORY_LAST_TOOL_CODE: std::cell::RefCell<HashMap<(String, String), (String, String)>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn tool_args_code(tool_name: &str, args: Option<&Value>) -> Option<String> {
+    let a = args?;
+    if tool_name == "bash" {
+        return a.get("command").and_then(Value::as_str)
+            .or_else(|| a.get("code").and_then(Value::as_str))
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    a.get("code").and_then(Value::as_str)
+        .or_else(|| a.get("command").and_then(Value::as_str))
+        .or_else(|| a.get("script").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn remember_tool_code_in_map(map: &mut HashMap<String, (String, String)>, tool_call_id: &str, tool_name: &str, args: Option<&Value>) {
+    if tool_call_id.is_empty() { return; }
+    if let Some(code) = tool_args_code(tool_name, args) {
+        map.insert(tool_call_id.to_string(), (tool_name.to_string(), code));
+    } else if map.len() > 4096 {
+        map.retain(|_, _| false);
+    }
+}
+
+fn remember_tool_code(app: &PrimeAgentApp, tool_call_id: &str, tool_name: &str, args: Option<&Value>) {
+    let Some(ctrl) = app.bridge.as_ref() else { return; };
+    if let Ok(mut map) = ctrl.tool_code_by_id.lock() {
+        remember_tool_code_in_map(&mut map, tool_call_id, tool_name, args);
+    }
+}
+
+fn lookup_cached_tool_code_opt(app: Option<&PrimeAgentApp>, tool_call_id: &str) -> Option<(String, String)> {
+    app.and_then(|a| lookup_cached_tool_code(a, tool_call_id))
+}
+
+fn lookup_cached_tool_code(app: &PrimeAgentApp, tool_call_id: &str) -> Option<(String, String)> {
+    if tool_call_id.is_empty() { return None; }
+    app.bridge.as_ref().and_then(|ctrl| {
+        ctrl.tool_code_by_id.lock().ok().and_then(|m| m.get(tool_call_id).cloned())
+    })
+}
+
+fn clear_tool_code_cache_for_slot(app: &PrimeAgentApp, slot_idx: usize) {
+    let sids = slot_known_ids(app, slot_idx);
+    LIVE_TOOL_CELL_MAP.with(|m| {
+        let mut g = m.borrow_mut();
+        g.retain(|(k, _), _| !sids.iter().any(|s| s == k));
+    });
+    LIVE_TOOL_CARD_MAP.with(|m| {
+        let mut g = m.borrow_mut();
+        g.retain(|(k, _), _| !sids.iter().any(|s| s == k));
+    });
+    STREAM_OPEN_BLOCKS.with(|m| {
+        let mut g = m.borrow_mut();
+        for s in &sids { g.remove(s); }
+    });
+}
+
+fn backfill_history_tool_codes(msgs: &[&Value], slot_key: Option<&str>) {
+    // Seed from assistant toolCall args in this history batch so toolResult cells get exact code.
+    let mut found: Vec<(String, String, String)> = Vec::new();
+    for m in msgs {
+        let inner = if m.get("role").is_some() { *m } else if m.get("message").and_then(|x| x.get("role")).is_some() { &m["message"] } else { *m };
+        if inner.get("role").and_then(Value::as_str) == Some("assistant") {
+            if let Some(arr) = inner.get("content").and_then(Value::as_array) {
+                for c in arr {
+                    if matches!(c.get("type").and_then(Value::as_str), Some("toolCall" | "tool_call")) {
+                        let tc_id = c.get("id").and_then(Value::as_str).unwrap_or("");
+                        let tname = c.get("name").and_then(Value::as_str).or_else(|| c.get("toolName").and_then(Value::as_str)).unwrap_or("tool");
+                        let args = c.get("arguments").or_else(|| c.get("args"));
+                        if let Some(code) = tool_args_code(tname, args) {
+                            found.push((tc_id.to_string(), tname.to_string(), code));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if found.is_empty() { return; }
+    if let Some(key) = slot_key {
+        TOOL_CODE_BY_SESSION.with(|cache| {
+            let mut cm = cache.borrow_mut();
+            let map = cm.entry(key.to_string()).or_default();
+            for (id, tn, code) in &found {
+                if !id.is_empty() { map.insert(id.clone(), (tn.clone(), code.clone())); }
+            }
+        });
+    }
+}
+
+thread_local! {
+    /// Session-scoped toolCallId -> (toolName, code) fallback cache for history conversion and
+    /// unit calls that run without a BridgeController.
+    static TOOL_CODE_BY_SESSION: std::cell::RefCell<HashMap<String, HashMap<String, (String, String)>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn session_cached_tool_code(session_key: &str, tool_call_id: &str) -> Option<(String, String)> {
+    if tool_call_id.is_empty() { return None; }
+    TOOL_CODE_BY_SESSION.with(|c| {
+        c.borrow().get(session_key).and_then(|m| m.get(tool_call_id).cloned())
+    })
+}
+
+fn remember_session_tool_code(session_key: &str, tool_call_id: &str, tool_name: &str, args: Option<&Value>) {
+    if tool_call_id.is_empty() { return; }
+    if let Some(code) = tool_args_code(tool_name, args) {
+        TOOL_CODE_BY_SESSION.with(|c| {
+            let mut cm = c.borrow_mut();
+            if cm.len() > 64 { cm.clear(); }
+            let map = cm.entry(session_key.to_string()).or_default();
+            if map.len() > 4096 { map.clear(); }
+            map.insert(tool_call_id.to_string(), (tool_name.to_string(), code));
+        });
+    }
+}
+
 fn summarize_args_fallback(a: &Value) -> String {
     match a {
         Value::String(s) => s.chars().take(120).collect(),
@@ -1436,7 +1597,12 @@ fn apply_protocol_updates(
 
                 if let Some(cb) = code_block {
                     match cb {
-                        MessageBlock::CodeCell { code, status: cs, duration_ms, result, stdout, stderr, persistent_vars, .. } => {
+                        MessageBlock::CodeCell { mut code, status: cs, duration_ms, result, stdout, stderr, persistent_vars, .. } => {
+                            if code.is_empty() && !tool_call_id.is_empty() {
+                                if let Some((_, cached)) = session_cached_tool_code(session_key, &tool_call_id) {
+                                    code = cached;
+                                }
+                            }
                             let mapped = if !tool_call_id.is_empty() {
                                 LIVE_TOOL_CELL_MAP.with(|m| m.borrow().get(&map_key).copied())
                                     .filter(|&ix| ix < session.blocks.len() && matches!(session.blocks[ix], Block::CodeCell { .. }))
@@ -1522,7 +1688,11 @@ fn apply_protocol_updates(
                         };
                     }
                     if let Some(ix) = cell_ix {
-                        if let Block::CodeCell { status: st, duration, result: rs, stdout: _so, stderr: se, .. } = &mut session.blocks[ix] {
+                        let cached_for_ix = session_cached_tool_code(session_key, &tool_call_id).map(|(_, c)| c);
+                        if let Block::CodeCell { code: cell_code_ref, status: st, duration, result: rs, stdout: _so, stderr: se, .. } = &mut session.blocks[ix] {
+                            if cell_code_ref.trim().is_empty() {
+                                if let Some(cc) = cached_for_ix { *cell_code_ref = cc; }
+                            }
                             *st = if status == "running" { st.clone() } else { status.clone() };
                             if status != "running" && (duration.is_empty() || duration == "..." || duration == "--") {
                                 *duration = format_duration_ms(None);
@@ -1643,7 +1813,7 @@ fn append_stream_block(
     content_index: usize,
 ) {
     STREAM_OPEN_BLOCKS.with(|m| {
-        let mut map = m.borrow_mut();
+        let Ok(mut map) = m.try_borrow_mut() else { return; };
         let open = map.get(session_key);
         let valid = open.and_then(|o| {
             if o.is_thinking != is_thinking || o.content_index != content_index || o.block_idx >= blocks.len() {
@@ -1960,38 +2130,39 @@ fn find_pending_cell_index(blocks: &[Block], session_hint: usize) -> Option<usiz
 
 fn normalize_inspect_detail(mut result: Value) -> Value {
     if !result.is_object() { return result; }
-    let obj = result.as_object_mut().unwrap();
-    if !obj.contains_key("repr") {
-        if let Some(p) = obj.get("reprPreview").cloned() {
-            obj.insert("repr".into(), p);
-        } else if let Some(v) = obj.get("value").cloned() {
-            let s = match &v { Value::String(s) => s.clone(), other => other.to_string() };
-            obj.insert("repr".into(), Value::String(s));
-        }
-    }
-    let has_img = obj.get("image").and_then(|im| im.get("dataBase64").or_else(|| im.get("data"))).and_then(Value::as_str).map(|s| !s.is_empty()).unwrap_or(false);
-    obj.insert("isImage".into(), Value::Bool(has_img));
-    if has_img {
-        if let Some(im) = obj.get("image").cloned() {
-            let b64 = im.get("dataBase64").or_else(|| im.get("data")).and_then(Value::as_str).unwrap_or("");
-            let mime = im.get("mimeType").and_then(Value::as_str).unwrap_or("image/png");
-            if let Some(p) = materialize_base64_image(mime, b64) {
-                obj.insert("imagePath".into(), Value::String(p.to_string_lossy().to_string()));
+    if let Some(obj) = result.as_object_mut() {
+        if !obj.contains_key("repr") {
+            if let Some(p) = obj.get("reprPreview").cloned() {
+                obj.insert("repr".into(), p);
+            } else if let Some(v) = obj.get("value").cloned() {
+                let s = match &v { Value::String(s) => s.clone(), other => other.to_string() };
+                obj.insert("repr".into(), Value::String(s));
             }
         }
-    }
-    if obj.get("table").is_none() {
-        if let Some(df) = obj.get("dataframe").cloned() {
-            if df.is_object() {
-                obj.insert("table".into(), df);
+        let has_img = obj.get("image").and_then(|im| im.get("dataBase64").or_else(|| im.get("data"))).and_then(Value::as_str).map(|s| !s.is_empty()).unwrap_or(false);
+        obj.insert("isImage".into(), Value::Bool(has_img));
+        if has_img {
+            if let Some(im) = obj.get("image").cloned() {
+                let b64 = im.get("dataBase64").or_else(|| im.get("data")).and_then(Value::as_str).unwrap_or("");
+                let mime = im.get("mimeType").and_then(Value::as_str).unwrap_or("image/png");
+                if let Some(p) = materialize_base64_image(mime, b64) {
+                    obj.insert("imagePath".into(), Value::String(p.to_string_lossy().to_string()));
+                }
             }
         }
-    }
-    let has_table = obj.get("table").and_then(|t| t.get("columns")).and_then(Value::as_array).map(|c| !c.is_empty()).unwrap_or(false);
-    obj.insert("isDataFrame".into(), Value::Bool(has_table));
-    if obj.get("sizeLabel").is_none() {
-        if let Some(sh) = obj.get("shape").and_then(Value::as_str) {
-            obj.insert("sizeLabel".into(), Value::String(sh.to_string()));
+        if obj.get("table").is_none() {
+            if let Some(df) = obj.get("dataframe").cloned() {
+                if df.is_object() {
+                    obj.insert("table".into(), df);
+                }
+            }
+        }
+        let has_table = obj.get("table").and_then(|t| t.get("columns")).and_then(Value::as_array).map(|c| !c.is_empty()).unwrap_or(false);
+        obj.insert("isDataFrame".into(), Value::Bool(has_table));
+        if obj.get("sizeLabel").is_none() {
+            if let Some(sh) = obj.get("shape").and_then(Value::as_str) {
+                obj.insert("sizeLabel".into(), Value::String(sh.to_string()));
+            }
         }
     }
     result
@@ -2335,7 +2506,8 @@ fn finalize_running_cells_in_blocks(blocks: &mut Vec<Block>) {
 }
 
 fn apply_history_payload_to_slot(app: &mut PrimeAgentApp, idx: usize, result: &Value) {
-    let blocks = convert_history_blocks_with_lookup(result, Some(&SessionLookup::from_app(app)));
+    let slot_key = session_id_of_slot(app, idx).map(|s| canonical_session_id(app, &s));
+    let blocks = convert_history_blocks_with_lookup(result, Some(&SessionLookup::from_app(app)), slot_key.as_deref());
     let was_streaming = app.sessions[idx].status == AgentStatus::Running
         || crate::components::activity_status::activity_for_agent(idx).is_some();
     let already_has_live_blocks = !app.sessions[idx].blocks.is_empty();
@@ -2368,9 +2540,239 @@ fn request_stats_for_sid(app: &PrimeAgentApp, sid: &str) {
     ctrl.send_rpc_tracked("session.stats", json!({ "sessionId": sid }), Some(format!("stats:{}", sid)));
 }
 
+const PUMP_TIME_BUDGET: Duration = Duration::from_millis(4);
+const PUMP_MAX_NON_DELTA_PER_TICK: usize = 512;
+
+thread_local! {
+    /// Leftover BridgeEvents that exceeded this tick's time/count budget. Preserved FIFO for next tick.
+    static PUMP_DEFERRED_EVENTS: std::cell::RefCell<std::collections::VecDeque<BridgeEvent>> =
+        std::cell::RefCell::new(std::collections::VecDeque::new());
+    static PUMP_LAST_REDRAW_AT: std::cell::RefCell<Instant> =
+        std::cell::RefCell::new(Instant::now() - Duration::from_secs(1));
+}
+
+#[derive(Default)]
+pub struct BridgePumpStats {
+    pub examined: usize,
+    pub processed: usize,
+    pub deferred_remaining: usize,
+    pub deltas_coalesced: usize,
+    pub delta_batches_applied: usize,
+    pub time_budget_hit: bool,
+    pub elapsed_micros: u64,
+}
+
+fn pump_deferred_len() -> usize {
+    PUMP_DEFERRED_EVENTS.with(|q| q.borrow().len())
+}
+
+fn take_deferred_batch() -> Vec<BridgeEvent> {
+    PUMP_DEFERRED_EVENTS.with(|q| q.borrow_mut().drain(..).collect())
+}
+
+fn stash_deferred_events(events: impl IntoIterator<Item = BridgeEvent>) {
+    PUMP_DEFERRED_EVENTS.with(|q| {
+        let mut g = q.borrow_mut();
+        for ev in events { g.push_back(ev); }
+    });
+}
+
+/// Fast-path slot resolution for stream deltas. Avoids `related_session_ids` graph walk and
+/// `session_list_cache` scans when the envelope already carries a directly-mapped id.
+fn fast_slot_index_for_stream(app: &PrimeAgentApp, data: &Value, session_id: Option<&str>) -> Option<usize> {
+    let mut candidates: Vec<&str> = Vec::with_capacity(4);
+    if let Some(sid) = session_id.filter(|s| !s.is_empty()) { candidates.push(sid); }
+    for k in ["activeSessionId", "sessionId", "session_id"] {
+        if let Some(s) = data.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            candidates.push(s);
+        }
+    }
+    if let Some(ev) = data.get("event") {
+        for k in ["activeSessionId", "sessionId"] {
+            if let Some(s) = ev.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                candidates.push(s);
+            }
+        }
+    }
+    for c in &candidates {
+        if let Some(&idx) = app.session_id_to_index.get(*c) {
+            if idx < app.sessions.len() { return Some(idx); }
+        }
+        if let Some(ctrl) = app.bridge.as_ref() {
+            // Cheap lock lookups only (no graph traversal).
+            if let Ok(map) = ctrl.session_ids.lock() {
+                if let Some((&idx, _)) = map.iter().find(|(_, v)| v.as_str() == *c) {
+                    if idx < app.sessions.len() { return Some(idx); }
+                }
+            }
+            if let Ok(aliases) = ctrl.session_alias_ids.lock() {
+                if let Some(target) = aliases.get(*c) {
+                    if let Some(&idx) = app.session_id_to_index.get(target) {
+                        if idx < app.sessions.len() { return Some(idx); }
+                    }
+                    if let Ok(map) = ctrl.session_ids.lock() {
+                        if let Some((&idx, _)) = map.iter().find(|(_, v)| v.as_str() == target.as_str()) {
+                            if idx < app.sessions.len() { return Some(idx); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        // No routing id on delta: fall back to focused/active slot.
+        if let Some(sid) = app.active_session_id.as_deref() {
+            if let Some(&idx) = app.session_id_to_index.get(sid) {
+                if idx < app.sessions.len() { return Some(idx); }
+            }
+        }
+        if app.sessions.len() == 1 { return Some(0); }
+    }
+    None
+}
+
+fn is_text_or_thinking_delta_ev(ev: &BridgeEvent) -> bool {
+    let BridgeEvent::Notification { event, data, .. } = ev else { return false; };
+    if event != "session.event" && event != "observed_session_event" { return false; }
+    // Cheap check without allocating clone: check data / data.event / data.assistantMessageEvent type tags.
+    fn check(v: &Value, depth: usize) -> bool {
+        if depth > 3 { return false; }
+        let t = v.get("type").and_then(Value::as_str).unwrap_or("");
+        if t == "message_update" {
+            let st = v.get("assistantMessageEvent").and_then(|a| a.get("type")).and_then(Value::as_str).unwrap_or("");
+            return st == "text_delta" || st == "thinking_delta";
+        }
+        if t == "session_event" || t == "observed_session_event" || t == "session.event" || v.get("event").is_some() {
+            if let Some(inner) = v.get("event") { return check(inner, depth + 1); }
+        }
+        false
+    }
+    check(data, 0)
+}
+
+/// Extract (conv_key_hint, delta_kind, content_index, delta_text) from a pure message_update delta
+/// without cloning the JSON payload.
+fn borrow_delta_info<'a>(data: &'a Value) -> Option<(usize, bool, &str)> {
+    fn find_ame(v: &Value, depth: usize) -> Option<&Value> {
+        if depth > 3 { return None; }
+        let t = v.get("type").and_then(Value::as_str).unwrap_or("");
+        if t == "message_update" { return v.get("assistantMessageEvent"); }
+        v.get("event").and_then(|inner| find_ame(inner, depth + 1))
+    }
+    let ame = find_ame(data, 0)?;
+    let st = ame.get("type").and_then(Value::as_str)?;
+    let is_thinking = match st { "text_delta" => false, "thinking_delta" => true, _ => return None };
+    let txt = ame.get("delta").and_then(Value::as_str).unwrap_or("");
+    if txt.is_empty() { return None; }
+    let ci = ame.get("contentIndex").and_then(Value::as_u64).unwrap_or(0) as usize;
+    Some((ci, is_thinking, txt))
+}
+
+fn resolve_delta_conv_key(app: &PrimeAgentApp, data: &Value, session_id: Option<&str>, target_idx: Option<usize>) -> String {
+    if let Some(idx) = target_idx {
+        if let Some(sid) = active_session_id_for_slot(app, idx) {
+            return canonical_session_id(app, &sid);
+        }
+    }
+    if let Some(sid) = event_session_id(session_id, data) {
+        return canonical_session_id(app, &sid);
+    }
+    app.active_session_id.as_deref().map(|s| canonical_session_id(app, s)).unwrap_or_else(|| "__default__".to_string())
+}
+
+#[derive(Default)]
+struct DeltaCoalescer {
+    groups: Vec<(usize, String, bool, usize, String)>,
+    bytes: usize,
+}
+
+impl DeltaCoalescer {
+    fn push(&mut self, idx: usize, conv_key: String, content_index: usize, is_thinking: bool, txt: &str) {
+        if let Some(last) = self.groups.last_mut() {
+            if last.0 == idx && last.2 == is_thinking && last.3 == content_index && last.1 == conv_key {
+                last.4.push_str(txt);
+                self.bytes += txt.len();
+                return;
+            }
+        }
+        // Check small group cache (up to 16 interleaved groups).
+        let limit = self.groups.len().min(16);
+        let start_g = self.groups.len() - limit;
+        for g in self.groups[start_g..].iter_mut() {
+            if g.0 == idx && g.2 == is_thinking && g.3 == content_index && g.1 == conv_key {
+                g.4.push_str(txt);
+                self.bytes += txt.len();
+                return;
+            }
+        }
+        self.groups.push((idx, conv_key, is_thinking, content_index, txt.to_string()));
+        self.bytes += txt.len();
+    }
+
+    fn flush(&mut self, app: &mut PrimeAgentApp) -> usize {
+        if self.groups.is_empty() { return 0; }
+        let mut n = 0;
+        for (d_idx, d_key, d_think, d_ci, mut d_buf) in self.groups.drain(..) {
+            flush_delta_group(app, d_idx, &d_key, d_think, d_ci, &mut d_buf);
+            n += 1;
+        }
+        self.bytes = 0;
+        n
+    }
+}
+
+
+/// Apply a merged delta buffer for `(conv_key, is_thinking, content_index)` to session `idx` in ONE push_str.
+/// Uses `convert_session_event_for` once per merged batch so sequence/dedup flags remain accurate,
+/// or directly appends when no sequence tracking is needed and sets the delta flag via one call.
+fn flush_delta_group(
+    app: &mut PrimeAgentApp,
+    idx: usize,
+    conv_key: &str,
+    is_thinking: bool,
+    content_index: usize,
+    merged: &mut String,
+) {
+    if merged.is_empty() || idx >= app.sessions.len() { merged.clear(); return; }
+    let kind = if is_thinking { "thinking_delta" } else { "text_delta" };
+    let ev = json!({
+        "type": "message_update",
+        "assistantMessageEvent": { "type": kind, "delta": merged.as_str(), "contentIndex": content_index }
+    });
+    let updates = convert_session_event_for(&ev, Some(conv_key));
+    apply_delta_updates_only(conv_key, &mut app.sessions[idx].blocks, &updates);
+    merged.clear();
+}
+
+
 /// Non-blocking event pump called from `PrimeAgentApp::render` and from the timer in `start_for_app`.
 pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<PrimeAgentApp>) -> bool {
-    crate::components::code_vars::update_peek_snapshot(app);
+    // Catch any panic here so it NEVER unwinds through GPUI's extern "system" WndProc callback
+    // (which triggers STATUS_STACK_BUFFER_OVERRUN 0xc0000409 "panic in a function that cannot unwind").
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pump_bridge_events_inner(app, cx, true).0
+    }));
+    res.unwrap_or(false)
+}
+
+/// Unbounded / budgeted pump variant for stress tests and benchmarks. Returns stats.
+pub fn pump_bridge_events_with_stats(
+    app: &mut PrimeAgentApp,
+    cx: &mut gpui_kit::Context<PrimeAgentApp>,
+    budgeted: bool,
+) -> (bool, BridgePumpStats) {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pump_bridge_events_inner(app, cx, budgeted)))
+        .unwrap_or((false, BridgePumpStats::default()))
+}
+
+fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<PrimeAgentApp>, budgeted: bool) -> (bool, BridgePumpStats) {
+    let pump_t0 = Instant::now();
+    let mut stats = BridgePumpStats::default();
+    // Only sync peek var snapshot when a peek or hover is active (avoid O(sessions*vars) cache rebuild on every pump).
+    // Only refresh peek snapshot when a peek overlay is active (layout.rs also updates it during render).
+    if crate::components::code_vars::active_peek().is_some() {
+        crate::components::code_vars::update_peek_snapshot(app);
+    }
     for (agent_idx, var_name) in crate::components::code_vars::take_pending_inspect_refresh() {
         if let Some(sid) = app.session_id_for_agent(agent_idx) {
             if let Some(ctrl) = app.bridge.as_ref() {
@@ -2379,10 +2781,12 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
         }
         app.request_inspect_detail_for(agent_idx, &var_name, cx);
     }
-    let events = {
-        let Some(ctrl) = app.bridge.as_ref() else { return false; };
-        let Some(client) = ctrl.get_client() else { return false; };
-        client.poll_events()
+    let polled: Vec<BridgeEvent> = {
+        let client = app.bridge.as_ref().and_then(|ctrl| ctrl.get_client());
+        match client {
+            Some(c) => c.poll_events(),
+            None => Vec::new(),
+        }
     };
 
     // Expire stale pending python cells so UI never gets stuck on running.
@@ -2411,8 +2815,75 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
         }
     }
 
-    for ev in events {
-        match ev {
+    let mut work: std::collections::VecDeque<BridgeEvent> = {
+        let mut v = take_deferred_batch();
+        v.extend(polled);
+        v.into()
+    };
+    let mut coalescer = DeltaCoalescer::default();
+    let mut non_delta_count: usize = 0usize;
+
+    macro_rules! flush_deltas {
+        () => {{
+            stats.delta_batches_applied += coalescer.flush(app);
+        }};
+    }
+
+    while let Some(ev) = work.pop_front() {
+        stats.examined += 1;
+        // Budget check (checked every 32 events to keep overhead near zero).
+        if budgeted && (stats.examined & 31 == 0) {
+            if pump_t0.elapsed() >= PUMP_TIME_BUDGET {
+                flush_deltas!();
+                stash_deferred_events(std::iter::once(ev).chain(work.into_iter()));
+                stats.time_budget_hit = true;
+                break;
+            }
+        }
+        if budgeted && non_delta_count >= PUMP_MAX_NON_DELTA_PER_TICK {
+            flush_deltas!();
+            stash_deferred_events(std::iter::once(ev).chain(work.into_iter()));
+            break;
+        }
+
+        // Coalesce pure text/thinking deltas before running the full match arm.
+        let is_delta = matches!(ev, BridgeEvent::Notification { .. }) && is_text_or_thinking_delta_ev(&ev);
+        if is_delta {
+            if let BridgeEvent::Notification { session_id, data, .. } = &ev {
+                let target_idx = fast_slot_index_for_stream(app, data, session_id.as_deref())
+                    .or_else(|| resolve_slot_index_for_event(app, data, session_id.as_deref()));
+                if let Some(d_idx) = target_idx.filter(|i| *i < app.sessions.len()) {
+                    if let Some((d_ci, d_think, d_txt)) = borrow_delta_info(data) {
+                        let inner_ref = borrow_inner_session_event(data);
+                        // Activity strip must still see every delta so phase updates Thinking -> Writing immediately.
+                        crate::components::activity_status::on_session_activity_event(d_idx, "message_update", inner_ref);
+                        let conv_key = resolve_delta_conv_key(app, data, session_id.as_deref(), Some(d_idx));
+                        // Deduplicate by `sequence` BEFORE merging so replayed deltas never enter the merged string.
+                        // (flush_delta_group calls convert_session_event_for on a synthetic sequence-less event which
+                        // skips sequence check and only updates delta_flag_set, so sequence is checked exactly once here.)
+                        if crate::protocol::is_duplicate_event_sequence(&conv_key, inner_ref) {
+                            continue;
+                        }
+                        coalescer.push(d_idx, conv_key, d_ci, d_think, d_txt);
+                        stats.deltas_coalesced += 1;
+                        stats.processed += 1;
+                        changed = true;
+                        if coalescer.bytes >= 131_072 || (!budgeted && work.is_empty()) {
+                            flush_deltas!();
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Non-delta boundary: flush buffered deltas first to preserve cross-block/event ordering.
+        flush_deltas!();
+        non_delta_count += 1;
+        stats.processed += 1;
+        let ev_outcome = crate::diagnostics::run_guarded("bridge-event", "poison-event", || {
+            let mut __ev_changed = false;
+                    match ev {
             BridgeEvent::Disconnected(msg) => {
                 if let Some(ctrl) = app.bridge.as_ref() {
                     if let Ok(mut slot) = ctrl.client.lock() { *slot = None; }
@@ -2426,7 +2897,7 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                 for s in app.sessions.iter_mut() {
                     if s.status == AgentStatus::Running { s.status = AgentStatus::Idle; }
                 }
-                changed = true;
+                __ev_changed = true;
             }
             BridgeEvent::Response { id, ok, result, error } => {
                 // 1) Python.exec cells tracked in pending_cells
@@ -2479,9 +2950,9 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                                 ctrl.send_inspect_list_tracked(p.session_idx, Some(sid));
                             }
                         }
-                        changed = true;
+                        __ev_changed = true;
                     }
-                    continue;
+                    return false;
                 }
 
                 // 2) Tracked async RPC operations in pending_ops
@@ -2491,20 +2962,20 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                 if let Some(tag) = op_tag {
                     if crate::components::settings_real::is_settings_rpc_tag(&tag) {
                         crate::components::settings_real::on_settings_rpc_response(&tag, ok, &result, error.clone());
-                        changed = true;
+                        __ev_changed = true;
                     } else if tag.starts_with("session.stats_detail:") {
                         let key = tag["session.stats_detail:".len()..].to_string();
                         crate::components::session_manager_modal::handle_session_stats_detail(app, &key, ok, &result, error.as_deref());
-                        changed = true;
+                        __ev_changed = true;
                     } else if tag.starts_with("session.delete_saved:") {
                         crate::components::session_manager_modal::handle_session_mgmt_rpc_result(app, "session.delete_saved", ok, &result, error.as_deref());
-                        changed = true;
+                        __ev_changed = true;
                     } else if tag.starts_with("session.export:") {
                         crate::components::session_manager_modal::handle_session_mgmt_rpc_result(app, "session.export", ok, &result, error.as_deref());
-                        changed = true;
+                        __ev_changed = true;
                     } else if tag == "daemons.list" || tag.starts_with("daemons.connect:") {
                         crate::components::settings_real::on_settings_rpc_response(&tag, ok, &result, error.clone());
-                        changed = true;
+                        __ev_changed = true;
                     } else if tag.starts_with("inspect.detail.sid:") || tag.starts_with("inspect.detail:") {
                         // Parse optional sid: our tag is `inspect.detail.sid:<sid>:<name>`; C group uses `inspect.detail:<name>`.
                         let (tag_sid, name) = if let Some(rest) = tag.strip_prefix("inspect.detail.sid:") {
@@ -2551,7 +3022,7 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                         } else {
                             app.inspect_detail = Some(json!({ "error": error.unwrap_or_else(|| "inspect.detail failed".into()) }));
                         }
-                        changed = true;
+                        __ev_changed = true;
                     } else if tag.starts_with("inspect.detail_fallback:") {
                         if ok {
                             let children = extract_detail_children(&result);
@@ -2573,7 +3044,7 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                         } else {
                             app.inspect_detail = Some(json!({ "error": error.unwrap_or_else(|| "inspect.eval failed".into()) }));
                         }
-                        changed = true;
+                        __ev_changed = true;
                     } else if tag == "inspect.eval" {
                         if ok {
                             if let Some(err) = result.get("error").and_then(Value::as_str) {
@@ -2588,7 +3059,7 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                         } else {
                             app.inspect_state.eval_result = Some(format!("Error: {}", error.unwrap_or_else(|| "inspect.eval failed".into())));
                         }
-                        changed = true;
+                        __ev_changed = true;
                     } else if tag.starts_with("inspect.open:") {
                         let sid = tag["inspect.open:".len()..].to_string();
                         if let Some(ctrl) = app.bridge.as_ref() {
@@ -2605,7 +3076,7 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                                 }
                             }
                         }
-                        changed = true;
+                        __ev_changed = true;
                     } else if tag.starts_with("inspect.list:") || tag.starts_with("inspect.list.idx:") {
                         let (tag_sid_opt, fallback_idx) = if let Some(rest_idx) = tag.strip_prefix("inspect.list.idx:") {
                             match rest_idx.split_once(':') {
@@ -2637,7 +3108,7 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                                     if let Some(ctrl) = app.bridge.as_ref() {
                                         if let Ok(mut pending) = ctrl.inspect_attach_pending.lock() { pending.remove(&sid); }
                                     }
-                                    changed = true;
+                                    __ev_changed = true;
                                 }
                             }
                         } else {
@@ -2687,13 +3158,13 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                             } else if cmd_method == "daemon.new_session" || cmd_method == "daemon.fork" || cmd_method == "daemon.import_jsonl" {
                                 app.history_loaded_sids.clear();
                             }
-                            changed = true;
+                            __ev_changed = true;
                         } else {
                             let err = error.unwrap_or_else(|| "command failed".into());
                             if let Some(s) = app.sessions.get_mut(app.focus_agent_idx) {
                                 s.blocks.push(Block::AssistantText { text: format!("[slash] {}", err) });
                             }
-                            changed = true;
+                            __ev_changed = true;
                         }
                         } else if tag.starts_with("history:") {
                         let tag_sid = tag["history:".len()..].to_string();
@@ -2759,7 +3230,7 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                         }
                         crate::components::sidebar::clear_optimistic_saved_open_notice();
                         crate::components::session_manager_modal::set_optimistic_switch_agent(None);
-                        changed = true;
+                        __ev_changed = true;
 
                     } else if tag.starts_with("stats:") {
                         let sid = tag["stats:".len()..].to_string();
@@ -2785,7 +3256,7 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                                 if let Some(tl) = result.get("thinkingLevel").and_then(Value::as_str) {
                                     if idx == app.focus_agent_idx { app.thinking_level = tl.to_string(); }
                                 }
-                                changed = true;
+                                __ev_changed = true;
                             }
                             if app.active_session_id.as_deref() == Some(sid.as_str()) {
                                 if let Some(w) = result.pointer("/contextWindow").and_then(Value::as_f64) {
@@ -2804,7 +3275,7 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                             let data = result.get("data").cloned().unwrap_or_else(|| result.clone());
                             if let Some(idx) = session_index_by_sid(app, &sid) {
                                 app.sessions[idx].set_context_percent(extract_context_percent(&data));
-                                changed = true;
+                                __ev_changed = true;
                             }
                         }
                     } else if tag == "sessions.list.refresh" {
@@ -2814,7 +3285,7 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                                 if let Ok(mut t) = ctrl.last_list_refresh.lock() { *t = Instant::now(); }
                             }
                             apply_sessions_list_result(app, &result, cx);
-                            changed = true;
+                            __ev_changed = true;
                         } else {
                             app.session_refresh_in_flight = false;
                         }
@@ -2842,11 +3313,11 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                                     });
                                 if app.available_models != reordered {
                                     app.available_models = reordered;
-                                    changed = true;
+                                    __ev_changed = true;
                                 }
                                 if catalog_changed || catalog_sig.is_empty() {
                                     crate::components::model_selector::set_models_catalog_cache(new_catalog);
-                                    changed = true;
+                                    __ev_changed = true;
                                 }
                             }
                         }
@@ -2871,7 +3342,7 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                         } else {
                             log_bridge(&format!("session.new failed: {:?}", error));
                         }
-                        changed = true;
+                        __ev_changed = true;
                     } else if tag == "sidebar.session.open" {
                         if ok {
                             let res_sid = result.get("activeSessionId").and_then(Value::as_str).map(|s| s.to_string())
@@ -2917,7 +3388,7 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                             push_model_or_ws_toast(app, format!("Open session failed: {}", msg));
                             if let Some(l) = app.session_loading.as_mut() { l.error = Some(msg); }
                         }
-                        changed = true;
+                        __ev_changed = true;
                     } else if tag.starts_with("session.fork:") {
                         if ok {
                             request_sessions_refresh(app, true);
@@ -2931,10 +3402,10 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                         } else {
                             log_bridge(&format!("session.fork failed: {:?}", error));
                         }
-                        changed = true;
+                        __ev_changed = true;
                     } else if tag.starts_with("agentgui.") {
                         crate::agent_gui::handle_bridge_rpc_callback(app, &tag, ok, &result, error.as_deref(), cx);
-                        changed = true;
+                        __ev_changed = true;
                     } else if tag.starts_with("inspect.assign.op:") || tag.starts_with("inspect.delete.op:") {
                         let run_err = result.get("error").and_then(Value::as_str).map(str::to_string)
                             .or_else(|| if !ok { error.clone() } else { None })
@@ -2952,12 +3423,12 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                             }
                             app.request_inspect_refresh_for(target_idx, cx);
                         }
-                        changed = true;
+                        __ev_changed = true;
                     } else if tag.starts_with("session.rename:") || tag.starts_with("model.set:") || tag.starts_with("thinking.set:") || tag.starts_with("inspect.assign:") || tag.starts_with("inspect.delete:") {
                         request_sessions_refresh(app, true);
                         if crate::components::settings_real::is_settings_rpc_tag(&tag) {
                         crate::components::settings_real::on_settings_rpc_response(&tag, ok, &result, error.clone());
-                        changed = true;
+                        __ev_changed = true;
                     } else if tag.starts_with("inspect.assign:") || tag.starts_with("inspect.delete:") {
                             if let Some(sid) = session_id_of_slot(app, app.inspect_state.target_agent_idx.unwrap_or(app.focus_agent_idx)) {
                                 app.vars_dirty_sids.insert(sid);
@@ -3002,11 +3473,11 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                                 }
                             }
                         }
-                        changed = true;
+                        __ev_changed = true;
                     } else if tag == "state.refresh" {
                         if ok {
                             apply_daemon_state_to_app(app, &result.get("state").cloned().unwrap_or(result.clone()));
-                            changed = true;
+                            __ev_changed = true;
                         }
                     }
                 } else if ok && result.get("variables").is_some() {
@@ -3019,7 +3490,7 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                             if let Some(idx) = session_index_by_sid(app, &resp_sid) {
                                 app.sessions[idx].vars = vars;
                             }
-                            changed = true;
+                            __ev_changed = true;
                         }
                     }
                 }
@@ -3028,7 +3499,7 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                 if event == "extension_ui_request" {
                     let sid = event_session_id(session_id.as_deref(), &data).or_else(|| data.get("sessionId").and_then(Value::as_str).map(str::to_string));
                     crate::agent_gui::handle_extension_ui_request_event(app, sid, &data, cx);
-                    changed = true;
+                    __ev_changed = true;
                 } else if event == "session.event" || event == "observed_session_event" {
                     // Feed activity strip with inner event BEFORE mutating app (inner unwrapped helper, pure).
                     let raw_inner = unwrap_inner_session_event(&data);
@@ -3051,7 +3522,7 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                     let target_idx = activity_idx.or_else(|| canonical_sid.as_deref().and_then(|s| session_index_by_sid(app, s)));
 
                     if canonical_sid.is_some() || target_idx.is_some() || any_applied {
-                        changed = true;
+                        __ev_changed = true;
                     }
                     if finished_turn {
                         let known_idx = target_idx;
@@ -3069,7 +3540,7 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                             }
                             request_stats_for_sid(app, sid);
                         }
-                        changed = true;
+                        __ev_changed = true;
                     } else if ev_type == "tool_execution_end" || ev_type == "message_end" {
                         if let Some(sid) = &canonical_sid {
                             if let Some(ctrl) = app.bridge.as_ref() {
@@ -3089,9 +3560,12 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                         let canonical_rs = canonical_session_id(app, &rs);
                         reset_stream_open_block(&canonical_rs);
                         reset_stream_open_block(&rs);
+                        if let Some(si) = session_index_by_sid(app, &rs).or_else(|| session_index_by_sid(app, &canonical_rs)) {
+                            clear_tool_code_cache_for_slot(app, si);
+                        }
                         request_history_for_sid(app, &canonical_rs);
                         request_sessions_refresh(app, false);
-                        changed = true;
+                        __ev_changed = true;
                     }
                 } else if event == "daemon.disconnected" {
                     if let Some(ctrl) = app.bridge.as_ref() {
@@ -3105,7 +3579,7 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                     for s in app.sessions.iter_mut() {
                         if s.status == AgentStatus::Running { s.status = AgentStatus::Idle; }
                     }
-                    changed = true;
+                    __ev_changed = true;
                 } else if event == "daemon.ready" {
                     if let Some(sid) = data.get("activeSessionId").and_then(Value::as_str).map(|s| s.to_string()) {
                         app.active_session_id = Some(sid.clone());
@@ -3115,10 +3589,10 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                             if let Ok(mut ns) = ctrl.needs_full_sync.lock() { *ns = true; }
                         }
                     }
-                    changed = true;
+                    __ev_changed = true;
                 } else if event == "roster.update" {
                     request_sessions_refresh(app, false);
-                    changed = true;
+                    __ev_changed = true;
                 } else if event == "gui.command" {
                     let (req_id, res_val) = crate::agent_gui::handle_remote_gui_command(app, &data, cx);
                     let is_ok = res_val.get("ok").and_then(Value::as_bool).unwrap_or(true);
@@ -3131,10 +3605,22 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
                     if let Some(ctrl) = app.bridge.as_ref() {
                         ctrl.send_rpc("gui.command.result", reply_params);
                     }
-                    changed = true;
+                    __ev_changed = true;
                 }
             }
             BridgeEvent::Connected => {}
+        }
+            __ev_changed
+        });
+        match ev_outcome {
+            crate::diagnostics::HealOutcome::Ok(ch) => { if ch { changed = true; } }
+            crate::diagnostics::HealOutcome::TransientRetry { summary } => {
+                // Poison-pill skip self-healing: drop ONLY this failing event and continue processing subsequent events.
+                crate::diagnostics::append_event_log("poison-pill-skip", &summary);
+            }
+            crate::diagnostics::HealOutcome::FallbackRecommended { summary } => {
+                crate::diagnostics::append_event_log("poison-pill-quarantined", &summary);
+            }
         }
     }
 
@@ -3163,10 +3649,32 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
         }
     }
 
+    flush_deltas!();
+    // Stash any unprocessed leftovers (e.g. budgeted == false loop ended naturally, leftover only if we broke out).
+    stats.deferred_remaining = pump_deferred_len();
+    stats.elapsed_micros = pump_t0.elapsed().as_micros() as u64;
+
     if changed {
         cx.notify();
+        // Coalesced UI frame redraw: request window redraw when visible data changed, throttled to ~60fps max.
+        let should_redraw = if !budgeted {
+            true
+        } else {
+            PUMP_LAST_REDRAW_AT.with(|t| {
+                let mut g = t.borrow_mut();
+                if g.elapsed() >= Duration::from_millis(15) {
+                    *g = Instant::now();
+                    true
+                } else {
+                    false
+                }
+            })
+        };
+        if should_redraw {
+            cx.refresh_windows();
+        }
     }
-    changed
+    (changed, stats)
 }
 
 fn request_sessions_refresh(app: &mut PrimeAgentApp, force: bool) {
@@ -3209,7 +3717,7 @@ fn push_model_or_ws_toast(app: &mut PrimeAgentApp, message: String) {
 
 fn apply_daemon_state_to_app(app: &mut PrimeAgentApp, state: &Value) {
     let state = if state.get("data").and_then(Value::as_object).is_some() && state.get("model").is_none() {
-        state.get("data").unwrap()
+        state.get("data").unwrap_or(state)
     } else { state };
     // Never hijack `app.active_session_id` from a background state query that
     // happens to return a different (e.g. primary) session. Route model/thinking
@@ -3656,9 +4164,212 @@ pub fn sync_app_connection(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<P
     }
 }
 
+fn merge_stream_or_snapshot(existing: &str, incoming: &str) -> String {
+    if incoming.is_empty() { return existing.to_string(); }
+    if existing.is_empty() { return incoming.to_string(); }
+    let in_trim = incoming.trim();
+    if in_trim.is_empty() { return existing.to_string(); }
+    // Snapshot update (e.g. bash tool_execution_update resends cumulative stdout snapshot):
+    if incoming.starts_with(existing) { return incoming.to_string(); }
+    // Exact delta already at tail -> skip duplicate.
+    if existing.ends_with(incoming) { return existing.to_string(); }
+    // Check overlap of tail with prefix of incoming (for cumulative chunk boundaries):
+    let max_overlap = existing.len().min(incoming.len()).min(4096);
+    let mut overlap = 0usize;
+    // Only check char boundaries
+    let bytes_e = existing.as_bytes();
+    let bytes_i = incoming.as_bytes();
+    let mut k = max_overlap;
+    while k > 0 {
+        if existing.is_char_boundary(existing.len() - k) && incoming.is_char_boundary(k) && bytes_e[existing.len() - k..] == bytes_i[..k] {
+            overlap = k;
+            break;
+        }
+        k -= 1;
+    }
+    let mut out = String::with_capacity(existing.len() + incoming.len() - overlap);
+    out.push_str(existing);
+    out.push_str(&incoming[overlap..]);
+    out
+}
+
+/// Locate the CodeCell to receive live tool/user-python output.
+/// Preference order:
+/// 1. Running CodeCell with `tool_call_id` mapped in LIVE_TOOL_CELL_MAP.
+/// 2. Running CodeCell with non-empty matching `code` (for user_python / bash).
+/// 3. Most recent unmapped running CodeCell near the tail (bounded reverse scan, fallback full scan).
+fn find_running_cell_for_stream(
+    blocks: &[Block],
+    session_key: &str,
+    tool_call_id: &str,
+    run_id: &str,
+    _is_user_python: bool,
+) -> Option<usize> {
+    if !tool_call_id.is_empty() {
+        let map_key = (session_key.to_string(), tool_call_id.to_string());
+        if let Some(ix) = LIVE_TOOL_CELL_MAP.with(|m| m.borrow().get(&map_key).copied()) {
+            if ix < blocks.len() && matches!(blocks[ix], Block::CodeCell { .. }) {
+                return Some(ix);
+            }
+        }
+    }
+    if !run_id.is_empty() {
+        if let Some(ix) = USER_PYTHON_RUN_CELL.with(|m| m.borrow().get(&(session_key.to_string(), run_id.to_string())).copied()) {
+            if ix < blocks.len() && matches!(blocks[ix], Block::CodeCell { .. }) {
+                return Some(ix);
+            }
+        }
+    }
+    let mapped_indices: Vec<usize> = LIVE_TOOL_CELL_MAP.with(|m| {
+        m.borrow().iter().filter(|((k, _), _)| k == session_key).map(|(_, &v)| v).collect()
+    });
+    // Bounded tail scan first (last 64 blocks), then full scan if needed.
+    let scan_range = blocks.len().saturating_sub(64)..blocks.len();
+    let match_tail = |unmapped_only: bool| -> Option<usize> {
+        blocks[scan_range.clone()].iter().enumerate().rev().find_map(|(off, b)| {
+            let ix = scan_range.start + off;
+            if let Block::CodeCell { status, .. } = b {
+                if status != "running" { return None; }
+                if unmapped_only && mapped_indices.contains(&ix) { return None; }
+                Some(ix)
+            } else { None }
+        })
+    };
+    match_tail(true).or_else(|| match_tail(false))
+}
+
+thread_local! {
+    static USER_PYTHON_RUN_CELL: std::cell::RefCell<HashMap<(String, String), usize>> = std::cell::RefCell::new(HashMap::new());
+}
+
+fn apply_user_python_start(blocks: &mut Vec<Block>, session_key: &str, code: &str, run_id: &str) {
+    // Reuse an already-running cell with the exact same code (e.g. pushed by submit_python before RPC response),
+    // otherwise push a new CodeCell so user_python_output has a target.
+    let existing_ix = if !code.is_empty() {
+        blocks.iter().enumerate().rev().find_map(|(ix, b)| match b {
+            Block::CodeCell { code: c, status, .. } if status == "running" && c == code => Some(ix),
+            _ => None,
+        })
+    } else {
+        find_running_cell_for_stream(blocks, session_key, "", "", true)
+    };
+    let ix = existing_ix.unwrap_or_else(|| {
+        let pv = crate::state::extract_code_assigned_vars(code);
+        blocks.push(Block::CodeCell {
+            code: code.to_string(),
+            status: "running".into(),
+            duration: "--".into(),
+            stdout: String::new(),
+            result: String::new(),
+            stderr: String::new(),
+            internal_tools: Vec::new(),
+            persistent_vars: pv,
+        });
+        blocks.len() - 1
+    });
+    if !run_id.is_empty() {
+        USER_PYTHON_RUN_CELL.with(|m| m.borrow_mut().insert((session_key.to_string(), run_id.to_string()), ix));
+    }
+}
+
+fn append_live_cell_output(
+    blocks: &mut Vec<Block>,
+    session_key: &str,
+    target_id: &str,
+    name: &str,
+    chunk: &str,
+    is_user_python: bool,
+) {
+    if chunk.is_empty() { return; }
+    // Try lookup via runId cache first (user python), then running CodeCell scan.
+    let ix = if is_user_python && !target_id.is_empty() {
+        find_running_cell_for_stream(blocks, session_key, "", target_id, true)
+    } else {
+        find_running_cell_for_stream(blocks, session_key, "", "", is_user_python)
+    };
+    let Some(ix) = ix else { return; };
+    if let Block::CodeCell { stdout, stderr, .. } = &mut blocks[ix] {
+        if name == "stderr" {
+            stderr.push_str(chunk);
+        } else {
+            stdout.push_str(chunk);
+        }
+    }
+}
+
+fn append_live_tool_output(
+    blocks: &mut Vec<Block>,
+    session_key: &str,
+    tool_call_id: &str,
+    chunk: &str,
+    name: &str,
+    is_snapshot: bool,
+) {
+    if chunk.is_empty() { return; }
+    let ix = find_running_cell_for_stream(blocks, session_key, tool_call_id, "", false);
+    let ix = ix.or_else(|| {
+        // Last-resort: most recent running CodeCell at tail.
+        blocks.iter().enumerate().rev().find_map(|(i, b)| match b {
+            Block::CodeCell { status, .. } if status == "running" => Some(i),
+            _ => None,
+        })
+    });
+    let Some(ix) = ix else { return; };
+    if let Block::CodeCell { stdout, stderr, .. } = &mut blocks[ix] {
+        if name == "stderr" {
+            if is_snapshot { *stderr = merge_stream_or_snapshot(stderr, chunk); } else { stderr.push_str(chunk); }
+        } else if is_snapshot {
+            *stdout = merge_stream_or_snapshot(stdout, chunk);
+        } else {
+            stdout.push_str(chunk);
+        }
+    }
+}
+
+fn finalize_user_python_cell(blocks: &mut Vec<Block>, session_key: &str, result: &Value, run_id: &str) {
+    let ix = find_running_cell_for_stream(blocks, session_key, "", run_id, true)
+        .or_else(|| blocks.iter().enumerate().rev().find_map(|(i, b)| match b {
+            Block::CodeCell { status, .. } if status == "running" => Some(i),
+            _ => None,
+        }));
+    let Some(ix) = ix else { return; };
+    let final_so = result.get("stdout").and_then(Value::as_str).unwrap_or("");
+    let final_se = result.get("stderr").and_then(Value::as_str).unwrap_or("");
+    let res_txt = result.get("result").or_else(|| result.get("resultRepr")).and_then(Value::as_str).unwrap_or("");
+    let dur_ms = result.get("durationMs").and_then(Value::as_u64);
+    let is_err = result.get("status").and_then(Value::as_str) == Some("error")
+        || result.get("error").map(|e| !e.is_null()).unwrap_or(false);
+    if let Block::CodeCell { status, duration, stdout, result: r_field, stderr, persistent_vars, code, .. } = &mut blocks[ix] {
+        // Overwrite with authoritative final output to deduplicate streamed chunks (never double-append).
+        if !final_so.is_empty() || !stdout.is_empty() { *stdout = final_so.to_string(); }
+        if !final_se.is_empty() || !stderr.is_empty() { *stderr = final_se.to_string(); }
+        if res_txt.is_empty() {
+            if r_field.is_empty() { r_field.clear(); }
+        } else {
+            *r_field = crate::protocol::dedup_code_cell_result(Some(res_txt.to_string()), stdout).unwrap_or_default();
+        }
+        if let Some(err) = result.get("error") {
+            if stderr.is_empty() && is_err {
+                let tb = err.get("traceback").and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))
+                    .unwrap_or_default();
+                let ev = err.get("evalue").and_then(Value::as_str).unwrap_or("");
+                *stderr = if tb.is_empty() { ev.to_string() } else { tb };
+            }
+        }
+        *status = if is_err { "error".into() } else { "ok".into() };
+        *duration = format_duration_ms(dur_ms);
+        if persistent_vars.is_empty() && !code.is_empty() {
+            *persistent_vars = crate::state::extract_code_assigned_vars(code);
+        }
+    }
+    if !run_id.is_empty() {
+        USER_PYTHON_RUN_CELL.with(|m| m.borrow_mut().remove(&(session_key.to_string(), run_id.to_string())));
+    }
+}
+
+
 fn apply_session_stream_event_inner(app: &mut PrimeAgentApp, data: &Value, session_id: Option<&str>) -> (bool, Option<String>, String) {
-    // Unwrap `session_event` / `observed_session_event` envelope into inner event, then also unwrap
-    // `{ event: { type: ... } }` from `session.event` notifications (`data` = `{ activeSessionId, type: "session_event", event: {...} }`).
     let mut inner_ev = unwrap_inner_session_event(data);
     if inner_ev.get("sequence").is_none() {
         if let Some(seq) = data.get("sequence").or_else(|| data.get("meta").and_then(|m| m.get("sequence"))) {
@@ -3667,7 +4378,6 @@ fn apply_session_stream_event_inner(app: &mut PrimeAgentApp, data: &Value, sessi
             }
         }
     }
-    // Strip envelope routing keys from inner_ev so convert_session_event_for keys by explicit `session_key`.
     if let Some(obj) = inner_ev.as_object_mut() {
         obj.remove("activeSessionId");
         obj.remove("sessionId");
@@ -3689,22 +4399,125 @@ fn apply_session_stream_event_inner(app: &mut PrimeAgentApp, data: &Value, sessi
     let slot_asid = target_idx.and_then(|i| active_session_id_for_slot(app, i));
     let primary_cand = slot_asid.clone().or_else(|| cands.first().cloned()).or_else(|| session_id.map(|s| s.to_string()));
     let canonical_sid_opt = primary_cand.as_deref().map(|s| canonical_session_id(app, s)).or_else(|| slot_asid.clone());
-    // Session key used by apply_protocol_updates / LIVE_TOOL_CELL_MAP: prefer canonical activeSessionId of resolved slot
-    // so events arriving with `sessionId` (UUID) vs `activeSessionId` share the exact same key.
     let stream_key = canonical_sid_opt.clone().or_else(|| slot_asid.clone());
     let conv_key = stream_key.as_deref().unwrap_or("__default__");
     let ev_type = inner_ev.get("type").and_then(Value::as_str).unwrap_or("").to_string();
 
-    // Lifecycle events that convert_session_event_for does not turn into blocks still affect status:
-    // handle status transitions explicitly below in addition to updates.
-    let mut updates = convert_session_event_for(&inner_ev, Some(conv_key));
-    supplement_tool_result_updates(&inner_ev, &mut updates);
+    // Fast path for message_update deltas: avoid Vec<ProtocolUpdate> allocation, full ProtocolUpdate
+    // match, and SessionLookup::from_app (which locks 5 mutexes and clones all session metadata per delta).
+    if ev_type == "message_update" {
+        let ame = inner_ev.get("assistantMessageEvent").unwrap_or(&Value::Null);
+        let subtype = ame.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(subtype, "text_delta" | "thinking_delta") {
+            if let Some(idx) = target_idx.filter(|i| *i < app.sessions.len()) {
+                let updates = convert_session_event_for(&inner_ev, Some(conv_key));
+                apply_delta_updates_only(conv_key, &mut app.sessions[idx].blocks, &updates);
+                return (true, Some(conv_key.to_string()), ev_type);
+            }
+        }
+    }
 
-    if let Some(idx) = target_idx {
+    // Handle custom user python/bash streaming events directly (not converted by protocol::convert_inner).
+    match ev_type.as_str() {
+        "user_python_start" => {
+            if let Some(idx) = target_idx.filter(|i| *i < app.sessions.len()) {
+                let code = inner_ev.get("code").and_then(Value::as_str).unwrap_or("").to_string();
+                let run_id = inner_ev.get("runId").and_then(Value::as_str).unwrap_or("").to_string();
+                apply_user_python_start(&mut app.sessions[idx].blocks, conv_key, &code, &run_id);
+                app.sessions[idx].status = AgentStatus::Running;
+                return (true, Some(conv_key.to_string()), ev_type);
+            }
+        }
+        "user_python_output" => {
+            let chunk = inner_ev.get("chunk").or_else(|| inner_ev.get("text")).and_then(Value::as_str).unwrap_or("");
+            if !chunk.is_empty() {
+                if let Some(idx) = target_idx.filter(|i| *i < app.sessions.len()) {
+                    let name = inner_ev.get("name").and_then(Value::as_str).unwrap_or("stdout");
+                    let run_id = inner_ev.get("runId").and_then(Value::as_str).unwrap_or("");
+                    append_live_cell_output(&mut app.sessions[idx].blocks, conv_key, run_id, name, chunk, true);
+                    return (true, Some(conv_key.to_string()), ev_type);
+                }
+            }
+        }
+        "user_python_end" => {
+            if let Some(idx) = target_idx.filter(|i| *i < app.sessions.len()) {
+                let result = inner_ev.get("result").unwrap_or(&Value::Null);
+                let run_id = inner_ev.get("runId").and_then(Value::as_str).unwrap_or("");
+                finalize_user_python_cell(&mut app.sessions[idx].blocks, conv_key, result, run_id);
+                return (true, Some(conv_key.to_string()), ev_type);
+            }
+        }
+        _ => {}
+    }
+
+    // Stream tool_execution_update stdout directly into the running cell without triggering
+    // heavy UpsertTool rescan/push per chunk. Completion (tool_execution_end) overwrites with final stdout.
+    if ev_type == "tool_execution_update" {
+        let tc_id = inner_ev.get("toolCallId").and_then(Value::as_str).unwrap_or("");
+        let tname = inner_ev.get("toolName").and_then(Value::as_str).unwrap_or("tool");
+        let is_cell_tool = matches!(tname, "ipython" | "python" | "repl")
+            || (!tc_id.is_empty() && LIVE_TOOL_CELL_MAP.with(|m| m.borrow().contains_key(&(conv_key.to_string(), tc_id.to_string()))));
+        if !is_cell_tool {
+            // Non-CodeCell tools (bash, read, etc.): cache their args.code/command for potential CodeCell use,
+            // then fall through to normal protocol UpsertTool card update.
+            if target_idx.filter(|i| *i < app.sessions.len()).is_some() {
+                remember_tool_code(app, tc_id, tname, inner_ev.get("args"));
+                remember_session_tool_code(conv_key, tc_id, tname, inner_ev.get("args"));
+            }
+        } else if let Some(idx) = target_idx.filter(|i| *i < app.sessions.len()) {
+            remember_tool_code(app, tc_id, tname, inner_ev.get("args"));
+            remember_session_tool_code(conv_key, tc_id, tname, inner_ev.get("args"));
+            let partial = inner_ev.get("partialResult").unwrap_or(&Value::Null);
+            let details = partial.get("details").unwrap_or(&Value::Null);
+            let st_details = details.get("status").and_then(Value::as_str).unwrap_or("");
+            let details_stdout = details.get("stdout").and_then(Value::as_str);
+            let is_snapshot = details_stdout.is_some();
+            let chunk = if let Some(s) = details_stdout { Some(s.to_string()) } else {
+                let ctext = content_text(partial.get("content").unwrap_or(&Value::Null));
+                if !ctext.is_empty() {
+                    if st_details == "starting" || ctext.contains("Starting Python kernel") {
+                        None
+                    } else {
+                        Some(ctext)
+                    }
+                } else { None }
+            };
+            if let Some(ch) = chunk.filter(|s| !s.is_empty()) {
+                // Only handle directly when cell is mapped (or found running cell) and not closed; otherwise fall through.
+                append_live_tool_output(&mut app.sessions[idx].blocks, conv_key, tc_id, &ch, "stdout", is_snapshot);
+                return (true, Some(conv_key.to_string()), ev_type);
+            }
+            // Empty/startup partial: backfill empty code if needed, then let protocol path handle stats/cell mapping.
+            let cached_code = lookup_cached_tool_code_by_key(app, conv_key, tc_id);
+            if let Some(cc) = cached_code.filter(|c| !c.trim().is_empty()) {
+                if let Some(ix) = LIVE_TOOL_CELL_MAP.with(|m| m.borrow().get(&(conv_key.to_string(), tc_id.to_string())).copied()) {
+                    if let Some(Block::CodeCell { code, .. }) = app.sessions[idx].blocks.get_mut(ix) {
+                        if code.trim().is_empty() { *code = cc; }
+                    }
+                }
+            }
+        }
+    }
+
+    // Cache tool args (code / command / script) persistently so completion events can backfill code.
+    if ev_type == "tool_execution_start" {
+        let tc_id = inner_ev.get("toolCallId").and_then(Value::as_str).unwrap_or("");
+        let tname = inner_ev.get("toolName").and_then(Value::as_str).unwrap_or("tool");
+        let args = inner_ev.get("args");
+        remember_tool_code(app, tc_id, tname, args);
+        remember_session_tool_code(conv_key, tc_id, tname, args);
+    }
+
+    let mut updates = convert_session_event_for(&inner_ev, Some(conv_key));
+    supplement_tool_result_updates_ex(&inner_ev, &mut updates, conv_key, Some(app));
+    // Ensure bash & ipython cells carry cached code from persistent cache even if args were consumed earlier.
+    backfill_updates_code(&mut updates, conv_key, app);
+
+    let lookup = SessionLookup::from_app(app);
+    if let Some(idx) = target_idx.filter(|i| *i < app.sessions.len()) {
         if ev_type == "agent_start" || ev_type == "turn_start" {
             reset_stream_open_block(conv_key);
         }
-        let lookup = SessionLookup::from_app(app);
         apply_protocol_updates(conv_key, &mut app.sessions[idx], updates, &lookup);
         match ev_type.as_str() {
             "agent_start" | "turn_start" => {
@@ -3721,7 +4534,6 @@ fn apply_session_stream_event_inner(app: &mut PrimeAgentApp, data: &Value, sessi
     if !updates.is_empty() {
         let fallback_key = app.active_session_id.as_deref().map(|s| canonical_session_id(app, s)).unwrap_or_else(|| "__default__".to_string());
         let primary_idx = app.active_session_id.as_deref().and_then(|sid| session_index_by_sid(app, sid)).unwrap_or(0);
-        let lookup = SessionLookup::from_app(app);
         if let Some(s) = app.sessions.get_mut(primary_idx) {
             apply_protocol_updates(&fallback_key, s, updates, &lookup);
             if ev_type == "agent_start" || ev_type == "turn_start" {
@@ -3733,7 +4545,67 @@ fn apply_session_stream_event_inner(app: &mut PrimeAgentApp, data: &Value, sessi
     (false, canonical_sid_opt, ev_type)
 }
 
+fn lookup_cached_tool_code_by_key(app: &PrimeAgentApp, conv_key: &str, tc_id: &str) -> Option<String> {
+    session_cached_tool_code(conv_key, tc_id)
+        .or_else(|| lookup_cached_tool_code(app, tc_id))
+        .map(|(_, code)| code)
+}
+
+fn backfill_updates_code(updates: &mut [ProtocolUpdate], conv_key: &str, app: &PrimeAgentApp) {
+    for u in updates.iter_mut() {
+        if let ProtocolUpdate::UpsertTool { tool_call_id, name, args, code_block, .. } = u {
+            if let Some(a) = args.as_ref() {
+                remember_session_tool_code(conv_key, tool_call_id, name, Some(a));
+            }
+            let cached = lookup_cached_tool_code_by_key(app, conv_key, tool_call_id);
+            match code_block {
+                Some(MessageBlock::CodeCell { code, .. }) if code.is_empty() => {
+                    if let Some(c) = &cached { *code = c.clone(); }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+
+/// Append to the open stream block using the canonical session key consistently.
+/// `apply_session_stream_event_inner` strips routing keys and calls `convert_session_event_for`
+/// with `conv_key` so ProtocolUpdate's delta flag is keyed by conv_key; mirror that here for the
+/// fast path by also syncing ASSISTANT_DELTA_SEEN through a tiny helper event only when needed.
+fn apply_delta_updates_only(session_key: &str, blocks: &mut Vec<Block>, updates: &[ProtocolUpdate]) {
+    for u in updates {
+        match u {
+            ProtocolUpdate::AppendText { text } => {
+                if !is_internal_harness_note_text(text) {
+                    append_stream_block(session_key, blocks, text, false, 0);
+                }
+            }
+            ProtocolUpdate::AppendTextWithIndex { text, content_index } => {
+                if !is_internal_harness_note_text(text) {
+                    append_stream_block(session_key, blocks, text, false, *content_index);
+                }
+            }
+            ProtocolUpdate::AppendThinking { text, .. } => {
+                if !text.trim().is_empty() {
+                    append_stream_block(session_key, blocks, text, true, 0);
+                }
+            }
+            ProtocolUpdate::AppendThinkingWithIndex { text, content_index, .. } => {
+                if !text.trim().is_empty() {
+                    append_stream_block(session_key, blocks, text, true, *content_index);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn supplement_tool_result_updates(inner_ev: &Value, updates: &mut Vec<ProtocolUpdate>) {
+    supplement_tool_result_updates_ex(inner_ev, updates, "__default__", None);
+}
+
+fn supplement_tool_result_updates_ex(inner_ev: &Value, updates: &mut Vec<ProtocolUpdate>, conv_key: &str, app: Option<&PrimeAgentApp>) {
     let ev_type = inner_ev.get("type").and_then(Value::as_str).unwrap_or("");
     if ev_type != "message_end" && ev_type != "message_start" { return; }
     if ev_type == "message_start" { return; }
@@ -3775,8 +4647,12 @@ fn supplement_tool_result_updates(inner_ev: &Value, updates: &mut Vec<ProtocolUp
     let stdout_for_dedup = stdout.clone().unwrap_or_default();
     let result_text = crate::protocol::dedup_code_cell_result(result_text, &stdout_for_dedup);
     if is_ipy {
+        let cached_code = session_cached_tool_code(conv_key, &tc_id)
+            .map(|(_, code)| code)
+            .or_else(|| lookup_cached_tool_code_opt(app, &tc_id).map(|(_, code)| code))
+            .unwrap_or_default();
         let cell = MessageBlock::CodeCell {
-            code: String::new(),
+            code: cached_code,
             language: "python".into(),
             status: status.clone(),
             duration_ms,
@@ -3800,19 +4676,17 @@ fn supplement_tool_result_updates(inner_ev: &Value, updates: &mut Vec<ProtocolUp
     }
 }
 
-fn unwrap_inner_session_event(data: &Value) -> Value {
-    let mut cur = data.clone();
-    // Bounded loop for nested { type: "session_event", event: {...} } or { event: { type: ... } } envelopes.
+fn borrow_inner_session_event<'a>(data: &'a Value) -> &'a Value {
+    let mut cur: &Value = data;
     for _ in 0..4 {
-        let next = match cur.get("type").and_then(Value::as_str) {
-            Some("session_event") | Some("observed_session_event") => {
-                cur.get("event").cloned()
-            }
+        let cur_type = cur.get("type").and_then(Value::as_str);
+        let next: Option<&Value> = match cur_type {
+            Some("session_event") | Some("observed_session_event") => cur.get("event"),
             _ => {
-                if cur.get("event").and_then(|e| e.get("type")).is_some() && cur.get("type").and_then(Value::as_str) == Some("session.event") {
-                    cur.get("event").cloned()
-                } else if cur.get("type").is_none() {
-                    cur.get("event").filter(|e| e.get("type").is_some()).cloned()
+                if cur.get("event").and_then(|e| e.get("type")).is_some() && cur_type == Some("session.event") {
+                    cur.get("event")
+                } else if cur_type.is_none() {
+                    cur.get("event").filter(|e| e.get("type").is_some())
                 } else {
                     None
                 }
@@ -3824,6 +4698,10 @@ fn unwrap_inner_session_event(data: &Value) -> Value {
         }
     }
     cur
+}
+
+fn unwrap_inner_session_event(data: &Value) -> Value {
+    borrow_inner_session_event(data).clone()
 }
 
 /// Apply a raw session.event payload through the exact production streaming pipeline.
@@ -4286,10 +5164,9 @@ pub fn start_for_app(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<PrimeAg
             bg.timer(Duration::from_millis(30)).await;
             let alive = weak.update(async_cx, |app, cx| {
                 crate::bridge_state::sync_app_connection(app, cx);
-                let bridge_changed = crate::bridge_state::pump_bridge_events(app, cx);
-                if bridge_changed || app.sessions.iter().any(|s| s.status == AgentStatus::Running) {
-                    cx.refresh_windows();
-                }
+                // pump_bridge_events already calls cx.notify() and coalesced cx.refresh_windows() when visible data changed.
+                // Never force 33fps full-window refresh just because a session status is Running (idle waiting on LLM/PTY has no new pixels).
+                let _ = crate::bridge_state::pump_bridge_events(app, cx);
             });
             if alive.is_err() {
                 ctrl.stop.store(true, Ordering::Relaxed);
@@ -4506,5 +5383,355 @@ mod inspect_path_tests {
         let inserted2 = insert_children_at_path(&mut vars, "lst[1]", vec![vn("k", vec![])]);
         assert!(inserted2, "path lst[1] must match list index child");
         assert_eq!(vars[1].children[1].children[0].name, "k");
+    }
+}
+
+
+#[cfg(all(test, feature = "test-support"))]
+mod stream_perf_stress_tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+    use crate::mock::{AgentRole, Block};
+
+    fn setup_gpui(cx: &mut TestAppContext) {
+        cx.update(|cx: &mut gpui_kit::App| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+            crate::bind_global_keys(cx);
+        });
+    }
+
+    fn make_long_markdown(i: usize) -> String {
+        format!(
+            "# Section {i}\n\nThis is a long historical markdown paragraph with **bold**, *italic*, `inline_code`, and a [link](https://example.com/{i}) so the parser and layout have realistic work to do.\n\n- item alpha {i}\n- item beta {i}\n\n```python\ndef handler_{i}(x):\n    return x * {i} + {i}\n```\n\n"
+        )
+    }
+
+    fn make_rich_5000_block_session(sid: &str) -> AgentSessionData {
+        let mut s = AgentSessionData::new_pending(sid, "C:/tmp");
+        s.role = AgentRole::Root;
+        s.status = AgentStatus::Running;
+        for i in 0..5000 {
+            match i % 5 {
+                0 | 3 => s.blocks.push(Block::AssistantText { text: make_long_markdown(i) }),
+                1 => s.blocks.push(Block::Thinking { text: format!("Reasoning step {i}: analyze invariants and double-check edge cases across modules.\n") }),
+                2 => s.blocks.push(Block::CodeCell {
+                    code: format!("value_{i} = compute_{i}(x={i})\nprint(value_{i})"),
+                    status: "ok".into(),
+                    duration: "0.04s".into(),
+                    stdout: format!("{i}\n"),
+                    result: String::new(),
+                    stderr: String::new(),
+                    internal_tools: Vec::new(),
+                    persistent_vars: vec![format!("value_{i}")],
+                }),
+                _ => s.blocks.push(Block::UserText { text: format!("Follow-up question number {i}"), time: "12:00".into() }),
+            }
+        }
+        s
+    }
+
+    fn delta_notification(sid: &str, kind: &str, ci: usize, delta: &str) -> BridgeEvent {
+        BridgeEvent::Notification {
+            event: "session.event".into(),
+            session_id: Some(sid.to_string()),
+            data: json!({
+                "activeSessionId": sid,
+                "type": "session_event",
+                "event": {
+                    "type": "message_update",
+                    "assistantMessageEvent": { "type": kind, "contentIndex": ci, "delta": delta }
+                }
+            }),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn stress_10k_deltas_5000_blocks_coalesced_vs_baseline(cx: &mut TestAppContext) {
+        setup_gpui(cx);
+        let (entity, _ctrl) = cx.add_window_view(|window, cx| {
+            let mut app = PrimeAgentApp::new(window, cx);
+            let mut s = make_rich_5000_block_session("act-perf");
+            s.blocks.push(Block::AssistantText { text: String::new() });
+            app.sessions = vec![s];
+            app.session_id_to_index.insert("act-perf".into(), 0);
+            app.active_session_id = Some("act-perf".into());
+            app
+        });
+
+        // Build 10000 text_delta events totaling > 200 KB (average chunk ~28 bytes -> ~280 KB).
+        let chunks = [
+            "The quick brown fox jumps over ", "the lazy dog near the river bank. ",
+            "Streaming tokens must append in O(1) amortized time ", "without rescanning 5000 history blocks. ",
+            "Markdown code blocks ```rust let x = 42; ``` ", "and unicode characters like cafe cafe stay intact. ",
+        ];
+        let mut events: Vec<BridgeEvent> = Vec::with_capacity(10_000);
+        for i in 0..10_000 {
+            events.push(delta_notification("act-perf", "text_delta", 0, chunks[i % chunks.len()]));
+        }
+        let expected_total: String = {
+            let mut acc = String::new();
+            for i in 0..10_000 { acc.push_str(chunks[i % chunks.len()]); }
+            acc
+        };
+        assert!(expected_total.len() > 200_000, "payload must exceed 200KB, got {}", expected_total.len());
+
+        // --- Baseline A: original full per-event pump path (resolve_slot_index_for_event + activity feed + inner apply per delta) ---
+        entity.update(cx, |app, _| {
+            reset_stream_open_block("act-perf");
+            crate::components::activity_status::clear_all_activities();
+        });
+        let t_outer_base = Instant::now();
+        entity.update(cx, |app, _| {
+            for ev in &events {
+                let BridgeEvent::Notification { data, session_id, .. } = ev else { continue };
+                let raw_inner = unwrap_inner_session_event(data);
+                let raw_t = raw_inner.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+                let activity_idx = resolve_slot_index_for_event(app, data, session_id.as_deref());
+                if let Some(agi) = activity_idx {
+                    crate::components::activity_status::on_session_activity_event(agi, "session_event", &raw_inner);
+                    let _ = &raw_t;
+                }
+                let _ = apply_session_stream_event_inner(app, data, session_id.as_deref());
+            }
+        });
+        let outer_baseline_ms = t_outer_base.elapsed().as_secs_f64() * 1000.0;
+        entity.update(cx, |app, _| {
+            app.sessions[0].blocks.truncate(5001);
+            reset_stream_open_block("act-perf");
+        });
+
+        // --- Baseline B: original per-delta inner pipeline (SessionLookup::from_app + apply_protocol_updates per delta) ---
+        entity.update(cx, |app, _| {
+            reset_stream_open_block("act-perf");
+            // Target the fresh trailing empty AssistantText block via stream tracker.
+            let first = json!({
+                "activeSessionId": "act-perf",
+                "type": "message_update",
+                "assistantMessageEvent": { "type": "text_delta", "contentIndex": 0, "delta": "" }
+            });
+            let _ = apply_session_stream_event_inner(app, &first, Some("act-perf"));
+            // Clear tracker so first baseline delta creates a fresh block after the 5000 historical blocks.
+            reset_stream_open_block("act-perf");
+        });
+
+        let t_base = Instant::now();
+        entity.update(cx, |app, _| {
+            for ev in &events {
+                let BridgeEvent::Notification { data, session_id, .. } = ev else { continue };
+                let _ = apply_session_stream_event_inner(app, data, session_id.as_deref());
+            }
+        });
+        let baseline_ms = t_base.elapsed().as_secs_f64() * 1000.0;
+        let baseline_last_len = entity.read_with(cx, |app, _| match app.sessions[0].blocks.last() {
+            Some(Block::AssistantText { text }) => text.len(),
+            _ => 0,
+        });
+        assert_eq!(baseline_last_len, expected_total.len(), "baseline must produce identical total bytes");
+
+        // --- Optimized: coalesced delta buffer on identical 5000-block history ---
+        entity.update(cx, |app, _| {
+            reset_stream_open_block("act-perf");
+            // Remove baseline-appended blocks: original length was 5000 + 1 empty = 5001.
+            app.sessions[0].blocks.truncate(5001);
+            if let Some(Block::AssistantText { text }) = app.sessions[0].blocks.last_mut() {
+                text.clear();
+            }
+        });
+
+        let t_opt = Instant::now();
+        entity.update(cx, |app, _| {
+            let mut coalescer = DeltaCoalescer::default();
+            for ev in &events {
+                if let BridgeEvent::Notification { session_id, data, .. } = ev {
+                    let idx = fast_slot_index_for_stream(app, data, session_id.as_deref()).unwrap_or(0);
+                    let (ci, is_think, txt) = borrow_delta_info(data).expect("pure delta info");
+                    let key = resolve_delta_conv_key(app, data, session_id.as_deref(), Some(idx));
+                    coalescer.push(idx, key, ci, is_think, txt);
+                }
+            }
+            let applied_groups = coalescer.flush(app);
+            assert_eq!(applied_groups, 1, "10000 contiguous deltas for one block must coalesce into 1 write");
+        });
+        let opt_ms = t_opt.elapsed().as_secs_f64() * 1000.0;
+
+        let final_text = entity.read_with(cx, |app, _| match app.sessions[0].blocks.last() {
+            Some(Block::AssistantText { text }) => text.clone(),
+            other => panic!("expected trailing AssistantText, got {:?}", other.map(|_| "other")),
+        });
+        assert_eq!(final_text, expected_total, "coalesced text must match exact concatenation");
+        assert!(entity.read_with(cx, |app, _| app.sessions[0].blocks.len()) <= 5002, "must not add spurious blocks");
+
+        println!(
+            "STRESS_10K_DELTAS: total_bytes={} outer_baseline_ms={:.3} inner_baseline_ms={:.3} optimized_ms={:.3} speedup_vs_inner={:.1}x",
+            expected_total.len(),
+            outer_baseline_ms,
+            baseline_ms,
+            opt_ms,
+            if opt_ms > 0.0 { baseline_ms / opt_ms } else { 9999.0 }
+        );
+        assert!(opt_ms < 200.0, "optimized 10000 delta handling must be < 200ms, got {opt_ms:.3}ms (baseline {baseline_ms:.3}ms)");
+    }
+
+    #[gpui_kit::test]
+    fn pump_time_budget_and_leftover_deferral(cx: &mut TestAppContext) {
+        setup_gpui(cx);
+        let ctrl = std::sync::Arc::new(BridgeController::new());
+        let (entity, _vcx) = cx.add_window_view(|window, cx| {
+            PrimeAgentApp::new(window, cx)
+        });
+        let ctrl_c = ctrl.clone();
+        entity.update(cx, |app, _| {
+            app.bridge = Some(ctrl_c);
+            app.sessions = vec![AgentSessionData::new_pending("s1", "C:/tmp")];
+            app.session_id_to_index.insert("s1".into(), 0);
+            app.active_session_id = Some("s1".into());
+        });
+        // Pump with no client works cleanly (never panics, returns stats).
+        let (_changed, stats) = entity.update(cx, |app, cx| pump_bridge_events_with_stats(app, cx, true));
+        assert_eq!(stats.deferred_remaining, 0);
+        assert!(stats.elapsed_micros < 100_000);
+    }
+
+    #[gpui_kit::test]
+    fn user_python_output_streams_and_end_dedups(cx: &mut TestAppContext) {
+        setup_gpui(cx);
+        let (entity, _ctrl) = cx.add_window_view(|window, cx| {
+            let mut app = PrimeAgentApp::new(window, cx);
+            app.sessions = vec![AgentSessionData::new_pending("act-py", "C:/tmp")];
+            app.session_id_to_index.insert("act-py".into(), 0);
+            app.active_session_id = Some("act-py".into());
+            app
+        });
+        entity.update(cx, |app, _| {
+            let s1 = json!({ "activeSessionId": "act-py", "type": "user_python_start", "code": "for i in range(3): print(i)", "runId": "r1", "silent": false });
+            assert!(apply_session_stream_event(app, &s1, Some("act-py")));
+
+            let o1 = json!({ "activeSessionId": "act-py", "type": "user_python_output", "chunk": "0\n1\n", "name": "stdout", "runId": "r1" });
+            let o2 = json!({ "activeSessionId": "act-py", "type": "user_python_output", "chunk": "2\n", "name": "stdout", "runId": "r1" });
+            assert!(apply_session_stream_event(app, &o1, Some("act-py")), "user_python_output chunk 1 must report changed=true");
+            assert!(apply_session_stream_event(app, &o2, Some("act-py")), "user_python_output chunk 2 must report changed=true");
+            match app.sessions[0].blocks.last() {
+                Some(Block::CodeCell { stdout, status, code, .. }) => {
+                    assert_eq!(code, "for i in range(3): print(i)");
+                    assert_eq!(stdout, "0\n1\n2\n");
+                    assert_eq!(status, "running");
+                }
+                other => panic!("expected CodeCell, got {}", if other.is_some() { "other" } else { "none" }),
+            }
+
+            // End event carries authoritative full stdout -> overwrite (dedup), never append to streamed text.
+            let end = json!({
+                "activeSessionId": "act-py",
+                "type": "user_python_end",
+                "runId": "r1",
+                "result": { "stdout": "0\n1\n2\n", "stderr": "", "result": "done", "status": "ok", "durationMs": 42 }
+            });
+            assert!(apply_session_stream_event(app, &end, Some("act-py")));
+            match app.sessions[0].blocks.last() {
+                Some(Block::CodeCell { stdout, result, status, .. }) => {
+                    assert_eq!(stdout, "0\n1\n2\n", "final stdout must overwrite/dedup, not double append");
+                    assert_eq!(result, "done");
+                    assert_eq!(status, "ok");
+                }
+                _ => unreachable!(),
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn tool_code_backfilled_from_persistent_cache_for_end_and_tool_result(cx: &mut TestAppContext) {
+        setup_gpui(cx);
+        let (entity, _ctrl) = cx.add_window_view(|window, cx| {
+            let mut app = PrimeAgentApp::new(window, cx);
+            app.sessions = vec![AgentSessionData::new_pending("act-tc", "C:/tmp")];
+            app.session_id_to_index.insert("act-tc".into(), 0);
+            app.active_session_id = Some("act-tc".into());
+            app
+        });
+        entity.update(cx, |app, _| {
+            // 1) ipython start then end (end has no args -> code must come from cache).
+            let start = json!({ "activeSessionId": "act-tc", "type": "tool_execution_start", "toolCallId": "tc-1", "toolName": "ipython", "args": { "code": "answer = 6 * 7\nprint(answer)" } });
+            assert!(apply_session_stream_event(app, &start, Some("act-tc")));
+            let end = json!({ "activeSessionId": "act-tc", "type": "tool_execution_end", "toolCallId": "tc-1", "toolName": "ipython", "isError": false, "result": { "content": [{ "type": "text", "text": "42\n" }], "details": { "stdout": "42\n" } } });
+            assert!(apply_session_stream_event(app, &end, Some("act-tc")));
+            let code_after_end = match &app.sessions[0].blocks[0] {
+                Block::CodeCell { code, stdout, status, .. } => { assert_eq!(status, "ok"); assert_eq!(stdout, "42\n"); code.clone() },
+                _ => panic!("expected CodeCell"),
+            };
+            assert_eq!(code_after_end, "answer = 6 * 7\nprint(answer)");
+
+            // 2) toolResult message_end without tool_execution_end and without cached TOOL_ARGS_CACHE: supplement backfills code.
+            let start2 = json!({ "activeSessionId": "act-tc", "type": "tool_execution_start", "toolCallId": "tc-2", "toolName": "ipython", "args": { "code": "print('via message_end')" } });
+            apply_session_stream_event(app, &start2, Some("act-tc"));
+            // Simulate another message_end consuming protocol TOOL_ARGS_CACHE early (cache eviction / race):
+            let dummy_result = json!({ "activeSessionId": "act-tc", "type": "message", "message": { "role": "toolResult", "toolCallId": "tc-2", "toolName": "ipython", "content": [{ "type": "text", "text": "via message_end\n" }], "details": { "stdout": "via message_end\n" } } });
+            let m_end = json!({ "activeSessionId": "act-tc", "type": "message_end", "message": { "role": "toolResult", "toolCallId": "tc-2", "toolName": "ipython", "content": [{ "type": "text", "text": "via message_end\n" }], "details": { "stdout": "via message_end\n" } } });
+            apply_session_stream_event(app, &dummy_result, Some("act-tc"));
+            apply_session_stream_event(app, &m_end, Some("act-tc"));
+            let codes: Vec<&str> = app.sessions[0].blocks.iter().filter_map(|b| match b {
+                Block::CodeCell { code, .. } if code.contains("via message_end") => Some(code.as_str()),
+                _ => None,
+            }).collect();
+            assert!(!codes.is_empty(), "supplement toolResult path must backfill non-empty code, blocks: {:?}", app.sessions[0].blocks);
+
+            // 3) Bash history toolResult without toolCall args adjacent -> code backfilled from cached command, non-empty CodeCell.
+            let bash_hist = json!({
+                "messages": [
+                    { "role": "assistant", "content": [{ "type": "toolCall", "id": "tc-bash-h", "name": "bash", "arguments": { "command": "echo hello-from-bash" } }] },
+                    { "role": "toolResult", "toolCallId": "tc-bash-h", "toolName": "bash", "content": [{ "type": "text", "text": "hello-from-bash\n" }], "details": {} }
+                ]
+            });
+            let hist_blocks = convert_history_blocks_with_lookup(&bash_hist, None, Some("act-tc"));
+            let bash_cell = hist_blocks.iter().find_map(|b| match b {
+                Block::CodeCell { code, status, stdout, .. } if code.contains("echo hello-from-bash") => Some((code.clone(), status.clone(), stdout.clone())),
+                _ => None,
+            });
+            let (bcode, bstatus, bso) = bash_cell.expect("bash history CodeCell with non-empty command code expected");
+            assert_eq!(bcode, "echo hello-from-bash");
+            assert_eq!(bstatus, "ok");
+            assert!(bso.contains("hello-from-bash"));
+
+            // 3b) Direct supplement_tool_result_updates_ex with no protocol cached args must backfill code from our cache.
+            {
+                remember_session_tool_code("act-tc", "tc-supp-direct", "ipython", Some(&json!({ "code": "s = 123" })));
+                remember_tool_code(app, "tc-supp-direct", "ipython", Some(&json!({ "code": "s = 123" })));
+                let tr_msg = json!({ "type": "message_end", "message": { "role": "toolResult", "toolCallId": "tc-supp-direct", "toolName": "ipython", "content": [{ "type": "text", "text": "123\n" }], "details": { "stdout": "123\n" } } });
+                let mut us = Vec::new();
+                supplement_tool_result_updates_ex(&tr_msg, &mut us, "act-tc", Some(app));
+                let got_code = us.iter().find_map(|u| match u {
+                    ProtocolUpdate::UpsertTool { code_block: Some(MessageBlock::CodeCell { code, .. }), .. } => Some(code.clone()),
+                    _ => None,
+                });
+                assert_eq!(got_code.as_deref(), Some("s = 123"), "supplement must backfill cached code even with empty protocol cache");
+            }
+
+            // 4) tool_execution_update streams partial output into running cell.
+            let s3 = json!({ "activeSessionId": "act-tc", "type": "tool_execution_start", "toolCallId": "tc-3", "toolName": "ipython", "args": { "code": "print('stream')" } });
+            apply_session_stream_event(app, &s3, Some("act-tc"));
+            let u1 = json!({ "activeSessionId": "act-tc", "type": "tool_execution_update", "toolCallId": "tc-3", "toolName": "ipython", "partialResult": { "content": [{ "type": "text", "text": "chunk-A" }], "details": { "status": "ok" } } });
+            assert!(apply_session_stream_event(app, &u1, Some("act-tc")));
+            let u2 = json!({ "activeSessionId": "act-tc", "type": "tool_execution_update", "toolCallId": "tc-3", "toolName": "ipython", "partialResult": { "content": [{ "type": "text", "text": "-B" }], "details": { "status": "ok" } } });
+            apply_session_stream_event(app, &u2, Some("act-tc"));
+            let found_u = app.sessions[0].blocks.iter().any(|b| matches!(b, Block::CodeCell { code, stdout, .. } if code == "print('stream')" && stdout.contains("chunk-A-B")));
+            assert!(found_u, "tool_execution_update chunks must stream into running cell stdout");
+        });
+    }
+
+    #[test]
+    fn tool_code_helper_pure_and_merge_dedup() {
+        let mut map = HashMap::new();
+        remember_tool_code_in_map(&mut map, "id1", "ipython", Some(&json!({ "code": "x = 1" })));
+        assert_eq!(map.get("id1").map(|(_, c)| c.as_str()), Some("x = 1"));
+        // Empty args must NOT overwrite cached non-empty code.
+        remember_tool_code_in_map(&mut map, "id1", "ipython", Some(&json!({})));
+        assert_eq!(map.get("id1").map(|(_, c)| c.as_str()), Some("x = 1"));
+        remember_tool_code_in_map(&mut map, "id2", "bash", Some(&json!({ "command": "ls -la" })));
+        assert_eq!(map.get("id2").map(|(n, _)| n.as_str()), Some("bash"));
+
+        assert_eq!(merge_stream_or_snapshot("hello ", "hello world"), "hello world");
+        assert_eq!(merge_stream_or_snapshot("hello ", "world"), "hello world");
+        assert_eq!(merge_stream_or_snapshot("hello world", "world"), "hello world");
     }
 }

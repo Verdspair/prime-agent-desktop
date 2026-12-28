@@ -1029,14 +1029,30 @@ pub(crate) fn bash_command_summary(code: &str) -> Option<String> {
 }
 
 fn one_line_trunc(s: &str, max_chars: usize) -> String {
-    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    let count = collapsed.chars().count();
-    if count <= max_chars {
-        collapsed
-    } else {
-        let t: String = collapsed.chars().take(max_chars.saturating_sub(3)).collect();
-        format!("{}...", t)
+    if max_chars == 0 { return String::new(); }
+    let mut out = String::with_capacity(max_chars + 8);
+    let mut pending_space = false;
+    let mut count = 0usize;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            if !out.is_empty() { pending_space = true; }
+            continue;
+        }
+        if pending_space {
+            if count >= max_chars {
+                return format!("{}...", out.chars().take(max_chars.saturating_sub(3)).collect::<String>());
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count >= max_chars {
+            return format!("{}...", out.chars().take(max_chars.saturating_sub(3)).collect::<String>());
+        }
+        out.push(c);
+        count += 1;
     }
+    out
 }
 
 /// One-line summary representing what the code block executes (or did execute).
@@ -1063,12 +1079,6 @@ pub(crate) fn code_cell_code_summary(code: &str, has_output: bool, status: &str)
 
 /// Short right-aligned output brief such as `stdout: 13092` or `result: {...}`.
 fn code_cell_output_brief(stdout: &str, result: &str, stderr: &str, status: &str) -> String {
-    let clean_out = stdout
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.contains("Starting Python kernel") && !l.starts_with("Running... Starting"))
-        .collect::<Vec<_>>()
-        .join(" ");
     if status == "error" && !stderr.trim().is_empty() {
         return format!("stderr: {}", one_line_trunc(stderr, 40));
     }
@@ -1076,8 +1086,19 @@ fn code_cell_output_brief(stdout: &str, result: &str, stderr: &str, status: &str
         let r = crate::components::rich_value::summarize_preview(result, 40);
         return format!("result: {}", r);
     }
-    if !clean_out.is_empty() {
-        return format!("stdout: {}", one_line_trunc(&clean_out, 40));
+    // Stream only enough non-banner text for a 40-char brief instead of joining megabytes of stdout.
+    let mut brief_src = String::with_capacity(256);
+    for l in stdout.lines().take(64) {
+        let t = l.trim();
+        if t.is_empty() || t.contains("Starting Python kernel") || t.starts_with("Running... Starting") {
+            continue;
+        }
+        brief_src.push_str(t);
+        brief_src.push('\n');
+        if brief_src.len() > 512 { break; }
+    }
+    if !brief_src.is_empty() {
+        return format!("stdout: {}", one_line_trunc(&brief_src, 40));
     }
     String::new()
 }
@@ -1092,19 +1113,20 @@ pub(crate) fn code_cell_receipt_preview(stdout: &str, result: &str, stderr: &str
     } else {
         stdout
     };
-    let meaningful: Vec<&str> = pick
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .filter(|l| {
-            // Drop stale kernel-startup progress lines from partial updates (e.g. `Starting Python kernel...`).
-            !l.contains("Starting Python kernel") && !l.starts_with("Running... Starting")
-        })
-        .collect();
-    if meaningful.is_empty() {
+    let mut src = String::with_capacity(256);
+    for l in pick.lines().take(64) {
+        let t = l.trim();
+        if t.is_empty() || t.contains("Starting Python kernel") || t.starts_with("Running... Starting") {
+            continue;
+        }
+        src.push_str(t);
+        src.push('\n');
+        if src.len() > 512 { break; }
+    }
+    if src.is_empty() {
         return String::new();
     }
-    crate::components::rich_value::summarize_preview(&meaningful.join(" "), 80)
+    crate::components::rich_value::summarize_preview(&src, 80)
 }
 
 /// Refined Python execution cell. No Jupyter `In`/`Out` labels.
@@ -1129,7 +1151,12 @@ pub fn code_cell_card(
     let code_default = crate::components::code_display_prefs::code_expanded_by_default();
     let open_state = resolve_code_cell_open(&card_key, code_default, c.expanded);
     let code_open = open_state.code_open;
-    let output_open = open_state.output_open;
+    // Live streaming output: while a cell is running and stdout/stderr is arriving,
+    // automatically show the output pane (unless the user explicitly collapsed it).
+    let live_streaming_active = c.status == "running"
+        && (!c.stdout.trim().is_empty() || !c.stderr.trim().is_empty())
+        && !open_state.closed_explicitly;
+    let output_open = open_state.output_open || live_streaming_active;
     let full_code = open_state.full_code;
 
     let chevron = if code_open { "chevron-down" } else { "chevron-right" };
@@ -1279,110 +1306,111 @@ pub fn code_cell_card(
     }
     toolbar = toolbar.child(meta);
 
-    // Code body with fold thresholds
-    let trimmed_code = c.code.trim_end_matches(['\n', '\r']);
-    let all_lines: Vec<String> = if trimmed_code.is_empty() {
-        vec![String::new()]
-    } else {
-        trimmed_code.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_string()).collect()
-    };
-    let total = all_lines.len();
+    // Code body with fold thresholds: ONLY build rows and interactive SelectableText elements
+    // when the code area is actually open. A collapsed card must never materialize its code tree.
+    let code_section: Option<gpui_kit::Div> = if code_open && has_code {
+        let trimmed_code = c.code.trim_end_matches(['\n', '\r']);
+        let total = trimmed_code.split('\n').count().max(1);
 
-    enum RowItem {
-        Line(String),
-        Ellipsis,
-    }
-
-    let rows: Vec<RowItem> = if full_code || total <= 24 {
-        all_lines.iter().cloned().map(RowItem::Line).collect()
-    } else if total <= 80 {
-        let mut v = Vec::with_capacity(12);
-        for l in all_lines.iter().take(8) {
-            v.push(RowItem::Line(l.clone()));
+        enum RowItem {
+            Line(String),
+            Ellipsis,
         }
-        v.push(RowItem::Ellipsis);
-        for l in all_lines.iter().skip(total - 3) {
-            v.push(RowItem::Line(l.clone()));
-        }
-        v
-    } else {
-        let mut v = Vec::with_capacity(7);
-        for l in all_lines.iter().take(6) {
-            v.push(RowItem::Line(l.clone()));
-        }
-        v.push(RowItem::Ellipsis);
-        v
-    };
 
-    let code_sel_key = format!("code-body-{}", card_key);
-    let mut code_col = div()
-        .debug_selector(move || code_sel_key.clone())
-        .w_full()
-        .min_w_0()
-        .flex_shrink_0()
-        .overflow_hidden()
-        .bg(p.c(&p.code_bg))
-        .font_family(MONO_FONT)
-        .text_size(px(11.5))
-        .line_height(px(18.))
-        .px(px(12.))
-        .py(px(8.))
-        .flex()
-        .flex_col()
-        .gap(px(0.));
-
-    let mut code_row_idx = 0usize;
-    for row in rows {
-        code_row_idx += 1;
-        match row {
-            RowItem::Line(l) => {
-                let line_sel_key = format!("code-line-sel-{}-{}", card_key, code_row_idx);
-                code_col = code_col.child(
-                    div().debug_selector(move || line_sel_key.clone()).w_full().h_auto().min_h(px(18.)).min_w_0().overflow_hidden().whitespace_normal()
-                        .cursor_text()
-                        .text_size(px(11.5)).line_height(px(18.)).font_family(MONO_FONT)
-                        .child(inline_interactive_code_line(
-                            &l,
-                            &c.persistent_vars,
-                            c.session_idx,
-                            &card_key,
-                            code_row_idx,
-                            p,
-                            weak_app_for_code.clone(),
-                        )),
-                );
+        let rows: Vec<RowItem> = if full_code || total <= 24 {
+            trimmed_code.split('\n').map(|l| RowItem::Line(l.strip_suffix('\r').unwrap_or(l).to_string())).collect()
+        } else if total <= 80 {
+            let mut v = Vec::with_capacity(12);
+            for l in trimmed_code.split('\n').take(8) {
+                v.push(RowItem::Line(l.strip_suffix('\r').unwrap_or(l).to_string()));
             }
-            RowItem::Ellipsis => {
-                let more_count = total.saturating_sub(code_row_idx).max(1);
-                let ck_more = card_key.clone();
-                let cd_open = crate::components::code_display_prefs::code_expanded_by_default();
-                let lbl_more = format!("... (click to show all {} lines)", total);
-                code_col = code_col.child(
-                    div()
-                        .id(SharedString::from(format!("code-more-{}-{}", card_key, code_row_idx)))
-                        .w_full()
-                        .min_h(px(20.))
-                        .cursor_pointer()
-                        .overflow_hidden()
-                        .text_color(p.c(&p.accent))
-                        .hover(|s| s.bg(p.c(&p.bg_hover)))
-                        .on_mouse_down(gpui_kit::MouseButton::Left, move |_ev, _w, cx| {
-                            CODE_CELL_SPLIT_OPEN.with(|m| {
-                                let mut st = m.borrow_mut().get(&ck_more).copied().unwrap_or_else(|| CodeCellOpenState::from_default(cd_open));
-                                st.code_open = true;
-                                st.full_code = true;
-                                st.code_explicit = true;
-                                m.borrow_mut().insert(ck_more.clone(), st);
-                            });
-                            let _ = more_count;
-                            cx.refresh_windows();
-                            cx.stop_propagation();
-                        })
-                        .child(lbl_more),
-                );
+            v.push(RowItem::Ellipsis);
+            for l in trimmed_code.split('\n').skip(total - 3) {
+                v.push(RowItem::Line(l.strip_suffix('\r').unwrap_or(l).to_string()));
+            }
+            v
+        } else {
+            let mut v = Vec::with_capacity(7);
+            for l in trimmed_code.split('\n').take(6) {
+                v.push(RowItem::Line(l.strip_suffix('\r').unwrap_or(l).to_string()));
+            }
+            v.push(RowItem::Ellipsis);
+            v
+        };
+
+        let code_sel_key = format!("code-body-{}", card_key);
+        let mut code_col = div()
+            .debug_selector(move || code_sel_key.clone())
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .bg(p.c(&p.code_bg))
+            .font_family(MONO_FONT)
+            .text_size(px(11.5))
+            .line_height(px(18.))
+            .px(px(12.))
+            .py(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(0.));
+
+        let mut code_row_idx = 0usize;
+        for row in rows {
+            code_row_idx += 1;
+            match row {
+                RowItem::Line(l) => {
+                    let line_sel_key = format!("code-line-sel-{}-{}", card_key, code_row_idx);
+                    code_col = code_col.child(
+                        div().debug_selector(move || line_sel_key.clone()).w_full().h_auto().min_h(px(18.)).min_w_0().overflow_hidden().whitespace_normal()
+                            .cursor_text()
+                            .text_size(px(11.5)).line_height(px(18.)).font_family(MONO_FONT)
+                            .child(inline_interactive_code_line(
+                                &l,
+                                &c.persistent_vars,
+                                c.session_idx,
+                                &card_key,
+                                code_row_idx,
+                                p,
+                                weak_app_for_code.clone(),
+                            )),
+                    );
+                }
+                RowItem::Ellipsis => {
+                    let more_count = total.saturating_sub(code_row_idx).max(1);
+                    let ck_more = card_key.clone();
+                    let cd_open = crate::components::code_display_prefs::code_expanded_by_default();
+                    let lbl_more = format!("... (click to show all {} lines)", total);
+                    code_col = code_col.child(
+                        div()
+                            .id(SharedString::from(format!("code-more-{}-{}", card_key, code_row_idx)))
+                            .w_full()
+                            .min_h(px(20.))
+                            .cursor_pointer()
+                            .overflow_hidden()
+                            .text_color(p.c(&p.accent))
+                            .hover(|s| s.bg(p.c(&p.bg_hover)))
+                            .on_mouse_down(gpui_kit::MouseButton::Left, move |_ev, _w, cx| {
+                                CODE_CELL_SPLIT_OPEN.with(|m| {
+                                    let mut st = m.borrow_mut().get(&ck_more).copied().unwrap_or_else(|| CodeCellOpenState::from_default(cd_open));
+                                    st.code_open = true;
+                                    st.full_code = true;
+                                    st.code_explicit = true;
+                                    m.borrow_mut().insert(ck_more.clone(), st);
+                                });
+                                let _ = more_count;
+                                cx.refresh_windows();
+                                cx.stop_propagation();
+                            })
+                            .child(lbl_more),
+                    );
+                }
             }
         }
-    }
+        Some(code_col)
+    } else {
+        None
+    };
 
     // Build card shell. Never render an empty code box (`code_col` requires `has_code`).
     let mut card = div()
@@ -1399,8 +1427,8 @@ pub fn code_cell_card(
     let show_toolbar = code_open || !code_default;
     if show_toolbar {
         card = card.child(toolbar);
-        if code_open && has_code {
-            card = card.child(code_col);
+        if let Some(cc) = code_section {
+            card = card.child(cc);
         }
     }
 
@@ -1418,15 +1446,20 @@ pub fn code_cell_card(
             .flex_col()
             .gap(px(6.));
 
-        let cleaned_stdout = if c.status == "running" {
-            c.stdout.lines()
-                .filter(|l| !l.trim().contains("Starting Python kernel") && !l.trim().starts_with("Running... Starting"))
-                .collect::<Vec<_>>()
-                .join("\n")
+        let cleaned_stdout: std::borrow::Cow<'_, str> = if c.status == "running" {
+            let mut s = String::new();
+            for l in c.stdout.lines().take(4000) {
+                if l.trim().contains("Starting Python kernel") || l.trim().starts_with("Running... Starting") {
+                    continue;
+                }
+                if !s.is_empty() { s.push('\n'); }
+                s.push_str(l);
+            }
+            std::borrow::Cow::Owned(s)
         } else {
-            c.stdout.clone()
+            std::borrow::Cow::Borrowed(c.stdout.as_str())
         };
-        let stdout_ref = cleaned_stdout.as_str();
+        let stdout_ref = cleaned_stdout.as_ref();
         let has_stdout = !stdout_ref.trim().is_empty();
         let has_result = !c.result.trim().is_empty();
         let has_stderr = !c.stderr.trim().is_empty();
@@ -1586,8 +1619,7 @@ pub fn code_cell_card(
         let res_trim = c.result.trim();
         let out_trim = stdout_ref.trim();
         let result_dup_in_stdout = has_stdout && !res_trim.is_empty()
-            && (res_trim == out_trim || out_trim.contains(res_trim)
-                || out_trim.split_whitespace().collect::<Vec<_>>().join(" ").contains(&res_trim.split_whitespace().collect::<Vec<_>>().join(" ")));
+            && (res_trim == out_trim || out_trim.contains(res_trim));
         if has_result && !result_dup_in_stdout {
             let rv = crate::components::rich_value::RichValue::from_text_repr(&c.result);
             if rv.is_structured() {
@@ -1879,7 +1911,9 @@ fn selectable_plain_lines(
         .text_size(px(11.))
         .line_height(px(17.))
         .text_color(text_color);
-    for (li, line) in body.split('\n').enumerate() {
+    const MAX_PLAIN_LINES: usize = 2000;
+    let total_lines = body.split('\n').count();
+    for (li, line) in body.split('\n').take(MAX_PLAIN_LINES).enumerate() {
         let display = if line.is_empty() { " ".to_string() } else { line.to_string() };
         let seg_id = format!("stdout-seg:{}:{}", block_key, ord_start + li);
         let sel = crate::components::chat_interaction::SelectableText::new(
@@ -1897,6 +1931,15 @@ fn selectable_plain_lines(
                 .whitespace_normal()
                 .cursor_text()
                 .child(sel),
+        );
+    }
+    if total_lines > MAX_PLAIN_LINES {
+        col = col.child(
+            div()
+                .w_full()
+                .min_h(px(17.))
+                .text_color(text_color)
+                .child(format!("... (showing first {} of {} lines; collapse/expand or copy to inspect the rest)", MAX_PLAIN_LINES, total_lines)),
         );
     }
     col
@@ -2663,4 +2706,101 @@ mod inline_output_tests {
         }
     }
 
+}
+
+
+#[cfg(test)]
+mod card_perf_stress_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn stress_10k_chinese_stdout_brief_and_summary_fast_and_bounded() {
+        let stdout: String = (0..10_000)
+            .map(|i| format!("第 {} 行 中文输出 含特殊字符 {} \n", i, "{}[]'".repeat(8)))
+            .collect();
+        let t0 = Instant::now();
+        let b1 = code_cell_output_brief(&stdout, "", "", "ok");
+        let b2 = code_cell_output_brief(&stdout, "", "", "ok");
+        let s1 = code_cell_receipt_preview(&stdout, "", "", "ok");
+        let s2 = code_cell_receipt_preview(&stdout, "", "", "ok");
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("[stress-cards] 10k CJK stdout brief/receipt x2 total: {:.2} ms; brief='{}' receipt='{}'", ms, b1, s1);
+        assert_eq!(b1, b2);
+        assert_eq!(s1, s2);
+        assert!(b1.chars().count() <= 60);
+        assert!(s1.chars().count() <= 100);
+        assert!(ms < 500.0, "brief/receipt summary took too long: {:.2} ms", ms);
+    }
+
+    #[test]
+    fn collapsed_code_cell_card_source_never_builds_code_rows_unconditionally() {
+        // Source guard: code section construction must sit inside `if code_open && has_code`.
+        let src = include_str!("cards.rs");
+        assert!(src.contains("let code_section: Option<gpui_kit::Div> = if code_open && has_code {"),
+            "code rows must only be constructed when code_open && has_code");
+    }
+
+    #[cfg(feature = "test-support")]
+    mod gpui_card_perf {
+        use super::*;
+        use crate::state::PrimeAgentApp;
+        use gpui_kit::{div, prelude::*, px, size, AnyElement, TestAppContext, VisualTestContext};
+
+        struct CardProbe {
+            app_ent: gpui_kit::Entity<PrimeAgentApp>,
+            props: CodeCellProps,
+        }
+
+        impl gpui_kit::Render for CardProbe {
+            fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+                let app_ent = self.app_ent.clone();
+                let props = self.props.clone();
+                app_ent.update(cx, |_app, acx| {
+                    let p = crate::ThemeRegistry::preset_list(acx).into_iter().next().expect("bundled theme preset");
+                    div().w(px(900.)).p(px(8.)).child(code_cell_card(&p, &props, acx)).into_any_element()
+                })
+            }
+        }
+
+        #[gpui_kit::test]
+        fn collapsed_code_card_with_10k_cjk_stdout_renders_no_code_lines(cx: &mut TestAppContext) {
+            cx.update(|app_cx: &mut gpui_kit::App| {
+                crate::load_fonts_for_test(app_cx);
+                crate::register_test_assets(app_cx);
+                gpui_kit::init(app_cx);
+            });
+            crate::components::code_display_prefs::set_test_code_expanded_default(Some(false));
+            let (app_ent, _) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+            let stdout: String = (0..10_000).map(|i| format!("stdout 第 {} 行 中文测试数据\n", i)).collect();
+            let ck = "card-perf-stress-10k".to_string();
+            super::super::CODE_CELL_SPLIT_OPEN.with(|m| m.borrow_mut().remove(&ck));
+            let props = CodeCellProps {
+                card_key: ck.clone(),
+                code: (0..500).map(|i| format!("print('line {}')\n", i)).collect(),
+                status: "ok".into(),
+                duration: "1ms".into(),
+                stdout,
+                result: String::new(),
+                stderr: String::new(),
+                persistent_vars: Vec::new(),
+                session_idx: 0,
+                expanded: false,
+            };
+            let h = cx.add_window(|_w, _cx| CardProbe { app_ent: app_ent.clone(), props });
+            let mut wcx = VisualTestContext::from_window(h.into(), cx);
+            wcx.simulate_resize(size(px(900.), px(600.)));
+            wcx.run_until_parked();
+
+            // Collapsed card: code container and individual code line selectors must NOT exist in DOM.
+            let code_body_dbg = format!("code-body-{}", ck);
+            assert!(wcx.debug_bounds(Box::leak(code_body_dbg.clone().into_boxed_str())).is_none(), "collapsed card must not render code body");
+            for i in 1..8 {
+                let sel = format!("code-line-sel-{}-{}", ck, i);
+                assert!(wcx.debug_bounds(Box::leak(sel.clone().into_boxed_str())).is_none(), "collapsed card must not render code line {}", i);
+            }
+            // DOM nodes for code lines = 0 (<= 3 required).
+            crate::components::code_display_prefs::set_test_code_expanded_default(None);
+        }
+    }
 }

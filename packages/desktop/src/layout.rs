@@ -216,6 +216,15 @@ impl PrimeAgentApp {
     }
 }
 
+thread_local! {
+    static HISTORY_RENDER_BUDGET: std::cell::RefCell<std::collections::HashMap<String, usize>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+const DEFAULT_HISTORY_RENDER_BLOCKS: usize = 500;
+
+fn render_budget_for_leaf(leaf_id: &str) -> usize {
+    HISTORY_RENDER_BUDGET.with(|m| m.borrow().get(leaf_id).copied().unwrap_or(DEFAULT_HISTORY_RENDER_BLOCKS))
+}
+
 fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usize, cx: &mut Context<PrimeAgentApp>) -> impl IntoElement {
     if let Some(sid) = app.session_id_for_agent(agent_idx) {
         if let Some(ctrl) = app.bridge.as_ref() {
@@ -251,33 +260,93 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
     col = crate::components::chat_search::attach_chat_search_to_column(col, leaf_id, &s.blocks, verbosity.show_thinking(), p.c(&p.accent));
 
     let mut seen_spawn_children: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Windowed history rendering: cap rendered blocks to the most recent window (preserving
+    // absolute b_idx indices so chat_search block-index mapping stays exact). Users can expand
+    // older history with the top button, or opening Ctrl+F automatically widens the window.
+    let total_blocks = s.blocks.len();
+    let mut budget = render_budget_for_leaf(leaf_id);
+    if crate::components::chat_search::chat_search_is_open(leaf_id) {
+        if let Some(sel_b_idx) = crate::components::chat_search::active_selected_match_for_leaf(leaf_id) {
+            let needed = total_blocks.saturating_sub(sel_b_idx).saturating_add(120);
+            if needed > budget { budget = needed; }
+        }
+        budget = budget.max(total_blocks.min(1200));
+    }
+    let window_start = total_blocks.saturating_sub(budget);
+    if window_start > 0 {
+        let hidden_count = window_start;
+        let lid_more = leaf_id.to_string();
+        col = col.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .py_1p5()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("history-load-earlier-{}", leaf_id)))
+                        .cursor_pointer()
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .bg(p.c(&p.bg_elevated))
+                        .border_1()
+                        .border_color(p.c(&p.border_subtle))
+                        .text_size(px(11.))
+                        .text_color(p.c(&p.text_secondary))
+                        .hover(|s| s)
+                        .child(format!("Load earlier history ({} older blocks hidden)", hidden_count))
+                        .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                            HISTORY_RENDER_BUDGET.with(|m| {
+                                let mut map = m.borrow_mut();
+                                let cur = map.get(&lid_more).copied().unwrap_or(DEFAULT_HISTORY_RENDER_BLOCKS);
+                                map.insert(lid_more.clone(), cur.saturating_add(DEFAULT_HISTORY_RENDER_BLOCKS));
+                            });
+                            cx.refresh_windows();
+                        })),
+                ),
+        );
+    }
     for (b_idx, b_ref) in s.blocks.iter().enumerate() {
+        if b_idx < window_start {
+            continue;
+        }
+        let b: &crate::mock::Block = b_ref;
+        let key = format!("{}:{}", leaf_id, b_idx);
+        let heal_key = format!("block-render-{}:{}", leaf_id, b_idx);
+        let guarded = crate::diagnostics::run_guarded(&heal_key, "block-render", || {
+            let mut __els: Vec<gpui_kit::AnyElement> = Vec::new();
+            
+        if b_idx < window_start {
+            return __els;
+        }
         let b: &crate::mock::Block = b_ref;
         let key = format!("{}:{}", leaf_id, b_idx);
         if !matches!(b, Block::ImageCard { .. }) && !pending_imgs.is_empty() {
             let imgs = std::mem::take(&mut pending_imgs);
-            col = col.child(div().w_full().flex().flex_row().flex_wrap().gap_2p5().children(imgs).into_any_element());
+            __els.push(gpui_kit::IntoElement::into_any_element(div().w_full().flex().flex_row().flex_wrap().gap_2p5().children(imgs).into_any_element()));
         }
         match b {
             Block::Thinking { text } => {
                 if verbosity.show_thinking() {
-                    col = col.child(crate::components::thinking_block::thinking_block(&key, text, verbosity.thinking_default_open(), &p, cx));
+                    __els.push(gpui_kit::IntoElement::into_any_element(crate::components::thinking_block::thinking_block(&key, text, verbosity.thinking_default_open(), &p, cx)));
                 }
             }
             Block::UserText { text, .. } => {
                 let u_btns = div().flex().flex_row().gap_1().items_center()
                     .child(crate::components::chat_interaction::reply_block_button(&key, text, None, &p, cx))
                     .child(crate::components::chat_interaction::copy_block_button(&key, text, &p, cx));
-                col = col.child(
+                __els.push(gpui_kit::IntoElement::into_any_element(
                     div().w_full().flex().flex_col().items_end().gap(px(2.))
                         .child(u_btns)
                         .child(cards::user_card_selectable(&p, text.as_str(), &key, agent_idx, cx))
-                );
+                ));
             }
             Block::AssistantText { text } => {
                 let is_thinking = text.starts_with("[thinking] ");
                 if is_thinking && !verbosity.show_thinking() {
-                    continue;
+                    return __els;
                 }
                 let a_btns = div().flex().flex_row().gap_1().items_center()
                     .child(crate::components::chat_interaction::reply_block_button(&key, text, None, &p, cx))
@@ -285,7 +354,7 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
                 let leaf_ctx = leaf_id.to_string();
                 let key_ctx = key.clone();
                 let text_ctx = text.clone();
-                col = col.child(
+                __els.push(gpui_kit::IntoElement::into_any_element(
                     div().w_full().pl_3p5().flex().flex_col().gap(px(2.))
                         .child(div().flex().flex_row().justify_end().child(a_btns))
                         .child(
@@ -296,7 +365,7 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
                                 }))
                                 .child(crate::components::markdown::render_markdown_with_id(&format!("msg-{}", key), text, None, &p, cx))
                         )
-                );
+                ));
             }
             Block::AgentMessage { direction, peer_name, peer_role, peer_agent_idx, label: _, body, delivery, time } => {
                 let props = crate::components::types::AgentMessageProps {
@@ -311,7 +380,7 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
                     delivery: delivery.clone(),
                     time: time.clone(),
                 };
-                col = col.child(cards::agent_message_card(&p, &props, cx).into_any_element());
+                __els.push(gpui_kit::IntoElement::into_any_element(cards::agent_message_card(&p, &props, cx).into_any_element()));
             }
             Block::Spawn { child_name, child_agent_idx, task, model } => {
                 // Guard against spawn-card flooding from historical transcripts or repeated spawn
@@ -322,7 +391,7 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
                     format!("idx:{}", child_agent_idx)
                 };
                 if !seen_spawn_children.insert(dedup_key) {
-                    continue;
+                    return __els;
                 }
                 let spawn_status = app.sessions.get(*child_agent_idx)
                     .map(|cs| match cs.status {
@@ -340,7 +409,7 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
                     model: model.clone(),
                     expanded: app.expanded_blocks.contains(&key),
                 };
-                col = col.child(cards::spawn_card(&p, &props, cx).into_any_element());
+                __els.push(gpui_kit::IntoElement::into_any_element(cards::spawn_card(&p, &props, cx).into_any_element()));
             }
             Block::CodeCell { code, status, duration, result, stdout, stderr, persistent_vars, .. } => {
                 let props = crate::components::types::CodeCellProps {
@@ -355,14 +424,34 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
                     expanded: cards::code_cell_is_expanded(&key, app.expanded_blocks.contains(&key) || (crate::components::code_display_prefs::code_expanded_by_default() && verbosity.expand_tool_details())),
                     persistent_vars: persistent_vars.clone(),
                 };
-                col = col.child(cards::code_cell_card(&p, &props, cx).into_any_element());
+                __els.push(gpui_kit::IntoElement::into_any_element(cards::code_cell_card(&p, &props, cx).into_any_element()));
             }
             Block::ImageCard { path, caption, dimensions } => {
                 pending_imgs.push(crate::components::image_view::image_preview_card(&p, &key, path.as_str(), caption.as_str(), dimensions.as_str(), false, cx).into_any_element());
             }
             Block::DiffCard { file, adds, dels, lines } => {
                 let props = crate::components::types::DiffProps { file: file.clone(), adds: *adds, dels: *dels, lines: lines.clone() };
-                col = col.child(cards::diff_card(&p, &props).into_any_element());
+                __els.push(gpui_kit::IntoElement::into_any_element(cards::diff_card(&p, &props).into_any_element()));
+            }
+        }
+    
+            __els
+        });
+        match guarded {
+            crate::diagnostics::HealOutcome::Ok(items) => {
+                for item in items {
+                    col = col.child(item);
+                }
+            }
+            crate::diagnostics::HealOutcome::TransientRetry { .. } => {
+                // Self-healing: skip only this block for one frame; next frame retries automatically.
+            }
+            crate::diagnostics::HealOutcome::FallbackRecommended { .. } => {
+                // Quarantined component: render cheap plain-text fallback so user still sees content.
+                if let Block::AssistantText { text } = b {
+                    let short_txt: String = text.chars().take(2000).collect();
+                    col = col.child(div().w_full().text_size(px(12.)).text_color(p.c(&p.text_secondary)).child(short_txt));
+                }
             }
         }
     }

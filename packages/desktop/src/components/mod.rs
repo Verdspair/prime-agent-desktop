@@ -5,6 +5,8 @@ pub mod composer;
 pub mod cards;
 pub mod slash_catalog;
 pub mod inspect;
+pub mod inspect_view_model;
+pub mod stream_pipeline;
 pub mod settings;
 pub mod sidebar;
 pub mod sidebar_prefs;

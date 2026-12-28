@@ -65,14 +65,15 @@ pub fn set_inline_var_tooltip(
         }),
     });
 
-    // Keep a gentle 150ms heartbeat while hovered so:
-    // - prepaint-splice / cached-layer frames that skip our element still re-submit the tooltip request;
-    // - asynchronously loaded inspect.list values refresh tooltip text without moving the mouse.
+    // Gentle keep-alive refresh while the tooltip is still active:
+    // - only schedules a frame when ACTIVE_VAR_TOOLTIP_KEY is still non-empty (tooltip visible);
+    // - throttled to >300ms (not 150ms), and each scheduled frame checks visibility before calling refresh,
+    //   so moving the mouse away or hiding the tooltip cancels pending refreshes immediately.
     let need_tick = LAST_TOOLTIP_REDRAW_AT.with(|t| {
         let now = Instant::now();
         let last_opt = *t.borrow();
         match last_opt {
-            Some(last) if now.duration_since(last) < Duration::from_millis(150) => false,
+            Some(last) if now.duration_since(last) < Duration::from_millis(300) => false,
             _ => {
                 *t.borrow_mut() = Some(now);
                 true
@@ -81,7 +82,10 @@ pub fn set_inline_var_tooltip(
     });
     if need_tick {
         window.on_next_frame(move |w, _cx| {
-            w.refresh();
+            let still_visible = ACTIVE_VAR_TOOLTIP_KEY.with(|s| s.borrow().is_some());
+            if still_visible {
+                w.refresh();
+            }
         });
     }
 }
@@ -89,6 +93,7 @@ pub fn set_inline_var_tooltip(
 /// Hide any active inline variable tooltip immediately on the next tooltip visibility check.
 pub fn clear_inline_var_tooltip() {
     ACTIVE_VAR_TOOLTIP_KEY.with(|s| *s.borrow_mut() = None);
+    LAST_TOOLTIP_REDRAW_AT.with(|t| *t.borrow_mut() = None);
 }
 
 #[cfg(test)]

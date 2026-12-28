@@ -33,8 +33,10 @@
 //! - legacy `inspect.detail` payloads (`table`/`dataframe`, `image`/`imagePath`, `children`/`value`, `reprPreview`).
 
 use serde::{Deserialize, Serialize};
+use serde::ser::SerializeSeq;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+use std::fmt;
 
 pub mod view;
 
@@ -46,6 +48,17 @@ pub use view::{
 pub const MAX_PARSE_DEPTH: usize = 64;
 /// Maximum children materialized per container during JSON conversion.
 pub const MAX_JSON_CHILDREN: usize = 2000;
+/// Hard cap on total `RichValue` nodes materialized in a single tree.
+pub const MAX_TOTAL_RICH_NODES: usize = 50_000;
+/// Hard cap on JSON text bytes parsed into a JSON DOM before literal scanning.
+pub const MAX_JSON_TEXT_BYTES: usize = 32 * 1024 * 1024;
+/// Hard cap on bytes retained for `raw_text` when a literal falls back to raw text.
+pub const MAX_RAW_FALLBACK_BYTES: usize = 2 * 1024 * 1024;
+/// Safe output byte budget for clipboard conversions of giant containers.
+pub const MAX_CLIPBOARD_EXPORT_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum literal text accepted by the strict Python literal parser (8 MB).
+pub const MAX_PY_LITERAL_PARSE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LITERAL_SCAN_BYTES: usize = MAX_PY_LITERAL_PARSE_BYTES;
 /// Default row preview limit for tabular views.
 pub const DEFAULT_TABLE_PREVIEW_ROWS: usize = 50;
 /// Maximum text length for literal repr scanning (prevents pathological memory/time use).
@@ -253,6 +266,18 @@ impl RichValue {
         !matches!(self.kind, RichKind::Raw | RichKind::Str)
     }
 
+    /// Count total materialized nodes in this tree (iterative, depth-safe).
+    pub fn node_count(&self) -> usize {
+        let mut count = 0usize;
+        let mut stack = vec![self];
+        while let Some(n) = stack.pop() {
+            count += 1;
+            for (_, c) in &n.entries { stack.push(c); }
+            for c in &n.items { stack.push(c); }
+        }
+        count
+    }
+
     /// Returns true when this value can be displayed as a table.
     pub fn can_render_table(&self) -> bool {
         self.as_table(DEFAULT_TABLE_PREVIEW_ROWS).is_some()
@@ -412,9 +437,18 @@ impl RichValue {
     }
 
     fn from_json_at(v: &Value, path: &str, depth: usize) -> RichValue {
+        let mut budget = MAX_TOTAL_RICH_NODES;
+        Self::from_json_at_budget(v, path, depth, &mut budget)
+    }
+
+    fn from_json_at_budget(v: &Value, path: &str, depth: usize, budget: &mut usize) -> RichValue {
         if depth > MAX_PARSE_DEPTH {
-            return RichValue { preview: "... (max depth)".to_string(), ..RichValue::default() }.with_path(path);
+            return RichValue { preview: "... (max depth)".to_string(), truncated: true, ..RichValue::default() }.with_path(path);
         }
+        if *budget == 0 {
+            return truncated_budget_node(path);
+        }
+        *budget -= 1;
         match v {
             Value::Null => return scalar_none(path),
             Value::Bool(b) => return scalar_bool(*b, path),
@@ -432,7 +466,7 @@ impl RichValue {
             Value::String(s) => return RichValue { path: path.to_string(), ..RichValue::str(s) },
             Value::Array(arr) => {
                 let items: Vec<RichValue> = arr.iter().take(MAX_JSON_CHILDREN).enumerate()
-                    .map(|(i, item)| Self::from_json_at(item, &child_index_path(path, i), depth + 1))
+                    .map(|(i, item)| Self::from_json_at_budget(item, &child_index_path(path, i), depth + 1, budget))
                     .collect();
                 return RichValue {
                     kind: RichKind::List,
@@ -451,7 +485,7 @@ impl RichValue {
 
         // Wrapper payloads from bridge RPC (`python.exec` or `inspect.detail`) may carry `richValue`.
         if let Some(rv) = obj.get("richValue").filter(|x| x.is_object() || x.is_array() || x.is_string()) {
-            return Self::from_json_at(rv, path, depth + 1);
+            return Self::from_json_at_budget(rv, path, depth + 1, budget);
         }
 
         // Bare plain JSON object (e.g. {"x": 1, "y": [1, 2]}) -> Dict of entries.
@@ -463,16 +497,18 @@ impl RichValue {
             || obj.contains_key("typeName");
         if !has_schema_marker {
             let entries: Vec<(String, RichValue)> = obj.iter().take(MAX_JSON_CHILDREN)
-                .map(|(k, val)| {
+                .filter_map(|(k, val)| {
+                    if *budget == 0 { return None; }
                     let cp = child_key_path(path, k);
-                    (k.clone(), Self::from_json_at(val, &cp, depth + 1))
+                    Some((k.clone(), Self::from_json_at_budget(val, &cp, depth + 1, budget)))
                 }).collect();
-            let total = entries.len();
+            let total = obj.len();
             return RichValue {
                 kind: RichKind::Dict,
                 type_name: "dict".into(),
                 preview: format!("dict ({} keys)", total),
                 total_count: Some(total),
+                truncated: entries.len() < total,
                 entries,
                 path: path.to_string(),
                 ..RichValue::default()
@@ -501,7 +537,7 @@ impl RichValue {
                 }
             }
             if obj.get("children").is_some() || obj.get("value").map(|vv| vv.is_object() || vv.is_array()).unwrap_or(false) {
-                return parse_legacy_detail_children(v, path, depth);
+                return parse_legacy_detail_children(v, path, depth, budget);
             }
         }
 
@@ -585,22 +621,22 @@ impl RichValue {
                                 .unwrap_or_default();
                             let val_v = em.get("value").unwrap_or(&Value::Null);
                             let cp = child_key_path(path, &key);
-                            entries.push((key, Self::from_json_at(val_v, &cp, depth + 1)));
+                            entries.push((key, Self::from_json_at_budget(val_v, &cp, depth + 1, budget)));
                         } else {
                             let key = format!("item_{}", entries.len());
                             let cp = child_key_path(path, &key);
-                            entries.push((key, Self::from_json_at(e, &cp, depth + 1)));
+                            entries.push((key, Self::from_json_at_budget(e, &cp, depth + 1, budget)));
                         }
                     }
                 } else if let Some(map) = obj.get("value").and_then(Value::as_object) {
                     for (k, val) in map.iter().take(MAX_JSON_CHILDREN) {
                         let cp = child_key_path(path, k);
-                        entries.push((k.clone(), Self::from_json_at(val, &cp, depth + 1)));
+                        entries.push((k.clone(), Self::from_json_at_budget(val, &cp, depth + 1, budget)));
                     }
                 } else if let Some(map) = obj.get("entries").and_then(Value::as_object) {
                     for (k, val) in map.iter().take(MAX_JSON_CHILDREN) {
                         let cp = child_key_path(path, k);
-                        entries.push((k.clone(), Self::from_json_at(val, &cp, depth + 1)));
+                        entries.push((k.clone(), Self::from_json_at_budget(val, &cp, depth + 1, budget)));
                     }
                 }
                 let total = total_count.unwrap_or(entries.len());
@@ -623,7 +659,7 @@ impl RichValue {
                 let mut items = Vec::new();
                 if let Some(arr) = src {
                     for (i, it) in arr.iter().take(MAX_JSON_CHILDREN).enumerate() {
-                        items.push(Self::from_json_at(it, &child_index_path(path, i), depth + 1));
+                        items.push(Self::from_json_at_budget(it, &child_index_path(path, i), depth + 1, budget));
                     }
                 }
                 let total = total_count.unwrap_or(items.len());
@@ -679,53 +715,79 @@ impl RichValue {
     ///
     /// Never falls back to evaluation. If text is not a complete JSON/Python literal of a known
     /// type (or is ordinary stdout / log text), returns [`RichKind::Raw`] with `raw_text` unchanged.
+
     pub fn from_text_repr(text: &str) -> RichValue {
         Self::from_text_repr_at(text, "$")
     }
 
     fn from_text_repr_at(text: &str, path: &str) -> RichValue {
+        let mut budget = MAX_TOTAL_RICH_NODES;
+        Self::from_text_repr_at_budget(text, path, &mut budget)
+    }
+
+    fn from_text_repr_at_budget(text: &str, path: &str, budget: &mut usize) -> RichValue {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return RichValue::raw(text).with_path(path);
         }
-        // 1. JSON first (covers JSON objects, arrays, strings, numbers, bool, null)
-        if let Ok(jv) = serde_json::from_str::<Value>(trimmed) {
-            // Avoid turning bare `null` in logs into None unless it is exact (it is exact here).
-            return Self::from_json_at(&jv, path, 0).with_raw_text(text);
+        // Fast reject for ordinary multi-line stdout / prose that never starts like a literal.
+        let first = trimmed.as_bytes()[0];
+        let looks_like_start = matches!(first, b'{' | b'[' | b'(' | b'"' | b'\'') || trimmed.starts_with("true")
+            || trimmed.starts_with("false") || trimmed.starts_with("null")
+            || trimmed.starts_with("True") || trimmed.starts_with("False") || trimmed.starts_with("None")
+            || first == b'-' || first == b'+' || first.is_ascii_digit();
+        if !looks_like_start {
+            return capped_raw_value(text, path);
         }
-        // 2. Python literal tokenizer/parser (ast.literal_eval equivalent subset).
-        if trimmed.len() <= MAX_LITERAL_TEXT_LEN {
-            let mut parser = PyLiteralParser::new(trimmed);
-            if let Some(v) = parser.parse_complete() {
-                return convert_lit_node(&v, path, 0).with_raw_text(text);
+        // 1. JSON first (covers JSON objects, arrays, strings, numbers, bool, null).
+        // Skip JSON DOM materialization when container nesting exceeds our parser depth.
+        if trimmed.len() <= MAX_JSON_TEXT_BYTES && json_nesting_within_limit(trimmed, MAX_PARSE_DEPTH) {
+            if let Ok(jv) = serde_json::from_str::<Value>(trimmed) {
+                return Self::from_json_at_budget(&jv, path, 0, budget).with_raw_text(text);
             }
         }
-        RichValue::raw(text).with_path(path)
+        // 2. Python literal tokenizer/parser (ast.literal_eval equivalent subset).
+        // Raise text limit to allow large 20k-key dicts / 50k-item lists (up to 8 MB).
+        if trimmed.len() <= MAX_PY_LITERAL_PARSE_BYTES {
+            let mut parser = PyLiteralParser::new(trimmed);
+            if let Some(v) = parser.parse_complete() {
+                return convert_lit_node_budget(&v, path, 0, budget).with_raw_text(text);
+            }
+        }
+        capped_raw_value(text, path)
     }
 
     /// Like `from_text_repr`, but returns `Some` only if the whole trimmed text is a container
     /// literal (dict / list / tuple / set) — never a scalar string, number, or ordinary log line.
     pub fn try_parse_container_literal(text: &str) -> Option<RichValue> {
         let trimmed = text.trim();
-        if trimmed.len() < 2 || trimmed.len() > MAX_LITERAL_TEXT_LEN {
+        if trimmed.len() < 2 || trimmed.len() > MAX_PY_LITERAL_PARSE_BYTES {
             return None;
         }
         let first = trimmed.as_bytes()[0];
         if !matches!(first, b'{' | b'[' | b'(') {
             return None;
         }
-        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
-            let items = arr.iter().take(MAX_JSON_CHILDREN).enumerate()
-                .map(|(i, v)| Self::from_json_at(v, &child_index_path("$", i), 1))
-                .collect();
-            return Some(RichValue {
-                kind: RichKind::List, type_name: "list".into(), preview: format!("[{} items]", arr.len()),
-                total_count: Some(arr.len()), items, path: "$".into(), ..RichValue::default()
-            }.with_raw_text(text));
+        if trimmed.len() <= MAX_JSON_TEXT_BYTES && json_nesting_within_limit(trimmed, MAX_PARSE_DEPTH) {
+            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(trimmed) {
+                let mut budget = MAX_TOTAL_RICH_NODES;
+                let total = arr.len();
+                let items: Vec<RichValue> = arr.iter().take(MAX_JSON_CHILDREN).enumerate()
+                    .map(|(i, v)| {
+                        if budget == 0 { return truncated_budget_node(&child_index_path("$", i)); }
+                        Self::from_json_at_budget(v, &child_index_path("$", i), 1, &mut budget)
+                    })
+                    .collect();
+                return Some(RichValue {
+                    kind: RichKind::List, type_name: "list".into(), preview: format!("[{} items]", total),
+                    total_count: Some(total), truncated: items.len() < total, items, path: "$".into(), ..RichValue::default()
+                }.with_raw_text(text));
+            }
         }
         let mut parser = PyLiteralParser::new(trimmed);
         let node = parser.parse_complete()?;
-        let rv = convert_lit_node(&node, "$", 0);
+        let mut budget = MAX_TOTAL_RICH_NODES;
+        let rv = convert_lit_node_budget(&node, "$", 0, &mut budget);
         if matches!(rv.kind, RichKind::Dict | RichKind::List | RichKind::Tuple | RichKind::Set) {
             Some(rv.with_raw_text(text))
         } else {
@@ -734,26 +796,146 @@ impl RichValue {
     }
 
     /// Convert to a Python-ish `repr` string (best effort) for copying values.
+    /// Bounded by `MAX_CLIPBOARD_EXPORT_BYTES` so giant containers never build dozens of MB on the UI thread.
     pub fn to_python_repr(&self) -> String {
-        match self.kind {
-            RichKind::Str => quote_python_string(&self.raw_text),
-            RichKind::Number | RichKind::Bool | RichKind::None => self.value.as_ref()
-                .map(|v| match v { Value::Null => "None".to_string(), Value::Bool(b) => if *b { "True".into() } else { "False".into() }, _ => v.to_string() })
-                .unwrap_or_else(|| self.preview.clone()),
-            RichKind::Dict => {
-                let inner: Vec<String> = self.entries.iter().map(|(k, v)| format!("{}: {}", quote_python_string(k), v.to_python_repr())).collect();
-                format!("{{{}}}", inner.join(", "))
-            }
-            RichKind::List => format!("[{}]", self.items.iter().map(Self::to_python_repr).collect::<Vec<_>>().join(", ")),
-            RichKind::Tuple => {
-                if self.items.len() == 1 {
-                    format!("({},)", self.items[0].to_python_repr())
-                } else {
-                    format!("({})", self.items.iter().map(Self::to_python_repr).collect::<Vec<_>>().join(", "))
-                }
-            }
-            _ => if self.raw_text.is_empty() { self.preview.clone() } else { self.raw_text.clone() },
+        self.to_python_repr_capped(MAX_CLIPBOARD_EXPORT_BYTES)
+    }
+
+    /// Convert to Python repr with an explicit output byte budget. Appends `... (truncated)` marker when capped.
+    pub fn to_python_repr_capped(&self, max_bytes: usize) -> String {
+        let mut out = String::new();
+        let complete = self.write_python_repr_budget(&mut out, max_bytes, 0);
+        if !complete {
+            append_utf8_budget(&mut out, ", ... (truncated)", max_bytes);
         }
+        out
+    }
+
+    fn write_python_repr_budget(&self, out: &mut String, max_bytes: usize, depth: usize) -> bool {
+        if out.len() >= max_bytes || depth > MAX_PARSE_DEPTH {
+            return false;
+        }
+        match self.kind {
+            RichKind::Str => {
+                let s = self.value.as_ref().and_then(Value::as_str).unwrap_or(&self.raw_text);
+                append_quoted_py_string(out, s, max_bytes)
+            }
+            RichKind::Number | RichKind::Bool | RichKind::None => {
+                let t = match &self.value {
+                    Some(Value::Null) => "None".to_string(),
+                    Some(Value::Bool(b)) => if *b { "True".into() } else { "False".into() },
+                    Some(v) => v.to_string(),
+                    None => self.preview.clone(),
+                };
+                append_utf8_budget(out, &t, max_bytes)
+            }
+            RichKind::Dict => {
+                if !append_utf8_budget(out, "{", max_bytes) { return false; }
+                for (i, (k, v)) in self.entries.iter().enumerate() {
+                    if i > 0 && !append_utf8_budget(out, ", ", max_bytes) { return false; }
+                    if !append_quoted_py_string(out, k, max_bytes) { return false; }
+                    if !append_utf8_budget(out, ": ", max_bytes) { return false; }
+                    if !v.write_python_repr_budget(out, max_bytes, depth + 1) { return false; }
+                }
+                append_utf8_budget(out, "}", max_bytes)
+            }
+            RichKind::List | RichKind::Tuple | RichKind::Set => {
+                let (open, close) = match self.kind {
+                    RichKind::List => ("[", "]"),
+                    RichKind::Tuple if self.items.len() == 1 => ("(", ",)"),
+                    RichKind::Tuple => ("(", ")"),
+                    _ => ("{", "}"),
+                };
+                if !append_utf8_budget(out, open, max_bytes) { return false; }
+                for (i, v) in self.items.iter().enumerate() {
+                    if i > 0 && !append_utf8_budget(out, ", ", max_bytes) { return false; }
+                    if !v.write_python_repr_budget(out, max_bytes, depth + 1) { return false; }
+                }
+                append_utf8_budget(out, close, max_bytes)
+            }
+            _ => {
+                let t = if !self.raw_text.is_empty() { &self.raw_text } else { &self.preview };
+                append_utf8_budget(out, t, max_bytes)
+            }
+        }
+    }
+
+    /// Bounded JSON (or JSON-compatible literal) text for clipboard export. Streams into one buffer.
+    pub fn to_json_text_capped(&self, max_bytes: usize) -> String {
+        let mut out = String::new();
+        let complete = self.write_json_budget(&mut out, max_bytes, 0);
+        if !complete {
+            if !out.ends_with(',') && out.len() < max_bytes {
+                // Close nothing half-open; return a JSON string marker of what fits is unsafe mid-token,
+                // so fall back to a compact valid JSON object describing truncation.
+                return serde_json::json!({"truncated": true, "preview": truncate_preview(&out, 4000)}).to_string();
+            }
+        }
+        out
+    }
+
+    fn write_json_budget(&self, out: &mut String, max_bytes: usize, depth: usize) -> bool {
+        if out.len() >= max_bytes || depth > MAX_PARSE_DEPTH {
+            return false;
+        }
+        match self.kind {
+            RichKind::Str => {
+                let s = self.value.as_ref().and_then(Value::as_str).unwrap_or(&self.raw_text);
+                let esc = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into());
+                append_utf8_budget(out, &esc, max_bytes)
+            }
+            RichKind::Number | RichKind::Bool | RichKind::None => {
+                let t = self.value.as_ref().map(|v| v.to_string()).unwrap_or_else(|| "null".into());
+                append_utf8_budget(out, &t, max_bytes)
+            }
+            RichKind::Dict => {
+                if !append_utf8_budget(out, "{", max_bytes) { return false; }
+                for (i, (k, v)) in self.entries.iter().enumerate() {
+                    if i > 0 && !append_utf8_budget(out, ",", max_bytes) { return false; }
+                    let ek = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into());
+                    if !append_utf8_budget(out, &ek, max_bytes) || !append_utf8_budget(out, ":", max_bytes) {
+                        return false;
+                    }
+                    if !v.write_json_budget(out, max_bytes, depth + 1) { return false; }
+                }
+                append_utf8_budget(out, "}", max_bytes)
+            }
+            RichKind::List | RichKind::Tuple | RichKind::Set => {
+                if !append_utf8_budget(out, "[", max_bytes) { return false; }
+                for (i, v) in self.items.iter().enumerate() {
+                    if i > 0 && !append_utf8_budget(out, ",", max_bytes) { return false; }
+                    if !v.write_json_budget(out, max_bytes, depth + 1) { return false; }
+                }
+                append_utf8_budget(out, "]", max_bytes)
+            }
+            _ => {
+                let t = if !self.raw_text.is_empty() { &self.raw_text } else { &self.preview };
+                let esc = serde_json::to_string(t).unwrap_or_else(|_| "\"\"".into());
+                append_utf8_budget(out, &esc, max_bytes)
+            }
+        }
+    }
+
+    /// Bounded plain value text for `Copy Value` (used lazily when the menu item is clicked).
+    pub fn copy_value_text_capped(&self, max_bytes: usize) -> String {
+        if self.kind == RichKind::Str {
+            let s = self.value.as_ref().and_then(Value::as_str).unwrap_or(&self.raw_text);
+            if s.len() <= max_bytes { return s.to_string(); }
+            let mut out = String::with_capacity(max_bytes);
+            append_utf8_budget(&mut out, s, max_bytes);
+            return out;
+        }
+        let raw = if !self.raw_text.is_empty() { self.raw_text.as_str() } else { self.preview.as_str() };
+        if raw.len() <= max_bytes {
+            return raw.to_string();
+        }
+        // If raw_text was truncated at parse time, rebuild from tree for a fuller representation.
+        if self.truncated {
+            return self.to_python_repr_capped(max_bytes);
+        }
+        let mut out = String::with_capacity(max_bytes);
+        append_utf8_budget(&mut out, raw, max_bytes);
+        out
     }
 }
 
@@ -805,25 +987,74 @@ fn scalar_bool(b: bool, path: &str) -> RichValue {
 }
 
 fn quote_python_string(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('\'', "\\'").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t");
-    let out = format!("'{}'", escaped);
-    truncate_preview(&out, 200)
+    let mut out = String::with_capacity(220);
+    out.push('\'');
+    let mut count = 1usize;
+    for c in s.chars() {
+        if count >= 200 {
+            let prefix: String = out.chars().take(196).collect();
+            return format!("{}...", prefix);
+        }
+        match c {
+            '\\' => { out.push_str("\\\\"); count += 2; }
+            '\'' => { out.push_str("\\'"); count += 2; }
+            '\n' => { out.push_str("\\n"); count += 2; }
+            '\r' => { out.push_str("\\r"); count += 2; }
+            '\t' => { out.push_str("\\t"); count += 2; }
+            _ => { out.push(c); count += 1; }
+        }
+    }
+    out.push('\'');
+    out
 }
 
 pub(crate) fn truncate_preview(s: &str, max_chars: usize) -> String {
-    let clean = s.replace('\r', "").replace('\n', "\\n");
-    let count = clean.chars().count();
-    if count <= max_chars {
-        clean
-    } else {
-        format!("{}...", clean.chars().take(max_chars.saturating_sub(3)).collect::<String>())
+    if max_chars == 0 { return String::new(); }
+    let mut out = String::with_capacity(max_chars.min(512) * 2);
+    let mut count = 0usize;
+    for c in s.chars() {
+        if count >= max_chars {
+            return format!("{}...", out.chars().take(max_chars.saturating_sub(3)).collect::<String>());
+        }
+        match c {
+            '\r' => continue,
+            '\n' => out.push_str("\\n"),
+            _ => out.push(c),
+        }
+        count += 1;
     }
+    out
 }
 
 /// Collapse whitespace and truncate to `max_chars` on Unicode scalar boundaries (never mid-UTF-8).
 pub(crate) fn summarize_preview(s: &str, max_chars: usize) -> String {
-    let collapsed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_preview(&collapsed, max_chars)
+    if max_chars == 0 { return String::new(); }
+    let mut out = String::with_capacity(max_chars.min(512) * 2);
+    let mut count = 0usize;
+    let mut in_ws = true; // trim leading whitespace like split_whitespace().join(" ")
+    for c in s.chars() {
+        if c.is_whitespace() {
+            if !in_ws {
+                in_ws = true;
+            }
+            continue;
+        }
+        if in_ws && !out.is_empty() {
+            out.push(' ');
+            count += 1;
+        }
+        in_ws = false;
+        if count >= max_chars {
+            return format!("{}...", out.chars().take(max_chars.saturating_sub(3)).collect::<String>());
+        }
+        match c {
+            '\r' => continue,
+            '\n' => out.push_str("\\n"),
+            _ => out.push(c),
+        }
+        count += 1;
+    }
+    out
 }
 
 /// Build a concise, non-redundant one-line preview for a structured value (avoids `'k': ...` noise).
@@ -835,6 +1066,90 @@ pub(crate) fn summarize_container_preview(kind: RichKind, count: usize) -> Strin
         RichKind::Set => format!("set ({})", count),
         _ => String::new(),
     }
+}
+
+fn append_utf8_budget(out: &mut String, s: &str, max_bytes: usize) -> bool {
+    let rem = max_bytes.saturating_sub(out.len());
+    if s.len() <= rem {
+        out.push_str(s);
+        true
+    } else {
+        let mut cut = rem.min(s.len());
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.push_str(&s[..cut]);
+        false
+    }
+}
+
+fn append_quoted_py_string(out: &mut String, s: &str, max_bytes: usize) -> bool {
+    if out.len() >= max_bytes { return false; }
+    out.push('\'');
+    for ch in s.chars() {
+        let piece: String = match ch {
+            '\\' => "\\\\".into(),
+            '\'' => "\\'".into(),
+            '\n' => "\\n".into(),
+            '\r' => "\\r".into(),
+            '\t' => "\\t".into(),
+            _ => ch.to_string(),
+        };
+        if out.len() + piece.len() + 1 > max_bytes {
+            return false;
+        }
+        out.push_str(&piece);
+    }
+    append_utf8_budget(out, "\'", max_bytes)
+}
+
+fn truncated_budget_node(path: &str) -> RichValue {
+    RichValue {
+        path: path.to_string(),
+        kind: RichKind::Raw,
+        type_name: "truncated".into(),
+        preview: "... (node budget reached)".into(),
+        truncated: true,
+        ..RichValue::default()
+    }
+}
+
+fn capped_raw_value(text: &str, path: &str) -> RichValue {
+    if text.len() <= MAX_RAW_FALLBACK_BYTES {
+        return RichValue::raw(text).with_path(path);
+    }
+    let mut s = String::with_capacity(MAX_RAW_FALLBACK_BYTES);
+    append_utf8_budget(&mut s, text, MAX_RAW_FALLBACK_BYTES);
+    let mut rv = RichValue::raw(s);
+    rv.path = path.to_string();
+    rv.truncated = true;
+    rv.total_count = Some(text.len());
+    rv
+}
+
+fn json_nesting_within_limit(text: &str, max_depth: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut escape = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_str {
+            if escape { escape = false; }
+            else if c == b'\\' { escape = true; }
+            else if c == b'"' { in_str = false; }
+        } else if c == b'"' {
+            in_str = true;
+        } else if c == b'{' || c == b'[' {
+            depth += 1;
+            if depth > max_depth { return false; }
+        } else if c == b'}' || c == b']' {
+            depth = depth.saturating_sub(1);
+        }
+        i += 1;
+    }
+    true
 }
 
 fn is_ident(s: &str) -> bool {
@@ -897,8 +1212,11 @@ fn parse_table_block(tbl_v: &Value, path: &str, _depth: usize) -> Option<RichVal
 fn value_to_cell_str(v: &Value) -> String {
     match v {
         Value::Null => String::new(),
-        Value::String(s) => s.replace('\n', " ").chars().take(120).collect(),
-        other => other.to_string(),
+        Value::String(s) => s.chars().take(120).map(|c| if c == '\n' { ' ' } else { c }).collect(),
+        other => {
+            let s = other.to_string();
+            s.chars().take(120).collect()
+        }
     }
 }
 
@@ -943,7 +1261,7 @@ fn parse_image_value(v: &Value, path: &str) -> RichValue {
     }
 }
 
-fn parse_legacy_detail_children(v: &Value, path: &str, depth: usize) -> RichValue {
+fn parse_legacy_detail_children(v: &Value, path: &str, depth: usize, budget: &mut usize) -> RichValue {
     let obj = v.as_object();
     let type_name = obj.and_then(|m| m.get("typeName").or_else(|| m.get("type"))).and_then(Value::as_str)
         .unwrap_or("object").to_string();
@@ -965,15 +1283,16 @@ fn parse_legacy_detail_children(v: &Value, path: &str, depth: usize) -> RichValu
                 (format!("[{}]", i), None, "")
             };
             let cp = child_key_path(path, label.trim_matches('\''));
-            let rv = if let Some(cv) = child_val {
+            let rv = if *budget == 0 {
+                truncated_budget_node(&cp)
+            } else if let Some(cv) = child_val {
                 if cv.get("kind").is_some() && cv.get("preview").is_some() {
-                    RichValue::from_json_at(cv, &cp, depth + 1)
+                    RichValue::from_json_at_budget(cv, &cp, depth + 1, budget)
                 } else {
-                    let built = build_legacy_child_value(child_val, child_repr, &cp, depth);
-                    built
+                    build_legacy_child_value(child_val, child_repr, &cp, depth, budget)
                 }
             } else {
-                build_legacy_child_value(child_val, child_repr, &cp, depth)
+                build_legacy_child_value(child_val, child_repr, &cp, depth, budget)
             };
             if is_dict {
                 let clean_key = label.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).unwrap_or(&label).to_string();
@@ -998,7 +1317,7 @@ fn parse_legacy_detail_children(v: &Value, path: &str, depth: usize) -> RichValu
 
     if let Some(val) = obj.and_then(|m| m.get("value")) {
         if val.is_object() || val.is_array() {
-            let mut rv = RichValue::from_json_at(val, path, depth + 1);
+            let mut rv = RichValue::from_json_at_budget(val, path, depth + 1, budget);
             if !type_name.is_empty() { rv.type_name = type_name; }
             if !repr.is_empty() { rv.raw_text = repr; }
             return rv;
@@ -1021,21 +1340,23 @@ fn parse_legacy_detail_children(v: &Value, path: &str, depth: usize) -> RichValu
     }
 }
 
-fn build_legacy_child_value(child_val: Option<&Value>, child_repr: &str, path: &str, depth: usize) -> RichValue {
+fn build_legacy_child_value(child_val: Option<&Value>, child_repr: &str, path: &str, depth: usize, budget: &mut usize) -> RichValue {
     if let Some(cv) = child_val {
         if cv.is_object() || cv.is_array() {
-            return RichValue::from_json_at(cv, path, depth + 1);
+            return RichValue::from_json_at_budget(cv, path, depth + 1, budget);
         }
-        let mut r = RichValue::from_json_at(cv, path, depth + 1);
+        let mut r = RichValue::from_json_at_budget(cv, path, depth + 1, budget);
         if !child_repr.is_empty() { r.preview = child_repr.to_string(); }
         return r;
     }
     if !child_repr.is_empty() {
-        let parsed = RichValue::from_text_repr_at(child_repr, path);
+        let parsed = RichValue::from_text_repr_at_budget(child_repr, path, budget);
         if parsed.kind != RichKind::Raw {
             return parsed;
         }
-        return RichValue { kind: RichKind::Raw, preview: child_repr.to_string(), raw_text: child_repr.to_string(), path: path.to_string(), ..RichValue::default() };
+        let mut raw_rv = capped_raw_value(child_repr, path);
+        raw_rv.preview = truncate_preview(child_repr, 160);
+        return raw_rv;
     }
     RichValue { path: path.to_string(), ..RichValue::default() }
 }
@@ -1142,31 +1463,35 @@ pub fn find_literal_spans(text: &str, max_spans: usize) -> Vec<(usize, usize)> {
     let mut i = 0;
     let mut last_matched_end: Option<usize> = None;
     while i < n && spans.len() < max_spans {
-        debug_assert!(text.is_char_boundary(i));
-        let line_start = text[..i].rfind('\n').map(|p| p + 1).unwrap_or(0);
-        let prefix = text[line_start..i].trim();
-        let prefix_chars_ok = match prefix.strip_suffix(':') {
-            Some(head) if prefix.len() <= 32 => {
-                head.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == ' ')
-            }
-            _ => false,
-        };
-        let after_literal_only_sep = last_matched_end
-            .filter(|&le| i >= le)
-            .map(|le| text[le..i].chars().all(|c| c.is_whitespace() || c == ','))
-            .unwrap_or(false);
-        let allowed_prefix = prefix.is_empty()
-            || prefix.ends_with('=')
-            || (prefix.ends_with(':') && prefix_chars_ok)
-            || after_literal_only_sep;
         let ch = bytes[i];
-        if (ch == b'{' || ch == b'[') && allowed_prefix {
-            if let Some(end) = match_balanced(text, i) {
-                debug_assert!(text.is_char_boundary(i) && text.is_char_boundary(end));
-                last_matched_end = Some(end);
-                spans.push((i, end));
-                i = end;
-                continue;
+        if (ch == b'{' || ch == b'[') {
+            let line_start = match bytes[..i].iter().rposition(|&b| b == b'\n') {
+                Some(pos) => pos + 1,
+                None => 0,
+            };
+            // Only compute trimmed prefix on `{`/`[` candidates instead of every character of stdout.
+            let prefix = text[line_start..i].trim();
+            let prefix_chars_ok = match prefix.strip_suffix(':') {
+                Some(head) if prefix.len() <= 32 => {
+                    head.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == ' ')
+                }
+                _ => false,
+            };
+            let after_literal_only_sep = last_matched_end
+                .filter(|&le| i >= le)
+                .map(|le| text[le..i].chars().all(|c| c.is_whitespace() || c == ','))
+                .unwrap_or(false);
+            let allowed_prefix = prefix.is_empty()
+                || prefix.ends_with('=')
+                || (prefix.ends_with(':') && prefix_chars_ok)
+                || after_literal_only_sep;
+            if allowed_prefix {
+                if let Some(end) = match_balanced(text, i) {
+                    last_matched_end = Some(end);
+                    spans.push((i, end));
+                    i = end;
+                    continue;
+                }
             }
         }
         // Step by whole UTF-8 code point so `i` never lands inside a multi-byte character.
@@ -1201,7 +1526,11 @@ fn match_balanced(text: &str, start: usize) -> Option<usize> {
     let mut triple = false;
     let mut in_str = false;
     let mut escape = false;
-    while i < n && (i - start) < MAX_LITERAL_TEXT_LEN {
+    let scan_limit = MAX_LITERAL_SCAN_BYTES;
+    while i < n && (i - start) < scan_limit {
+        if stack.len() > MAX_PARSE_DEPTH + 2 {
+            return None;
+        }
         let c = bytes[i];
         if !in_str && c >= 0x80 {
             i = (i + utf8_char_len(c)).min(n);
@@ -1272,9 +1601,18 @@ fn lit_to_display_key(k: &LitNode) -> String {
 }
 
 fn convert_lit_node(node: &LitNode, path: &str, depth: usize) -> RichValue {
+    let mut budget = MAX_TOTAL_RICH_NODES;
+    convert_lit_node_budget(node, path, depth, &mut budget)
+}
+
+fn convert_lit_node_budget(node: &LitNode, path: &str, depth: usize, budget: &mut usize) -> RichValue {
     if depth > MAX_PARSE_DEPTH {
-        return RichValue::raw("...").with_path(path);
+        return RichValue { path: path.to_string(), preview: "... (max depth)".to_string(), truncated: true, ..RichValue::default() };
     }
+    if *budget == 0 {
+        return truncated_budget_node(path);
+    }
+    *budget -= 1;
     match node {
         LitNode::None => scalar_none(path),
         LitNode::Bool(b) => scalar_bool(*b, path),
@@ -1285,7 +1623,7 @@ fn convert_lit_node(node: &LitNode, path: &str, depth: usize) -> RichValue {
                 value: serde_json::from_str::<Value>(&clean).ok().or_else(|| Some(Value::String(clean))),
                 path: path.to_string(), ..RichValue::default()
             }
-        }
+        },
         LitNode::Float(s) => {
             let clean = s.replace('_', "");
             RichValue {
@@ -1293,53 +1631,58 @@ fn convert_lit_node(node: &LitNode, path: &str, depth: usize) -> RichValue {
                 value: serde_json::from_str::<Value>(&clean).ok().or_else(|| Some(Value::String(clean))),
                 path: path.to_string(), ..RichValue::default()
             }
-        }
+        },
         LitNode::Str(s) => RichValue { path: path.to_string(), ..RichValue::str(s) },
         LitNode::Bytes(s) => RichValue {
             kind: RichKind::Raw, type_name: "bytes".into(), preview: format!("b'{}'", truncate_preview(s, 60)),
             raw_text: format!("b'{}'", s), path: path.to_string(), ..RichValue::default()
         },
-        LitNode::List(vs) => {
-            let items: Vec<RichValue> = vs.iter().enumerate()
-                .map(|(i, v)| convert_lit_node(v, &child_index_path(path, i), depth + 1)).collect();
-            RichValue {
-                kind: RichKind::List, type_name: "list".into(), preview: format!("[{} items]", vs.len()),
-                total_count: Some(vs.len()), items, path: path.to_string(), ..RichValue::default()
+        LitNode::List(vs) | LitNode::Tuple(vs) => {
+            let kind = if matches!(node, LitNode::List(_)) { RichKind::List } else { RichKind::Tuple };
+            let mut items: Vec<RichValue> = Vec::new();
+            for (i, v) in vs.iter().take(MAX_JSON_CHILDREN).enumerate() {
+                if *budget == 0 { break; }
+                items.push(convert_lit_node_budget(v, &child_index_path(path, i), depth + 1, budget));
             }
-        }
-        LitNode::Tuple(vs) => {
-            let items: Vec<RichValue> = vs.iter().enumerate()
-                .map(|(i, v)| convert_lit_node(v, &child_index_path(path, i), depth + 1)).collect();
+            let prev = if kind == RichKind::List { format!("[{} items]", vs.len()) } else { format!("({} items)", vs.len()) };
             RichValue {
-                kind: RichKind::Tuple, type_name: "tuple".into(), preview: format!("({} items)", vs.len()),
-                total_count: Some(vs.len()), items, path: path.to_string(), ..RichValue::default()
+                kind, type_name: kind.type_label().into(), preview: prev,
+                total_count: Some(vs.len()), truncated: items.len() < vs.len(), items, path: path.to_string(), ..RichValue::default()
             }
         }
         LitNode::Set(vs) => {
-            let items: Vec<RichValue> = vs.iter().enumerate()
-                .map(|(i, v)| convert_lit_node(v, &child_index_path(path, i), depth + 1)).collect();
+            let mut items: Vec<RichValue> = Vec::new();
+            for (i, v) in vs.iter().take(MAX_JSON_CHILDREN).enumerate() {
+                if *budget == 0 { break; }
+                items.push(convert_lit_node_budget(v, &child_index_path(path, i), depth + 1, budget));
+            }
             RichValue {
                 kind: RichKind::Set, type_name: "set".into(), preview: format!("set ({} items)", vs.len()),
-                total_count: Some(vs.len()), items, path: path.to_string(), ..RichValue::default()
+                total_count: Some(vs.len()), truncated: items.len() < vs.len(), items, path: path.to_string(), ..RichValue::default()
             }
         }
         LitNode::Dict(kvs) => {
             let mut entries: Vec<(String, RichValue)> = Vec::new();
-            let mut seen_keys: Vec<String> = Vec::new();
+            let mut seen_keys: HashSet<String> = HashSet::new();
             for (k, v) in kvs.iter().take(MAX_JSON_CHILDREN) {
+                if *budget == 0 { break; }
                 let label = lit_to_display_key(k);
                 // Duplicate literal keys collapse like Python dicts
-                if let Some(existing) = seen_keys.iter().position(|s| s == &label) {
-                    entries[existing].1 = convert_lit_node(v, &child_key_path(path, &label), depth + 1);
+                if seen_keys.contains(&label) {
+                    if let Some(slot) = entries.iter_mut().find(|(ek, _)| ek == &label) {
+                        let cp = child_key_path(path, &label);
+                        slot.1 = convert_lit_node_budget(v, &cp, depth + 1, budget);
+                    }
                     continue;
                 }
-                seen_keys.push(label.clone());
+                seen_keys.insert(label.clone());
                 let cp = child_key_path(path, &label);
-                entries.push((label, convert_lit_node(v, &cp, depth + 1)));
+                entries.push((label, convert_lit_node_budget(v, &cp, depth + 1, budget)));
             }
+            let total = kvs.len();
             RichValue {
-                kind: RichKind::Dict, type_name: "dict".into(), preview: "{...}".into(),
-                total_count: Some(entries.len()), entries, path: path.to_string(), ..RichValue::default()
+                kind: RichKind::Dict, type_name: "dict".into(), preview: format!("dict ({} keys)", total),
+                total_count: Some(total), truncated: entries.len() < total, entries, path: path.to_string(), ..RichValue::default()
             }
         }
     }
@@ -1351,7 +1694,7 @@ struct PyLiteralParser<'a> {
     nodes_used: usize,
 }
 
-const MAX_LITERAL_NODES: usize = 50_000;
+const MAX_LITERAL_NODES: usize = 200_000;
 
 impl<'a> PyLiteralParser<'a> {
     fn new(src: &'a str) -> Self {

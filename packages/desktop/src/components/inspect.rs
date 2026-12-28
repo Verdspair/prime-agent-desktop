@@ -222,21 +222,29 @@ fn type_badge(p: &ThemePalette, type_name: &str) -> gpui_kit::Div {
     } else {
         p.c(&p.warning)
     };
-    let label = if type_name.chars().count() > 13 {
-        format!("{}...", type_name.chars().take(11).collect::<String>())
-    } else {
-        type_name.to_string()
-    };
+    let layout = crate::components::inspect_view_model::FixedColumnLayout::default();
+    let label = layout.format_badge_label(type_name);
+    let badge_w = layout.badge_col_w.max(110.0);
+    // Fixed outer slot width so badge never pushes neighboring columns regardless of type length.
     div()
+        .w(px(badge_w))
         .flex_shrink_0()
-        .px(px(4.))
-        .py(px(0.5))
-        .rounded(px(3.))
-        .bg(alpha_color(col, 0.12))
-        .text_size(px(9.5))
-        .font_family(FONT_MONO)
-        .text_color(col)
-        .child(label)
+        .flex()
+        .justify_end()
+        .child(
+            div()
+                .w(px(badge_w - 8.0))
+                .px(px(4.))
+                .py(px(0.5))
+                .rounded(px(3.))
+                .bg(alpha_color(col, 0.12))
+                .text_size(px(9.5))
+                .font_family(FONT_MONO)
+                .text_color(col)
+                .text_right()
+                .truncate()
+                .child(label),
+        )
 }
 
 fn is_scalar_type(type_name: &str) -> bool {
@@ -246,9 +254,16 @@ fn is_scalar_type(type_name: &str) -> bool {
 }
 
 fn is_internal_var(v: &VarNode) -> bool {
-    let t = v.type_name.to_ascii_lowercase();
-    v.name.starts_with('_')
-        || t.contains("module")
+    // Fast path: most common non-internal scalar types never allocate a lowercased String.
+    let ty = v.type_name.as_str();
+    if v.name.starts_with('_') {
+        return true;
+    }
+    if ty.is_ascii() && !ty.contains(|c: char| c.is_ascii_uppercase()) {
+        return ty.contains("module") || ty.contains("function") || ty.contains("method") || ty == "type";
+    }
+    let t = ty.to_ascii_lowercase();
+    t.contains("module")
         || t.contains("function")
         || t.contains("method")
         || t == "type"
@@ -1009,13 +1024,66 @@ fn render_filter_bar(
 // Variable tree (sections, type semantics, dirty markers, lazy child paging)
 // ---------------------------------------------------------------------------
 
+fn ascii_contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() { return true; }
+    if !haystack.is_ascii() || !needle_lower.is_ascii() {
+        return haystack.to_lowercase().contains(needle_lower);
+    }
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.len() > h.len() { return false; }
+    let first = n[0];
+    for i in 0..=(h.len() - n.len()) {
+        if h[i].to_ascii_lowercase() == first {
+            if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn row_matches_filter_lower(v: &VarNode, q_lower: &str) -> bool {
+    if q_lower.is_empty() { return true; }
+    ascii_contains_ci(&v.name, q_lower)
+        || ascii_contains_ci(&v.type_name, q_lower)
+        || ascii_contains_ci(&v.preview, q_lower)
+}
+
+#[allow(dead_code)]
 fn row_matches_filter(v: &VarNode, q: &str) -> bool {
     if q.is_empty() { return true; }
-    let ql = q.to_ascii_lowercase();
-    v.name.to_ascii_lowercase().contains(&ql)
-        || v.type_name.to_ascii_lowercase().contains(&ql)
-        || v.preview.to_ascii_lowercase().contains(&ql)
+    row_matches_filter_lower(v, &q.to_ascii_lowercase())
 }
+
+/// Pure helper: filter root variables by a pre-lowercased query and cap the result to `max_rows`
+/// visible entries. Returns `(visible_rows, total_matched)`. Zero O(N*M) allocations per row
+/// because `q_lower` is lowercased once per render pass and matching is allocation-free for ASCII.
+pub(crate) fn filter_root_variables_capped<'a>(
+    vars: &'a [VarNode],
+    q_lower: &str,
+    internal_only: bool,
+    non_internal_only: bool,
+    max_rows: usize,
+) -> (Vec<&'a VarNode>, usize) {
+    let mut out: Vec<&'a VarNode> = Vec::new();
+    let mut total_matched = 0usize;
+    for v in vars {
+        if internal_only && !is_internal_var(v) { continue; }
+        if non_internal_only && is_internal_var(v) { continue; }
+        if row_matches_filter_lower(v, q_lower) {
+            total_matched += 1;
+            if out.len() < max_rows {
+                out.push(v);
+            }
+        }
+    }
+    (out, total_matched)
+}
+
+/// Cap for root variable rows rendered per section. Prevents 5000+ complex Div trees
+/// with tooltips and closures from freezing the UI thread.
+pub(crate) const MAX_ROOT_ROWS_RENDERED: usize = 600;
 
 fn render_var_row(
     target_agent_idx: usize,
@@ -1171,13 +1239,14 @@ fn render_var_row(
         .child(type_badge(p, &v.type_name))
         .child(
             div()
-                .max_w(px(124.))
-                .min_w_0()
+                .w(px(168.))
+                .flex_shrink_0()
                 .truncate()
+                .text_right()
                 .text_size(px(10.))
                 .font_family(FONT_MONO)
                 .text_color(text_secondary)
-                .child(summary),
+                .child(crate::components::inspect_view_model::FixedColumnLayout::default().truncate_preview(&summary, 168.0)),
         );
 
     let pin_root = root_name.to_string();
@@ -1222,10 +1291,20 @@ fn render_var_tree_nodes(
     is_pinned_section: bool,
     cx: &mut Context<PrimeAgentApp>,
 ) -> Vec<AnyElement> {
+    let q_lower = query.to_ascii_lowercase();
     let mut out = Vec::new();
+    let mut root_shown = 0usize;
+    let mut root_total_matched = 0usize;
     for v in nodes {
-        if !is_pinned_section && depth == 0 && !row_matches_filter(v, query) {
+        if !is_pinned_section && depth == 0 && !row_matches_filter_lower(v, &q_lower) {
             continue;
+        }
+        if depth == 0 {
+            root_total_matched += 1;
+            if root_shown >= MAX_ROOT_ROWS_RENDERED {
+                continue;
+            }
+            root_shown += 1;
         }
         let cur_path = join_var_path(parent_path, &v.name);
         let root_name = if depth == 0 {
@@ -1241,12 +1320,12 @@ fn render_var_tree_nodes(
 
         if expanded.contains(&cur_path) && !v.children.is_empty() {
             let visible_limit = if expanded.contains(&format!("{}#all", cur_path)) {
-                v.children.len()
+                v.children.len().min(MAX_ROOT_ROWS_RENDERED)
             } else {
                 CHILD_PAGE
             };
             let filtered: Vec<VarNode> = v.children.iter()
-                .filter(|c| row_matches_filter(c, query) || query.is_empty())
+                .filter(|c| row_matches_filter_lower(c, &q_lower) || query.is_empty())
                 .take(visible_limit)
                 .cloned()
                 .collect();
@@ -1284,7 +1363,27 @@ fn render_var_tree_nodes(
             }
         }
     }
+    if depth == 0 && root_total_matched > MAX_ROOT_ROWS_RENDERED {
+        out.push(render_row_cap_notice(root_total_matched, MAX_ROOT_ROWS_RENDERED, p));
+    }
     out
+}
+
+fn render_row_cap_notice(total: usize, shown_cap: usize, p: &ThemePalette) -> AnyElement {
+    div()
+        .id("insp-root-cap-notice")
+        .w_full()
+        .min_h(px(24.))
+        .px_2()
+        .py_1()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .text_size(px(10.))
+        .text_color(p.c(&p.text_secondary))
+        .child(icon("search", 10., p.c(&p.text_muted)))
+        .child(format!("Showing first {} of {} variables, type to filter", shown_cap, total))
+        .into_any_element()
 }
 
 fn section_header(
@@ -1385,7 +1484,7 @@ fn render_variable_list(
 
     let mut col = div().w_full().flex().flex_col();
 
-    let pinned_vars: Vec<VarNode> = vars.iter().filter(|v| state.pinned.contains(&v.name)).cloned().collect();
+    let pinned_vars: Vec<VarNode> = vars.iter().filter(|v| state.pinned.contains(&v.name)).take(MAX_ROOT_ROWS_RENDERED).cloned().collect();
     if !pinned_vars.is_empty() {
         col = col.child(section_header(
             "pinned", "Pinned", pinned_vars.len(), pin_open,
@@ -1404,12 +1503,15 @@ fn render_variable_list(
         }
     }
 
-    let session_vars: Vec<VarNode> = vars.iter().filter(|v| !is_internal_var(v)).cloned().collect();
-    let internal_vars: Vec<VarNode> = vars.iter().filter(|v| is_internal_var(v)).cloned().collect();
+    let q_lower = query.to_ascii_lowercase();
+    let (session_visible, session_matched) = filter_root_variables_capped(vars, &q_lower, false, true, MAX_ROOT_ROWS_RENDERED);
+    let (internal_visible, internal_matched) = filter_root_variables_capped(vars, &q_lower, true, false, MAX_ROOT_ROWS_RENDERED);
+    let session_vars: Vec<VarNode> = session_visible.into_iter().cloned().collect();
+    let internal_vars: Vec<VarNode> = internal_visible.into_iter().cloned().collect();
 
     if !session_vars.is_empty() {
         col = col.child(section_header(
-            "session", "Variables", session_vars.len(), sess_open,
+            "session", "Variables", session_matched, sess_open,
             None, p, cx,
             |_this, cx| {
                 with_ui(|u| u.session_section_open = !u.session_section_open);
@@ -1422,12 +1524,15 @@ fn render_variable_list(
                 eff_selected.as_deref(), &query, false, cx,
             );
             col = col.children(rows);
+            if session_matched > MAX_ROOT_ROWS_RENDERED {
+                col = col.child(render_row_cap_notice(session_matched, MAX_ROOT_ROWS_RENDERED, p));
+            }
         }
     }
 
     if !internal_vars.is_empty() {
         col = col.child(section_header(
-            "internal", "Internals", internal_vars.len(), int_open,
+            "internal", "Internals", internal_matched, int_open,
             None, p, cx,
             |_this, cx| {
                 with_ui(|u| u.internal_section_open = !u.internal_section_open);
@@ -1440,6 +1545,9 @@ fn render_variable_list(
                 eff_selected.as_deref(), &query, false, cx,
             );
             col = col.children(rows);
+            if internal_matched > MAX_ROOT_ROWS_RENDERED {
+                col = col.child(render_row_cap_notice(internal_matched, MAX_ROOT_ROWS_RENDERED, p));
+            }
         }
     }
 
@@ -1892,9 +2000,17 @@ fn apply_inspect_vars_for_slot_inner(
     let old_vars: Vec<VarNode> = app.vars_for_agent(idx).to_vec();
     let had_cache_key = aliases.iter().any(|k| app.vars_by_session.contains_key(k));
     let merged = merge_root_vars(&old_vars, vars);
-    let changed = !had_cache_key
-        || app.sessions[idx].vars.len() != merged.len()
-        || root_vars_visibly_differ(&old_vars, &merged);
+    // Use NamespaceListModel incremental diff (filters float tail jitter < 1e-9 and
+    // normalizes size_hint formats) so background polls do not repaint the whole panel
+    // when only floating-point tail digits or "items" suffix formatting fluctuate.
+    let mut model = crate::components::inspect_view_model::NamespaceListModel::new();
+    let _ = model.apply_snapshot(
+        old_vars.iter().map(|v| (v.name.clone(), v.type_name.clone(), v.preview.clone(), v.size_hint.clone())).collect()
+    );
+    let apply_sum = model.apply_snapshot(
+        merged.iter().map(|v| (v.name.clone(), v.type_name.clone(), v.preview.clone(), v.size_hint.clone())).collect()
+    );
+    let changed = !had_cache_key || app.sessions[idx].vars.len() != merged.len() || !apply_sum.is_noop();
 
     // Mirror under all aliases so `vars_for_agent` (which scans aliases in order and returns the first
     // non-empty list) never reads an older alias entry with stale data.
@@ -2130,6 +2246,68 @@ fn cell_string(v: &serde_json::Value) -> String {
         serde_json::Value::String(s) => s.clone(),
         other => other.to_string(),
     }
+}
+
+thread_local! {
+    static DETAIL_RICH_VALUE_CACHE: RefCell<Option<(u64, std::rc::Rc<crate::components::rich_value::RichValue>)>> = const { RefCell::new(None) };
+}
+
+fn hash_u64<F: std::hash::Hash>(v: &F) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(v, &mut h);
+    std::hash::Hasher::finish(&h)
+}
+
+/// Cache parsed `RichValue` trees for the inspect detail drawer. Parsing a multi-thousand-key
+/// dict repr/children on every repaint is expensive; cache by content hash of (path, type, repr, children).
+fn cached_detail_rich_value(
+    sel_path: &str,
+    type_label: &str,
+    repr: &str,
+    children: Option<&serde_json::Value>,
+) -> std::rc::Rc<crate::components::rich_value::RichValue> {
+    // `serde_json::Value` does not implement Hash; build a small hashable descriptor instead.
+    let child_meta: (usize, String, String) = match children.and_then(|c| c.as_array()) {
+        Some(arr) => {
+            let first = arr.first().map(|v| v.to_string().chars().take(80).collect()).unwrap_or_default();
+            let last = arr.last().map(|v| v.to_string().chars().take(80).collect()).unwrap_or_default();
+            (arr.len(), first, last)
+        }
+        None => (0, String::new(), String::new()),
+    };
+    let key_hash = hash_u64(&(sel_path, type_label, repr, &child_meta));
+    let hit = DETAIL_RICH_VALUE_CACHE.with(|c| {
+        c.borrow().as_ref().and_then(|(h, rv)| if *h == key_hash { Some(rv.clone()) } else { None })
+    });
+    if let Some(rv) = hit {
+        return rv;
+    }
+    let mut end = repr.len().min(crate::components::rich_value::MAX_LITERAL_TEXT_LEN);
+    while end > 0 && !repr.is_char_boundary(end) { end -= 1; }
+    let mut rv = crate::components::rich_value::RichValue::from_text_repr(&repr[..end]);
+    if let Some(ch) = children {
+        if let Some(arr) = ch.as_array() {
+            if !arr.is_empty() {
+                let items_json: Vec<serde_json::Value> = arr.iter().take(crate::components::rich_value::MAX_JSON_CHILDREN).cloned().collect();
+                let total = arr.len();
+                rv = crate::components::rich_value::RichValue::from_json_with_root(
+                    &serde_json::Value::Object(serde_json::Map::from_iter([
+                        ("name".to_string(), serde_json::Value::String(sel_path.to_string())),
+                        ("children".to_string(), serde_json::Value::Array(items_json)),
+                        ("type".to_string(), serde_json::Value::String(type_label.to_string())),
+                        ("repr".to_string(), serde_json::Value::String(repr.chars().take(4096).collect())),
+                    ])),
+                    "$",
+                );
+                let _ = total;
+            }
+        }
+    }
+    let rc = std::rc::Rc::new(rv);
+    DETAIL_RICH_VALUE_CACHE.with(|c| {
+        *c.borrow_mut() = Some((key_hash, rc.clone()));
+    });
+    rc
 }
 
 fn render_detail_drawer(
@@ -2620,22 +2798,7 @@ fn render_detail_drawer(
                 if let Some(err) = detail_str(d, "error") {
                     body = body.child(div().id("insp-detail-error").debug_selector(|| "insp-detail-error".to_string()).text_size(px(10.)).text_color(error).child(err.to_string()));
                 } else {
-                    let mut rv = crate::components::rich_value::RichValue::from_text_repr(&repr);
-                    // Merge rich entries from backend detail children if present (legacy inspect detail)
-
-                    let has_children_items = d.get("children").and_then(|c| c.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
-                    if has_children_items {
-                        let items_json: Vec<serde_json::Value> = d.get("children").and_then(|c| c.as_array()).cloned().unwrap_or_default();
-                        rv = crate::components::rich_value::RichValue::from_json_with_root(
-                            &serde_json::Value::Object(serde_json::Map::from_iter([
-                                ("name".to_string(), serde_json::Value::String(sel_path.clone())),
-                                ("children".to_string(), serde_json::Value::Array(items_json)),
-                                ("type".to_string(), serde_json::Value::String(type_label.to_string())),
-                                ("repr".to_string(), serde_json::Value::String(repr.clone())),
-                            ])),
-                            "$",
-                        );
-                    }
+                    let rv = cached_detail_rich_value(&sel_path, &type_label, &repr, d.get("children"));
                     if rv.is_structured() {
                         let rv_state = crate::components::rich_value::RichViewState::new(format!("insp-{}-{}", target_agent_idx, sel_path));
                         body = body.child(crate::components::rich_value::render_value_explorer(&rv, &rv_state, cx));
@@ -3334,3 +3497,66 @@ mod namespace_fetch_tests {
         assert!(root_vars_visibly_differ(&prev2, &[var_node("only", "1")]));
     }
 }
+
+#[cfg(test)]
+mod kernel_stress_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn stress_var(name: &str, ty: &str, preview: &str) -> VarNode {
+        VarNode {
+            name: name.to_string(),
+            type_name: ty.to_string(),
+            preview: preview.to_string(),
+            size_hint: String::new(),
+            children: Vec::new(),
+            dirty_kind: None,
+        }
+    }
+
+    #[test]
+    fn inspect_filter_5000_vars_under_5ms_and_cap() {
+        let vars: Vec<VarNode> = (0..5000).map(|i| {
+            let ty = if i % 3 == 0 { "int" } else if i % 3 == 1 { "list" } else { "DataFrame" };
+            let prev = format!("long preview payload {} [1, 2, 3, ...] value_{}", i, i);
+            stress_var(&format!("candidate_var_{:04}", i), ty, &prev)
+        }).collect();
+
+        // Worst case: no match (full 5000 scan), selective match, and unfiltered cap
+        for q in ["no_such_variable_name_xyz", "candidate_var_499", "DataFrame", "value_123", ""] {
+            let ql = q.to_ascii_lowercase();
+            let t0 = Instant::now();
+            let mut total = 0usize;
+            for _ in 0..50 {
+                let (_, m) = filter_root_variables_capped(&vars, &ql, false, true, MAX_ROOT_ROWS_RENDERED);
+                total = m;
+            }
+            let per_call = t0.elapsed() / 50;
+            eprintln!("[stress inspect] query {:?} matched {} in {:?}", q, total, per_call);
+            assert!(per_call.as_millis() < 5, "filter took {:?} for query {:?}", per_call, q);
+            if !q.is_empty() {
+                let (rows, m) = filter_root_variables_capped(&vars, &ql, false, true, MAX_ROOT_ROWS_RENDERED);
+                assert!(rows.len() <= MAX_ROOT_ROWS_RENDERED);
+                assert_eq!(rows.len(), m.min(MAX_ROOT_ROWS_RENDERED));
+            }
+        }
+
+        // Empty query: 5000 non-internal? 2/3 of 5000 are non-internal (int is internal? is_internal_var only checks _ prefix, module/function/type).
+        // All our names start with "candidate_var_", types int/list/DataFrame -> is_internal_var is false for all 5000!
+        let (rows, m) = filter_root_variables_capped(&vars, "", false, true, MAX_ROOT_ROWS_RENDERED);
+        assert_eq!(m, 5000);
+        assert_eq!(rows.len(), 600);
+        let cap_text = format!("Showing first {} of {} variables, type to filter", MAX_ROOT_ROWS_RENDERED, m);
+        assert!(cap_text.contains("600") && cap_text.contains("5000"));
+    }
+
+    #[test]
+    fn inspect_ascii_contains_ci_matches_case_insensitive() {
+        assert!(ascii_contains_ci("MyDataFrame", "dataframe"));
+        assert!(ascii_contains_ci("MyDataFrame", "myd"));
+        assert!(!ascii_contains_ci("short", "longer_than"));
+        assert!(ascii_contains_ci("中文变量Alpha", "alpha"));
+        assert!(!ascii_contains_ci("中文变量", "beta"));
+    }
+}
+

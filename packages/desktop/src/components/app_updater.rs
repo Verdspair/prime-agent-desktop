@@ -737,51 +737,58 @@ pub fn build_apply_update_script(gui_pid: u32, staged_dir: &Path, install_dir: &
     let vbs = format!(r"{dst}\Prime Agent Desktop.vbs");
     let exe = format!(r"{dst}\prime-agent-desktop.exe");
 
-    format!(
-        "@echo off\r\n\
-setlocal\r\n\
-title Prime Agent Desktop Update\r\n\
-set \"GUI_PID={pid}\"\r\n\
-set \"SRC={src}\"\r\n\
-set \"DST={dst}\"\r\n\
-set \"MAX_TRIES=30\"\r\n\
-set \"TRIES=0\"\r\n\
-\r\n\
-:wait_loop\r\n\
-tasklist /FI \"PID eq %GUI_PID%\" /FO TABLE /NH 2>nul | find \" %GUI_PID% \" >nul\r\n\
-if errorlevel 1 goto do_copy\r\n\
-set /a TRIES=%TRIES%+1\r\n\
-if %TRIES% GEQ %MAX_TRIES% goto do_copy\r\n\
-ping 127.0.0.1 -n 2 >nul\r\n\
-goto wait_loop\r\n\
-\r\n\
-:do_copy\r\n\
-robocopy \"%SRC%\" \"%DST%\" /E /R:10 /W:1 /NFL /NDL /NJH /NJS\r\n\
-if %errorlevel% LSS 8 goto restart_app\r\n\
-ping 127.0.0.1 -n 3 >nul\r\n\
-robocopy \"%SRC%\" \"%DST%\" /E /R:20 /W:1 /NFL /NDL /NJH /NJS\r\n\
-if %errorlevel% GEQ 8 goto failed\r\n\
-\r\n\
-:restart_app\r\n\
-cd /d \"{dst}\"\r\n\
-if exist \"{vbs}\" (\r\n\
-  start \"\" wscript.exe \"{vbs}\"\r\n\
-) else (\r\n\
-  start \"\" \"{exe}\"\r\n\
-)\r\n\
-if exist \"%SRC%\" rmdir /s /q \"%SRC%\"\r\n\
-(goto) 2>nul & del /f /q \"%~f0\"\r\n\
-exit /b 0\r\n\
-\r\n\
-:failed\r\n\
-(goto) 2>nul & del /f /q \"%~f0\"\r\n\
-exit /b 1\r\n",
-        pid = gui_pid,
-        src = src,
-        dst = dst,
-        vbs = vbs,
-        exe = exe,
-    )
+    let tmpl = r#"@echo off
+setlocal
+title Prime Agent Desktop Update
+set "GUI_PID=__PID__"
+set "SRC=__SRC__"
+set "DST=__DST__"
+set "MAX_TRIES=30"
+set "TRIES=0"
+
+:wait_loop
+tasklist /FI "PID eq %GUI_PID%" /FO TABLE /NH 2>nul | find " %GUI_PID% " >nul
+if errorlevel 1 goto do_copy
+set /a TRIES=%TRIES%+1
+if %TRIES% GEQ %MAX_TRIES% goto do_copy
+ping 127.0.0.1 -n 2 >nul
+goto wait_loop
+
+:do_copy
+robocopy "%SRC%" "%DST%" /E /R:10 /W:1 /NFL /NDL /NJH /NJS
+if %errorlevel% LSS 8 goto restart_app
+ping 127.0.0.1 -n 3 >nul
+robocopy "%SRC%" "%DST%" /E /R:20 /W:1 /NFL /NDL /NJH /NJS
+if %errorlevel% GEQ 8 goto failed
+
+:restart_app
+cd /d "__DST__"
+if exist "__VBS__" (
+  start "" wscript.exe "__VBS__"
+) else (
+  start "" "__EXE__"
+)
+if exist "%SRC%" rmdir /s /q "%SRC%"
+(goto) 2>nul & del /f /q "%~f0"
+exit /b 0
+
+:failed
+cd /d "__DST__"
+if exist "__VBS__" (
+  start "" wscript.exe "__VBS__"
+) else (
+  start "" "__EXE__"
+)
+(goto) 2>nul & del /f /q "%~f0"
+exit /b 1
+"#;
+    let script_lf = tmpl
+        .replace("__PID__", &gui_pid.to_string())
+        .replace("__SRC__", &src)
+        .replace("__DST__", &dst)
+        .replace("__VBS__", &vbs)
+        .replace("__EXE__", &exe);
+    script_lf.replace('\n', "\r\n")
 }
 
 /// Spawn the batch script detached with no console window using a tiny temporary
@@ -1152,6 +1159,15 @@ fn drain_pump_events(cx: &mut Context<PrimeAgentApp>) {
         *snap = cur;
         cx.notify();
     }
+    static LAST_DIAG_MSG: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+    let dmutex = LAST_DIAG_MSG.get_or_init(|| std::sync::Mutex::new(String::new()));
+    let dmsg = crate::diagnostics::diagnostics_ui_snapshot().last_status_message;
+    if let Ok(mut ds) = dmutex.lock() {
+        if *ds != dmsg {
+            *ds = dmsg;
+            cx.notify();
+        }
+    }
 }
 
 
@@ -1330,6 +1346,11 @@ fn open_external_url(url: &str) {
     cmd.args(["/c", "start", "", url]);
     apply_no_window(&mut cmd);
     let _ = cmd.spawn();
+}
+
+fn alpha_color(mut c: Hsla, a: f32) -> Hsla {
+    c.a = a;
+    c
 }
 
 fn about_card(p: &ThemePalette) -> gpui_kit::Div {
@@ -1710,8 +1731,163 @@ pub fn render_about_section(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -
         .gap_3()
         .child(identity_card)
         .child(update_card)
+        .child(render_diagnostics_card(p, &cur_ver, cx))
         .child(links_card)
         .into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics / Error Log Export & Self-healing Status card (Settings > About)
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static DIAG_NOTE_BUF: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+pub fn set_diagnostics_note(note: &str) {
+    DIAG_NOTE_BUF.with(|b| *b.borrow_mut() = note.to_string());
+}
+
+pub fn diagnostics_note() -> String {
+    DIAG_NOTE_BUF.with(|b| b.borrow().clone())
+}
+
+fn render_diagnostics_card(p: &ThemePalette, cur_ver: &str, cx: &mut Context<PrimeAgentApp>) -> gpui_kit::Div {
+    let ui_state = crate::diagnostics::diagnostics_ui_snapshot();
+    let has_crash = crate::diagnostics::has_crash_history();
+
+    let export_btn = action_button(
+        "pa-about-export-logs",
+        if ui_state.busy_exporting { "Exporting..." } else { "Export Error Logs (.zip)" },
+        "download",
+        true,
+        !ui_state.busy_exporting,
+        p,
+    );
+    let export_btn = if ui_state.busy_exporting {
+        export_btn
+    } else {
+        let ver = cur_ver.to_string();
+        export_btn.on_click(cx.listener(move |_this, _, _, cx| {
+            let note = diagnostics_note();
+            let ctx = serde_json::json!({
+                "preset_idx": _this.preset_idx,
+                "focus_agent_idx": _this.focus_agent_idx,
+                "bridge_connected": _this.is_bridge_connected(),
+                "session_count": _this.sessions.len(),
+            });
+            crate::diagnostics::record_breadcrumb("ui-action", "Click Export Error Logs");
+            crate::diagnostics::start_export_error_bundle(&ver, &note, ctx);
+            cx.notify();
+        }))
+    };
+
+    let issue_ver = cur_ver.to_string();
+    let issue_btn = action_button("pa-about-report-issue", "Report Issue on GitHub", "activity", false, true, p)
+        .on_click(cx.listener(move |_this, _, _, cx| {
+            crate::diagnostics::record_breadcrumb("ui-action", "Click Report Issue on GitHub");
+            let note = diagnostics_note();
+            let ctx = serde_json::json!({
+                "preset_idx": _this.preset_idx,
+                "bridge_connected": _this.is_bridge_connected(),
+                "session_count": _this.sessions.len(),
+            });
+            let (_url, full_body) = crate::diagnostics::prepare_github_issue_for_ui(&issue_ver, &note, ctx);
+            // Always also copy full report to clipboard so user can paste if URL body was truncated.
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(full_body));
+            cx.notify();
+        }));
+
+    let open_dir_btn = action_button("pa-about-open-logs-dir", "Open Logs Folder", "layers", false, true, p)
+        .on_click(cx.listener(move |_this, _, _, cx| {
+            crate::diagnostics::open_crash_logs_folder();
+            cx.notify();
+        }));
+
+    let mut card = about_card(p).mt_0()
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.c(&p.text_primary))
+                        .child("Diagnostics & Crash Reports"),
+                ),
+        )
+        .child(
+            div()
+                .mt_1()
+                .text_size(px(11.5))
+                .text_color(p.c(&p.text_muted))
+                .child("Transient errors are isolated and self-heal automatically. Use these tools to export logs or report persistent issues."),
+        )
+        .child(
+            div()
+                .mt_2p5()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(export_btn)
+                .child(issue_btn)
+                .child(open_dir_btn),
+        );
+
+    if !ui_state.last_status_message.is_empty() {
+        card = card.child(
+            div()
+                .mt_2()
+                .text_size(px(11.))
+                .text_color(p.c(&p.text_secondary))
+                .child(ui_state.last_status_message),
+        );
+    }
+
+    if has_crash && !ui_state.dismiss_crash_hint {
+        let dismiss_btn = div()
+            .id("pa-about-dismiss-crash-hint")
+            .cursor_pointer()
+            .px_2()
+            .py_1()
+            .rounded(px(4.))
+            .text_size(px(10.5))
+            .text_color(p.c(&p.text_muted))
+            .hover(move |s| s.bg(p.c(&p.bg_hover)))
+            .child("Dismiss")
+            .on_click(cx.listener(|_this, _, _, cx| {
+                crate::diagnostics::dismiss_crash_history_hint();
+                cx.notify();
+            }));
+        card = card.child(
+            div()
+                .mt_2()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px_3()
+                .py_2()
+                .rounded(px(5.))
+                .bg(alpha_color(p.c(&p.warning), 0.10))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(p.c(&p.text_primary))
+                        .child("A crash or panic log exists from an earlier run. Export it to help diagnose, or dismiss this note."),
+                )
+                .child(dismiss_btn),
+        );
+    }
+
+    card
 }
 
 // ---------------------------------------------------------------------------

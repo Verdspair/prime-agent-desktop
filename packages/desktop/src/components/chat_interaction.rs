@@ -450,7 +450,7 @@ fn compute_segment_range(seg_id: &str) -> Option<Range<usize>> {
 
     let (seg_ord, seg_len, seg_group) = SEGMENTS.with(|reg| {
 
-        let r = reg.borrow();
+        let r = reg.try_borrow().ok()?;
 
         r.get(seg_id).map(|e| (e.ord, e.text.len(), e.group_key.clone()))
 
@@ -458,7 +458,7 @@ fn compute_segment_range(seg_id: &str) -> Option<Range<usize>> {
 
     SEL_ENDPOINTS.with(|ep| {
 
-        let ep = ep.borrow();
+        let ep = ep.try_borrow().ok()?;
 
         let ep = ep.as_ref()?;
 
@@ -472,7 +472,7 @@ fn compute_segment_range(seg_id: &str) -> Option<Range<usize>> {
 
         let endpoints_valid = SEGMENTS.with(|reg| {
 
-            let r = reg.borrow();
+            let Ok(r) = reg.try_borrow() else { return false; };
 
             r.get(&ep.start_seg).map(|e| e.group_key == ep.group_key).unwrap_or(false)
 
@@ -973,6 +973,11 @@ impl SelectableText {
 
 
     fn compute_highlights(&self) -> Vec<(Range<usize>, HighlightStyle)> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.compute_highlights_inner()))
+            .unwrap_or_default()
+    }
+
+    fn compute_highlights_inner(&self) -> Vec<(Range<usize>, HighlightStyle)> {
 
         let text = &self.logical_text;
 
@@ -1108,11 +1113,16 @@ impl Element for SelectableText {
 
     ) -> (LayoutId, Self::RequestLayoutState) {
 
-        let mut styled = self.build_styled();
-
-        let (layout_id, ()) = styled.request_layout(None, inspector_id, window, cx);
-
-        (layout_id, styled)
+        let styled_opt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.build_styled())).ok();
+        if let Some(mut styled) = styled_opt {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| styled.request_layout(None, inspector_id, window, cx)));
+            if let Ok((layout_id, ())) = res {
+                return (layout_id, styled);
+            }
+        }
+        let mut fallback = StyledText::new(SharedString::from(" "));
+        let (layout_id, ()) = fallback.request_layout(None, inspector_id, window, cx);
+        (layout_id, fallback)
 
     }
 
@@ -1136,17 +1146,25 @@ impl Element for SelectableText {
 
     ) -> SelectablePrepaint {
 
-        state.prepaint(None, inspector_id, bounds, &mut (), window, cx);
-
-        let content_mask = window.content_mask();
-
-        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-
-        let layout = state.layout().clone();
-
-        let vb = bounds.intersect(&content_mask.bounds);
-
-        SelectablePrepaint { hitbox, layout, visible_bounds: vb }
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state.prepaint(None, inspector_id, bounds, &mut (), window, cx);
+            let content_mask = window.content_mask();
+            let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+            let layout = state.layout().clone();
+            let vb = bounds.intersect(&content_mask.bounds);
+            SelectablePrepaint { hitbox, layout, visible_bounds: vb }
+        }));
+        match r {
+            Ok(p) => p,
+            Err(_) => {
+                // Minimal safe fallback: skip text prepaint, still return valid hitbox + layout.
+                let content_mask = window.content_mask();
+                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                let layout = state.layout().clone();
+                let vb = bounds.intersect(&content_mask.bounds);
+                SelectablePrepaint { hitbox, layout, visible_bounds: vb }
+            }
+        }
 
     }
 
@@ -1172,7 +1190,11 @@ impl Element for SelectableText {
 
     ) {
 
-        state.paint(None, None, bounds, &mut (), &mut (), window, cx);
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            state.paint(None, None, bounds, &mut (), &mut (), window, cx);
+        })).is_err() {
+            return;
+        }
 
 
 
@@ -1184,7 +1206,8 @@ impl Element for SelectableText {
 
             let seq = next_paint_seq();
 
-            reg.borrow_mut().insert(seg_id.clone(), SegmentEntry {
+            if let Ok(mut map) = reg.try_borrow_mut() {
+            map.insert(seg_id.clone(), SegmentEntry {
 
                 seg_id: seg_id.clone(),
 
@@ -1209,6 +1232,7 @@ impl Element for SelectableText {
                 paint_seq: seq,
 
             });
+            }
 
         });
 
@@ -1218,7 +1242,7 @@ impl Element for SelectableText {
 
         window.set_cursor_style(CursorStyle::IBeam, &prepaint.hitbox);
 
-        let drag_here = ACTIVE_DRAG.with(|d| d.borrow().as_ref().map(|a| a.group_key == self.group_key).unwrap_or(false));
+        let drag_here = ACTIVE_DRAG.with(|d| d.try_borrow().ok().and_then(|a| a.as_ref().map(|x| x.group_key == self.group_key)).unwrap_or(false));
 
         if drag_here {
 
@@ -1260,7 +1284,8 @@ impl Element for SelectableText {
 
             let seg_ord_down = self.ord;
 
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx: &mut App| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx: &mut App| {
 
                 if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
 
@@ -1371,6 +1396,7 @@ impl Element for SelectableText {
                 }
 
             });
+            }));
 
         }
 
@@ -1382,7 +1408,8 @@ impl Element for SelectableText {
 
             let group_key = self.group_key.clone();
 
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx: &mut App| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx: &mut App| {
 
                 if phase != DispatchPhase::Bubble || event.pressed_button != Some(MouseButton::Left) {
 
@@ -1391,44 +1418,45 @@ impl Element for SelectableText {
                 }
 
                 let mut updated = false;
-
-                ACTIVE_DRAG.with(|d| {
-
-                    let mut b = d.borrow_mut();
-
-                    let Some(a) = b.as_mut() else { return; };
-
-                    if a.group_key != group_key {
-
-                        return;
-
-                    }
-
-                    let pos = event.position;
-
-                    let dx = f32::from(pos.x) - a.start_x;
-
-                    let dy = f32::from(pos.y) - a.start_y;
-
-                    if !a.moved && (dx * dx + dy * dy) < 16.0 {
-
-                        return; // Less than 4px movement is a click, not a selection drag
-
-                    }
-
-                    let hit = hit_test_group(&group_key, pos, Some(&a.focus_seg));
-
-                    if let Some((focus_seg, idx)) = hit {
-
-                        a.moved = true;
-
-                        apply_drag_selection(a, &focus_seg, idx);
-
-                        updated = true;
-
-                    }
-
+                // Take a snapshot of the active drag so no ACTIVE_DRAG RefCell borrow is held while
+                // hit-testing SEGMENTS or updating SEL_ENDPOINTS / ACTIVE_SELECTION.
+                let snapshot = ACTIVE_DRAG.with(|d| {
+                    d.try_borrow().ok().and_then(|b| b.as_ref().filter(|a| a.group_key == group_key).map(|a| ActiveDrag {
+                        group_key: a.group_key.clone(),
+                        start_x: a.start_x,
+                        start_y: a.start_y,
+                        leaf_id: a.leaf_id.clone(),
+                        block_key: a.block_key.clone(),
+                        anchor_seg: a.anchor_seg.clone(),
+                        anchor_ord: a.anchor_ord,
+                        anchor_byte: a.anchor_byte,
+                        focus_seg: a.focus_seg.clone(),
+                        focus_ord: a.focus_ord,
+                        focus_byte: a.focus_byte,
+                        moved: a.moved,
+                        agent_idx: a.agent_idx,
+                        peer_agent_idx: a.peer_agent_idx,
+                    }))
                 });
+
+                if let Some(mut a) = snapshot {
+                    let pos = event.position;
+                    let dx = f32::from(pos.x) - a.start_x;
+                    let dy = f32::from(pos.y) - a.start_y;
+                    if !a.moved && (dx * dx + dy * dy) < 16.0 {
+                        return;
+                    }
+                    if let Some((focus_seg, idx)) = hit_test_group(&group_key, pos, Some(&a.focus_seg)) {
+                        a.moved = true;
+                        apply_drag_selection(&mut a, &focus_seg, idx);
+                        ACTIVE_DRAG.with(|d| {
+                            if let Ok(mut b) = d.try_borrow_mut() {
+                                *b = Some(a);
+                            }
+                        });
+                        updated = true;
+                    }
+                }
 
                 if updated {
 
@@ -1441,6 +1469,7 @@ impl Element for SelectableText {
                 }
 
             });
+            }));
 
         }
 
@@ -1452,7 +1481,8 @@ impl Element for SelectableText {
 
             let group_key = self.group_key.clone();
 
-            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx: &mut App| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx: &mut App| {
 
                 if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
 
@@ -1497,6 +1527,7 @@ impl Element for SelectableText {
                 }
 
             });
+            }));
 
         }
 
@@ -2436,3 +2467,57 @@ mod unit_tests {
 
 
 
+
+#[cfg(test)]
+mod selectable_stress_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn selectable_text_highlight_1000_lines_under_budget() {
+        // 1000 lines of realistic assistant text, each ~120 bytes (Chinese + ASCII)
+        let line = "模型流式输出一行中文内容，包含 alpha beta gamma needle 关键词以及更多 token 片段。";
+        let blocks: Vec<String> = (0..1000).map(|i| format!("{} line-{}", line, i)).collect();
+        let sel_bg = gpui_kit::hsla(0.6, 0.8, 0.5, 0.3);
+        let lower = vec![(0..10usize, sel_hsla_to_style(sel_bg.alpha(0.2)))];
+
+        // Enable chat search CS_UI state so search_highlights_for_text computes real highlights
+        // without needing a Window (thread_local CS_UI works on any test thread).
+        crate::components::chat_search::open_chat_search_in_window_for_stress_test("sel-perf-leaf", "needle");
+
+        let start = Instant::now();
+        let mut total_ranges = 0usize;
+        for (i, txt) in blocks.iter().enumerate() {
+            let st = SelectableText::new(txt, &format!("sel-perf-leaf:{}", i), "sel-perf-leaf", 0, None, sel_bg, lower.clone())
+                .with_logical_text(txt);
+            let h = st.compute_highlights();
+            total_ranges += h.len();
+            // Verify all highlight boundaries are valid UTF-8 char boundaries and non-overlapping sorted
+            let mut prev_end = 0usize;
+            for (r, _) in &h {
+                assert!(r.start >= prev_end && r.end > r.start && r.end <= st.logical_text.len());
+                assert!(st.logical_text.is_char_boundary(r.start) && st.logical_text.is_char_boundary(r.end));
+                prev_end = r.end;
+            }
+        }
+        let dt = start.elapsed();
+        println!("SelectableText compute_highlights 1000 lines: {:?} ({} merged runs)", dt, total_ranges);
+        assert!(total_ranges >= 1000, "every line has needle highlight");
+        assert!(dt.as_millis() < 50, "1000-line highlight compute took {:?} (target < 50ms)", dt);
+
+        crate::components::chat_search::close_chat_search_for_stress_test();
+    }
+
+    #[test]
+    fn compute_highlights_catches_panics_and_survives_reentrant_cs_borrow() {
+        let txt = "hello needle world";
+        let st = SelectableText::new(txt, "reent:0", "reent", 0, None, gpui_kit::red(), Vec::new());
+        // Force SEL_ENDPOINTS + SEGMENTS consistent reentrant borrow state: hold SEL_ENDPOINTS mutable borrow,
+        // compute_segment_range uses try_borrow so it returns None instead of panicking.
+        SEL_ENDPOINTS.with(|ep| {
+            let _guard = ep.borrow_mut();
+            let h = st.compute_highlights();
+            assert!(h.is_empty());
+        });
+    }
+}

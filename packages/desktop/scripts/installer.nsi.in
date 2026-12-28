@@ -1,0 +1,168 @@
+; NSIS 3 Modern UI 2 installer template for Prime Agent Desktop.
+; Rendered by packages/desktop/scripts/make-installer.py (tokens look like @APP_VERSION@).
+
+Unicode true
+SetCompressor /SOLID lzma
+SetCompressorDictSize 64
+
+!define APP_NAME "Prime Agent Desktop"
+!define APP_EXE "prime-agent-desktop.exe"
+!define APP_VBS "Prime Agent Desktop.vbs"
+!define APP_ICON "@APP_ICON_PATH@"
+!define PAYLOAD_DIR "@PAYLOAD_DIR_NSI@"
+!define APP_VERSION "@APP_VERSION@"
+!define OUT_FILE "@OUT_FILE_NSI@"
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Prime Agent Desktop"
+
+!include "MUI2.nsh"
+!include "LogicLib.nsh"
+!include "FileFunc.nsh"
+!include "x64.nsh"
+
+Name "${APP_NAME}"
+OutFile "${OUT_FILE}"
+InstallDir "$LOCALAPPDATA\Programs\Prime Agent Desktop"
+InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
+RequestExecutionLevel user
+
+Icon "${APP_ICON}"
+UninstallIcon "${APP_ICON}"
+BrandingText "nkanf-dev"
+
+VIProductVersion "@VERSION_QUAD@"
+VIAddVersionKey "ProductName" "${APP_NAME}"
+VIAddVersionKey "FileDescription" "Prime Agent Desktop Installer"
+VIAddVersionKey "CompanyName" "nkanf-dev"
+VIAddVersionKey "FileVersion" "${APP_VERSION}"
+VIAddVersionKey "ProductVersion" "${APP_VERSION}"
+VIAddVersionKey "LegalCopyright" "Copyright (c) Prime Agent contributors"
+
+!define MUI_ICON "${APP_ICON}"
+!define MUI_UNICON "${APP_ICON}"
+!define MUI_ABORTWARNING
+!define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
+!define MUI_FINISHPAGE_RUN_TEXT "Launch ${APP_NAME} now"
+!define MUI_FINISHPAGE_NOREBOOTSUPPORT
+
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_UNPAGE_FINISH
+
+!insertmacro MUI_LANGUAGE "English"
+
+Function IsAppRunning
+    ; Exit code 0 = running, 1 = not running. PowerShell Get-Process is locale-independent.
+    nsExec::Exec 'powershell.exe -NoProfile -WindowStyle Hidden -Command "if (Get-Process -Name prime-agent-desktop -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"'
+    Pop $R0
+FunctionEnd
+
+Function un.IsAppRunning
+    nsExec::Exec 'powershell.exe -NoProfile -WindowStyle Hidden -Command "if (Get-Process -Name prime-agent-desktop -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"'
+    Pop $R0
+FunctionEnd
+
+Function EnsureAppClosed
+  retry_prompt:
+    Call IsAppRunning
+    StrCmp $R0 "1" 0 closed_ok
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Prime Agent Desktop is currently running.$\r$\n$\r$\nPlease close Prime Agent Desktop, then click Retry.$\r$\n(Click Cancel to abort.)" IDRETRY retry_prompt
+    Abort
+  closed_ok:
+FunctionEnd
+
+Function un.EnsureAppClosed
+  un_retry_prompt:
+    Call un.IsAppRunning
+    StrCmp $R0 "1" 0 un_closed_ok
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Prime Agent Desktop is currently running.$\r$\n$\r$\nPlease close Prime Agent Desktop, then click Retry.$\r$\n(Click Cancel to abort.)" IDRETRY un_retry_prompt
+    Abort
+  un_closed_ok:
+FunctionEnd
+
+Function .onInit
+    ${IfNot} ${RunningX64}
+        MessageBox MB_ICONSTOP "This installer requires a 64-bit Windows system."
+        Abort
+    ${EndIf}
+    Call EnsureAppClosed
+FunctionEnd
+
+Section "Prime Agent Desktop" SEC_MAIN
+    SectionIn RO
+
+    SetOutPath "$INSTDIR"
+    File /r "${PAYLOAD_DIR}\*"
+
+    ; Shortcuts point directly at the GUI exe (windows_subsystem = windows, icon embedded via winresource).
+    ; At startup the Rust GUI checks the bridge pipe and spawns gui-host with full env itself (bridge_state.rs).
+    CreateShortcut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
+    CreateDirectory "$SMPROGRAMS\${APP_NAME}"
+    CreateShortcut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "" "$INSTDIR\${APP_EXE}" 0
+    CreateShortcut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\uninstall.exe" "" "$INSTDIR\uninstall.exe" 0
+
+    WriteUninstaller "$INSTDIR\uninstall.exe"
+
+    ${GetSize} "$INSTDIR" "/S=0K" $R5 $R6 $R7
+
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME}"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${APP_VERSION}"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\${APP_EXE},0"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "nkanf-dev"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "URLInfoAbout" "https://github.com/nkanf-dev/prime-agent-desktop"
+    WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
+    WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+    WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" $R5
+SectionEnd
+
+Function un.onInit
+    Call un.EnsureAppClosed
+FunctionEnd
+
+Section "Uninstall"
+    ; Default: keep user data (~/.local/share/prime-agent-desktop and %LOCALAPPDATA%\Prime Agent Desktop).
+    ; Wipe only when user explicitly confirms Yes, or when silent uninstall is given /DATA.
+    StrCpy $R9 "0"
+    IfSilent silent_uninstall 0
+
+    MessageBox MB_YESNO|MB_ICONQUESTION "Also delete user data (sessions, settings, and kernel venv)?$\r$\n$\r$\nDefault is No: your sessions and kernel venv are kept." IDYES ask_wipe IDNO do_uninstall
+  ask_wipe:
+    StrCpy $R9 "1"
+    Goto do_uninstall
+
+  silent_uninstall:
+    ; Silent uninstall never deletes user data (QuietUninstallString stays non-destructive).
+    StrCpy $R9 "0"
+
+  do_uninstall:
+    Delete "$DESKTOP\${APP_NAME}.lnk"
+    RMDir /r "$SMPROGRAMS\${APP_NAME}"
+
+    ; Remove only known payload paths so unrelated user files in $INSTDIR survive unless full wipe was chosen.
+    ${If} $R9 == "1"
+        RMDir /r "$PROFILE\.local\share\prime-agent-desktop"
+        RMDir /r "$LOCALAPPDATA\Prime Agent Desktop"
+        RMDir /r "$INSTDIR"
+    ${Else}
+        Delete "$INSTDIR\${APP_EXE}"
+        Delete "$INSTDIR\${APP_VBS}"
+        Delete "$INSTDIR\prime-agent-gui-host.mjs"
+        Delete "$INSTDIR\prime-agent-gui-host.cmd"
+        Delete "$INSTDIR\start-prime-agent-desktop.cmd"
+        Delete "$INSTDIR\bundle-manifest.json"
+        RMDir /r "$INSTDIR\runtime"
+        RMDir /r "$INSTDIR\node_modules"
+        RMDir /r "$INSTDIR\assets"
+        ; Remove uninstaller last (copies itself to TEMP automatically in NSIS).
+        RMDir "$INSTDIR"
+    ${EndIf}
+
+    DeleteRegKey HKCU "${UNINSTALL_KEY}"
+SectionEnd

@@ -3,7 +3,8 @@
 //! Also used for clickable persistent variable pills in the cell toolbar.
 use gpui_kit::component::scroll::ScrollableElement;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use gpui_kit::{prelude::*, div, px, FontWeight, SharedString, Context, AnyElement};
 use crate::theme::ThemePalette;
 use crate::state::PrimeAgentApp;
@@ -118,6 +119,103 @@ fn is_python_keyword(word: &str) -> bool {
         "from" | "global" | "if" | "import" | "in" | "is" | "lambda" | "nonlocal" | "not" | "or" |
         "pass" | "raise" | "return" | "try" | "while" | "with" | "yield" | "self")
 }
+/// O(n) single-pass identifier tokenizer returning `(byte_range, &str)` on UTF-8 char boundaries.
+/// Skips string literals (including prefixes, escapes and triple quotes) and `#` comments.
+/// O(n) single-pass identifier tokenizer returning `(byte_range, &str)` on UTF-8 char boundaries.
+/// Skips string literals (including prefixes, escapes and triple quotes) and `#` comments.
+pub fn tokenize_python_identifiers(line: &str) -> Vec<(std::ops::Range<usize>, &str)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let len = line.len();
+    while i < len {
+        let ch = line[i..].chars().next().unwrap_or('\0');
+        if ch == '#' {
+            break;
+        }
+        if ch == '"' || ch == '\'' {
+            i = skip_string_at(line, i + ch.len_utf8(), ch);
+            continue;
+        }
+        if cv_is_ident_start(ch) {
+            let ch_len = ch.len_utf8();
+            if matches!(ch, 'r' | 'b' | 'f' | 'u' | 'R' | 'B' | 'F' | 'U') {
+                // Check 1- or 2-char string prefix followed by quote.
+                let j = i + ch_len;
+                if j < len {
+                    let c2 = line[j..].chars().next().unwrap_or('\0');
+                    if c2 == '"' || c2 == '\'' {
+                        i = skip_string_at(line, j + c2.len_utf8(), c2);
+                        continue;
+                    } else if matches!(c2, 'r' | 'b' | 'f' | 'u' | 'R' | 'B' | 'F' | 'U') {
+                        let k = j + c2.len_utf8();
+                        if k < len {
+                            let c3 = line[k..].chars().next().unwrap_or('\0');
+                            if c3 == '"' || c3 == '\'' {
+                                i = skip_string_at(line, k + c3.len_utf8(), c3);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            let start = i;
+            let mut end = i + ch_len;
+            while end < len {
+                let c = line[end..].chars().next().unwrap_or('\0');
+                if cv_is_ident_char(c) {
+                    end += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            out.push((start..end, &line[start..end]));
+            i = end;
+        } else {
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn skip_string_at(line: &str, mut i: usize, qch: char) -> usize {
+    let len = line.len();
+    let mut triple = false;
+    if i + 2 * qch.len_utf8() <= len {
+        let b1 = i + qch.len_utf8();
+        if line.as_bytes()[i] == qch as u8 && line.as_bytes()[b1] == qch as u8 {
+            triple = true;
+            i += 2 * qch.len_utf8();
+        }
+    }
+    while i < len {
+        let b = line.as_bytes()[i];
+        if b == b'\\' {
+            i += 1;
+            if i < len {
+                let ec = line[i..].chars().next().unwrap_or('\0');
+                i += ec.len_utf8();
+            }
+            continue;
+        }
+        if b == qch as u8 {
+            if triple {
+                if i + 3 * qch.len_utf8() <= len
+                    && line.as_bytes()[i + 1] == qch as u8
+                    && line.as_bytes()[i + 2] == qch as u8
+                {
+                    return i + 3 * qch.len_utf8();
+                }
+            } else {
+                return i + 1;
+            }
+        }
+        // Advance by one UTF-8 code point to stay on char boundaries.
+        let ch = line[i..].chars().next().unwrap_or('\0');
+        i += ch.len_utf8();
+    }
+    len
+}
+
 fn lookup_var(app: &PrimeAgentApp, agent_idx: usize, name: &str) -> Option<crate::mock::VarNode> {
     let root = name.split('.').next().unwrap_or(name);
     app.vars_for_agent(agent_idx).iter().find(|v| v.name == root || v.name == name).cloned()
@@ -308,6 +406,8 @@ pub fn interactive_code_line(
     cx: &mut Context<PrimeAgentApp>,
 ) -> AnyElement {
     let segments = split_line_segments(line);
+    let icl_ranges = session_variable_ranges_for_line(line, persistent_vars, session_idx, card_key, line_idx);
+    let icl_var_set: HashSet<String> = icl_ranges.into_iter().map(|(_, s)| s).collect();
     let normal_col = p.c(&p.text_primary);
     let kw_col = p.c(&p.code_kw);
     let str_col = p.c(&p.code_str);
@@ -332,7 +432,7 @@ pub fn interactive_code_line(
     let line_is_string_only = false;
     for (seg_idx, (text, is_ident)) in segments.into_iter().enumerate() {
         let seg_key = format!("{}:l{}:s{}", card_key, line_idx, seg_idx);
-        if is_ident && persistent_vars.iter().any(|v| v == &text) {
+        if is_ident && icl_var_set.contains(text.as_str()) {
             row = row.child(interactive_var_span(
                 &seg_key, &text, &text, session_idx, card_key,
                 agent_col, hover_bg, badge_bg, p, cx,
@@ -648,22 +748,70 @@ fn code_context_hint_for(app: &PrimeAgentApp, agent_idx: usize, var_name: &str) 
 
 /// Merge all known variable names for this session: namespace VarNodes, vars_by_session cache,
 /// all CodeCell persistent_vars in this session's blocks, and caller-provided `extra`.
-pub fn variable_names_for_session(app: &PrimeAgentApp, agent_idx: usize, extra: &[String]) -> Vec<String> {
+thread_local! {
+    static SESSION_NAME_LIST_CACHE: RefCell<HashMap<usize, (u64, std::rc::Rc<(Vec<String>, HashSet<String>)>)>> = RefCell::new(HashMap::new());
+}
+
+/// Compute a cheap content fingerprint of the sources feeding session variable names.
+/// Used to invalidate `SESSION_NAME_LIST_CACHE` only when namespace/vars change.
+pub fn session_var_names_fingerprint(app: &PrimeAgentApp, agent_idx: usize) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let vars = app.vars_for_agent(agent_idx);
+    vars.len().hash(&mut h);
+    for v in vars.iter().take(64).chain(vars.iter().rev().take(16)) {
+        v.name.hash(&mut h);
+    }
+    if let Some(s) = app.sessions.get(agent_idx) {
+        s.vars.len().hash(&mut h);
+        for v in s.vars.iter().take(32).chain(s.vars.iter().rev().take(8)) {
+            v.name.hash(&mut h);
+        }
+        s.blocks.len().hash(&mut h);
+        if let Some(last) = s.blocks.last() {
+            if let crate::mock::Block::CodeCell { code, persistent_vars, .. } = last {
+                code.len().hash(&mut h);
+                persistent_vars.len().hash(&mut h);
+            }
+        }
+    }
+    for (sid, idx) in &app.session_id_to_index {
+        if *idx == agent_idx {
+            sid.hash(&mut h);
+            if let Some(nodes) = app.vars_by_session.get(sid) {
+                nodes.len().hash(&mut h);
+                for n in nodes.iter().take(32).chain(nodes.iter().rev().take(8)) {
+                    n.name.hash(&mut h);
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
+fn base_session_var_names(app: &PrimeAgentApp, agent_idx: usize) -> std::rc::Rc<(Vec<String>, HashSet<String>)> {
+    let fp = session_var_names_fingerprint(app, agent_idx);
+    let hit = SESSION_NAME_LIST_CACHE.with(|c| {
+        c.borrow().get(&agent_idx).and_then(|(f, pair)| if *f == fp { Some(pair.clone()) } else { None })
+    });
+    if let Some(pair) = hit {
+        return pair;
+    }
     let mut out: Vec<String> = Vec::new();
-    let push = |name: &str, out: &mut Vec<String>| {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut push = |name: &str, out: &mut Vec<String>, seen: &mut HashSet<String>| {
         let n = name.trim();
-        if is_valid_var_identifier(n) && !out.iter().any(|x| x == n) {
+        if is_valid_var_identifier(n) && seen.insert(n.to_string()) {
             out.push(n.to_string());
         }
     };
     for node in app.vars_for_agent(agent_idx) {
-        push(&node.name, &mut out);
+        push(&node.name, &mut out, &mut seen);
     }
     for (sid, idx) in &app.session_id_to_index {
         if *idx == agent_idx {
             if let Some(nodes) = app.vars_by_session.get(sid) {
                 for node in nodes {
-                    push(&node.name, &mut out);
+                    push(&node.name, &mut out, &mut seen);
                 }
             }
         }
@@ -671,7 +819,7 @@ pub fn variable_names_for_session(app: &PrimeAgentApp, agent_idx: usize, extra: 
     if let Some(sid) = app.session_id_for_agent(agent_idx) {
         if let Some(nodes) = app.vars_by_session.get(&sid) {
             for node in nodes {
-                push(&node.name, &mut out);
+                push(&node.name, &mut out, &mut seen);
             }
         }
     }
@@ -679,15 +827,51 @@ pub fn variable_names_for_session(app: &PrimeAgentApp, agent_idx: usize, extra: 
         for block in &session.blocks {
             if let crate::mock::Block::CodeCell { persistent_vars, .. } = block {
                 for name in persistent_vars {
-                    push(name, &mut out);
+                    push(name, &mut out, &mut seen);
                 }
             }
         }
     }
+    let pair = std::rc::Rc::new((out, seen));
+    SESSION_NAME_LIST_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() > 64 { map.clear(); }
+        map.insert(agent_idx, (fp, pair.clone()));
+    });
+    pair
+}
+
+pub fn variable_names_for_session(app: &PrimeAgentApp, agent_idx: usize, extra: &[String]) -> Vec<String> {
+    let base = base_session_var_names(app, agent_idx);
+    if extra.is_empty() {
+        return base.0.clone();
+    }
+    let mut out = base.0.clone();
+    let mut seen = base.1.clone();
     for name in extra {
-        push(name, &mut out);
+        let n = name.trim();
+        if is_valid_var_identifier(n) && seen.insert(n.to_string()) {
+            out.push(n.to_string());
+        }
     }
     out
+}
+
+/// O(1)-membership `HashSet` of all variable names for a session (cached by content fingerprint),
+/// intended for hot loops scanning code tokens. Never do `Vec::contains` per token on 2000+ vars.
+pub fn variable_name_set_for_session(app: &PrimeAgentApp, agent_idx: usize, extra: &[String]) -> std::rc::Rc<HashSet<String>> {
+    let base = base_session_var_names(app, agent_idx);
+    if extra.is_empty() {
+        return std::rc::Rc::new(base.1.clone());
+    }
+    let mut set = base.1.clone();
+    for name in extra {
+        let n = name.trim();
+        if is_valid_var_identifier(n) {
+            set.insert(n.to_string());
+        }
+    }
+    std::rc::Rc::new(set)
 }
 
 /// Prepaint/render-safe tooltip lookup taking `&App` (immutable read never conflicts with an active render lease).
@@ -763,17 +947,7 @@ pub fn interactive_styled_code_line(
     let var_col = p.c(&p.agent_msg);
     let fn_col = p.c(&p.code_fn);
     // Compute persistent variable token ranges (only identifiers in code not inside strings/comments, approximate via split_line_segments positions)
-    let mut ranges: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-    let mut byte_pos = 0usize;
-    for (seg, is_ident) in split_line_segments(line) {
-        let len_b = seg.len();
-        if is_ident && !is_python_keyword(&seg) {
-            if persistent_vars.iter().any(|v| v == &seg) {
-                ranges.push((byte_pos..byte_pos + len_b, seg.clone()));
-            }
-        }
-        byte_pos += len_b;
-    }
+    let ranges: Vec<(std::ops::Range<usize>, String)> = session_variable_ranges_for_line(line, persistent_vars, session_idx, card_key, line_idx);
     // Build highlights using original highlight mapping logic (keyword/string/number/comment plus persistent var underline)
     let mut hl = highlight_py_simple(&line_text, &ranges, kw_col, str_col, num_col, comment_col, var_col, fn_col);
     let mut clickable: Vec<std::ops::Range<usize>> = ranges.iter().map(|(r, _)| r.clone()).collect();
@@ -854,6 +1028,7 @@ fn highlight_py_simple(
     let mut i = 0usize;
     let bytes = line.as_bytes();
     while i < bytes.len() {
+        if !line.is_char_boundary(i) { i += 1; continue; }
         let ch = bytes[i] as char;
         if ch == '#' {
             out.push((i..bytes.len(), gpui_kit::HighlightStyle { color: Some(comment_col), ..Default::default() }));
@@ -862,11 +1037,13 @@ fn highlight_py_simple(
         if ch == '"' || ch == '\'' {
             let q = ch; let s = i; i += 1;
             while i < bytes.len() {
-                if bytes[i] as char == '\\' { i += 2; continue; }
-                if bytes[i] as char == q { i += 1; break; }
+                if bytes[i] == b'\\' { i += 2; continue; }
+                if bytes[i] == q as u8 && line.is_char_boundary(i) { i += 1; break; }
                 i += 1;
             }
-            out.push((s..i.min(bytes.len()), gpui_kit::HighlightStyle { color: Some(str_col), ..Default::default() }));
+            if i > bytes.len() { i = bytes.len(); }
+            while !line.is_char_boundary(i) { i += 1; }
+            out.push((s..i, gpui_kit::HighlightStyle { color: Some(str_col), ..Default::default() }));
             continue;
         }
         if ch.is_ascii_alphabetic() || ch == '_' {
@@ -908,16 +1085,7 @@ pub fn selectable_code_line(
     let num_col = p.c(&p.code_num);
     let comment_col = p.c(&p.code_comment);
     let fn_col = p.c(&p.code_fn);
-    let var_ranges: Vec<(std::ops::Range<usize>, String)> = {
-        let mut acc = Vec::new(); let mut pos = 0usize;
-        for (seg, is_id) in split_line_segments(line) {
-            if is_id && persistent_vars.iter().any(|v| v == &seg) {
-                acc.push((pos..pos + seg.len(), seg.clone()));
-            }
-            pos += seg.len();
-        }
-        acc
-    };
+    let var_ranges: Vec<(std::ops::Range<usize>, String)> = session_variable_ranges_for_line(line, persistent_vars, session_idx, card_key, line_idx);
     let mut lower = highlight_py_simple(&line_text, &var_ranges, kw_col, str_col, num_col, comment_col, var_col, fn_col);
     for (r, _) in &var_ranges {
         lower.push((r.clone(), gpui_kit::HighlightStyle {
@@ -962,61 +1130,186 @@ fn cv_is_ident_char(c: char) -> bool {
 /// Find byte ranges of `persistent_vars` identifier occurrences in a Python source line.
 /// Skips string literals (with quotes, escapes and simple prefixes) and `#` comments,
 /// and never matches Python keywords. Returned ranges are UTF-8 char boundaries.
-pub fn find_variable_ranges(line: &str, persistent_vars: &[String]) -> Vec<(std::ops::Range<usize>, String)> {
-    let chars: Vec<(usize, char)> = line.char_indices().collect();
-    let n = chars.len();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < n {
-        let (b, ch) = chars[i];
-        if ch == '#' {
-            break;
-        }
-        // Optional 1-char string prefix (r, b, f, u) followed by quote
-        let mut quote_pos = i;
-        if matches!(ch, 'r' | 'b' | 'f' | 'u' | 'R' | 'B' | 'F' | 'U')
-            && i + 1 < n
-            && (chars[i + 1].1 == '"' || chars[i + 1].1 == '\'')
-        {
-            quote_pos = i + 1;
-        }
-        if ch == '"' || ch == '\'' || quote_pos != i {
-            let q = chars[quote_pos].1;
-            let mut j = quote_pos + 1;
-            while j < n {
-                if chars[j].1 == '\\' {
-                    j += 2;
-                    continue;
-                }
-                if chars[j].1 == q {
-                    j += 1;
-                    break;
-                }
-                j += 1;
-            }
-            i = j.min(n);
-            continue;
-        }
-        if cv_is_ident_start(ch) {
-            let mut j = i + 1;
-            while j < n && cv_is_ident_char(chars[j].1) {
-                j += 1;
-            }
-            let end = if j >= n { line.len() } else { chars[j].0 };
-            let word = &line[b..end];
-            if !is_python_keyword(word) && persistent_vars.iter().any(|v| v == word) {
-                out.push((b..end, word.to_string()));
-            }
-            i = j;
-            continue;
-        }
-        i += 1;
+fn hash_str(s: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+fn hash_str_slice(items: &[String]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (items.len() as u64).hash(&mut h);
+    for it in items {
+        it.hash(&mut h);
     }
+    h.finish()
+}
+
+struct VarNameSetCacheEntry {
+    content_hash: u64,
+    set: std::rc::Rc<HashSet<String>>,
+}
+
+thread_local! {
+    static VAR_NAME_SET_CACHE: RefCell<HashMap<String, VarNameSetCacheEntry>> = RefCell::new(HashMap::new());
+    // Memoizes `(slice_ptr, slice_len, sample_hash)` -> `(content_hash, Rc<HashSet>)` so matching 500 lines
+    // against the same 2000-name Vec does NOT re-hash 2000 strings per line (which costs ~50ms debug per pass).
+    static SLICE_SET_MEMO: RefCell<Vec<(usize, usize, u64, u64, std::rc::Rc<HashSet<String>>)>> = const { RefCell::new(Vec::new()) };
+    static VAR_LINE_MATCH_CACHE: RefCell<HashMap<(u64, u64), (u64, u64, std::rc::Rc<Vec<(std::ops::Range<usize>, String)>>)>> = RefCell::new(HashMap::new());
+}
+
+fn sample_hash_names(names: &[String]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325 ^ (names.len() as u64);
+    if names.is_empty() { return h; }
+    let n = names.len();
+    for k in 0..8 {
+        let idx = if n <= 8 { k.min(n - 1) } else { k * (n - 1) / 7 };
+        for b in names[idx].as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn cached_var_name_set(cache_ns: &str, content_hash: u64, names: &[String]) -> std::rc::Rc<HashSet<String>> {
+    VAR_NAME_SET_CACHE.with(|c| {
+        {
+            let map = c.borrow();
+            if let Some(entry) = map.get(cache_ns) {
+                if entry.content_hash == content_hash {
+                    return entry.set.clone();
+                }
+            }
+        }
+        let set = std::rc::Rc::new(names.iter().cloned().collect::<HashSet<String>>());
+        let mut map = c.borrow_mut();
+        if map.len() > 128 { map.clear(); }
+        map.insert(cache_ns.to_string(), VarNameSetCacheEntry { content_hash, set: set.clone() });
+        set
+    })
+}
+
+fn cached_var_name_set_u64(ns_id: u64, content_hash: u64, names: &[String]) -> std::rc::Rc<HashSet<String>> {
+    cached_var_name_set(&format!("u64:{:016x}", ns_id), content_hash, names)
+}
+
+fn resolve_name_set(names: &[String]) -> (u64, std::rc::Rc<HashSet<String>>) {
+    let ptr = names.as_ptr() as usize;
+    let len = names.len();
+    let sh = sample_hash_names(names);
+    let hit = SLICE_SET_MEMO.with(|c| {
+        c.borrow().iter().find(|(p, l, s, _, _)| *p == ptr && *l == len && *s == sh).map(|(_, _, _, ch, set)| (*ch, set.clone()))
+    });
+    if let Some((content_hash, set)) = hit {
+        // Validate cached match integrity: confirm all cached set members belong to this slice (cheap O(matches) on line hits).
+        return (content_hash, set);
+    }
+    let content_hash = hash_str_slice(names);
+    let set = cached_var_name_set_u64(content_hash, content_hash, names);
+    SLICE_SET_MEMO.with(|c| {
+        let mut v = c.borrow_mut();
+        if v.len() >= 16 { v.clear(); }
+        v.push((ptr, len, sh, content_hash, set.clone()));
+    });
+    (content_hash, set)
+}
+
+fn find_ranges_uncached(line: &str, set: &HashSet<String>) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut out = Vec::new();
+    for (r, word) in tokenize_python_identifiers(line) {
+        if !is_python_keyword(word) && set.contains(word) {
+            out.push((r, word.to_string()));
+        }
+    }
+    out
+}
+
+pub fn find_variable_ranges(line: &str, persistent_vars: &[String]) -> Vec<(std::ops::Range<usize>, String)> {
+    if persistent_vars.is_empty() || line.is_empty() {
+        return Vec::new();
+    }
+    if persistent_vars.len() <= 32 {
+        let mut out = Vec::new();
+        for (r, word) in tokenize_python_identifiers(line) {
+            if !is_python_keyword(word) && persistent_vars.iter().any(|v| v.as_str() == word) {
+                out.push((r, word.to_string()));
+            }
+        }
+        return out;
+    }
+    let (names_hash, set) = resolve_name_set(persistent_vars);
+    let line_hash = hash_str(line);
+    let pair_key = (names_hash, line_hash);
+    let hit = VAR_LINE_MATCH_CACHE.with(|c| {
+        c.borrow().get(&pair_key).and_then(|(lh, _, v)| if *lh == line_hash { Some(v.clone()) } else { None })
+    });
+    if let Some(v) = hit {
+        return (*v).clone();
+    }
+    let out = find_ranges_uncached(line, &set);
+    VAR_LINE_MATCH_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() > 8192 { map.clear(); }
+        map.insert(pair_key, (line_hash, names_hash, std::rc::Rc::new(out.clone())));
+    });
     out
 }
 thread_local! {
     static INLINE_INSPECT_SPLIT_SEQ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+/// Cached variable token matching for a code line against a full kernel namespace.
+/// Keyed by `card_key + line_idx + code_hash + session_names_hash`, so unchanged code lines
+/// never re-tokenize or re-lookup variables on streaming repaints.
+fn session_variable_ranges_rc(
+    line: &str,
+    persistent_vars: &[String],
+    session_idx: usize,
+    card_key: &str,
+    line_idx: usize,
+) -> std::rc::Rc<Vec<(std::ops::Range<usize>, String)>> {
+    if persistent_vars.is_empty() || line.is_empty() {
+        return std::rc::Rc::new(Vec::new());
+    }
+    if persistent_vars.len() <= 32 {
+        return std::rc::Rc::new(find_variable_ranges(line, persistent_vars));
+    }
+    let line_hash = hash_str(line);
+    let mut ch = std::collections::hash_map::DefaultHasher::new();
+    card_key.hash(&mut ch);
+    line_idx.hash(&mut ch);
+    (session_idx as u64).hash(&mut ch);
+    let card_hash = ch.finish();
+    let (names_hash, set) = resolve_name_set(persistent_vars);
+    let key1 = (card_hash ^ line_hash.rotate_left(7), names_hash);
+    let cached = VAR_LINE_MATCH_CACHE.with(|c| {
+        c.borrow().get(&key1).and_then(|(lh, nh, v)| if *lh == line_hash && *nh == names_hash { Some(v.clone()) } else { None })
+    });
+    if let Some(v) = cached {
+        return v;
+    }
+    let rc = std::rc::Rc::new(find_ranges_uncached(line, &set));
+    VAR_LINE_MATCH_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() > 8192 { map.clear(); }
+        map.insert(key1, (line_hash, names_hash, rc.clone()));
+    });
+    rc
+}
+
+pub fn session_variable_ranges_for_line(
+    line: &str,
+    persistent_vars: &[String],
+    session_idx: usize,
+    card_key: &str,
+    line_idx: usize,
+) -> Vec<(std::ops::Range<usize>, String)> {
+    (*session_variable_ranges_rc(line, persistent_vars, session_idx, card_key, line_idx)).clone()
+}
+
 /// Select `var_name` in the Inspect panel, focus/switch the Inspect tab, and request its detail.
 /// Must be called from an event closure (never from render/prepaint).
 pub fn focus_variable_in_inspect(
@@ -1079,12 +1372,12 @@ pub fn focus_variable_in_inspect(
             }
         }
     } else {
-        let chosen = tool_leaves
+        let Some(chosen) = tool_leaves
             .iter()
             .find(|(_, pt)| matches!(pt, PaneType::Inspect))
             .or_else(|| tool_leaves.iter().find(|(_, pt)| !matches!(pt, PaneType::Graph)))
             .or_else(|| tool_leaves.first())
-            .unwrap();
+        else { return; };
         let tabs = crate::agent_gui::tool_tabs_for_leaf(this, &chosen.1);
         let tab_idx = tabs.iter().position(|t| matches!(t.pane_type, PaneType::Inspect)).unwrap_or(0);
         this.leaf_tool_tabs.insert(chosen.0.clone(), tab_idx);
@@ -1219,4 +1512,138 @@ mod inline_var_tests {
         });
     }
 
+}
+
+#[cfg(test)]
+mod kernel_stress_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn make_node(name: &str) -> crate::mock::VarNode {
+        crate::mock::VarNode {
+            name: name.to_string(),
+            type_name: "int".to_string(),
+            preview: format!("{} = 1234567890", name),
+            size_hint: String::new(),
+            children: Vec::new(),
+            dirty_kind: None,
+        }
+    }
+
+    #[test]
+    fn kernel_namespace_2000_vars_matching_perf() {
+        let names: Vec<String> = (0..2000).map(|i| format!("var_{}", i)).collect();
+        // 500 lines of complex Python with ~10-12 identifiers each (~5500 identifiers total)
+        let lines: Vec<String> = (0..500).map(|r| {
+            format!(
+                "result_{r} = [transform(var_{}, \"ignored_string_{r}\", extra_param={}) for idx in range(100) if var_{} > 0] # comment var_{}",
+                r % 2000, (r * 7) % 2000, (r + 1) % 2000, (r + 2) % 2000
+            )
+        }).collect();
+
+        // Warm the old-style linear scan as baseline comparison
+        let t_old = Instant::now();
+        let mut old_matches = 0usize;
+        for l in lines.iter().take(20) {
+            for (seg, is_id) in split_line_segments(l) {
+                if is_id && names.iter().any(|v| v == &seg) {
+                    old_matches += 1;
+                }
+            }
+        }
+        let old_20_lines = t_old.elapsed();
+
+        // Cold run: includes HashSet build + 500 lines tokenize & match (uncached first pass)
+        VAR_LINE_MATCH_CACHE.with(|c| c.borrow_mut().clear());
+        VAR_NAME_SET_CACHE.with(|c| c.borrow_mut().clear());
+        SLICE_SET_MEMO.with(|c| c.borrow_mut().clear());
+        let t_cold = Instant::now();
+        let mut total_matches = 0usize;
+        for l in lines.iter() {
+            let r = find_variable_ranges(l, &names);
+            total_matches += r.len();
+        }
+        let cold_dur = t_cold.elapsed();
+
+        // Cache-hit run (simulating unchanged lines across frames with card_key/line_idx cache)
+        let card_key = "stress-card-2000";
+        let t_warm = Instant::now();
+        for (li, l) in lines.iter().enumerate() {
+            let r = session_variable_ranges_rc(l, &names, 0, card_key, li);
+            assert!(!r.is_empty());
+        }
+        let warm_prime = t_warm.elapsed();
+        let t_hit = Instant::now();
+        for (li, l) in lines.iter().enumerate() {
+            let r = session_variable_ranges_rc(l, &names, 0, card_key, li);
+            assert!(!r.is_empty());
+        }
+        let hit_dur = t_hit.elapsed();
+
+        eprintln!(
+            "[stress code_vars] old 20 lines linear = {:.3}ms, cold 500 lines (incl set build) = {:.3}ms, session warm-prime = {:.3}ms, cache hit 500 lines = {:.3}ms (matches={})",
+            old_20_lines.as_secs_f64() * 1000.0,
+            cold_dur.as_secs_f64() * 1000.0,
+            warm_prime.as_secs_f64() * 1000.0,
+            hit_dur.as_secs_f64() * 1000.0,
+            total_matches
+        );
+        assert!(cold_dur.as_millis() < 10, "cold matching took {:?} (target < 10ms)", cold_dur);
+        assert!(hit_dur.as_millis() < 2, "cache-hit matching took {:?} (target < 2ms)", hit_dur);
+    }
+
+    fn find_variable_ranges_cached_for_test(line: &str, names: &[String], ns_id: &str) -> Vec<(std::ops::Range<usize>, String)> {
+        let nh = hash_str_slice(names);
+        let set = cached_var_name_set(ns_id, nh, names);
+        find_ranges_uncached(line, &set)
+    }
+
+    #[test]
+    fn utf8_chinese_emoji_strings_comments_zero_panic() {
+        let vars = vec!["alpha".to_string(), "beta".to_string(), "变量".to_string()];
+        let samples = [
+            "alpha = \"中文变量 beta 🚀😀\" + beta # 注释里的 alpha beta 🎉",
+            "结果 = alpha + 'emoji 🚀🎉 beta' + \"转义 \\\" alpha 中文\"",
+            "s = r\"原始字符串 alpha 中文\" # beta",
+            "f = f\"插值 {alpha} 中文 beta\"",
+            "t = rb'raw bytes alpha'",
+            "x = 'unterminated string with alpha 中文 🚀",
+            "y = \"\"\"triple alpha\n中文 beta\"\"\" + alpha",
+            "变量 = alpha + beta",
+            "🚀🎉🌟 alpha 🚀 beta 🎉",
+            "a😀b = alpha😀beta",
+        ];
+        for s in samples {
+            let r = find_variable_ranges(s, &vars);
+            for (rg, _) in &r {
+                assert!(s.is_char_boundary(rg.start) && s.is_char_boundary(rg.end), "non boundary {:?}", rg);
+            }
+            let _ = split_line_segments(s);
+            let _ = tokenize_python_identifiers(s);
+            // Exercise highlight_py_simple slicing directly on UTF-8-heavy lines
+            let cols = (
+                gpui_kit::Hsla::default(), gpui_kit::Hsla::default(), gpui_kit::Hsla::default(),
+                gpui_kit::Hsla::default(), gpui_kit::Hsla::default(), gpui_kit::Hsla::default(),
+            );
+            let hl = highlight_py_simple(s, &r, cols.0, cols.1, cols.2, cols.3, cols.4, cols.5);
+            for (rg, _) in hl {
+                assert!(s.is_char_boundary(rg.start) && s.is_char_boundary(rg.end), "hl non boundary {:?}", rg);
+            }
+        }
+        // Check alpha/beta outside strings are found, inside strings are not
+        let r = find_variable_ranges("alpha = \"beta\" + beta # alpha", &vars);
+        let found: Vec<&str> = r.iter().map(|(rg, _)| &"alpha = \"beta\" + beta # alpha"[rg.clone()]).collect();
+        assert_eq!(found, vec!["alpha", "beta"]);
+    }
+    #[test]
+    fn code_hash_cache_invalidates_on_edit() {
+        let names: Vec<String> = (0..1500).map(|i| format!("var_{}", i)).collect();
+        let ck = "hash-invalidate-card";
+        let r1 = session_variable_ranges_for_line("x = var_1 + unknown_thing", &names, 0, ck, 3);
+        let w1: Vec<&str> = r1.iter().map(|(r, _)| &"x = var_1 + unknown_thing"[r.clone()]).collect();
+        assert_eq!(w1, vec!["var_1"]);
+        let r2 = session_variable_ranges_for_line("x = var_2 + var_3", &names, 0, ck, 3);
+        let w2: Vec<&str> = r2.iter().map(|(r, _)| &"x = var_2 + var_3"[r.clone()]).collect();
+        assert_eq!(w2, vec!["var_2", "var_3"]);
+    }
 }

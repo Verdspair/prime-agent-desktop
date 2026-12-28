@@ -1,7 +1,10 @@
 //! Clickable local file/directory path capsules inside Markdown text.
 //!
 //! - Default enabled, toggleable in Settings > Appearance.
-//! - Only converts candidates whose path really exists on disk (30s TTL cache).
+//! - Only converts candidates whose path really exists on disk.
+//! - Positive existence results are cached for 30s; negative results for 60s so
+//!   non-existent lookalike tokens do not hit the filesystem on every frame.
+//! - Fast prefix filters and a hard per-text stat budget bound cold parse disk IO.
 //! - Left click: file -> reveal in Explorer (`/select`), folder -> open in Explorer.
 //!   Alt+Left on a file opens the file directly.
 //! - Right click: pill context menu (Copy Absolute Path, Copy Relative Path, Open in Explorer).
@@ -22,7 +25,16 @@ use crate::icons::icon;
 use crate::theme::ThemePalette;
 
 const MAX_CANDIDATES_PER_TEXT: usize = 16;
-const EXIST_CACHE_TTL_SECS: u64 = 30;
+/// Hard cap on real `stat` (`metadata`) syscalls per single text parse.
+const MAX_DISK_STATS_PER_CALL: usize = 16;
+/// Maximum candidate start offsets collected before scanning.
+const MAX_SCAN_STARTS: usize = 4096;
+/// Total candidate variants (raw + CJK-trimmed prefixes) examined per parse.
+const MAX_CANDIDATE_VARIANTS_PER_TEXT: usize = 128;
+const EXIST_POSITIVE_TTL_SECS: u64 = 30;
+const EXIST_NEGATIVE_TTL_SECS: u64 = 60;
+const RELATIVE_CACHE_TTL_SECS: u64 = 30;
+const PATH_CACHE_MAX_ENTRIES: usize = 4096;
 
 // ---------------------------------------------------------------------------
 // Preference persistence (default enabled)
@@ -30,10 +42,16 @@ const EXIST_CACHE_TTL_SECS: u64 = 30;
 
 thread_local! {
     static PATH_PILLS_ENABLED: Cell<Option<bool>> = const { Cell::new(None) };
-    static EXISTS_CACHE: RefCell<HashMap<String, (bool, Instant)>> = RefCell::new(HashMap::new());
+    // key -> (exists, is_dir, timestamp). Both positive and negative results are cached.
+    static EXISTS_CACHE: RefCell<HashMap<String, (bool, bool, Instant)>> = RefCell::new(HashMap::new());
+    static CANON_CACHE: RefCell<HashMap<String, (PathBuf, Instant)>> = RefCell::new(HashMap::new());
+    static REL_DISPLAY_CACHE: RefCell<HashMap<String, (String, Instant)>> = RefCell::new(HashMap::new());
+    static SEG_SPLIT_CACHE: RefCell<Vec<(String, Vec<PathTextSegment>, Instant)>> = const { RefCell::new(Vec::new()) };
     static WORKSPACE_ROOT_HINT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static PILL_MENU: RefCell<Option<PillContextMenuState>> = const { RefCell::new(None) };
     static ESC_SUB_INSTALLED: Cell<bool> = const { Cell::new(false) };
+    #[cfg(test)]
+    static DISK_STAT_COUNT: Cell<usize> = const { Cell::new(0) };
 }
 
 #[derive(Clone, Debug)]
@@ -176,88 +194,97 @@ fn is_hard_path_delim(ch: char) -> bool {
 }
 
 fn path_candidate_starts(text: &str) -> Vec<usize> {
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
     let mut out = Vec::new();
-    for (idx, &(byte_i, ch)) in chars.iter().enumerate() {
-        if out.len() >= MAX_CANDIDATES_PER_TEXT * 4 {
+    let mut i = 0usize;
+    while i < len {
+        if out.len() >= MAX_SCAN_STARTS {
             break;
         }
-        let prev_char = if idx == 0 { None } else { Some(chars[idx - 1].1) };
+        let b = bytes[i];
+        let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
         // Windows drive path: C:\ or C:/ (not preceded by alphanumeric -> avoids http://, fooC:\)
-        if ch.is_ascii_alphabetic()
-            && chars.get(idx + 1).map(|x| x.1) == Some(':')
-            && matches!(chars.get(idx + 2).map(|x| x.1), Some('\\') | Some('/'))
+        if b.is_ascii_alphabetic()
+            && bytes.get(i + 1) == Some(&b':')
+            && matches!(bytes.get(i + 2), Some(b'\\') | Some(b'/'))
         {
-            if prev_char.map(|p| !p.is_ascii_alphanumeric() && p != ':' && p != '/').unwrap_or(true) {
-                out.push(byte_i);
+            let prev_ok = prev
+                .map(|p| p >= 0x80 || (!p.is_ascii_alphanumeric() && p != b':' && p != b'/'))
+                .unwrap_or(true);
+            if prev_ok {
+                out.push(i);
             }
+            i += 3;
             continue;
         }
         // UNC path: \\server\share
-        if ch == '\\' && chars.get(idx + 1).map(|x| x.1) == Some('\\') {
-            if prev_char.map(|p| p != '\\').unwrap_or(true) {
-                out.push(byte_i);
+        if b == b'\\' && bytes.get(i + 1) == Some(&b'\\') {
+            if prev != Some(b'\\') {
+                out.push(i);
             }
+            i += 2;
             continue;
         }
         // POSIX path: '/' with context guard (not URL '//', not slash command '/py')
-        if ch == '/' {
-            if let Some(p) = prev_char {
-                if p == ':' || p.is_ascii_alphanumeric() || p == '\\' || p == '/' {
-                    continue;
-                }
+        if b == b'/' {
+            let ok = match prev {
+                Some(p) => !(p == b':' || p.is_ascii_alphanumeric() || p == b'\\' || p == b'/'),
+                None => true,
+            };
+            if ok {
+                out.push(i);
             }
-            out.push(byte_i);
         }
+        i += 1;
     }
     out
 }
 
 fn scan_raw_candidate(text: &str, start: usize) -> String {
+    if start >= text.len() || !text.is_char_boundary(start) {
+        return String::new();
+    }
     let mut end = start;
     for ch in text[start..].chars() {
         if is_hard_path_delim(ch) {
             break;
         }
-        // ':' inside path only allowed right after drive letter (already consumed) or ADS
         end += ch.len_utf8();
     }
-    let mut raw = &text[start..end];
+    let mut raw = match text.get(start..end) {
+        Some(s) => s,
+        None => return String::new(),
+    };
 
     // Strip trailing punctuation that often follows paths in Chinese/English prose.
     const TRIM_END: &[char] = &['.', ',', '，', '。', '；', ';', '、', ':', '：', ')', '）', ']', '】'];
-    loop {
-        let trimmed = raw.trim_end_matches(TRIM_END);
-        if trimmed.len() == raw.len() {
-            break;
-        }
-        raw = trimmed;
-    }
+    raw = raw.trim_end_matches(TRIM_END);
 
     // Handle CJK suffix run after the last separator or extension:
-    // e.g. C:\foo\我的报告.md已保存 -> keep up to .md; C:\foo\中文目录 (dir) handled by existence fallback.
+    // e.g. C:\foo\我的报告.md已保存 -> keep up to .md
     if raw.chars().any(is_cjk) {
-        // First try: find longest known-extension end anywhere in raw.
         let mut best_ext_end = 0usize;
         for (i, ch) in raw.char_indices() {
             if ch == '.' {
-                let tail = &raw[i + 1..];
-                // take alphabetic run of extension
+                let tail = raw.get(i + 1..).unwrap_or("");
                 let ext_len: usize = tail
                     .chars()
                     .take_while(|c| c.is_ascii_alphabetic())
                     .map(|c| c.len_utf8())
                     .sum();
                 if ext_len > 0 {
-                    let cand = &raw[..i + 1 + ext_len];
-                    if is_known_extension_end(cand) && i + 1 + ext_len > best_ext_end {
-                        best_ext_end = i + 1 + ext_len;
+                    let cand_end = i + 1 + ext_len;
+                    if let Some(cand) = raw.get(..cand_end) {
+                        if is_known_extension_end(cand) && cand_end > best_ext_end {
+                            best_ext_end = cand_end;
+                        }
                     }
                 }
             }
         }
         if best_ext_end > 0 {
-            raw = &raw[..best_ext_end];
+            raw = raw.get(..best_ext_end).unwrap_or(raw);
         }
     }
 
@@ -268,33 +295,107 @@ fn looks_like_posix_path_candidate(cand: &str) -> bool {
     if !cand.starts_with('/') || cand.starts_with("//") {
         return false;
     }
-    let rest = &cand[1..];
+    let rest = cand.get(1..).unwrap_or("");
     // Reject slash commands like /py, /steer, /help (single segment without extension).
     let has_second_seg = rest.contains('/');
-    let has_ext = rest.rsplit('/').next().map(|s| {
-        s.rsplit_once('.').map(|(stem, ext)| !stem.is_empty() && ext.len() >= 1 && ext.len() <= 10).unwrap_or(false)
-    }).unwrap_or(false);
+    let has_ext = rest
+        .rsplit('/')
+        .next()
+        .map(|s| {
+            s.rsplit_once('.')
+                .map(|(stem, ext)| !stem.is_empty() && ext.len() >= 1 && ext.len() <= 10)
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
     has_second_seg || has_ext
 }
 
-fn path_exists_cached(p: &str) -> bool {
-    let key = p.to_string();
-    if let Some(hit) = EXISTS_CACHE.with(|c| {
-        c.borrow().get(&key).and_then(|(ok, at)| {
-            if at.elapsed() < Duration::from_secs(EXIST_CACHE_TTL_SECS) {
-                Some(*ok)
+/// Fast prefix/character filter: rejects strings that cannot plausibly be a real
+/// local filesystem path BEFORE any syscall is attempted.
+fn has_path_prefix_shape(cand: &str) -> bool {
+    let len = cand.len();
+    if len < 4 || len > 1024 {
+        return false;
+    }
+    // URLs are never local paths (`https://`, `file://`, `//server/...`).
+    if cand.contains("://") || cand.starts_with("//") {
+        return false;
+    }
+    // Windows-illegal characters and NUL/control chars in path components.
+    if cand.chars().any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '*' | '?')) {
+        return false;
+    }
+    let b = cand.as_bytes();
+    // Windows drive letter path: C:\ or C:/
+    let is_win_drive = b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/')
+        && b[0].is_ascii_alphabetic();
+    if is_win_drive {
+        return true;
+    }
+    // UNC: \\server\share (at least 2 segments with non-empty server)
+    if cand.starts_with("\\\\") {
+        let rest = cand.get(2..).unwrap_or("");
+        let mut segs = rest.split(['\\', '/']).filter(|s| !s.is_empty());
+        let server = segs.next().unwrap_or("");
+        let share = segs.next().unwrap_or("");
+        // Reject UNC when offline/network drives would stall: only allow cached/local
+        // server names like `localhost` through stat below.
+        return !server.is_empty() && !share.is_empty() && server != ".";
+    }
+    looks_like_posix_path_candidate(cand)
+}
+
+fn cached_exist_entry(key: &str, now: Instant) -> Option<(bool, bool)> {
+    EXISTS_CACHE.with(|c| {
+        c.borrow().get(key).and_then(|(ok, is_dir, at)| {
+            let ttl = if *ok {
+                Duration::from_secs(EXIST_POSITIVE_TTL_SECS)
+            } else {
+                Duration::from_secs(EXIST_NEGATIVE_TTL_SECS)
+            };
+            if now.duration_since(*at) < ttl {
+                Some((*ok, *is_dir))
             } else {
                 None
             }
         })
-    }) {
-        return hit;
-    }
-    let ok = Path::new(p).exists();
+    })
+}
+
+fn insert_exist_entry(key: String, ok: bool, is_dir: bool, now: Instant) {
     EXISTS_CACHE.with(|c| {
-        c.borrow_mut().insert(key, (ok, Instant::now()));
+        let mut map = c.borrow_mut();
+        if map.len() >= PATH_CACHE_MAX_ENTRIES && !map.contains_key(&key) {
+            map.retain(|_, (_, _, at)| now.duration_since(*at) < Duration::from_secs(EXIST_NEGATIVE_TTL_SECS));
+        }
+        map.insert(key, (ok, is_dir, now));
     });
-    ok
+}
+
+/// Return (exists, is_dir, performed_disk_stat).
+fn probe_path_cached(p: &str, budget: &mut usize, now: Instant) -> (bool, bool, bool) {
+    if let Some((ok, is_dir)) = cached_exist_entry(p, now) {
+        return (ok, is_dir, false);
+    }
+    if *budget == 0 || !has_path_prefix_shape(p) {
+        return (false, false, false);
+    }
+    // Offline SMB shares can block for seconds on Windows `stat`. Only probe UNC
+    // paths pointing at localhost (local shares); cache handles other UNC paths if pre-populated.
+    if p.starts_with("\\\\") && !p.to_ascii_lowercase().starts_with("\\\\localhost\\") {
+        insert_exist_entry(p.to_string(), false, false, now);
+        return (false, false, false);
+    }
+    *budget -= 1;
+    let (ok, is_dir) = match std::fs::metadata(p) {
+        Ok(md) => (true, md.is_dir()),
+        Err(_) => (false, false),
+    };
+    #[cfg(test)]
+    DISK_STAT_COUNT.with(|c| c.set(c.get() + 1));
+    insert_exist_entry(p.to_string(), ok, is_dir, now);
+    (ok, is_dir, true)
 }
 
 struct CandidateHit {
@@ -305,13 +406,24 @@ struct CandidateHit {
 }
 
 fn collect_existing_candidates(text: &str) -> Vec<CandidateHit> {
+    // Fast reject: a path candidate must start with drive letter, `\\`, or `/`.
+    if !text.as_bytes().iter().any(|b| matches!(b, b'/' | b'\\')) {
+        return Vec::new();
+    }
     let starts = path_candidate_starts(text);
     let mut hits: Vec<CandidateHit> = Vec::new();
-    let mut checks = 0usize;
+    let mut disk_budget = MAX_DISK_STATS_PER_CALL;
+    let mut variants_checked = 0usize;
+    let now = Instant::now();
 
     for start in starts {
-        if hits.len() >= MAX_CANDIDATES_PER_TEXT || checks >= MAX_CANDIDATES_PER_TEXT * 3 {
+        if hits.len() >= MAX_CANDIDATES_PER_TEXT
+            || variants_checked >= MAX_CANDIDATE_VARIANTS_PER_TEXT
+        {
             break;
+        }
+        if start >= text.len() || !text.is_char_boundary(start) {
+            continue;
         }
         if let Some(last) = hits.last() {
             if start < last.byte_end {
@@ -319,45 +431,48 @@ fn collect_existing_candidates(text: &str) -> Vec<CandidateHit> {
             }
         }
         let raw = scan_raw_candidate(text, start);
-        if raw.len() < 4 {
-            continue;
-        }
-        let is_win_or_unc = raw.as_bytes().get(1) == Some(&b':') || raw.starts_with("\\\\");
-        if !is_win_or_unc && !looks_like_posix_path_candidate(&raw) {
+        if raw.len() < 4 || !has_path_prefix_shape(&raw) {
             continue;
         }
 
-        let mut candidates: Vec<String> = Vec::new();
-        candidates.push(raw.clone());
+        let mut candidates: Vec<&str> = vec![raw.as_str()];
         // Also try trimming trailing CJK after a separator when full string didn't match and
-        // did not end at an extension: e.g. `C:\foo\bar目录下` where `bar目录下` has no ext.
-        // And try stripping trailing CJK characters progressively (bounded to 12 chars).
-        let cjk_tail_chars: Vec<char> = raw.chars().rev().take_while(|c| is_cjk(*c)).collect();
-        if !cjk_tail_chars.is_empty() && !is_known_extension_end(&raw) {
-            for drop_n in 1..=cjk_tail_chars.len().min(12) {
-                let byte_len: usize = raw.chars().take(raw.chars().count() - drop_n).map(|c| c.len_utf8()).sum();
-                let prefix = raw[..byte_len].trim_end_matches(['.', '。']);
-                if prefix.len() >= 4 {
-                    candidates.push(prefix.to_string());
+        // did not end at an extension. Compute byte cut positions directly via char_indices
+        // in reverse to avoid O(n^2) `chars().count()` rescans.
+        if !is_known_extension_end(&raw) {
+            let rev_boundaries: Vec<usize> = raw.char_indices().rev().take(12).map(|(i, _)| i).collect();
+            for cut in rev_boundaries {
+                if let Some(prefix) = raw.get(..cut) {
+                    let prefix = prefix.trim_end_matches(['.', '。']);
+                    if prefix.len() >= 4 {
+                        candidates.push(prefix);
+                    }
                 }
             }
         }
 
         for cand in candidates {
-            checks += 1;
-            let path_obj = Path::new(&cand);
-            if path_exists_cached(&cand) {
-                let is_dir = path_obj.is_dir();
-                let end = start + cand.len();
-                hits.push(CandidateHit {
-                    byte_start: start,
-                    byte_end: end,
-                    full_path: cand,
-                    is_dir,
-                });
+            if !has_path_prefix_shape(cand) {
+                continue;
+            }
+            variants_checked += 1;
+            let (ok, is_dir, did_stat) = probe_path_cached(cand, &mut disk_budget, now);
+            if ok {
+                let byte_end = start.saturating_add(cand.len());
+                if text.get(start..byte_end).map(|s| s == cand).unwrap_or(false) {
+                    hits.push(CandidateHit {
+                        byte_start: start,
+                        byte_end,
+                        full_path: cand.to_string(),
+                        is_dir,
+                    });
+                }
                 break;
             }
-            if checks >= MAX_CANDIDATES_PER_TEXT * 3 {
+            if did_stat && disk_budget == 0 {
+                break;
+            }
+            if variants_checked >= MAX_CANDIDATE_VARIANTS_PER_TEXT {
                 break;
             }
         }
@@ -399,6 +514,25 @@ fn compute_display_label(cand: &str, is_dir: bool) -> String {
 }
 
 pub fn split_inline_text_into_path_segments(text: &str) -> Vec<PathTextSegment> {
+    let now = Instant::now();
+    let ttl = Duration::from_secs(EXIST_POSITIVE_TTL_SECS);
+    if let Some(cached) = SEG_SPLIT_CACHE.with(|c| {
+        c.borrow().iter().find(|(k, _, at)| k.as_str() == text && now.duration_since(*at) < ttl).map(|(_, v, _)| v.clone())
+    }) {
+        return cached;
+    }
+    let out = split_inline_text_into_path_segments_uncached(text);
+    SEG_SPLIT_CACHE.with(|c| {
+        let mut v = c.borrow_mut();
+        if v.len() >= 32 {
+            v.clear();
+        }
+        v.push((text.to_string(), out.clone(), now));
+    });
+    out
+}
+
+fn split_inline_text_into_path_segments_uncached(text: &str) -> Vec<PathTextSegment> {
     let hits = collect_existing_candidates(text);
     if hits.is_empty() {
         return vec![PathTextSegment::Text(text.to_string())];
@@ -407,7 +541,9 @@ pub fn split_inline_text_into_path_segments(text: &str) -> Vec<PathTextSegment> 
     let mut cursor = 0usize;
     for h in hits {
         if h.byte_start > cursor {
-            segs.push(PathTextSegment::Text(text[cursor..h.byte_start].to_string()));
+            if let Some(t) = text.get(cursor..h.byte_start) {
+                segs.push(PathTextSegment::Text(t.to_string()));
+            }
         }
         segs.push(PathTextSegment::Path {
             display: compute_display_label(&h.full_path, h.is_dir),
@@ -417,7 +553,9 @@ pub fn split_inline_text_into_path_segments(text: &str) -> Vec<PathTextSegment> 
         cursor = h.byte_end;
     }
     if cursor < text.len() {
-        segs.push(PathTextSegment::Text(text[cursor..].to_string()));
+        if let Some(t) = text.get(cursor..) {
+            segs.push(PathTextSegment::Text(t.to_string()));
+        }
     }
     segs
 }
@@ -427,19 +565,44 @@ pub fn split_inline_text_into_path_segments(text: &str) -> Vec<PathTextSegment> 
 // ---------------------------------------------------------------------------
 
 fn canonicalize_best(path: &str) -> PathBuf {
+    let now = Instant::now();
+    if let Some(hit) = CANON_CACHE.with(|c| {
+        c.borrow().get(path).and_then(|(p, at)| {
+            if now.duration_since(*at) < Duration::from_secs(RELATIVE_CACHE_TTL_SECS) {
+                Some(p.clone())
+            } else {
+                None
+            }
+        })
+    }) {
+        return hit;
+    }
     let p = Path::new(path);
-    if let Ok(c) = p.canonicalize() {
+    let resolved = if let Ok(c) = p.canonicalize() {
         #[cfg(target_os = "windows")]
         {
-            // Strip \\?\ verbatim prefix from canonicalize() for readable paths.
             let s = c.to_string_lossy();
-            if let Some(stripped) = s.strip_prefix(r"\\?\") {
-                return PathBuf::from(stripped);
+            if let Some(stripped) = s.strip_prefix(r"\?\") {
+                PathBuf::from(stripped)
+            } else {
+                c
             }
         }
-        return c;
-    }
-    p.to_path_buf()
+        #[cfg(not(target_os = "windows"))]
+        {
+            c
+        }
+    } else {
+        p.to_path_buf()
+    };
+    CANON_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= PATH_CACHE_MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(path.to_string(), (resolved.clone(), now));
+    });
+    resolved
 }
 
 /// Pure lexical relative path between `target` and `base` (Windows drive prefix aware).
@@ -472,18 +635,40 @@ pub fn compute_relative_path(target: &Path, base: &Path) -> Option<String> {
 }
 
 pub fn relative_path_for_display(abs_path: &str, app_cwd: Option<&str>) -> String {
-    let target = canonicalize_best(abs_path);
-    let base_candidate = WORKSPACE_ROOT_HINT
-        .with(|h| h.borrow().clone())
+    let hint = WORKSPACE_ROOT_HINT.with(|h| h.borrow().clone());
+    let base_candidate = hint
+        .clone()
         .or_else(|| app_cwd.filter(|s| !s.trim().is_empty()).map(PathBuf::from))
         .or_else(|| std::env::current_dir().ok());
-    if let Some(base) = base_candidate {
-        let base_c = canonicalize_best(&base.to_string_lossy());
-        if let Some(rel) = compute_relative_path(&target, &base_c) {
-            return rel;
-        }
+    let base_str = base_candidate.as_ref().map(|p| p.to_string_lossy().into_owned());
+    let cache_key = format!("{}|{}", base_str.as_deref().unwrap_or(""), abs_path);
+    let now = Instant::now();
+    if let Some(cached) = REL_DISPLAY_CACHE.with(|c| {
+        c.borrow().get(&cache_key).and_then(|(s, at)| {
+            if now.duration_since(*at) < Duration::from_secs(RELATIVE_CACHE_TTL_SECS) {
+                Some(s.clone())
+            } else {
+                None
+            }
+        })
+    }) {
+        return cached;
     }
-    abs_path.to_string()
+    let target = canonicalize_best(abs_path);
+    let out = if let Some(base_c) = base_candidate {
+        let base_c = canonicalize_best(&base_c.to_string_lossy());
+        compute_relative_path(&target, &base_c).unwrap_or_else(|| abs_path.to_string())
+    } else {
+        abs_path.to_string()
+    };
+    REL_DISPLAY_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() >= PATH_CACHE_MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(cache_key, (out.clone(), now));
+    });
+    out
 }
 
 #[cfg(target_os = "windows")]
@@ -991,5 +1176,214 @@ mod tests {
         );
         let other_drive = Path::new(r"D:\other\file.rs");
         assert_eq!(compute_relative_path(target, &other_drive), None);
+    }
+}
+
+
+#[cfg(test)]
+mod perf_stress_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn giant_chinese_and_fake_paths_perf_budget() {
+        let mut text = String::with_capacity(600_000);
+        let cn_char = "汉";
+        let phrase = "流式输出中文测试文本与性能优化验证内容段落。";
+        let mut cn_count = 0usize;
+        let target_cn = 100_000usize;
+        let mut cn_buf = String::new();
+        while cn_count < target_cn {
+            let part = if cn_count + phrase.chars().count() <= target_cn {
+                cn_count += phrase.chars().count();
+                phrase
+            } else {
+                cn_buf.push_str(cn_char);
+                cn_count += 1;
+                ""
+            };
+            cn_buf.push_str(part);
+        }
+        // Build alternating Chinese prose and 500 fake path tokens, mixed with
+        // URLs, slash commands, drive-like tokens and UNC-like tokens.
+        for i in 0..500 {
+            let chunk_chars = 200;
+            for _ in 0..chunk_chars {
+                text.push('汉');
+            }
+            match i % 5 {
+                0 => text.push_str(&format!(" C:\\pa_definitely_missing_{}_dir\\sub\\file_{}.md ", i, i)),
+                1 => text.push_str(&format!(" /nonexistent_posix_dir_{}/deep_{}/a.rs ", i, i)),
+                2 => text.push_str(&format!(" https://example.com/a/b?x={} 路径 C:foo\\bar ", i)),
+                3 => text.push_str(&format!(" \\\\fake-server-{}\\share\\f.md 和 /py 以及 1.2:3 ", i)),
+                _ => text.push_str(&format!(" D:/nonexistent_{}/测试报告.md已保存。 ", i)),
+            }
+        }
+        // Ensure at least 100,000 Chinese characters regardless of interleaving.
+        while text.chars().filter(|c| *c == '汉').count() < 100_000 {
+            text.push_str("汉汉汉汉汉");
+        }
+
+        // Clear cache on this thread and count disk stats for cold parse.
+        EXISTS_CACHE.with(|c| c.borrow_mut().clear());
+        DISK_STAT_COUNT.with(|c| c.set(0));
+        let t0 = Instant::now();
+        let cold = split_inline_text_into_path_segments(&text);
+        let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let cold_stats = DISK_STAT_COUNT.with(|c| c.get());
+
+        // Note: some fake paths may share prefixes (e.g. trimmed CJK variants); budget caps at 16.
+        assert!(cold_stats <= 16, "cold parse did too many disk stats: {}", cold_stats);
+        let cold_len = cold.len();
+
+        // Warm-cache 100 consecutive frames.
+        let t1 = Instant::now();
+        for _ in 0..100 {
+            let segs = split_inline_text_into_path_segments(&text);
+            assert_eq!(segs.len(), cold_len);
+        }
+        let warm100_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        let total_stats_after = DISK_STAT_COUNT.with(|c| c.get());
+        println!(
+            "path_pills giant perf: cold={:.3} ms (disk stats={}), warm 100 frames={:.3} ms (extra disk stats={}), segments={}",
+            cold_ms,
+            cold_stats,
+            warm100_ms,
+            total_stats_after - cold_stats,
+            cold_len
+        );
+
+        assert_eq!(total_stats_after, cold_stats, "warm frames must do ZERO disk stats");
+        assert!(cold_ms < 150.0, "cold parse too slow: {:.3} ms", cold_ms);
+        assert!(warm100_ms < 50.0, "100 warm frames too slow: {:.3} ms", warm100_ms);
+    }
+
+    #[test]
+    fn positive_and_negative_ttl_cache_and_budget() {
+        let root = temp_perf_root();
+        let file = root.join("exists.md");
+        std::fs::write(&file, b"ok").unwrap();
+        let existing = file.to_string_lossy().into_owned();
+        // Prime negative then positive cache entries and check metadata result.
+        EXISTS_CACHE.with(|c| c.borrow_mut().clear());
+        let mut budget = 16;
+        let now = Instant::now();
+        let (ok1, _, _) = probe_path_cached(&existing, &mut budget, now);
+        assert!(ok1);
+        assert_eq!(budget, 15);
+        let (ok2, _, stat2) = probe_path_cached(&existing, &mut budget, now);
+        assert!(ok2 && !stat2, "second probe must come from cache");
+
+        let missing = root.join("no_such_file_xyz.md").to_string_lossy().into_owned();
+        let (m1, _, s1) = probe_path_cached(&missing, &mut budget, now);
+        assert!(!m1 && s1);
+        let (m2, _, s2) = probe_path_cached(&missing, &mut budget, now);
+        assert!(!m2 && !s2, "negative result must be cached");
+
+        // Non-path strings must not consume disk budget.
+        for junk in ["1.2:3", "C:foo\\bar", "https://a.com/x", "foo.txt", "\\\\srv"] {
+            assert!(!has_path_prefix_shape(junk), "expected fast prefix reject: {}", junk);
+        }
+
+        // Budget exhaustion prevents more than 16 stats in one call.
+        let mut text16 = String::new();
+        for i in 0..60 {
+            text16.push_str(&format!("Z:\\unique_missing_{}_{}_dir\\f_{}.rs ", i, std::process::id(), i));
+        }
+        DISK_STAT_COUNT.with(|c| c.set(0));
+        let _ = collect_existing_candidates(&text16);
+        assert!(DISK_STAT_COUNT.with(|c| c.get()) <= 16);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn temp_perf_root() -> PathBuf {
+        let p = std::env::temp_dir().join(format!("pa_pp_perf_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&p);
+        p
+    }
+
+    #[test]
+    fn multibyte_streaming_slices_and_links_no_panic() {
+        let mut seed: u64 = 0x9E3779B97F4A7C15;
+        let mut next_rand = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let base = concat!(
+            "中文段落与 Emoji 🚀🎉👍 混排，路径 C:\\temp\\文件_测试.md 与 https://example.com/a_b_c 链接。\n\n",
+            "```rust\nfn main() { println!(\"你好 🌍\"); }\n",
+            "[坏链接](https://example.com/未完成 和 [参考][ref1]\n\n",
+            "| 列A 🚀 | 列B |\n| --- | --- |\n| 数据 😀 | [x](broken |\n\n",
+            "> 引用中文 🌈 **加粗未闭合 *斜体 [link](url\n"
+        );
+        let bytes = base.as_bytes();
+        for round in 0..80 {
+            let mut pos = 0usize;
+            let mut acc = Vec::new();
+            let target_step = 1 + (next_rand() % 3) as usize;
+            let mut since_parse = 0usize;
+            while pos < bytes.len() {
+                let step = 1 + ((next_rand() % target_step as u64) as usize);
+                let end = (pos + step).min(bytes.len());
+                acc.extend_from_slice(&bytes[pos..end]);
+                pos = end;
+                since_parse += 1;
+                // Parse at every char boundary so each slice is valid UTF-8, including
+                // boundaries reached by accumulating 1-3 raw bytes at a time.
+                if let Ok(s) = std::str::from_utf8(&acc) {
+                    if since_parse >= 1 {
+                        let _ = split_inline_text_into_path_segments(s);
+                        since_parse = 0;
+                    }
+                }
+            }
+            // Also exercise whole-accumulated prefix strings that cut at every byte offset
+            // (lossy conversion is NOT used here; only valid boundaries are passed as &str,
+            // while raw byte offsets are exercised via text.get()).
+            let _ = round;
+        }
+
+        // Byte-index boundaries through get() on partial multibyte sequences:
+        let emoji_text = "路径😀中C:\\foo\\bar.rs文🎉";
+        for i in 0..=emoji_text.len() {
+            for j in i..=emoji_text.len() {
+                let _ = emoji_text.get(i..j);
+            }
+        }
+        let segs = split_inline_text_into_path_segments(emoji_text);
+        assert!(!segs.is_empty());
+        let _ = Duration::from_millis(1);
+    }
+
+    #[test]
+    fn existing_pills_zero_disk_io_after_cache() {
+        let root = temp_perf_root();
+        let f = root.join("perf_real_file.md");
+        std::fs::write(&f, b"data").unwrap();
+        let d = root.join("perf_real_dir");
+        std::fs::create_dir_all(&d).unwrap();
+        let text = format!("真实文件 {} 和目录 {}\\ 结尾", f.display(), d.display());
+        EXISTS_CACHE.with(|c| c.borrow_mut().clear());
+        SEG_SPLIT_CACHE.with(|c| c.borrow_mut().clear());
+        CANON_CACHE.with(|c| c.borrow_mut().clear());
+        REL_DISPLAY_CACHE.with(|c| c.borrow_mut().clear());
+        let segs0 = split_inline_text_into_path_segments(&text);
+        let pills = segs0.iter().filter(|s| matches!(s, PathTextSegment::Path { .. })).count();
+        assert_eq!(pills, 2, "expected 2 real path pills, got {:?}", segs0);
+
+        DISK_STAT_COUNT.with(|c| c.set(0));
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            let _ = relative_path_for_display(&f.to_string_lossy(), None);
+            let _ = split_inline_text_into_path_segments(&text);
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("path_pills real pills (2 existing) 100 frames (with relative label): {:.3} ms, disk stats={}", ms, DISK_STAT_COUNT.with(|c| c.get()));
+        assert_eq!(DISK_STAT_COUNT.with(|c| c.get()), 0);
+        assert!(ms < 50.0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

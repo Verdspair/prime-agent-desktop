@@ -516,6 +516,7 @@ impl PrimeAgentApp {
     pub fn theme(&self) -> &ThemePalette { &self.themes[self.theme_idx % self.themes.len().max(1)] }
 
     pub fn apply_preset(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
+        crate::diagnostics::record_breadcrumb("layout", &format!("Apply preset {}", idx));
         self.preset_idx = idx % self.bundle.trees.len().max(1);
         self.bindings.clear();
         if !self.sessions.is_empty() {
@@ -898,6 +899,7 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
     }
 
     fn submit_composer_text_internal(&mut self, raw: &str, origin: Option<(String, usize)>, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) {
+        crate::diagnostics::record_breadcrumb("prompt", &format!("Submit text ({} chars): {}", raw.len(), raw.chars().take(60).collect::<String>()));
         let txt = raw.trim().to_string();
         if txt.is_empty() { return; }
 
@@ -1689,6 +1691,7 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
     }
 
     fn handle_slash_command(&mut self, line: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) {
+        if let Some(first) = line.split_whitespace().next() { crate::diagnostics::record_breadcrumb("slash", &format!("Slash command {}", first)); }
         // Local non-catalog conveniences first.
         let after = line.trim_start_matches('/').trim_start();
         let (raw_cmd, args) = match after.find(char::is_whitespace) {

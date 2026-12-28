@@ -1318,6 +1318,8 @@ thread_local! {
     /// carries only `{ toolCallId, toolName, result, isError }` (no `args`).
     static TOOL_ARGS_CACHE: std::cell::RefCell<std::collections::HashMap<String, serde_json::Value>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    static TOOL_CODE_PERSISTENT: std::cell::RefCell<std::collections::HashMap<String, serde_json::Value>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
     /// Tracks whether text deltas already streamed for each assistant message,
     /// keyed by session identity so concurrent sessions never clear each other's flag.
     static ASSISTANT_DELTA_SEEN: std::cell::RefCell<std::collections::HashMap<String, bool>> =
@@ -1487,7 +1489,7 @@ fn convert_inner(ev: &Value, session_key: &str) -> Vec<ProtocolUpdate> {
                     let tc_id = as_str(msg, "toolCallId").unwrap_or("");
                     if tc_id.is_empty() { return Vec::new(); }
                     let cached_args = TOOL_ARGS_CACHE.with(|cache| cache.borrow_mut().remove(tc_id));
-                    let Some(cached) = cached_args else { return Vec::new(); };
+                                            let Some(cached) = cached_args else { return Vec::new(); };
                     let name = as_str(msg, "toolName").unwrap_or("tool");
                     let is_error = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
                     let empty_details = Value::Null;
@@ -1513,6 +1515,20 @@ fn convert_inner(ev: &Value, session_key: &str) -> Vec<ProtocolUpdate> {
                     }
                     map.insert(id.to_string(), a.clone());
                 });
+                let has_code = a.get("code").and_then(Value::as_str).map(|s| !s.is_empty()).unwrap_or(false);
+                let has_cmd = a.get("command").and_then(Value::as_str).map(|s| !s.is_empty()).unwrap_or(false);
+                if has_code || has_cmd || is_ipython_tool(name) {
+                    let normalized = if has_code {
+                        serde_json::json!({ "code": a.get("code").and_then(Value::as_str).unwrap_or("") })
+                    } else {
+                        serde_json::json!({ "code": a.get("command").and_then(Value::as_str).unwrap_or("") })
+                    };
+                    TOOL_CODE_PERSISTENT.with(|cache| {
+                        let mut m = cache.borrow_mut();
+                        if m.len() > 1024 { m.clear(); }
+                        m.insert(id.to_string(), normalized);
+                    });
+                }
             }
             let mut out = Vec::new();
             if is_ipython_tool(name) {
@@ -1637,7 +1653,9 @@ fn convert_inner(ev: &Value, session_key: &str) -> Vec<ProtocolUpdate> {
             let name = as_str(ev, "toolName").unwrap_or("tool");
             let result = ev.get("result").unwrap_or(&Value::Null);
             let is_error = ev.get("isError").and_then(Value::as_bool).unwrap_or(false);
-            let cached_args = TOOL_ARGS_CACHE.with(|cache| cache.borrow_mut().remove(id));
+            let cached_args = TOOL_ARGS_CACHE.with(|cache| cache.borrow_mut().remove(id)).or_else(|| {
+                TOOL_CODE_PERSISTENT.with(|cache| cache.borrow().get(id).cloned())
+            });
             emit_tool_end_payload(name, cached_args.as_ref(), result, is_error, id)
         }
         "ipython_sent_agent_message" => {
