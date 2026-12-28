@@ -255,10 +255,17 @@ pub fn install_crash_panic_hook() {
     INSTALLED.call_once(|| {
         std::panic::set_hook(Box::new(|info| {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // Self-healed panics inside run_guarded scopes are recorded via soft-error logs,
+                // NOT into panic.log (prevents false crash history / false crash hints).
+                if crate::diagnostics::in_isolated_healing_scope() {
+                    let msg = crate::diagnostics::panic_payload_message(info.payload());
+                    crate::diagnostics::append_event_log("self-healed", &msg);
+                    return;
+                }
                 let msg = crate::diagnostics::format_panic_report(info);
                 crate::diagnostics::record_breadcrumb("panic", &msg.lines().nth(2).unwrap_or("panic").to_string());
                 crate::diagnostics::append_panic_logs(&msg);
-                eprintln!("{}", msg);
+                crate::diagnostics::handle_fatal_panic_relaunch();
             }));
         }));
     });

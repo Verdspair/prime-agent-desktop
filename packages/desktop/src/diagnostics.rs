@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -35,6 +35,34 @@ pub struct Breadcrumb {
 
 struct CrumbRing {
     items: VecDeque<Breadcrumb>,
+}
+
+
+thread_local! {
+    static ISOLATED_SCOPE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+struct IsolatedScopeGuard;
+impl IsolatedScopeGuard {
+    fn enter() -> Self {
+        ISOLATED_SCOPE_DEPTH.with(|d| d.set(d.get() + 1));
+        Self
+    }
+}
+impl Drop for IsolatedScopeGuard {
+    fn drop(&mut self) {
+        ISOLATED_SCOPE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// True when the current panic is happening inside an isolated self-healing `run_guarded` scope
+/// (so the global panic hook knows to stay quiet and let self-healing handle it).
+pub fn in_isolated_healing_scope() -> bool {
+    ISOLATED_SCOPE_DEPTH.with(|d| d.get() > 0)
+}
+
+fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn crumb_ring() -> &'static Mutex<CrumbRing> {
@@ -79,7 +107,7 @@ fn compact_stamp() -> String {
 /// Record a short breadcrumb for crash forensics (cheap and thread-safe, non-panicking).
 pub fn record_breadcrumb(category: &str, summary: &str) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if let Ok(mut r) = crumb_ring().lock() {
+        { let mut r = lock_unpoison(crumb_ring());
             let crumb = Breadcrumb {
                 unix_ms: now_ms(),
                 category: category.to_string(),
@@ -94,24 +122,44 @@ pub fn record_breadcrumb(category: &str, summary: &str) {
 }
 
 fn breadcrumbs_snapshot() -> Vec<Breadcrumb> {
-    crumb_ring()
-        .lock()
-        .map(|r| r.items.iter().cloned().collect())
-        .unwrap_or_default()
+    lock_unpoison(crumb_ring()).items.iter().cloned().collect()
 }
 
 /// Replace user folder names and obvious API tokens with placeholders before sharing logs.
-pub fn redact_text(input: &str) -> String {
-    let mut out = input.to_string();
+fn strip_backtick_strings(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut in_bt = false;
+    let mut kept = 0usize;
+    for ch in msg.chars() {
+        if ch == '`' {
+            in_bt = !in_bt;
+            out.push('`');
+            if in_bt {
+                out.push_str("<redacted-string>");
+                kept = 0;
+            }
+            continue;
+        }
+        if !in_bt {
+            out.push(ch);
+        } else {
+            kept += 1;
+            if kept == 0 { out.push_str("<redacted-string>"); }
+        }
+    }
+    out
+}
 
-    // Redact C:\Users\<name> and C:/Users/<name> and /Users/<name>
-    for prefix in ["C:\\Users\\", "c:\\users\\", "C:/Users/", "/Users/"] {
+pub fn redact_text(input: &str) -> String {
+    let mut out = strip_backtick_strings(input);
+
+    for prefix in ["C:\\Users\\", "c:\\users\\", "C:/Users/", "c:/users/", "/Users/", "/home/"] {
         let mut search_from = 0usize;
         while let Some(pos) = out[search_from..].find(prefix) {
             let start = search_from + pos + prefix.len();
             let tail = &out[start..];
             let end_rel = tail
-                .find(|c: char| c == '\\' || c == '/' || c.is_whitespace() || c == '"' || c == '\'')
+                .find(|c: char| c == '\\' || c == '/' || c.is_whitespace() || c == '"' || c == '\'' || c == '`' || c == ')' || c == ',')
                 .unwrap_or(tail.len());
             let name = &tail[..end_rel];
             if !name.is_empty() && name != "<user>" {
@@ -123,8 +171,7 @@ pub fn redact_text(input: &str) -> String {
         }
     }
 
-    // Redact common token prefixes: sk-, ghp_, github_pat_, xoxb-
-    for tok_prefix in ["sk-", "ghp_", "github_pat_", "xoxb-"] {
+    for tok_prefix in ["sk-proj-", "sk-", "ghp_", "gho_", "ghs_", "ghr_", "github_pat_", "xoxb-"] {
         let mut from = 0usize;
         while let Some(pos) = out[from..].find(tok_prefix) {
             let s = from + pos;
@@ -132,11 +179,29 @@ pub fn redact_text(input: &str) -> String {
             let end = tail
                 .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
                 .unwrap_or(tail.len());
-            if end > tok_prefix.len() + 8 {
+            if end > tok_prefix.len() + 6 {
                 out.replace_range(s..s + end, &format!("{}<redacted>", tok_prefix));
                 from = s + tok_prefix.len() + 10;
             } else {
                 from = s + tok_prefix.len();
+            }
+        }
+    }
+
+    for kv in ["api_key=", "api_key =", "token=", "token ="] {
+        let mut from = 0usize;
+        let lower = out.to_ascii_lowercase();
+        while let Some(pos) = lower[from..].find(kv) {
+            let s = from + pos + kv.len();
+            let tail = &out[s..];
+            let end = tail
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.')
+                .unwrap_or(tail.len());
+            if end >= 8 {
+                out.replace_range(s..s + end, "<redacted>");
+                from = s + 10;
+            } else {
+                from = s + 1;
             }
         }
     }
@@ -187,7 +252,7 @@ pub fn format_panic_report(info: &std::panic::PanicHookInfo<'_>) -> String {
         .location()
         .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
         .unwrap_or_else(|| "<unknown location>".to_string());
-    let msg = panic_payload_message(info.payload());
+    let msg = strip_backtick_strings(&panic_payload_message(info.payload()));
     let th = std::thread::current();
     let tname = th.name().unwrap_or("<unnamed>");
     let bt = std::backtrace::Backtrace::force_capture().to_string();
@@ -245,8 +310,8 @@ fn find_bridge_log() -> Option<PathBuf> {
 }
 
 fn system_info_text(app_version: &str) -> String {
-    let user_name = std::env::var("USERNAME").unwrap_or_else(|_| "<unknown>".into());
-    let computer = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "<unknown>".into());
+    let user_name = "<user>";
+    let computer = "<host>";
     let proc_count = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let mut s = String::new();
     s.push_str(&format!("App Version: {}\n", app_version));
@@ -271,7 +336,7 @@ fn run_powershell_no_window(script: &str, timeout_secs: u64) -> Result<String, S
     cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::null());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -282,10 +347,13 @@ fn run_powershell_no_window(script: &str, timeout_secs: u64) -> Result<String, S
     let t0 = std::time::Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_status)) => {
+            Ok(Some(status)) => {
                 let mut out = String::new();
                 if let Some(mut stdout) = child.stdout.take() {
                     let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
+                }
+                if !status.success() {
+                    return Err(format!("powershell exited with status {}: {}", status, out));
                 }
                 return Ok(out);
             }
@@ -358,9 +426,8 @@ pub fn export_error_bundle_sync(
         }
     }
     let ev_tail = read_tail(&crash_reports_dir().join("events.log"), LOG_TAIL_BYTES);
-    if !ev_tail.is_empty() {
-        let _ = std::fs::write(base_dir.join("events.log"), ev_tail);
-    }
+    let _ = std::fs::write(base_dir.join("soft-errors.log"), if ev_tail.is_empty() { "(no soft errors recorded)
+".to_string() } else { ev_tail });
 
     // Export to Desktop when available, else crash_reports_dir
     let out_dir = std::env::var_os("USERPROFILE")
@@ -432,63 +499,69 @@ pub fn build_github_issue_payload(
         .find_map(|l| l.strip_prefix("message: ").map(|s| s.trim().to_string()))
         .unwrap_or_else(|| "Diagnostics report / error report".to_string());
     let title_short: String = redact_text(&first_msg).chars().take(90).collect();
-
     let crumbs = breadcrumbs_snapshot();
-    let mut crumb_md = String::new();
-    for c in crumbs.iter().rev().take(15).rev() {
-        crumb_md.push_str(&format!("- `{}`: {}\n", c.category, c.summary));
-    }
-    let bt = last_block.lines().skip_while(|l| !l.starts_with("backtrace:")).collect::<Vec<_>>().join("\n");
-    let bt_capped: String = bt.chars().take(6000).collect();
     let ctx_str = serde_json::to_string_pretty(extra_context).unwrap_or_default();
 
-    let full_body = format!(
-        "### Environment\n- Version: {}\n- OS: Windows x64\n- Time: {}\n\n### Notes\n{}\n\n### Context\n```json\n{}\n```\n\n### Recent Actions (breadcrumbs)\n{}\n\n<details>\n<summary>Latest panic / error details</summary>\n\n```\n{}\n```\n</details>\n",
-        app_version, format_local_timestamp(), if custom_note.trim().is_empty() { "(user did not add a note)" } else { custom_note }, ctx_str, crumb_md, redact_text(if last_block.is_empty() { "(no fatal panic log found)" } else { last_block })
-    );
-    let _ = bt_capped;
-
-    let title = if has_panic {
-        format!("[Crash Report] {}", title_short)
-    } else {
-        format!("[Bug Report] {} - {}", app_version, redact_text(&title_short)).chars().take(100).collect::<String>()
-    };
-
-    // Fit URL within MAX_ISSUE_URL_LEN by truncating body if needed
-    let mut body_for_url = full_body.clone();
-    let mut truncated = false;
-    loop {
-        let url = format!(
-            "{}?title={}&body={}",
-            GITHUB_ISSUES_NEW_URL,
-            url_encode(&title),
-            url_encode(&body_for_url)
-        );
-        if url.len() <= MAX_ISSUE_URL_LEN || body_for_url.chars().count() < 300 {
-            let clipped_note = if truncated {
-                "\n\n> Note: Stack log truncated to fit URL limit. The full report has been copied to your clipboard. Please paste it here or attach the exported zip file.\n"
-            } else {
-                ""
-            };
-            return (url, format!("{}{}", full_body, clipped_note), truncated);
+    // Keep panic header + top 25 backtrace frames (most valuable for debugging)
+    let mut compact_block_lines: Vec<&str> = Vec::new();
+    let mut bt_count = 0usize;
+    for l in last_block.lines() {
+        if l.starts_with("backtrace:") || l.starts_with("===") || l.starts_with("location:") || l.starts_with("message:") {
+            compact_block_lines.push(l);
+            continue;
         }
-        truncated = true;
-        let cur_chars: Vec<char> = body_for_url.chars().collect();
-        let next_len = cur_chars.len() * 4 / 5;
-        body_for_url = cur_chars.into_iter().take(next_len).collect::<String>() + "\n... (truncated)";
+        if bt_count < 25 {
+            compact_block_lines.push(l);
+            bt_count += 1;
+        }
     }
+    let compact_block = compact_block_lines.join("\n");
+    let note_safe = redact_text(custom_note);
+
+    // Build deterministic priority-trimmed body so backtrace top is NEVER truncated away.
+    for (crumb_keep, note_limit, ctx_limit) in [(15usize, 800usize, 1200usize), (8, 500, 600), (4, 300, 300), (0, 200, 120)] {
+        let mut crumb_md = String::new();
+        for c in crumbs.iter().rev().take(crumb_keep).rev() {
+            crumb_md.push_str(&format!("- `{}`: {}\n", c.category, c.summary));
+        }
+        if crumb_md.is_empty() { crumb_md = "- (none recorded)\n".to_string(); }
+        let note_cut: String = note_safe.chars().take(note_limit).collect();
+        let ctx_cut: String = ctx_str.chars().take(ctx_limit).collect();
+        let body = format!(
+            "### Environment\n- Version: {}\n- OS: Windows x64\n- Time: {}\n\n### Notes\n{}\n\n### Context\n```json\n{}\n```\n\n### Recent Actions\n{}\n\n<details>\n<summary>Latest panic / error details</summary>\n\n```\n{}\n```\n</details>\n",
+            app_version, format_local_timestamp(), if note_cut.trim().is_empty() { "(no note)" } else { note_cut.as_str() }, ctx_cut, crumb_md, redact_text(&compact_block)
+        );
+        let title = if has_panic { format!("[Crash Report] {}", title_short) } else { format!("[Bug Report] {} - {}", app_version, title_short) };
+        let url = format!("{}?title={}&body={}", GITHUB_ISSUES_NEW_URL, url_encode(&title), url_encode(&body));
+        if url.len() <= MAX_ISSUE_URL_LEN {
+            let full_body = format!("{}\n---\n<details><summary>Full raw log excerpt</summary>\n\n```\n{}\n```\n</details>\n", body, redact_text(&last_block.chars().take(8000).collect::<String>()));
+            return (url, full_body, false);
+        }
+    }
+    // Minimal guaranteed small fallback
+    let min_body = format!("Version: {}\nTime: {}\n\n```\n{}\n```", app_version, format_local_timestamp(), redact_text(&compact_block.chars().take(1800).collect::<String>()));
+    let url = format!("{}?title={}&body={}", GITHUB_ISSUES_NEW_URL, url_encode(&title_short), url_encode(&min_body));
+    (url, format!("{}\n\nFull panic log:\n```\n{}\n```", min_body, redact_text(&last_block)), true)
 }
 
 /// Open the pre-filled GitHub issue in the default browser without spawning a visible console window.
 pub fn open_github_issue_url(url: &str) {
-    let mut cmd = std::process::Command::new("cmd.exe");
-    cmd.args(["/c", "start", "", url]);
     #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+    unsafe {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(hwnd: *mut std::ffi::c_void, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> *mut std::ffi::c_void;
+        }
+        let to_wide = |s: &str| -> Vec<u16> { std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect() };
+        let op_w = to_wide("open");
+        let url_w = to_wide(url);
+        ShellExecuteW(std::ptr::null_mut(), op_w.as_ptr(), url_w.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
     }
-    let _ = cmd.spawn();
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = url;
+    }
 }
 
 /// Check whether any crash reports exist on disk (to show a gentle hint in Settings > About).
@@ -517,13 +590,13 @@ fn diag_ui() -> &'static Mutex<DiagnosticsUiState> {
 }
 
 pub fn diagnostics_ui_snapshot() -> DiagnosticsUiState {
-    diag_ui().lock().map(|g| g.clone()).unwrap_or_default()
+    lock_unpoison(diag_ui()).clone()
 }
 
 /// Trigger background export and write status into DiagnosticsUiState. Returns immediately.
 pub fn start_export_error_bundle(app_version: &str, note: &str, extra_context: serde_json::Value) {
     {
-        if let Ok(mut g) = diag_ui().lock() {
+        { let mut g = lock_unpoison(diag_ui());
             if g.busy_exporting { return; }
             g.busy_exporting = true;
             g.last_status_message = "Exporting error log bundle...".to_string();
@@ -533,7 +606,7 @@ pub fn start_export_error_bundle(app_version: &str, note: &str, extra_context: s
     let note_s = note.to_string();
     std::thread::spawn(move || {
         let res = export_error_bundle_sync(&note_s, &extra_context, &ver);
-        if let Ok(mut g) = diag_ui().lock() {
+        { let mut g = lock_unpoison(diag_ui());
             g.busy_exporting = false;
             match res {
                 Ok(out) => {
@@ -557,7 +630,7 @@ pub fn prepare_github_issue_for_ui(
     extra_context: serde_json::Value,
 ) -> (String, String) {
     let (url, body, truncated) = build_github_issue_payload(app_version, note, &extra_context);
-    if let Ok(mut g) = diag_ui().lock() {
+    { let mut g = lock_unpoison(diag_ui());
         g.last_full_issue_body = body.clone();
         g.last_status_message = if truncated {
             "Issue page opened; full report copied to clipboard (URL was shortened). Paste it into the issue.".to_string()
@@ -570,7 +643,7 @@ pub fn prepare_github_issue_for_ui(
 }
 
 pub fn dismiss_crash_history_hint() {
-    if let Ok(mut g) = diag_ui().lock() {
+    { let mut g = lock_unpoison(diag_ui());
         g.dismiss_crash_hint = true;
     }
 }
@@ -617,11 +690,14 @@ pub fn run_guarded<T, F>(key: &str, category: &str, f: F) -> HealOutcome<T>
 where
     F: FnOnce() -> T,
 {
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    let res = {
+        let _guard = IsolatedScopeGuard::enter();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+    };
     match res {
         Ok(v) => {
             // On success after prior failures, heal/reset record so recovery is natural.
-            if let Ok(mut m) = fault_map().lock() {
+            { let mut m = lock_unpoison(fault_map());
                 if let Some(rec) = m.get_mut(key) {
                     if rec.failures_in_window > 0 && rec.last_at.elapsed() < Duration::from_secs(10) {
                         rec.failures_in_window = rec.failures_in_window.saturating_sub(1);
@@ -635,7 +711,7 @@ where
             let short_msg = redact_text(&msg.chars().take(200).collect::<String>());
             let summary = format!("{}: {}", key, short_msg);
             let mut need_fallback = false;
-            if let Ok(mut m) = fault_map().lock() {
+            { let mut m = lock_unpoison(fault_map());
                 let now = Instant::now();
                 let rec = m.entry(key.to_string()).or_insert_with(|| FaultRecord {
                     window_start: now,
@@ -717,6 +793,104 @@ impl ExpiringLease {
     }
     pub fn is_active(&self) -> bool {
         Instant::now() < self.expires_at
+    }
+}
+
+/// Disk-persisted restart ledger: survives process exit. Limits automatic relaunch to 3 times
+/// per 10 minutes to prevent infinite crash-restart loops.
+const MAX_FATAL_RELAUNCHES_PER_10MIN: usize = 3;
+static FATAL_RELAUNCH_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn restart_ledger_path() -> PathBuf {
+    crash_reports_dir().join("restart-ledger.json")
+}
+
+fn fatal_relaunch_allowed() -> bool {
+    let path = restart_ledger_path();
+    let now_ms = now_ms();
+    let mut times: Vec<u64> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<u64>>(&s).ok())
+        .unwrap_or_default();
+    times.retain(|t| now_ms.saturating_sub(*t) < 10 * 60 * 1000);
+    if times.len() >= MAX_FATAL_RELAUNCHES_PER_10MIN {
+        let _ = std::fs::write(&path, serde_json::to_string(&times).unwrap_or_else(|_| "[]".into()));
+        return false;
+    }
+    times.push(now_ms);
+    let _ = std::fs::write(&path, serde_json::to_string(&times).unwrap_or_else(|_| "[]".into()));
+    true
+}
+
+/// Called ONLY from the global unhandled panic hook (never from self-healing `run_guarded` scopes).
+/// Tries to auto-restart a fresh GUI process via a detached helper script after a short delay
+/// (up to 3 times per 10 minutes). When threshold is exceeded, shows a native Windows MessageBox
+/// with the crash log folder path so the user is never left staring at a silently dead app.
+pub fn handle_fatal_panic_relaunch() {
+    use std::sync::atomic::Ordering;
+    if FATAL_RELAUNCH_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if !fatal_relaunch_allowed() {
+        show_native_crash_message_box();
+        return;
+    }
+    // Spawn a tiny detached helper script that waits ~1.5s for this process to exit, then
+    // relaunches the installed `Prime Agent Desktop.vbs` (or exe directly as fallback).
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    if let Some(dir) = exe.parent() {
+        let vbs = dir.join("Prime Agent Desktop.vbs");
+        let helper_dir = std::env::temp_dir().join("prime-agent-relaunch");
+        let _ = std::fs::create_dir_all(&helper_dir);
+        let script_path = helper_dir.join(format!("relaunch-{}.cmd", now_ms()));
+        let launch_line = if vbs.exists() {
+            format!("start \"\" wscript.exe \"{}\"", vbs.to_string_lossy())
+        } else {
+            format!("start \"\" \"{}\"", exe.to_string_lossy())
+        };
+        let script = format!(
+            "@echo off\r\nping 127.0.0.1 -n 3 >nul\r\n{}\r\n(goto) 2>nul & del /f /q \"%~f0\"\r\n",
+            launch_line
+        );
+        if std::fs::write(&script_path, script.as_bytes()).is_ok() {
+            let vbs_launcher = script_path.with_extension("vbs");
+            let vbs_body = format!(
+                "CreateObject(\"WScript.Shell\").Run \"cmd.exe /d /c \"\"\" & \"{}\" & \"\"\"\", 0, False\r\n",
+                script_path.to_string_lossy().replace('/', "\\")
+            );
+            let _ = std::fs::write(&vbs_launcher, vbs_body.as_bytes());
+            let mut cmd = std::process::Command::new("wscript.exe");
+            cmd.arg(&vbs_launcher);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let _ = cmd.spawn();
+        }
+    }
+}
+
+fn show_native_crash_message_box() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(hwnd: *mut std::ffi::c_void, text: *const u16, caption: *const u16, utype: u32) -> i32;
+        }
+        let to_wide = |s: &str| -> Vec<u16> { std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect() };
+        let dir = crash_reports_dir();
+        let text = format!(
+            "Prime Agent Desktop encountered a fatal error and automatic recovery was paused after repeated crashes.\n\nCrash logs have been saved to:\n{}\n\nOpen Settings > About > Export Error Logs (.zip) to share the diagnostic bundle with the developer.",
+            dir.to_string_lossy()
+        );
+        let tw = to_wide(&text);
+        let cw = to_wide("Prime Agent Desktop - Crash Report Saved");
+        let _ = MessageBoxW(std::ptr::null_mut(), tw.as_ptr(), cw.as_ptr(), 0x10); // MB_ICONERROR
     }
 }
 

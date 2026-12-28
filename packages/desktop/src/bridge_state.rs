@@ -2881,13 +2881,21 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
         flush_deltas!();
         non_delta_count += 1;
         stats.processed += 1;
-        let ev_outcome = crate::diagnostics::run_guarded("bridge-event", "poison-event", || {
+        let __ev_kind_key = match &ev {
+            BridgeEvent::Disconnected(_) => "disconnected".to_string(),
+            BridgeEvent::Notification { data, .. } => format!("evt:{}", data.get("type").and_then(Value::as_str).unwrap_or("unknown")),
+            BridgeEvent::Response { .. } => "response".to_string(),
+            BridgeEvent::Connected => "connected".to_string(),
+        };
+        let ev_outcome = crate::diagnostics::run_guarded(&format!("bridge-event:{}", __ev_kind_key), "poison-event", || {
             let mut __ev_changed = false;
                     match ev {
             BridgeEvent::Disconnected(msg) => {
                 if let Some(ctrl) = app.bridge.as_ref() {
                     if let Ok(mut slot) = ctrl.client.lock() { *slot = None; }
                     ctrl.set_state(BridgeConnectionState::OfflineMock);
+                    if let Ok(mut f) = ctrl.list_refresh_in_flight.lock() { *f = false; }
+                    if let Ok(mut t) = ctrl.last_list_refresh.lock() { *t = std::time::Instant::now() - std::time::Duration::from_secs(20); }
                 }
                 log_bridge(&format!("bridge disconnected: {}", msg));
                 app.bridge_connected = false;
@@ -3625,8 +3633,10 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
     }
 
     // Drain dynamic card button clicks -> forward to gui-host -> Python `gui` event listeners.
-    crate::agent_gui::flush_widget_action_events(app.bridge.as_ref());
-    crate::agent_gui::apply_deferred_session_focus(app, cx);
+    let _ = crate::diagnostics::run_guarded("pump-tail-widget-actions", "pump-tail", || {
+        crate::agent_gui::flush_widget_action_events(app.bridge.as_ref());
+        crate::agent_gui::apply_deferred_session_focus(app, cx);
+    });
     if !PENDING_HISTORY_BY_SID.with(|m| m.borrow().is_empty()) {
         drain_pending_histories_for_app(app);
         changed = true;
@@ -5163,10 +5173,10 @@ pub fn start_for_app(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<PrimeAg
             let bg = async_cx.background_executor().clone();
             bg.timer(Duration::from_millis(30)).await;
             let alive = weak.update(async_cx, |app, cx| {
-                crate::bridge_state::sync_app_connection(app, cx);
-                // pump_bridge_events already calls cx.notify() and coalesced cx.refresh_windows() when visible data changed.
-                // Never force 33fps full-window refresh just because a session status is Running (idle waiting on LLM/PTY has no new pixels).
-                let _ = crate::bridge_state::pump_bridge_events(app, cx);
+                let _ = crate::diagnostics::run_guarded("bridge-pump-tick-body", "pump-tick", || {
+                    crate::bridge_state::sync_app_connection(app, cx);
+                    let _ = crate::bridge_state::pump_bridge_events(app, cx);
+                });
             });
             if alive.is_err() {
                 ctrl.stop.store(true, Ordering::Relaxed);
