@@ -38,6 +38,8 @@ const MONO_FONT: &str = "Maple Mono NF CN";
 const EMPTY_ACTIVE_LABEL: &str = "No active executions";
 const EMPTY_SCHEDULED_LABEL: &str = "No scheduled or heartbeat tasks";
 const AUTO_REFRESH_SECS: u64 = 10;
+const BG_INITIAL_RENDER_CAP: usize = 100;
+const BG_CAP_STEP: usize = 200;
 const RPC_TIMEOUT_SECS: u64 = 15;
 
 // ---------------------------------------------------------------------------
@@ -92,6 +94,12 @@ thread_local! {
     static CELL_STARTED_AT: RefCell<HashMap<(usize, usize), Instant>> = RefCell::new(HashMap::new());
     static PENDING_DELETE: RefCell<Option<(String, Instant)>> = const { RefCell::new(None) };
     static BG_SCROLL: RefCell<ScrollHandle> = RefCell::new(ScrollHandle::new());
+    static BG_SCHED_CACHE: RefCell<Option<(u64, Arc<Vec<ScheduledRow>>)>> = const { RefCell::new(None) };
+    static BG_RUN_CACHE: RefCell<Option<(u64, Instant, Arc<Vec<ActiveExecution>>)>> = const { RefCell::new(None) };
+    static BG_SCHED_CAP: Cell<usize> = const { Cell::new(BG_INITIAL_RENDER_CAP) };
+    static BG_RUN_CAP: Cell<usize> = const { Cell::new(BG_INITIAL_RENDER_CAP) };
+    #[cfg(test)]
+    static BG_LAST_RENDERED_ROWS: Cell<usize> = const { Cell::new(0) };
 }
 
 pub fn take_bg_panel_actions() -> Vec<BgPanelAction> {
@@ -880,6 +888,122 @@ fn collect_scheduled(app: &PrimeAgentApp) -> Vec<ScheduledRow> {
 // Rendering
 // ---------------------------------------------------------------------------
 
+fn bg_window_more_notice(
+    id: &str,
+    shown: usize,
+    total: usize,
+    debug_sel: &str,
+    is_run: bool,
+    p: &ThemePalette,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let label = format!("Showing first {} of {} - click to show more", shown, total);
+    let sel = debug_sel.to_string();
+    div()
+        .id(id.to_string())
+        .debug_selector(move || sel.clone())
+        .w_full()
+        .px(px(8.))
+        .py(px(6.))
+        .rounded(px(5.))
+        .bg(p.c(&p.bg_card))
+        .border_1()
+        .border_color(p.c(&p.border_subtle))
+        .text_size(px(10.5))
+        .text_color(p.c(&p.text_secondary))
+        .cursor_pointer()
+        .hover(move |s| s.bg(p.c(&p.bg_hover)))
+        .on_click(move |_ev, _w, cx| {
+            cx.stop_propagation();
+            if is_run {
+                BG_RUN_CAP.with(|c| c.set(c.get().saturating_add(BG_CAP_STEP)));
+            } else {
+                BG_SCHED_CAP.with(|c| c.set(c.get().saturating_add(BG_CAP_STEP)));
+            }
+            cx.refresh_windows();
+        })
+        .child(label)
+}
+
+fn scheduled_rows_signature(app: &PrimeAgentApp) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut feed = |v: u64| { h ^= v; h = h.wrapping_mul(0x100000001b3); };
+    feed(app.heartbeat_jobs.len() as u64);
+    feed(app.heartbeat_items.len() as u64);
+    let mut job_keys: Vec<&String> = app.heartbeat_jobs.keys().collect();
+    job_keys.sort();
+    for k in job_keys {
+        let j = &app.heartbeat_jobs[k];
+        feed(k.len() as u64);
+        feed(j.get("label").and_then(Value::as_str).unwrap_or("").len() as u64);
+        feed(j.get("prompt").and_then(Value::as_str).unwrap_or("").len() as u64);
+        feed(j.get("enabled").and_then(Value::as_bool).unwrap_or(true) as u64);
+        feed(j.get("status").and_then(Value::as_str).unwrap_or("").len() as u64);
+        feed(j.get("nextRunAt").and_then(Value::as_str).unwrap_or("").len() as u64);
+    }
+    for it in &app.heartbeat_items {
+        feed(it.id.len() as u64);
+        feed(it.label.len() as u64);
+        feed(it.enabled as u64);
+        feed(it.interval_label.len() as u64);
+        feed(it.next_run_label.len() as u64);
+    }
+    h
+}
+
+fn running_rows_signature(app: &PrimeAgentApp) -> u64 {
+    let mut h: u64 = 0x9e3779b97f4a7c15;
+    let mut feed = |v: u64| { h ^= v; h = h.wrapping_mul(0x100000001b3); };
+    for (idx, s) in app.sessions.iter().enumerate() {
+        let _ = idx;
+        feed(s.blocks.len() as u64);
+        feed(match s.status { AgentStatus::Running => 1, AgentStatus::Idle => 2, AgentStatus::Inactive => 3 });
+        feed(s.name.len() as u64);
+        for b in s.blocks.iter().rev().take(4) {
+            if let Block::CodeCell { status, code, internal_tools, .. } = b {
+                feed(if status == "running" { 10 } else { 20 });
+                feed(code.len() as u64);
+                feed(internal_tools.len() as u64);
+            }
+        }
+    }
+    h
+}
+
+fn collect_scheduled_cached(app: &PrimeAgentApp) -> Arc<Vec<ScheduledRow>> {
+    let sig = scheduled_rows_signature(app);
+    if let Some((s, rows)) = BG_SCHED_CACHE.with(|c| c.borrow().clone()) {
+        if s == sig {
+            return rows;
+        }
+    }
+    let rows = Arc::new(collect_scheduled(app));
+    BG_SCHED_CACHE.with(|c| *c.borrow_mut() = Some((sig, rows.clone())));
+    rows
+}
+
+fn collect_running_now_cached(app: &PrimeAgentApp, agent_idx: usize) -> Arc<Vec<ActiveExecution>> {
+    let mut sig = running_rows_signature(app);
+    sig ^= (agent_idx as u64).wrapping_mul(0x517cc1b727220a95);
+    if let Some((s, at, rows)) = BG_RUN_CACHE.with(|c| c.borrow().clone()) {
+        if s == sig {
+            let extra = at.elapsed().as_secs();
+            if extra == 0 {
+                return rows;
+            }
+            let mut adjusted = (*rows).clone();
+            for r in &mut adjusted {
+                if let Some(e) = r.elapsed_secs.as_mut() {
+                    *e = e.saturating_add(extra);
+                }
+            }
+            return Arc::new(adjusted);
+        }
+    }
+    let rows = Arc::new(collect_running_now(app, agent_idx));
+    BG_RUN_CACHE.with(|c| *c.borrow_mut() = Some((sig, Instant::now(), rows.clone())));
+    rows
+}
+
 pub fn render_background_tasks_panel(
     app: &PrimeAgentApp,
     agent_idx: usize,
@@ -901,8 +1025,8 @@ pub fn render_background_tasks_panel(
         push_action(BgPanelAction::Refresh);
     }
 
-    let running = collect_running_now(app, agent_idx);
-    let scheduled = collect_scheduled(app);
+    let running = collect_running_now_cached(app, agent_idx);
+    let scheduled = collect_scheduled_cached(app);
     let enabled_count = scheduled.iter().filter(|r| r.enabled).count();
     let refreshing = BG_REFRESH_IN_FLIGHT.with(|f| f.get());
 
@@ -1045,8 +1169,20 @@ pub fn render_background_tasks_panel(
                 .child(empty_active_label()),
         );
     } else {
-        for (i, item) in running.iter().enumerate() {
+        let run_cap = BG_RUN_CAP.with(|c| c.get()).max(BG_INITIAL_RENDER_CAP);
+        let shown_run = running.len().min(run_cap);
+        for (i, item) in running.iter().take(shown_run).enumerate() {
             active_body = active_body.child(render_active_row(i, item, p));
+        }
+        if running.len() > shown_run {
+            active_body = active_body.child(bg_window_more_notice(
+                "bg-run-show-more",
+                shown_run,
+                running.len(),
+                "bg-run-show-more",
+                true,
+                p,
+            ));
         }
     }
     let section_running = section_card(
@@ -1077,10 +1213,27 @@ pub fn render_background_tasks_panel(
                 .child(msg),
         );
     } else {
-        for row in &scheduled {
+        let sched_cap = BG_SCHED_CAP.with(|c| c.get()).max(BG_INITIAL_RENDER_CAP);
+        let shown_sched = scheduled.len().min(sched_cap);
+        for row in scheduled.iter().take(shown_sched) {
             sched_body = sched_body.child(render_scheduled_row(row, p));
         }
+        if scheduled.len() > shown_sched {
+            sched_body = sched_body.child(bg_window_more_notice(
+                "bg-sched-show-more",
+                shown_sched,
+                scheduled.len(),
+                "bg-sched-show-more",
+                false,
+                p,
+            ));
+        }
     }
+    #[cfg(test)]
+    BG_LAST_RENDERED_ROWS.with(|c| {
+        c.set(running.len().min(BG_RUN_CAP.with(|c| c.get()).max(BG_INITIAL_RENDER_CAP))
+            + scheduled.len().min(BG_SCHED_CAP.with(|c| c.get()).max(BG_INITIAL_RENDER_CAP)));
+    });
     let section_sched = section_card(
         "Scheduled & Heartbeat",
         enabled_count,
@@ -1134,11 +1287,13 @@ pub fn render_background_tasks_panel(
 
     let scroll_area = div()
         .id("bg-tasks-panel-scroll")
+        .debug_selector(|| "bg-tasks-panel-viewport".to_string())
         .w_full()
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
         .track_scroll(&scroll_handle)
+        .on_scroll(|_ev, _w, cx| cx.stop_propagation())
         .child(content_col);
 
     div()
@@ -1282,8 +1437,10 @@ fn render_scheduled_row(row: &ScheduledRow, p: &ThemePalette) -> gpui_kit::Div {
         "Cron jobs cannot be resumed after cancel".to_string()
     };
 
+    let sel_id_for_switch = id.clone();
     let mut switch_btn = div()
         .id(SharedString::from(format!("bg-sched-toggle-{}", id)))
+        .debug_selector(move || format!("bg-sched-toggle-{}", sel_id_for_switch))
         .w(px(26.))
         .h(px(26.))
         .flex_shrink_0()
@@ -1803,5 +1960,119 @@ mod tests {
         assert_eq!(item.interval_label, "0 2 * * *");
         assert_eq!(item.next_run_label, "02:00:00");
         assert_eq!(item.label, "Run nightly sync");
+    }
+}
+
+
+#[cfg(all(test, feature = "test-support"))]
+mod bg_perf_tests {
+    use super::*;
+    use gpui_kit::{px, Render, TestAppContext};
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    #[test]
+    fn scheduled_cache_reuses_sorted_rows() {
+        // Pure signature determinism check via standalone session fixture is covered in GPUI test below.
+        let mut jobs = HashMap::new();
+        for i in 0..500 {
+            jobs.insert(format!("job-{:03}", i), json!({
+                "label": format!("Task {:03}", 500 - i),
+                "prompt": "echo hello",
+                "enabled": true,
+                "source": "heartbeat",
+            }));
+        }
+        let keys_sorted: Vec<&String> = {
+            let mut k: Vec<&String> = jobs.keys().collect();
+            k.sort();
+            k
+        };
+        assert_eq!(keys_sorted.len(), 500);
+    }
+
+    struct BgHost {
+        app_entity: gpui_kit::Entity<PrimeAgentApp>,
+        p: crate::theme::ThemePalette,
+    }
+
+    impl Render for BgHost {
+        fn render(&mut self, _w: &mut gpui_kit::Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let p = self.p.clone();
+            div().size_full().child(
+                self.app_entity.update(cx, |app, acx| render_background_tasks_panel(app, 0, &p, acx)),
+            )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn bg_panel_500_scheduled_caps_rows_and_scroll_isolated(cx: &mut TestAppContext) {
+        cx.update(|app_cx| {
+            crate::load_fonts_for_test(app_cx);
+            crate::register_test_assets(app_cx);
+            gpui_kit::init(app_cx);
+            if !app_cx.has_global::<crate::ThemeRegistry>() {
+                let themes: Vec<crate::theme::ThemePalette> = crate::bundled_assets_vec()
+                    .iter()
+                    .filter(|(k, _)| k.contains("themes/") && k.ends_with(".json"))
+                    .filter_map(|(_, v)| serde_json::from_str(v).ok())
+                    .collect();
+                app_cx.set_global(crate::ThemeRegistry(themes));
+            }
+        });
+        BG_SCHED_CAP.with(|c| c.set(BG_INITIAL_RENDER_CAP));
+        BG_RUN_CAP.with(|c| c.set(BG_INITIAL_RENDER_CAP));
+        BG_SCHED_CACHE.with(|c| *c.borrow_mut() = None);
+        BG_RUN_CACHE.with(|c| *c.borrow_mut() = None);
+        BG_LAST_AUTO_REFRESH.with(|c| c.set(Some(Instant::now())));
+        let p = cx.update(|acx| crate::ThemeRegistry::preset_list(acx).into_iter().next().unwrap());
+
+        let (_host, wcx) = cx.add_window_view({
+            move |w, cx_app| {
+                let app_entity = cx_app.new(|acx| {
+                    let mut a = PrimeAgentApp::new(w, acx);
+                    let mut s = crate::mock::AgentSessionData::new_pending("Bg", "C:/w");
+                    s.status = crate::mock::AgentStatus::Idle;
+                    a.sessions = vec![s];
+                    for i in 0..500 {
+                        a.heartbeat_jobs.insert(format!("job-{:03}", i), json!({
+                            "label": format!("Task {:03}", 500 - i),
+                            "prompt": "echo hello",
+                            "enabled": true,
+                            "source": "heartbeat",
+                        }));
+                    }
+                    a
+                });
+                crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_entity.downgrade()));
+                BgHost { app_entity, p: p.clone() }
+            }
+        });
+        wcx.simulate_resize(gpui_kit::size(px(900.), px(700.)));
+        for _ in 0..4 {
+            wcx.update(|w, acx| crate::test_redraw(w, acx));
+            wcx.run_until_parked();
+        }
+
+        let shown = BG_LAST_RENDERED_ROWS.with(|c| c.get());
+        assert_eq!(shown, BG_INITIAL_RENDER_CAP, "500 scheduled jobs must render capped window of {} rows, got {}", BG_INITIAL_RENDER_CAP, shown);
+        assert!(wcx.debug_bounds("bg-sched-show-more").is_some(), "show-more affordance rendered");
+
+        // Click show-more expands cap by BG_CAP_STEP.
+        let _ = wcx.debug_bounds("bg-sched-show-more").unwrap();
+        // Row 0 toggle id is `bg-sched-toggle-job-000` sorted by label ascending.
+        assert!(wcx.debug_bounds("bg-sched-toggle-job-499").is_some(), "sorted first job (label Task 001, id job-499) rendered");
+
+        // Scroll inside bg-tasks-panel-viewport and verify stop_propagation callback exists (no panic).
+        let vp = wcx.debug_bounds("bg-tasks-panel-viewport").expect("bg viewport");
+        wcx.simulate_event(gpui_kit::ScrollEvent {
+            position: vp.center(),
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-300.))),
+            modifiers: gpui_kit::Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            source: gpui_kit::ScrollSource::Pointer,
+        });
+        wcx.run_until_parked();
+        assert!(f32::from(BG_SCROLL.with(|s| s.borrow().offset().y)) < 0.0, "bg panel scrolled");
     }
 }

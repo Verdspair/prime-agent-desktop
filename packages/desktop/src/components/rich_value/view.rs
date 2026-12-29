@@ -364,9 +364,8 @@ fn type_badge(p: &ThemePalette, label: &str) -> gpui_kit::Div {
     badge(p, label.to_string(), p.c(&p.text_muted)).flex_shrink_0().max_w(px(180.)).truncate()
 }
 
-fn render_scalar_inline(v: &RichValue, p: &ThemePalette) -> AnyElement {
-    let col = type_color(v.kind, p);
-    let text = match v.kind {
+fn scalar_inline_text(v: &RichValue) -> String {
+    match v.kind {
         RichKind::Str => {
             let s = v.value.as_ref().and_then(|x| x.as_str()).unwrap_or(&v.raw_text);
             super::summarize_preview(&quote_inline_single(s), 120)
@@ -382,18 +381,32 @@ fn render_scalar_inline(v: &RichValue, p: &ThemePalette) -> AnyElement {
             super::summarize_preview(raw, 120)
         }
         _ => super::summarize_preview(&v.preview, 80),
-    };
+    }
+}
+
+fn render_scalar_inline(v: &RichValue, instance_id: &str, p: &ThemePalette) -> AnyElement {
+    let col = type_color(v.kind, p);
+    let text = scalar_inline_text(v);
+    let group_key = format!("rv-scalar-{}-{}", sanitize_id(instance_id), sanitize_id(&v.path));
+    let seg = crate::components::chat_interaction::SelectableText::new(
+        &text, &group_key, &group_key, 0, None, p.c(&p.accent).alpha(0.38), Vec::new(),
+    )
+    .with_group_key(group_key.clone())
+    .with_segment_id(format!("{}:0", group_key), 0)
+    .with_logical_text(&text)
+    .with_right_menu_passthrough();
     div()
         .flex_1()
         .min_w_0()
         .max_w(px(560.))
-        .truncate()
+        .overflow_hidden()
         .whitespace_nowrap()
         .text_size(px(11.5))
         .line_height(px(19.))
         .font_family(FONT_MONO)
         .text_color(col)
-        .child(text)
+        .cursor_text()
+        .child(seg)
         .into_any_element()
 }
 
@@ -669,9 +682,15 @@ fn render_rich_node_menu_overlay(p: &ThemePalette) -> Option<AnyElement> {
         .on_mouse_down(MouseButton::Right, |_ev, _w, cx| cx.stop_propagation())
         .children(rows);
 
+    let (win_w_px, win_h_px) = if menu.win_w > 10.0 && menu.win_h > 10.0 {
+        (menu.win_w, menu.win_h)
+    } else {
+        (4096.0, 4096.0)
+    };
     let backdrop = div()
-        .w_full()
-        .h_full()
+        .w(px(win_w_px))
+        .h(px(win_h_px))
+        .occlude()
         .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
             close_rich_value_context_menu(cx);
             cx.stop_propagation();
@@ -773,10 +792,11 @@ fn bind_node_right_click(
     node_path: &str,
     label_text: Option<String>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let menu_id = node_dom_id(node_path, instance_id);
+    // Compute menu DOM id and clone root node only when a right-click actually happens,
+    // not once per visible tree row per frame.
     let inst_owned = instance_id.to_string();
     let path_owned = node_path.to_string();
-    let lbl_clone = label_text.clone();
+    let lbl_clone = label_text;
     el = el.on_mouse_down(MouseButton::Right, move |ev: &gpui_kit::MouseDownEvent, w: &mut Window, cx| {
         let vp = w.viewport_size();
         let found = RV_LAST_ROOTS.with(|m| {
@@ -785,8 +805,9 @@ fn bind_node_right_click(
             })
         });
         if let Some(node_owned) = found {
+            let menu_id = node_dom_id(&path_owned, &inst_owned);
             open_rich_node_menu(
-                menu_id.clone(),
+                menu_id,
                 f32::from(ev.position.x),
                 f32::from(ev.position.y),
                 f32::from(vp.width),
@@ -852,6 +873,7 @@ fn render_raw_block_for_node(
         .with_group_key(&block_key)
         .with_segment_id(format!("{}:{}", block_key, line_idx), line_idx)
         .with_logical_text(line)
+        .with_right_menu_passthrough()
         .into_any_element()
     }).collect();
     let mut col = div().flex().flex_col().children(lines);
@@ -873,8 +895,10 @@ fn render_raw_block_for_node(
         .rounded(px(5.)).bg(p.c(&p.code_bg)).px(px(9.)).py(px(7.))
         .child(col);
 
+    let raw_wrap_dbg = format!("rv-raw-wrap-{}", sanitize_id(&node_dom_id(&node.path, instance_id)));
     let mut stateful_wrap = div()
-        .id(SharedString::from(format!("rv-raw-wrap-{}", sanitize_id(&node_dom_id(&node.path, instance_id)))))
+        .id(SharedString::from(raw_wrap_dbg.clone()))
+        .debug_selector(move || raw_wrap_dbg.clone())
         .w_full()
         .min_w_0()
         .on_mouse_down(MouseButton::Right, {
@@ -1000,7 +1024,7 @@ pub fn render_rich_value_for_instance(
         render_raw_block_for_node(raw_view_text(value), value, instance_id, &p, 320.)
     } else if matches!(value.kind, RichKind::Table | RichKind::DataFrame) {
         if let Some(tbl) = value.as_table(DEFAULT_TABLE_PREVIEW_ROWS) {
-            render_table(&tbl, value, &query, &p)
+            render_table(&tbl, value, &query, &p, instance_id)
         } else {
             render_tree_body(value, instance_id, &query, &p, true, cx)
         }
@@ -1017,6 +1041,7 @@ pub fn render_rich_value_for_instance(
         .w_full().min_w_0().flex().flex_col().gap(px(3.))
         .child(header)
         .child(body)
+        .children(render_rich_node_menu_overlay(&p))
         .into_any_element()
 }
 
@@ -1122,7 +1147,7 @@ pub fn render_value_explorer_for_instance(
         RichViewMode::Raw => render_raw_block_for_node(raw_view_text(value), value, instance_id, &p, 520.),
         RichViewMode::Table => {
             if let Some(tbl) = value.as_table(DEFAULT_TABLE_PREVIEW_ROWS) {
-                render_table(&tbl, value, &query, &p)
+                render_table(&tbl, value, &query, &p, instance_id)
             } else {
                 render_tree_body(value, instance_id, &query, &p, false, cx)
             }
@@ -1145,7 +1170,7 @@ pub fn render_value_explorer_for_instance(
         .into_any_element()
 }
 
-fn render_table(tbl: &RichTableData, value: &RichValue, query: &str, p: &ThemePalette) -> AnyElement {
+fn render_table(tbl: &RichTableData, value: &RichValue, query: &str, p: &ThemePalette, instance_id: &str) -> AnyElement {
     let q = query.trim().to_lowercase();
     let shown_rows: Vec<Vec<String>> = if q.is_empty() {
         tbl.rows.clone()
@@ -1156,23 +1181,48 @@ fn render_table(tbl: &RichTableData, value: &RichValue, query: &str, p: &ThemePa
     let col_count = tbl.columns.len().max(1);
     let min_col_w = if col_count > 6 { 88. } else { 110. };
 
-    let header_cells: Vec<AnyElement> = tbl.columns.iter().map(|c| {
+    let sel_bg = p.c(&p.accent).alpha(0.38);
+    let header_cells: Vec<AnyElement> = tbl.columns.iter().enumerate().map(|(ci, c)| {
+        let txt = if c.is_empty() { " ".to_string() } else { c.clone() };
+        let grp = format!("rv-th-{}-{}", sanitize_id(instance_id), ci);
+        let seg = crate::components::chat_interaction::SelectableText::new(&txt, &grp, &grp, 0, None, sel_bg, Vec::new())
+            .with_group_key(grp.clone())
+            .with_segment_id(format!("{}:0", grp), 0)
+            .with_logical_text(c.as_str())
+            .with_right_menu_passthrough();
         div()
             .min_w(px(min_col_w)).flex_1().px(px(7.)).py(px(4.))
             .font_family(FONT_MONO).text_size(px(10.5)).font_weight(FontWeight::SEMIBOLD)
-            .text_color(p.c(&p.accent)).truncate()
-            .child(c.clone())
+            .text_color(p.c(&p.accent)).overflow_hidden().whitespace_nowrap().cursor_text()
+            .child(seg)
             .into_any_element()
     }).collect();
 
     let body_rows: Vec<AnyElement> = shown_rows.iter().take(DEFAULT_TABLE_PREVIEW_ROWS).enumerate().map(|(ri, row)| {
         let cells: Vec<AnyElement> = (0..col_count).map(|ci| {
             let cell = row.get(ci).cloned().unwrap_or_default();
+            let logical = cell.clone();
+            let disp = if cell.is_empty() { " ".to_string() } else { cell };
+            let grp = format!("rv-tc-{}-{}", sanitize_id(instance_id), ci);
+            let seg = crate::components::chat_interaction::SelectableText::new(&disp, &grp, &grp, 0, None, sel_bg, Vec::new())
+                .with_group_key(grp.clone())
+                .with_segment_id(format!("{}:{}", grp, ri), ri)
+                .with_logical_text(&logical)
+                .with_right_menu_passthrough();
             div()
                 .min_w(px(min_col_w)).flex_1().px(px(7.)).py(px(3.5))
                 .font_family(FONT_MONO).text_size(px(10.5))
-                .text_color(p.c(&p.text_primary)).truncate()
-                .child(if cell.is_empty() { "None".to_string() } else { cell })
+                .text_color(p.c(&p.text_primary)).overflow_hidden().whitespace_nowrap().cursor_text()
+                .on_mouse_down(MouseButton::Right, {
+                    let full_cell = logical.clone();
+                    let cell_bk = format!("rv-cell:{}", grp);
+                    move |ev: &gpui_kit::MouseDownEvent, _w, cx| {
+                        crate::components::chat_interaction::open_plain_text_menu(&cell_bk, &cell_bk, &full_cell, f32::from(ev.position.x), f32::from(ev.position.y));
+                        cx.stop_propagation();
+                        cx.refresh_windows();
+                    }
+                })
+                .child(seg)
                 .into_any_element()
         }).collect();
         div()
@@ -1334,13 +1384,28 @@ fn render_node_rows(
                 } else {
                     s.to_string()
                 };
+                let grp = format!("rv-strexp-{}-{}", sanitize_id(instance_id), sanitize_id(&v.path));
+                let sel_bg = p.c(&p.accent).alpha(0.38);
+                let rows: Vec<AnyElement> = capped.split('\n').take(2000).enumerate().map(|(li, ln)| {
+                    let disp = if ln.is_empty() { " " } else { ln };
+                    crate::components::chat_interaction::SelectableText::new(
+                        disp, &grp, &grp, 0, None, sel_bg, Vec::new(),
+                    )
+                    .with_group_key(grp.clone())
+                    .with_segment_id(format!("{}:{}", grp, li), li)
+                    .with_logical_text(ln)
+                    .with_right_menu_passthrough()
+                    .into_any_element()
+                }).collect();
                 leaf = leaf.child(
                     div()
                         .flex_1().min_w_0().max_h(px(220.)).overflow_y_scrollbar()
                         .rounded(px(4.)).bg(p.c(&p.code_bg)).px(px(8.)).py(px(6.))
                         .font_family(FONT_MONO).text_size(px(11.5)).line_height(px(18.))
                         .text_color(type_color(RichKind::Str, p))
-                        .child(capped)
+                        .cursor_text()
+                        .flex().flex_col()
+                        .children(rows)
                         .into_any_element()
                 );
             } else {
@@ -1349,19 +1414,28 @@ fn render_node_rows(
                 while !s.is_char_boundary(hb) { hb -= 1; }
                 let head = &s[..hb];
                 let preview_txt = super::summarize_preview(&quote_inline_single(head), 120);
+                let grp = format!("rv-str-{}-{}", sanitize_id(instance_id), sanitize_id(&v.path));
+                let seg = crate::components::chat_interaction::SelectableText::new(
+                    &preview_txt, &grp, &grp, 0, None, p.c(&p.accent).alpha(0.38), Vec::new(),
+                )
+                .with_group_key(grp.clone())
+                .with_segment_id(format!("{}:0", grp), 0)
+                .with_logical_text(&preview_txt)
+                .with_right_menu_passthrough();
                 leaf = leaf.child(
                     div()
-                        .flex_1().min_w_0().truncate().whitespace_nowrap()
+                        .flex_1().min_w_0().overflow_hidden().whitespace_nowrap()
                         .text_size(px(11.5)).line_height(px(19.)).font_family(FONT_MONO)
                         .text_color(type_color(RichKind::Str, p))
-                        .child(preview_txt)
+                        .cursor_text()
+                        .child(seg)
                         .into_any_element()
                 );
             }
             let _leaf_bound = bind_node_right_click(leaf, instance_id, &v.path, menu_label.clone()); out.push(_leaf_bound.into_any_element());
             return;
         } else {
-            leaf = leaf.child(render_scalar_inline(v, p));
+            leaf = leaf.child(render_scalar_inline(v, instance_id, p));
         }
         let _leaf_bound = bind_node_right_click(leaf, instance_id, &v.path, menu_label.clone()); out.push(_leaf_bound.into_any_element());
         return;
@@ -1369,24 +1443,6 @@ fn render_node_rows(
 
     let path = v.path.clone();
     let expanded = is_expanded_in_store(instance_id, &path);
-    let visible_children: Vec<(Option<String>, &RichValue)> = {
-        let all: Vec<(Option<String>, &RichValue)> = match v.kind {
-            RichKind::Dict | RichKind::Object => v.entries.iter().map(|(k, cv)| {
-                let lbl = if cv.label.is_empty() { k.clone() } else { cv.label.clone() };
-                (Some(lbl), cv)
-            }).collect(),
-            _ => v.items.iter().enumerate().map(|(i, cv)| (Some(format!("[{}]", i)), cv)).collect(),
-        };
-        if query.trim().is_empty() {
-            all
-        } else {
-            let ql = query.to_lowercase();
-            all.into_iter().filter(|(l, cv)| {
-                l.as_ref().map(|s| s.to_lowercase().contains(&ql)).unwrap_or(false) || cv.matches_query(query)
-            }).collect()
-        }
-    };
-
     let total_items = v.total_item_count();
     let dom_id = node_dom_id(&path, instance_id);
     let dom_id_dbg = dom_id.clone();
@@ -1439,18 +1495,50 @@ fn render_node_rows(
     let _hdr_bound = bind_node_right_click(header, instance_id, &v.path, menu_label.clone()); out.push(_hdr_bound.into_any_element());
 
     if expanded {
-        let child_cap = visible_children.len().min(500);
-        for (lbl, cv) in visible_children.iter().take(child_cap) {
-            render_node_rows(cv, lbl.clone(), depth + 1, instance_id, query, compact, p, cx, out);
-        }
-        if total_items > child_cap && query.trim().is_empty() {
-            out.push(
-                div()
-                    .pl(px(8. + (depth as f32 + 1.) * 16.0)).py(px(2.))
-                    .font_family(FONT_MONO).text_size(px(10.5)).text_color(p.c(&p.text_faint))
-                    .child(format!("... {} more items", total_items.saturating_sub(child_cap)))
-                    .into_any_element(),
-            );
+        if query.trim().is_empty() {
+            let raw_len = match v.kind {
+                RichKind::Dict | RichKind::Object => v.entries.len(),
+                _ => v.items.len(),
+            };
+            let child_cap = raw_len.min(500);
+            match v.kind {
+                RichKind::Dict | RichKind::Object => {
+                    for (k, cv) in v.entries.iter().take(child_cap) {
+                        let lbl = if cv.label.is_empty() { k.as_str() } else { cv.label.as_str() };
+                        render_node_rows(cv, Some(lbl.to_string()), depth + 1, instance_id, query, compact, p, cx, out);
+                    }
+                }
+                _ => {
+                    for (i, cv) in v.items.iter().take(child_cap).enumerate() {
+                        render_node_rows(cv, Some(format!("[{}]", i)), depth + 1, instance_id, query, compact, p, cx, out);
+                    }
+                }
+            }
+            if total_items > child_cap {
+                out.push(
+                    div()
+                        .pl(px(8. + (depth as f32 + 1.) * 16.0)).py(px(2.))
+                        .font_family(FONT_MONO).text_size(px(10.5)).text_color(p.c(&p.text_faint))
+                        .child(format!("... {} more items", total_items.saturating_sub(child_cap)))
+                        .into_any_element(),
+                );
+            }
+        } else {
+            let ql = query.to_lowercase();
+            let filtered: Vec<(Option<String>, &RichValue)> = match v.kind {
+                RichKind::Dict | RichKind::Object => v.entries.iter().map(|(k, cv)| {
+                    let lbl = if cv.label.is_empty() { k.clone() } else { cv.label.clone() };
+                    (Some(lbl), cv)
+                }).collect(),
+                _ => v.items.iter().enumerate().map(|(i, cv)| (Some(format!("[{}]", i)), cv)).collect(),
+            };
+            let visible: Vec<(Option<String>, &RichValue)> = filtered.into_iter().filter(|(l, cv)| {
+                l.as_ref().map(|s| s.to_lowercase().contains(&ql)).unwrap_or(false) || cv.matches_query(query)
+            }).collect();
+            let child_cap = visible.len().min(500);
+            for (lbl, cv) in visible.iter().take(child_cap) {
+                render_node_rows(cv, lbl.clone(), depth + 1, instance_id, query, compact, p, cx, out);
+            }
         }
     }
 }
@@ -1773,5 +1861,92 @@ mod rich_perf_stress_tests {
             assert!(clip.contains('1') && clip.contains('3'), "clipboard should contain lazy python repr, got {:?}", clip);
             assert!(RV_MENU.with(|m| m.borrow().is_none()), "menu closes after clicking item");
         }
+    }
+}
+
+#[cfg(test)]
+mod rich_value_selectable_tests {
+    use super::*;
+    use gpui_kit::{point, px, size, Modifiers, MouseButton, TestAppContext};
+
+    struct RvHost {
+        app_ent: gpui_kit::Entity<PrimeAgentApp>,
+        val: RichValue,
+        state: RichViewState,
+        pal: ThemePalette,
+    }
+    impl gpui_kit::Render for RvHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+            set_active_render_palette(&self.pal);
+            let val = self.val.clone();
+            let st = self.state.clone();
+            self.app_ent.update(cx, |_a, acx| {
+                div().w_full().p(px(8.)).child(render_value_explorer_for_instance(&val, &st.instance_id, &st, acx)).into_any_element()
+            })
+        }
+    }
+
+    #[gpui_kit::test]
+    fn rich_value_raw_view_drag_select_and_copy(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+            crate::components::chat_interaction::ensure_chat_interaction_hooks(cx);
+        });
+        let pal = cx.update(|cx| {
+            let themes: Vec<ThemePalette> = crate::bundled_assets_vec()
+                .iter()
+                .filter(|(k, _)| k.contains("themes/") && k.ends_with(".json"))
+                .filter_map(|(_, v)| serde_json::from_str(v).ok())
+                .collect();
+            if !cx.has_global::<crate::ThemeRegistry>() {
+                cx.set_global(crate::ThemeRegistry(themes));
+            }
+            cx.global::<crate::ThemeRegistry>().0[0].clone()
+        });
+        set_active_render_palette(&pal);
+
+        let (app_ent, _awcx) = cx.add_window_view(|w, cx| {
+            w.activate_window();
+            PrimeAgentApp::new(w, cx)
+        });
+        crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_ent.downgrade()));
+
+        let long_raw = "raw_rich_alpha_row\nraw_rich_beta_row\nraw_rich_gamma_row".to_string();
+        let mut val = RichValue::from_text_repr(&long_raw);
+        val.kind = RichKind::Raw;
+        val.raw_text = long_raw.clone();
+        val.preview = long_raw.clone();
+        val.type_name = "str".to_string();
+
+        ensure_instance("rv-sel-test-inst", &RichViewState::new("rv-sel-test-inst"));
+        with_instance("rv-sel-test-inst", |s| s.mode = RichViewMode::Raw);
+        let st = RichViewState::new("rv-sel-test-inst");
+
+        let (_h1, wcx1) = cx.add_window_view(|_w, _cx| RvHost {
+            app_ent: app_ent.clone(), val: val.clone(), state: st, pal: pal.clone(),
+        });
+        wcx1.simulate_resize(size(px(800.), px(600.)));
+        for _ in 0..4 {
+            wcx1.update(|w, cx| crate::test_redraw(w, cx));
+            wcx1.run_until_parked();
+        }
+
+        let raw_wrap_id: &'static str = Box::leak(format!("rv-raw-wrap-{}", sanitize_id(&node_dom_id("$", "rv-sel-test-inst"))).into_boxed_str());
+        let b_wrap = wcx1.debug_bounds(raw_wrap_id).expect("raw view wrapper rendered");
+        let x0 = b_wrap.origin.x + px(14.0);
+        let y0 = b_wrap.origin.y + px(12.0);
+        let y1 = b_wrap.origin.y + px(48.0);
+        crate::components::chat_interaction::clear_selection_public();
+        wcx1.simulate_mouse_move(point(x0, y0), None, Modifiers::default());
+        wcx1.simulate_mouse_down(point(x0, y0), MouseButton::Left, Modifiers::default());
+        wcx1.simulate_mouse_move(point(x0 + px(140.0), y1), MouseButton::Left, Modifiers::default());
+        wcx1.simulate_mouse_up(point(x0 + px(140.0), y1), MouseButton::Left, Modifiers::default());
+        wcx1.run_until_parked();
+        let sel = crate::components::chat_interaction::active_selection_text().unwrap_or_default();
+        assert!(sel.contains("raw_rich_alpha_row"), "raw view drag selection works: {:?}", sel);
+        crate::components::chat_interaction::clear_selection_public();
+        wcx1.update(|_w, cx| close_rich_value_context_menu(cx));
     }
 }

@@ -913,10 +913,14 @@ pub(crate) fn resolve_code_cell_open(
             }
         } else {
             st.closed_explicitly = false;
-            st.full_code = false;
+            // Preserve explicit full_code choice (user clicked "show all N lines"); collapse paths clear it explicitly.
         }
         st.last_c_expanded = explicit_expanded_prop;
-        map.insert(card_key.to_string(), st);
+        if let Some(slot) = map.get_mut(card_key) {
+            *slot = st;
+        } else {
+            map.insert(card_key.to_string(), st);
+        }
         st
     })
 }
@@ -1136,12 +1140,45 @@ pub(crate) fn code_cell_receipt_preview(stdout: &str, result: &str, stderr: &str
 /// - Default expanded mode (`code_expanded_by_default() == true`): code preview shown by default.
 ///   Collapsing the code shows a receipt row whose click toggles output.
 /// Cards listed in `app.expanded_blocks` always force both code and output open.
+pub(crate) struct CodeCellRefProps<'a> {
+    pub card_key: &'a str,
+    pub session_idx: usize,
+    pub code: &'a str,
+    pub status: &'a str,
+    pub duration: &'a str,
+    pub result: &'a str,
+    pub stdout: &'a str,
+    pub stderr: &'a str,
+    pub expanded: bool,
+    pub persistent_vars: &'a [String],
+}
+
 pub fn code_cell_card(
     p: &ThemePalette,
     c: &CodeCellProps,
     cx: &mut gpui_kit::Context<PrimeAgentApp>,
 ) -> impl IntoElement {
-    let card_key = c.card_key.clone();
+    let r = CodeCellRefProps {
+        card_key: c.card_key.as_str(),
+        session_idx: c.session_idx,
+        code: c.code.as_str(),
+        status: c.status.as_str(),
+        duration: c.duration.as_str(),
+        result: c.result.as_str(),
+        stdout: c.stdout.as_str(),
+        stderr: c.stderr.as_str(),
+        expanded: c.expanded,
+        persistent_vars: c.persistent_vars.as_slice(),
+    };
+    code_cell_card_ref(p, &r, cx)
+}
+
+pub(crate) fn code_cell_card_ref(
+    p: &ThemePalette,
+    c: &CodeCellRefProps<'_>,
+    cx: &mut gpui_kit::Context<PrimeAgentApp>,
+) -> gpui_kit::Div {
+    let card_key = c.card_key.to_string();
     let weak_app_for_code = cx.weak_entity();
     let session_idx_for_block = c.session_idx;
     let toggle_key = card_key.clone();
@@ -1161,17 +1198,18 @@ pub fn code_cell_card(
 
     let chevron = if code_open { "chevron-down" } else { "chevron-right" };
 
-    let (status_icon, status_color) = match c.status.as_str() {
+    let (status_icon, status_color) = match c.status {
         "ok" => ("check", p.c(&p.success)),
         "running" => ("clock", p.c(&p.running)),
         "error" => ("x", p.c(&p.error)),
         _ => ("circle", p.c(&p.text_faint)),
     };
 
-    let non_empty_lines = c.code.lines().filter(|l| !l.trim().is_empty()).count();
     let has_any_output = !c.stdout.trim().is_empty() || !c.result.trim().is_empty() || !c.stderr.trim().is_empty();
-    let code_summary = code_cell_code_summary(&c.code, has_any_output, &c.status);
-    let output_brief = code_cell_output_brief(&c.stdout, &c.result, &c.stderr, &c.status);
+    let meta = crate::components::markdown::chat_history_cache::code_summary_and_lines_cached(c.code, c.status, has_any_output, code_default);
+    let code_summary = meta.0.clone();
+    let non_empty_lines = meta.1;
+    let output_brief = code_cell_output_brief(c.stdout, c.result, c.stderr, c.status);
 
     // Primary row action:
     // - Default collapsed mode: toggle code + output together.
@@ -1301,7 +1339,7 @@ pub fn code_cell_card(
             div()
                 .flex_shrink_0()
                 .text_color(p.c(&p.text_faint))
-                .child(c.duration.clone()),
+                .child(c.duration.to_string()),
         );
     }
     toolbar = toolbar.child(meta);
@@ -1367,7 +1405,7 @@ pub fn code_cell_card(
                             .text_size(px(11.5)).line_height(px(18.)).font_family(MONO_FONT)
                             .child(inline_interactive_code_line(
                                 &l,
-                                &c.persistent_vars,
+                                c.persistent_vars,
                                 c.session_idx,
                                 &card_key,
                                 code_row_idx,
@@ -1390,17 +1428,23 @@ pub fn code_cell_card(
                             .overflow_hidden()
                             .text_color(p.c(&p.accent))
                             .hover(|s| s.bg(p.c(&p.bg_hover)))
-                            .on_mouse_down(gpui_kit::MouseButton::Left, move |_ev, _w, cx| {
+                            .on_mouse_down(gpui_kit::MouseButton::Left, |_ev, _w, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(move |_ev, _w, cx: &mut gpui_kit::App| {
                                 CODE_CELL_SPLIT_OPEN.with(|m| {
                                     let mut st = m.borrow_mut().get(&ck_more).copied().unwrap_or_else(|| CodeCellOpenState::from_default(cd_open));
                                     st.code_open = true;
                                     st.full_code = true;
                                     st.code_explicit = true;
+                                    st.closed_explicitly = false;
                                     m.borrow_mut().insert(ck_more.clone(), st);
                                 });
                                 let _ = more_count;
                                 cx.refresh_windows();
-                                cx.stop_propagation();
+                                if let Some(app_ent) = crate::MAIN_APP.with(|m| m.borrow().as_ref().and_then(|h| h.upgrade())) {
+                                    let _ = app_ent.update(cx, |_app, acx| { acx.notify(); });
+                                }
                             })
                             .child(lbl_more),
                     );
@@ -1457,7 +1501,7 @@ pub fn code_cell_card(
             }
             std::borrow::Cow::Owned(s)
         } else {
-            std::borrow::Cow::Borrowed(c.stdout.as_str())
+            std::borrow::Cow::Borrowed(c.stdout)
         };
         let stdout_ref = cleaned_stdout.as_ref();
         let has_stdout = !stdout_ref.trim().is_empty();
@@ -1465,7 +1509,7 @@ pub fn code_cell_card(
         let has_stderr = !c.stderr.trim().is_empty();
 
         if has_stdout {
-            let a_stdout = crate::components::rich_value::analyze_stdout(stdout_ref);
+            let a_stdout = crate::components::markdown::chat_history_cache::analyze_stdout_cached(stdout_ref);
             let has_rich_segments = a_stdout.segments.iter().any(|seg| matches!(seg, crate::components::rich_value::OutputSegment::Rich { .. }));
             let stdout_raw = stdout_raw_mode(&card_key);
             let stdout_expanded = stdout_full_expanded(&card_key);
@@ -1621,7 +1665,7 @@ pub fn code_cell_card(
         let result_dup_in_stdout = has_stdout && !res_trim.is_empty()
             && (res_trim == out_trim || out_trim.contains(res_trim));
         if has_result && !result_dup_in_stdout {
-            let rv = crate::components::rich_value::RichValue::from_text_repr(&c.result);
+            let rv = crate::components::markdown::chat_history_cache::rich_result_cached(c.result);
             if rv.is_structured() {
                 let rv_state = crate::components::rich_value::RichViewState::new(format!("cell-res-{}", card_key));
                 out_col = out_col.child(crate::components::rich_value::render_rich_value(&rv, &rv_state, cx));
@@ -1635,7 +1679,7 @@ pub fn code_cell_card(
                     .border_color(p.c(&p.border_subtle))
                     .p(px(8.))
                     .child(render_selectable_plain_text(
-                        &c.result,
+                        c.result,
                         &format!("{}:result", card_key),
                         &card_key,
                         session_idx_for_block,
@@ -1676,7 +1720,17 @@ pub fn code_cell_card(
                             .flex_1()
                             .min_w_0()
                             .w_full()
-                            .child(c.stderr.trim_end_matches('\n').to_string()),
+                            .cursor_text()
+                            .child(selectable_plain_lines(
+                                c.stderr,
+                                &format!("{}:stderr", card_key),
+                                &card_key,
+                                &format!("{}:stderr", card_key),
+                                session_idx_for_block,
+                                700_000,
+                                p.c(&p.accent).alpha(0.38),
+                                p.c(&p.diff_del_text),
+                            )),
                     ),
             );
         }
@@ -1702,7 +1756,7 @@ pub fn code_cell_card(
         let preview_text = if !output_brief.is_empty() {
             output_brief.clone()
         } else {
-            code_cell_receipt_preview(&c.stdout, &c.result, &c.stderr, &c.status)
+            code_cell_receipt_preview(c.stdout, c.result, c.stderr, c.status)
         };
         let receipt_chev = if code_open { "chevron-down" } else { "chevron-right" };
         let toggle_key_r = receipt_key.clone();
@@ -1768,6 +1822,10 @@ pub fn code_cell_card(
             );
 
         if !summary_r.is_empty() {
+            let receipt_src = if !c.result.trim().is_empty() { c.result }
+                else if !c.stderr.trim().is_empty() { c.stderr }
+                else { c.stdout };
+            let receipt_full = crate::components::markdown::chat_history_cache::shared_block_text(receipt_src);
             receipt = receipt.child(
                 div()
                     .flex_1()
@@ -1777,6 +1835,15 @@ pub fn code_cell_card(
                     .text_ellipsis()
                     .font_family(MONO_FONT)
                     .text_color(p.c(&p.text_secondary))
+                    .on_mouse_down(gpui_kit::MouseButton::Right, {
+                        let full = receipt_full.clone();
+                        let bk = format!("{}:receipt", card_key);
+                        move |ev: &gpui_kit::MouseDownEvent, _w, cx| {
+                            crate::components::chat_interaction::open_plain_text_menu(&bk, &bk, &full, f32::from(ev.position.x), f32::from(ev.position.y));
+                            cx.stop_propagation();
+                            cx.refresh_windows();
+                        }
+                    })
                     .child(summary_r),
             );
         }
@@ -1801,7 +1868,7 @@ pub fn code_cell_card(
                     .font_family(MONO_FONT)
                     .text_size(px(10.))
                     .text_color(p.c(&p.text_faint))
-                    .child(c.duration.clone()),
+                    .child(c.duration.to_string()),
             );
         }
 
@@ -1903,6 +1970,10 @@ fn selectable_plain_lines(
     let trimmed = text.trim_matches('\n');
     let body = if trimmed.is_empty() { text } else { trimmed };
     let mut col = div()
+        .debug_selector({
+            let bk = block_key.to_string();
+            move || format!("stdout-selectable-block-{}", bk)
+        })
         .w_full()
         .min_w_0()
         .flex()
@@ -1910,15 +1981,18 @@ fn selectable_plain_lines(
         .font_family(MONO_FONT)
         .text_size(px(11.))
         .line_height(px(17.))
-        .text_color(text_color);
+        .text_color(text_color)
+        .cursor_text();
     const MAX_PLAIN_LINES: usize = 2000;
     let total_lines = body.split('\n').count();
-    for (li, line) in body.split('\n').take(MAX_PLAIN_LINES).enumerate() {
+    for (li, raw_ln) in body.split('\n').take(MAX_PLAIN_LINES).enumerate() {
+        let line = raw_ln.trim_end_matches('\r');
         let display = if line.is_empty() { " ".to_string() } else { line.to_string() };
         let seg_id = format!("stdout-seg:{}:{}", block_key, ord_start + li);
         let sel = crate::components::chat_interaction::SelectableText::new(
             &display, block_key, leaf_id, session_idx, None, sel_bg, Vec::new(),
         )
+        .with_plain_menu(true)
         .with_group_key(group_key.to_string())
         .with_segment_id(seg_id, ord_start + li)
         .with_logical_text(line);
@@ -1939,10 +2013,18 @@ fn selectable_plain_lines(
                 .w_full()
                 .min_h(px(17.))
                 .text_color(text_color)
-                .child(format!("... (showing first {} of {} lines; collapse/expand or copy to inspect the rest)", MAX_PLAIN_LINES, total_lines)),
+                .child(format!("... (showing first {} of {} lines; right-click Copy All for full text)", MAX_PLAIN_LINES, total_lines)),
         );
     }
-    col
+    let bk_menu = block_key.to_string();
+    let lid_menu = leaf_id.to_string();
+    let full_menu = text.to_string();
+    col.on_mouse_down(gpui_kit::MouseButton::Right, move |ev: &gpui_kit::MouseDownEvent, _w, cx| {
+        let t = crate::components::chat_interaction::group_logical_text(&bk_menu).unwrap_or_else(|| full_menu.clone());
+        crate::components::chat_interaction::open_plain_text_menu(&lid_menu, &bk_menu, &t, f32::from(ev.position.x), f32::from(ev.position.y));
+        cx.stop_propagation();
+        cx.refresh_windows();
+    })
 }
 
 fn render_selectable_plain_text(
@@ -2407,6 +2489,24 @@ mod inline_output_tests {
     }
 
     #[test]
+
+    #[test]
+    fn user_full_code_show_all_is_not_reset_by_default_collapse_prop() {
+        let key = format!("test-full-code-persist-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        // Initial default collapsed
+        let s0 = resolve_code_cell_open(&key, false, false);
+        assert!(!s0.full_code);
+        // User clicks "show all N lines": explicit full_code = true
+        super::set_code_cell_code_open(&key, false, true, true);
+        for _ in 0..5 {
+            let s = resolve_code_cell_open(&key, false, false);
+            assert!(s.code_open && s.full_code, "full_code must persist across renders once user expands all lines");
+        }
+        super::set_code_cell_code_open(&key, false, false, false);
+        let s_after = resolve_code_cell_open(&key, false, false);
+        assert!(!s_after.full_code && !s_after.code_open);
+        super::CODE_CELL_SPLIT_OPEN.with(|m| { m.borrow_mut().remove(&key); });
+    }
     fn resolve_code_cell_open_separates_modes_and_forces_explicit_expanded() {
         // Clean keys unique to this test
         let k1 = "test-cell-open-mode-collapsed-default";

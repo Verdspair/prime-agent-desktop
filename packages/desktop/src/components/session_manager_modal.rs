@@ -579,7 +579,8 @@ fn render_session_manager_impl(
         .flex_col()
         .gap(px(12.))
         .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Right, |_ev, _w, cx| cx.stop_propagation());
+        .on_mouse_down(MouseButton::Right, |_ev, _w, cx| cx.stop_propagation())
+        .on_scroll(|_ev, _w, cx| cx.stop_propagation());
 
     let header_icon = match view {
         SessionManagerView::StatsLoading | SessionManagerView::Details => "sliders",
@@ -1532,5 +1533,196 @@ pub fn handle_session_mgmt_rpc_result(
             }
         }
         _ => {}
+    }
+}
+
+
+#[cfg(all(test, feature = "test-support"))]
+mod session_list_perf_tests {
+    use super::*;
+    use crate::components::trace_panel::trace_list_virtual::{self, LoweredFilterCache};
+    use gpui_kit::{Modifiers, Render, ScrollDelta, ScrollEvent, ScrollHandle, ScrollSource, TestAppContext, TouchPhase, point, px};
+    use std::sync::Arc;
+
+    struct SessionListHost {
+        titles: Arc<Vec<String>>,
+        haystacks: Arc<Vec<String>>,
+        query: String,
+        p: crate::theme::ThemePalette,
+        scroll: ScrollHandle,
+        cache: LoweredFilterCache,
+        fh: gpui_kit::FocusHandle,
+    }
+
+    thread_local! {
+        static SL_SELECTED: Cell<usize> = const { Cell::new(0) };
+        static SL_LAST_RENDERED: Cell<usize> = const { Cell::new(0) };
+        static SL_OPENED_IDX: Cell<Option<usize>> = const { Cell::new(None) };
+        static SL_FH: RefCell<Option<gpui_kit::FocusHandle>> = const { RefCell::new(None) };
+    }
+
+    const SL_ROW_H: f32 = 32.0;
+    const SL_VIEWPORT_H: f32 = 320.0;
+
+    impl Render for SessionListHost {
+        fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let indices = self.cache.get(&self.haystacks, 1, &self.query);
+            let total = indices.len();
+            let cur = SL_SELECTED.with(|s| s.get()).min(total.saturating_sub(1));
+            SL_SELECTED.with(|s| s.set(cur));
+            trace_list_virtual::ensure_row_visible(&self.scroll, cur, SL_VIEWPORT_H, SL_ROW_H, total);
+            let off = (-f32::from(self.scroll.offset().y)).max(0.0);
+            let (start, end) = trace_list_virtual::visible_range(off, SL_VIEWPORT_H, SL_ROW_H, total, 8);
+            SL_LAST_RENDERED.with(|c| c.set(end - start));
+
+            let mut spacer = div().w_full().relative().h(px(total as f32 * SL_ROW_H));
+            for display_idx in start..end {
+                let orig_idx = indices[display_idx];
+                let is_sel = display_idx == cur;
+                let row = div()
+                    .id(SharedString::from(format!("sm-list-row-{}", display_idx)))
+                    .debug_selector(move || format!("sm-list-row-bounds-{}", display_idx))
+                    .absolute()
+                    .left(px(0.))
+                    .right(px(0.))
+                    .top(px(display_idx as f32 * SL_ROW_H))
+                    .h(px(SL_ROW_H))
+                    .cursor_pointer()
+                    .bg(if is_sel { self.p.c(&self.p.bg_selected) } else { self.p.c(&self.p.bg_card) })
+                    .child(self.titles[orig_idx].clone())
+                    .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                        SL_OPENED_IDX.with(|o| o.set(Some(orig_idx)));
+                        cx.stop_propagation();
+                    }));
+                spacer = spacer.child(row);
+            }
+
+            let handle = self.scroll.clone();
+            let cur_sel = cur;
+            let total_for_keys = total;
+            let fh = self.fh.clone();
+            div()
+                .w(px(480.))
+                .h(px(SL_VIEWPORT_H))
+                .flex()
+                .flex_col()
+                .track_focus(&fh)
+                .capture_key_down(move |ev, _w, cx| {
+                    match ev.keystroke.key.as_str() {
+                        "down" => {
+                            SL_SELECTED.with(|s| s.set(trace_list_virtual::move_selection(cur_sel, 1, total_for_keys)));
+                        }
+                        "up" => {
+                            SL_SELECTED.with(|s| s.set(trace_list_virtual::move_selection(cur_sel, -1, total_for_keys)));
+                        }
+                        "enter" => {
+                            SL_OPENED_IDX.with(|o| o.set(Some(cur_sel)));
+                        }
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                    cx.refresh_windows();
+                })
+                .child(
+                    div()
+                        .id("sm-list-test-viewport")
+                        .debug_selector(|| "sm-list-test-viewport".to_string())
+                        .w_full()
+                        .h(px(SL_VIEWPORT_H))
+                        .overflow_y_scroll()
+                        .track_scroll(&handle)
+                        .on_scroll(|_ev, _w, cx| cx.stop_propagation())
+                        .child(spacer),
+                )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn session_manager_3000_sessions_filter_cache_virtualization_and_keys(cx: &mut TestAppContext) {
+        cx.update(|app_cx| {
+            crate::load_fonts_for_test(app_cx);
+            crate::register_test_assets(app_cx);
+            gpui_kit::init(app_cx);
+            if !app_cx.has_global::<crate::ThemeRegistry>() {
+                let themes: Vec<crate::theme::ThemePalette> = crate::bundled_assets_vec()
+                    .iter()
+                    .filter(|(k, _)| k.contains("themes/") && k.ends_with(".json"))
+                    .filter_map(|(_, v)| serde_json::from_str(v).ok())
+                    .collect();
+                app_cx.set_global(crate::ThemeRegistry(themes));
+            }
+        });
+        let p = cx.update(|app_cx| crate::ThemeRegistry::preset_list(app_cx).into_iter().next().unwrap());
+        let titles: Arc<Vec<String>> = Arc::new((0..3000).map(|i| format!("Session {:04} {}", i, if i % 2 == 0 { "even" } else { "odd" })).collect());
+        let haystacks: Arc<Vec<String>> = Arc::new(titles.iter().map(|s| s.to_lowercase()).collect());
+
+        // Pure filter cache reuse check.
+        let mut fc = LoweredFilterCache::default();
+        let f1 = fc.get(&haystacks, 42, "Even");
+        let f2 = fc.get(&haystacks, 42, "even");
+        assert!(Arc::ptr_eq(&f1, &f2), "case-insensitive identical query reuses cache");
+        assert_eq!(f1.len(), 1500);
+        assert_eq!(fc.compute_count, 1);
+
+        SL_SELECTED.with(|s| s.set(0));
+        SL_LAST_RENDERED.with(|c| c.set(0));
+        SL_OPENED_IDX.with(|o| o.set(None));
+
+        let scroll = ScrollHandle::new();
+        let (_ent, wcx) = cx.add_window_view({
+            let p = p.clone();
+            let scroll = scroll.clone();
+            move |_w, cx_app| {
+                let fh = cx_app.focus_handle();
+                SL_FH.with(|c| *c.borrow_mut() = Some(fh.clone()));
+                SessionListHost { titles, haystacks, query: String::new(), p, scroll: scroll.clone(), cache: LoweredFilterCache::default(), fh }
+            }
+        });
+        wcx.simulate_resize(gpui_kit::size(px(800.), px(600.)));
+        for _ in 0..3 {
+            wcx.update(|w, cx| crate::test_redraw(w, cx));
+            wcx.run_until_parked();
+        }
+
+        let rendered = SL_LAST_RENDERED.with(|c| c.get());
+        assert!(rendered > 0 && rendered <= 40, "3000 sessions must instantiate <=40 rows, got {}", rendered);
+        assert!(wcx.debug_bounds("sm-list-row-bounds-0").is_some());
+        assert!(wcx.debug_bounds("sm-list-row-bounds-2999").is_none());
+
+        // Focus list and press Down 150 times: selection advances, window follows, row 150 rendered & reachable.
+        // Click container first to focus, then capture_key_down on focused list root.
+        wcx.debug_bounds("sm-list-test-viewport").expect("list viewport bounds");
+        let fh = SL_FH.with(|c| c.borrow().clone().unwrap());
+        wcx.update(|w, cx_app| fh.focus(w, cx_app));
+        for _ in 0..3 {
+            wcx.update(|w, cx_app| crate::test_redraw(w, cx_app));
+            wcx.run_until_parked();
+        }
+        for _ in 0..150 {
+            wcx.simulate_keystrokes("down");
+        }
+        wcx.run_until_parked();
+        for _ in 0..3 {
+            wcx.update(|w, cx_app| crate::test_redraw(w, cx_app));
+            wcx.run_until_parked();
+        }
+        assert_eq!(SL_SELECTED.with(|s| s.get()), 150, "150 Down keys move selection to index 150");
+        assert!(wcx.debug_bounds("sm-list-row-bounds-150").is_some(), "selected row 150 is rendered in virtual window");
+        wcx.simulate_keystrokes("up");
+        wcx.run_until_parked();
+        assert_eq!(SL_SELECTED.with(|s| s.get()), 149);
+        wcx.simulate_keystrokes("enter");
+        wcx.run_until_parked();
+        assert_eq!(SL_OPENED_IDX.with(|o| o.get()), Some(149));
+
+        // Clicking a visible row triggers open with original index.
+        let b5 = wcx.debug_bounds("sm-list-row-bounds-150");
+        assert!(b5.is_some());
+        let _ = (Modifiers::default(), ScrollDelta::Lines(point(0.0, -1.0)), TouchPhase::Moved, ScrollSource::Pointer, ScrollEvent { position: point(px(0.), px(0.)), delta: ScrollDelta::Lines(point(0.0, -1.0)), modifiers: Modifiers::default(), touch_phase: TouchPhase::Moved, source: ScrollSource::Pointer });
+        let b_click = b5.unwrap();
+        wcx.simulate_click(b_click.center(), Modifiers::default());
+        wcx.run_until_parked();
+        assert_eq!(SL_OPENED_IDX.with(|o| o.get()), Some(150), "clicking visible row triggers open with original index");
+        assert!(f32::from(scroll.offset().y) < -1000.0, "list must have scrolled down to selection");
     }
 }

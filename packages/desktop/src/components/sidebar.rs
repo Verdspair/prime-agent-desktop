@@ -1971,7 +1971,8 @@ fn render_header(
         .cursor_pointer()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .justify_center()
+        .gap_1p5()
         .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
             cx.stop_propagation();
         })
@@ -3791,6 +3792,7 @@ pub fn render_sidebar(
         .flex_1()
         .w_full()
         .min_h_0()
+        .on_scroll(|_ev, _w, cx| { cx.stop_propagation(); })
         .overflow_hidden()
         .flex()
         .flex_col()

@@ -247,6 +247,7 @@ impl BridgeController {
     }
 
     pub fn register_session_index(&self, idx: usize, sid: &str) {
+        crate::components::queue_panel::note_slot_session_id(idx, sid);
         if let Ok(mut map) = self.session_ids.lock() {
             map.insert(idx, sid.to_string());
         }
@@ -709,32 +710,103 @@ fn diff_value_to_block(v: &Value, fallback_file: &str) -> Option<Block> {
     Some(Block::DiffCard { file, adds, dels, lines })
 }
 
+pub(crate) fn push_image_values_for_state(blocks: &mut Vec<Block>, images: &[Value], caption_prefix: &str) {
+    push_image_values(blocks, images, caption_prefix);
+}
+
+fn normalized_block_image_path(p: &str) -> String {
+    crate::protocol::normalized_image_path(p)
+}
+
+fn push_unique_image_card(
+    blocks: &mut Vec<Block>,
+    path: String,
+    caption: String,
+    dimensions: String,
+) {
+    let norm = normalized_block_image_path(&path);
+    if norm.is_empty() {
+        return;
+    }
+    // Idempotency window: only the trailing run of ImageCards (the current image
+    // strip after the last text/code/thinking block). A new cell or text block
+    // between two executions resets the strip, so separate runs still render.
+    // Caption is intentionally ignored: AppendImage ("Attachment") and UpsertTool
+    // ("Tool image") pushing the same image into one strip must collapse to one.
+    let tail_dup = blocks
+        .iter()
+        .rev()
+        .take_while(|b| matches!(b, Block::ImageCard { .. }))
+        .any(|b| match b {
+            Block::ImageCard { path: existing_p, .. } => {
+                normalized_block_image_path(existing_p) == norm
+            }
+            _ => false,
+        });
+    if !tail_dup {
+        blocks.push(Block::ImageCard {
+            path,
+            caption: if caption.is_empty() { "Image output".into() } else { caption },
+            dimensions,
+        });
+    }
+}
+
 fn push_image_values(blocks: &mut Vec<Block>, images: &[Value], caption_prefix: &str) {
+    let mut seen_in_batch = std::collections::HashSet::new();
     for img in images {
-        if let Some(p) = img.get("path").and_then(Value::as_str) {
-            let has_data = img.get("dataBase64").and_then(Value::as_str).or_else(|| img.get("data").and_then(Value::as_str)).is_some();
-            if has_data || std::path::Path::new(p).exists() {
-                if !has_data {
-                    let caption = img.get("caption").and_then(Value::as_str).unwrap_or(caption_prefix).to_string();
-                    blocks.push(Block::ImageCard { path: p.to_string(), caption: if caption.is_empty() { "Image output".into() } else { caption }, dimensions: img.get("mimeType").and_then(Value::as_str).unwrap_or("").to_string() });
-                    continue;
-                }
-            }
-        }
-        let b64 = img.get("dataBase64").and_then(Value::as_str).or_else(|| img.get("data").and_then(Value::as_str));
+        let b64 = img
+            .get("dataBase64")
+            .or_else(|| img.get("data"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
         let mime = img.get("mimeType").and_then(Value::as_str).unwrap_or("image/png");
+        let caption = img
+            .get("caption")
+            .and_then(Value::as_str)
+            .unwrap_or(caption_prefix)
+            .to_string();
+
+        // Base64-bearing images: materialize deterministically to hash-named file so
+        // identical payloads from details vs content vs path produce one path key.
         if let Some(data) = b64 {
-            if let Some(path) = materialize_base64_image(mime, data) {
-                let caption = img.get("caption").and_then(Value::as_str).unwrap_or(caption_prefix).to_string();
-                blocks.push(Block::ImageCard {
-                    path: path.to_string_lossy().to_string(),
-                    caption: if caption.is_empty() { "Image output".into() } else { caption },
-                    dimensions: mime.to_string(),
-                });
+            let mut h: u64 = 0xcbf29ce484222325;
+            for b in data.as_bytes() { h ^= *b as u64; h = h.wrapping_mul(0x100000001b3); }
+            let dedup_key = format!("b64:{h:016x}:{}", data.len());
+            if !seen_in_batch.insert(dedup_key) {
+                continue;
             }
+            if let Some(path) = materialize_base64_image(mime, data) {
+                push_unique_image_card(
+                    blocks,
+                    path.to_string_lossy().to_string(),
+                    caption,
+                    mime.to_string(),
+                );
+            }
+            continue;
+        }
+
+        // Path-only image (or non-materializable fallback with path).
+        if let Some(p) = img.get("path").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+            if !std::path::Path::new(p).exists() {
+                continue;
+            }
+            let norm_p = normalized_block_image_path(p);
+            if !seen_in_batch.insert(format!("path:{norm_p}")) {
+                continue;
+            }
+            push_unique_image_card(
+                blocks,
+                p.to_string(),
+                caption,
+                img.get("mimeType").and_then(Value::as_str).unwrap_or("").to_string(),
+            );
         }
     }
 }
+
 
 thread_local! {
     /// History responses that arrived before their session appeared in `app.sessions`:
@@ -823,6 +895,11 @@ fn convert_history_message_into(msg: &Value, out: &mut Vec<Block>, lookup: Optio
     let role = m.get("role").and_then(Value::as_str).unwrap_or("");
     let custom_type = m.get("customType").and_then(Value::as_str).unwrap_or("");
     let time = format_timestamp_label(m);
+    // Refinement outcome notices (raw `type: "custom_message"` entries or `{ role: "custom" }`).
+    if let Some(card) = crate::components::refinement_card::parse_refinement_message(m, time.clone()) {
+        out.push(card);
+        return;
+    }
 
     // Agent-to-agent custom messages (role == "custom", customType == "agent_message").
     if role == "custom" {
@@ -859,6 +936,8 @@ fn convert_history_message_into(msg: &Value, out: &mut Vec<Block>, lookup: Optio
                     label: "Agent message".into(), body, delivery: "delivered".into(), time,
                 });
             }
+        } else if let Some(card) = crate::components::refinement_card::parse_refinement_message(m, time.clone()) {
+            out.push(card);
         } else if m.get("display").and_then(Value::as_bool).unwrap_or(false) {
             let text = content_text(&m.get("content").cloned().unwrap_or(Value::Null));
             if !text.trim().is_empty() {
@@ -1137,7 +1216,8 @@ fn convert_history_blocks_with_lookup(result: &Value, lookup: Option<&SessionLoo
                 return true;
             }
         }
-        role == "custom" && custom_type != "agent_message" && inner.get("display").and_then(Value::as_bool) != Some(true)
+        let is_refine = custom_type == "refinement_outcome";
+        (role == "custom" || (is_refine && role.is_empty())) && custom_type != "agent_message" && !is_refine && inner.get("display").and_then(Value::as_bool) != Some(true)
     };
 
     // Pass 1: index toolResults by toolCallId and toolCalls by id for exact pairing (independent of message adjacency).
@@ -1377,16 +1457,22 @@ fn apply_message_block(blocks: &mut Vec<Block>, b: MessageBlock, lookup: &Sessio
         }
         MessageBlock::ImageCard { path: Some(p), caption, width, height, .. } => {
             let dims = match (width, height) { (Some(w), Some(h)) => format!("{}x{}", w, h), _ => String::new() };
-            blocks.push(Block::ImageCard { path: p, caption, dimensions: dims });
+            push_unique_image_card(blocks, p, caption, dims);
         }
         MessageBlock::ImageCard { data_base64: Some(d), mime_type, caption, .. } => {
             if let Some(p) = materialize_base64_image(&mime_type, &d) {
-                blocks.push(Block::ImageCard { path: p.to_string_lossy().to_string(), caption, dimensions: mime_type });
+                push_unique_image_card(blocks, p.to_string_lossy().to_string(), caption, mime_type);
             }
         }
         MessageBlock::DiffCard { file, adds, dels, lines } => {
             let dl = lines.into_iter().map(|l| split_diff_line(&l)).collect();
             blocks.push(Block::DiffCard { file, adds: adds as usize, dels: dels as usize, lines: dl });
+        }
+        MessageBlock::Refinement { summary, scope, edits, time } => {
+            let dup = matches!(blocks.last(), Some(Block::Refinement { summary: prev_s, edits: prev_e, .. }) if prev_s == &summary && prev_e == &edits);
+            if !dup {
+                blocks.push(Block::Refinement { summary, scope, edits, time });
+            }
         }
         _ => {}
     }
@@ -1395,12 +1481,6 @@ fn apply_message_block(blocks: &mut Vec<Block>, b: MessageBlock, lookup: &Sessio
 fn push_dedup_tool_images(blocks: &mut Vec<Block>, images: &[crate::protocol::ImageAttachment]) {
     for im in images {
         let vals: Vec<Value> = serde_json::to_value(im).ok().into_iter().collect();
-        // push_image_values materializes base64 to disk deterministically by hash; skip if same path already exists.
-        if let Some(p) = im.path.as_deref().filter(|s| !s.is_empty()) {
-            if blocks.iter().any(|b| matches!(b, Block::ImageCard { path, .. } if path == p)) {
-                continue;
-            }
-        }
         push_image_values(blocks, &vals, "Tool image");
     }
 }
@@ -1414,9 +1494,13 @@ fn history_tool_code_lookup(slot_key: Option<&str>, tc_id: &str, _tool_name: &st
         }
     }
     // Also check thread-local fallback keyed by toolCallId for single-message conversions.
-    HISTORY_LAST_TOOL_CODE.with(|c| {
+    let from_last = HISTORY_LAST_TOOL_CODE.with(|c| {
         c.borrow().get(&(slot_key.unwrap_or("__default__").to_string(), tc_id.to_string())).cloned()
-    })
+    });
+    if from_last.is_some() { return from_last; }
+    global_cached_tool_code_by_id(tc_id)
+        .or_else(|| crate::protocol::cached_tool_code_for_tool_id(tc_id))
+        .map(|c| (String::new(), c))
 }
 
 thread_local! {
@@ -1425,18 +1509,7 @@ thread_local! {
 }
 
 fn tool_args_code(tool_name: &str, args: Option<&Value>) -> Option<String> {
-    let a = args?;
-    if tool_name == "bash" {
-        return a.get("command").and_then(Value::as_str)
-            .or_else(|| a.get("code").and_then(Value::as_str))
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-    }
-    a.get("code").and_then(Value::as_str)
-        .or_else(|| a.get("command").and_then(Value::as_str))
-        .or_else(|| a.get("script").and_then(Value::as_str))
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    crate::protocol::extract_tool_code_str(tool_name, args)
 }
 
 fn remember_tool_code_in_map(map: &mut HashMap<String, (String, String)>, tool_call_id: &str, tool_name: &str, args: Option<&Value>) {
@@ -1508,7 +1581,10 @@ fn backfill_history_tool_codes(msgs: &[&Value], slot_key: Option<&str>) {
             let mut cm = cache.borrow_mut();
             let map = cm.entry(key.to_string()).or_default();
             for (id, tn, code) in &found {
-                if !id.is_empty() { map.insert(id.clone(), (tn.clone(), code.clone())); }
+                if !id.is_empty() {
+                    map.insert(id.clone(), (tn.clone(), code.clone()));
+                    remember_global_tool_code_by_id(id, code);
+                }
             }
         });
     }
@@ -1519,18 +1595,42 @@ thread_local! {
     /// unit calls that run without a BridgeController.
     static TOOL_CODE_BY_SESSION: std::cell::RefCell<HashMap<String, HashMap<String, (String, String)>>> =
         std::cell::RefCell::new(HashMap::new());
+    /// Global toolCallId -> code fallback so session_key / conv_key / active-vs-persistent id
+    /// mismatches never prevent finding code already observed on this thread.
+    static TOOL_CODE_BY_ID_GLOBAL: std::cell::RefCell<HashMap<String, String>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn remember_global_tool_code_by_id(tool_call_id: &str, code: &str) {
+    if tool_call_id.is_empty() || code.trim().is_empty() { return; }
+    TOOL_CODE_BY_ID_GLOBAL.with(|m| {
+        let mut g = m.borrow_mut();
+        if g.len() > 8192 { g.clear(); }
+        g.insert(tool_call_id.to_string(), code.to_string());
+    });
+}
+
+fn global_cached_tool_code_by_id(tool_call_id: &str) -> Option<String> {
+    if tool_call_id.is_empty() { return None; }
+    TOOL_CODE_BY_ID_GLOBAL.with(|m| m.borrow().get(tool_call_id).cloned())
+        .filter(|s| !s.trim().is_empty())
 }
 
 fn session_cached_tool_code(session_key: &str, tool_call_id: &str) -> Option<(String, String)> {
     if tool_call_id.is_empty() { return None; }
-    TOOL_CODE_BY_SESSION.with(|c| {
+    let local = TOOL_CODE_BY_SESSION.with(|c| {
         c.borrow().get(session_key).and_then(|m| m.get(tool_call_id).cloned())
-    })
+    }).filter(|(_, code)| !code.trim().is_empty());
+    if local.is_some() { return local; }
+    global_cached_tool_code_by_id(tool_call_id)
+        .or_else(|| crate::protocol::cached_tool_code_for_tool_id(tool_call_id))
+        .map(|c| (String::new(), c))
 }
 
 fn remember_session_tool_code(session_key: &str, tool_call_id: &str, tool_name: &str, args: Option<&Value>) {
     if tool_call_id.is_empty() { return; }
     if let Some(code) = tool_args_code(tool_name, args) {
+        remember_global_tool_code_by_id(tool_call_id, &code);
         TOOL_CODE_BY_SESSION.with(|c| {
             let mut cm = c.borrow_mut();
             if cm.len() > 64 { cm.clear(); }
@@ -1553,6 +1653,54 @@ fn summarize_args_fallback(a: &Value) -> String {
 
 fn short_chars(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
+}
+
+thread_local! {
+    static TOOL_SEEN_IMAGE_PATHS: std::cell::RefCell<HashMap<(String, String), std::collections::HashSet<String>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn filter_tool_images_not_seen_for_tool(
+    session_key: &str,
+    tool_call_id: &str,
+    status: &str,
+    images: &[crate::protocol::ImageAttachment],
+) -> Vec<crate::protocol::ImageAttachment> {
+    if images.is_empty() {
+        return Vec::new();
+    }
+    let key = (session_key.to_string(), tool_call_id.to_string());
+    TOOL_SEEN_IMAGE_PATHS.with(|m| {
+        let mut map = m.borrow_mut();
+        if map.len() > 1024 {
+            map.clear();
+        }
+        let seen = map.entry(key).or_default();
+        if status == "running" {
+            seen.clear();
+        }
+        let mut fresh = Vec::new();
+        for im in images {
+            let mut probe: Vec<Block> = Vec::new();
+            let vals: Vec<Value> = serde_json::to_value(im).ok().into_iter().collect();
+            push_image_values(&mut probe, &vals, "");
+            let paths: Vec<String> = probe
+                .iter()
+                .filter_map(|b| match b {
+                    Block::ImageCard { path, .. } => Some(normalized_block_image_path(path)),
+                    _ => None,
+                })
+                .collect();
+            if paths.iter().any(|p| seen.contains(p)) {
+                continue;
+            }
+            for p in paths {
+                seen.insert(p);
+            }
+            fresh.push(im.clone());
+        }
+        fresh
+    })
 }
 
 fn apply_protocol_updates(
@@ -1594,6 +1742,7 @@ fn apply_protocol_updates(
             }
             ProtocolUpdate::UpsertTool { tool_call_id, name, summary, args, output, is_error, status, code_block, images } => {
                 let map_key: (String, String) = (session_key.to_string(), tool_call_id.clone());
+                let images = filter_tool_images_not_seen_for_tool(session_key, &tool_call_id, &status, &images);
 
                 if let Some(cb) = code_block {
                     match cb {
@@ -1634,6 +1783,9 @@ fn apply_protocol_updates(
                                 LIVE_TOOL_CELL_MAP.with(|m| m.borrow_mut().insert(map_key.clone(), target_ix));
                             }
                             LIVE_TOOL_CELL_CODE.with(|m| m.borrow_mut().insert((session_key.to_string(), target_ix), code.clone()));
+                            if !code.is_empty() { remember_global_tool_code_by_id(&tool_call_id, &code); }
+                            let prev_status = existing.map(|ix| match &session.blocks[ix] { Block::CodeCell { status: pst, .. } => pst.clone(), _ => String::new() }).unwrap_or_default();
+                            let eff_status = if cs == "running" && (prev_status == "ok" || prev_status == "error") { prev_status } else { cs.clone() };
                             let prev_dur = existing.map(|ix| match &session.blocks[ix] { Block::CodeCell { duration, .. } => duration.clone(), _ => String::new() }).unwrap_or_default();
                             let dur = if duration_ms.is_some() { format_duration_ms(duration_ms) }
                                 else if cs == "running" && !prev_dur.is_empty() { prev_dur }
@@ -1645,8 +1797,8 @@ fn apply_protocol_updates(
                             }).unwrap_or(("", ""));
                             let (so_m, rs_m) = merge_code_cell_output_fields(prev_so, prev_rs, stdout, result);
                             let cell = Block::CodeCell {
-                                code: if code.is_empty() { existing.map(|ix| match &session.blocks[ix] { Block::CodeCell { code: oc, .. } => oc.clone(), _ => String::new() }).unwrap_or_default() } else { code },
-                                status: cs,
+                                code: if code.trim().is_empty() { existing.map(|ix| match &session.blocks[ix] { Block::CodeCell { code: oc, .. } => oc.clone(), _ => String::new() }).unwrap_or_default() } else { code },
+                                status: eff_status,
                                 duration: dur,
                                 stdout: so_m, result: rs_m,
                                 stderr: stderr.unwrap_or_default(), internal_tools: Vec::new(),
@@ -1688,10 +1840,16 @@ fn apply_protocol_updates(
                         };
                     }
                     if let Some(ix) = cell_ix {
-                        let cached_for_ix = session_cached_tool_code(session_key, &tool_call_id).map(|(_, c)| c);
-                        if let Block::CodeCell { code: cell_code_ref, status: st, duration, result: rs, stdout: _so, stderr: se, .. } = &mut session.blocks[ix] {
+                        let cached_for_ix = session_cached_tool_code(session_key, &tool_call_id).map(|(_, c)| c)
+                            .or_else(|| global_cached_tool_code_by_id(&tool_call_id))
+                            .or_else(|| crate::protocol::cached_tool_code_for_tool_id(&tool_call_id))
+                            .filter(|c| !c.trim().is_empty());
+                        if let Block::CodeCell { code: cell_code_ref, status: st, duration, result: rs, stdout: _so, stderr: se, persistent_vars: pv_ref, .. } = &mut session.blocks[ix] {
                             if cell_code_ref.trim().is_empty() {
-                                if let Some(cc) = cached_for_ix { *cell_code_ref = cc; }
+                                if let Some(cc) = cached_for_ix {
+                                    if pv_ref.is_empty() { *pv_ref = resolve_cell_persistent_vars(&[], &cc); }
+                                    *cell_code_ref = cc;
+                                }
                             }
                             *st = if status == "running" { st.clone() } else { status.clone() };
                             if status != "running" && (duration.is_empty() || duration == "..." || duration == "--") {
@@ -2505,13 +2663,59 @@ fn finalize_running_cells_in_blocks(blocks: &mut Vec<Block>) {
     }
 }
 
-fn apply_history_payload_to_slot(app: &mut PrimeAgentApp, idx: usize, result: &Value) {
+pub(crate) fn apply_history_payload_to_slot(app: &mut PrimeAgentApp, idx: usize, result: &Value) {
+    if idx >= app.sessions.len() { return; }
     let slot_key = session_id_of_slot(app, idx).map(|s| canonical_session_id(app, &s));
-    let blocks = convert_history_blocks_with_lookup(result, Some(&SessionLookup::from_app(app)), slot_key.as_deref());
+    // Seed caches with toolCallId -> code from history BEFORE converting so toolResult cells resolve code.
+    if let Some(sk) = slot_key.as_deref() {
+        let raw_msgs: Vec<&Value> = result.as_array().map(|a| a.iter().collect())
+            .or_else(|| result.get("messages").and_then(Value::as_array).map(|a| a.iter().collect()))
+            .unwrap_or_default();
+        backfill_history_tool_codes(&raw_msgs, Some(sk));
+        for m in &raw_msgs {
+            let inner = if m.get("role").is_some() { *m } else if m.get("message").and_then(|x| x.get("role")).is_some() { &m["message"] } else { *m };
+            if inner.get("role").and_then(Value::as_str) == Some("assistant") {
+                if let Some(arr) = inner.get("content").and_then(Value::as_array) {
+                    for c in arr {
+                        if matches!(c.get("type").and_then(Value::as_str), Some("toolCall" | "tool_call")) {
+                            let tc_id = c.get("id").and_then(Value::as_str).unwrap_or("");
+                            let tname = c.get("name").and_then(Value::as_str).or_else(|| c.get("toolName").and_then(Value::as_str)).unwrap_or("tool");
+                            let args = c.get("arguments").or_else(|| c.get("args"));
+                            remember_session_tool_code(sk, tc_id, tname, args);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut blocks = convert_history_blocks_with_lookup(result, Some(&SessionLookup::from_app(app)), slot_key.as_deref());
     let was_streaming = app.sessions[idx].status == AgentStatus::Running
         || crate::components::activity_status::activity_for_agent(idx).is_some();
     let already_has_live_blocks = !app.sessions[idx].blocks.is_empty();
+
+    // Never regress an already-known non-empty code on a live cell back to empty placeholder.
+    let old_codes: Vec<String> = app.sessions[idx].blocks.iter().filter_map(|b| match b {
+        Block::CodeCell { code, .. } => Some(code.clone()),
+        _ => None,
+    }).collect();
+    let hist_codes: Vec<String> = blocks.iter().filter_map(|b| match b {
+        Block::CodeCell { code, .. } => Some(code.clone()),
+        _ => None,
+    }).collect();
+
     if !(was_streaming && already_has_live_blocks) {
+        if !old_codes.is_empty() {
+            let mut n = 0usize;
+            for b in blocks.iter_mut() {
+                if let Block::CodeCell { code, persistent_vars, .. } = b {
+                    if code.trim().is_empty() && n < old_codes.len() && !old_codes[n].trim().is_empty() {
+                        *code = old_codes[n].clone();
+                        if persistent_vars.is_empty() { *persistent_vars = resolve_cell_persistent_vars(&[], &code.clone()); }
+                    }
+                    n += 1;
+                }
+            }
+        }
         app.sessions[idx].blocks = blocks;
         if !was_streaming {
             // A non-streaming history snapshot should never leave orphaned Running cells behind.
@@ -2526,6 +2730,48 @@ fn apply_history_payload_to_slot(app: &mut PrimeAgentApp, idx: usize, result: &V
             LIVE_TOOL_CELL_MAP.with(|m| m.borrow_mut().retain(|(k, _), _| k != &key));
             LIVE_TOOL_CARD_MAP.with(|m| m.borrow_mut().retain(|(k, _), _| k != &key));
         }
+    } else {
+        // Mid-stream history refresh: merge missing code from history into live cells without disturbing live output/status.
+        let sk_str = slot_key.clone().unwrap_or_default();
+        // 1) Exact toolCallId-based resolution via LIVE_TOOL_CELL_MAP first (safe regardless of position).
+        let empty_mapped: Vec<(usize, String)> = LIVE_TOOL_CELL_MAP.with(|m| {
+            m.borrow().iter().filter_map(|(k, &ix)| {
+                if ix < app.sessions[idx].blocks.len() {
+                    if let Block::CodeCell { code, .. } = &app.sessions[idx].blocks[ix] {
+                        if code.trim().is_empty() { return Some((ix, k.1.clone())); }
+                    }
+                }
+                None
+            }).collect()
+        });
+        for (ix, tid) in empty_mapped {
+            if let Some(hc) = session_cached_tool_code(&sk_str, &tid).map(|(_, c)| c)
+                .or_else(|| global_cached_tool_code_by_id(&tid))
+                .filter(|c| !c.trim().is_empty())
+            {
+                if let Block::CodeCell { code, persistent_vars, .. } = &mut app.sessions[idx].blocks[ix] {
+                    if code.trim().is_empty() {
+                        *code = hc.clone();
+                        if persistent_vars.is_empty() { *persistent_vars = resolve_cell_persistent_vars(&[], &hc); }
+                    }
+                }
+            }
+        }
+        // 2) Positional fallback ONLY when history and live CodeCell counts match (never cross-assign code).
+        let live_cell_count = app.sessions[idx].blocks.iter().filter(|b| matches!(b, Block::CodeCell { .. })).count();
+        if hist_codes.len() == live_cell_count {
+            let live_blocks = &mut app.sessions[idx].blocks;
+            let mut pos = 0usize;
+            for b in live_blocks.iter_mut() {
+                if let Block::CodeCell { code, persistent_vars, .. } = b {
+                    if code.trim().is_empty() && !hist_codes[pos].trim().is_empty() {
+                        *code = hist_codes[pos].clone();
+                        if persistent_vars.is_empty() { *persistent_vars = resolve_cell_persistent_vars(&[], code); }
+                    }
+                    pos += 1;
+                }
+            }
+        }
     }
     if !was_streaming {
         app.sessions[idx].status = AgentStatus::Idle;
@@ -2534,6 +2780,7 @@ fn apply_history_payload_to_slot(app: &mut PrimeAgentApp, idx: usize, result: &V
         app.sessions[idx].status = AgentStatus::Running;
     }
 }
+
 
 fn request_stats_for_sid(app: &PrimeAgentApp, sid: &str) {
     let Some(ctrl) = app.bridge.as_ref() else { return; };
@@ -2780,6 +3027,10 @@ pub fn pump_bridge_events(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<Pr
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         pump_bridge_events_inner(app, cx, true).0
     }));
+    // Deferred queue refresh + initial backlog fetch (pure RPC send, no App RefCell borrow)
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::components::queue_panel::pump_deferred_queue_refresh_throttled(app);
+    }));
     res.unwrap_or(false)
 }
 
@@ -3023,7 +3274,14 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                     ctrl.pending_ops.lock().ok().and_then(|mut m| m.remove(&id))
                 });
                 if let Some(tag) = op_tag {
-                    if crate::components::settings_real::is_settings_rpc_tag(&tag) {
+                    if tag.starts_with("queue.list:") || tag.starts_with("queue.mutate:") {
+                        if let Some((key, refetch)) = crate::components::queue_panel::on_queue_rpc_response(&tag, ok, &result, error.clone()) {
+                            if refetch {
+                                crate::components::queue_panel::request_queue_list(app, &key);
+                            }
+                        }
+                        __ev_changed = true;
+                    } else if crate::components::settings_real::is_settings_rpc_tag(&tag) {
                         crate::components::settings_real::on_settings_rpc_response(&tag, ok, &result, error.clone());
                         __ev_changed = true;
                     } else if tag.starts_with("session.stats_detail:") {
@@ -3567,6 +3825,11 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                     // Feed activity strip with inner event BEFORE mutating app (inner unwrapped helper, pure).
                     let raw_inner = unwrap_inner_session_event(&data);
                     let raw_t = raw_inner.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+                    if raw_t == "session_action_update" {
+                        if crate::components::queue_panel::on_session_action_event(&data, &raw_inner) {
+                            __ev_changed = true;
+                        }
+                    }
                     let activity_idx = resolve_slot_index_for_event(app, &data, session_id.as_deref())
                         .or_else(|| event_session_id(session_id.as_deref(), &data).and_then(|s| session_index_by_sid(app, &s)));
                     if let Some(agi) = activity_idx {
@@ -4441,6 +4704,146 @@ fn finalize_user_python_cell(blocks: &mut Vec<Block>, session_key: &str, result:
 }
 
 
+fn backfill_code_cells_for_tool_id(
+    blocks: &mut Vec<Block>,
+    session_key: &str,
+    tool_call_id: &str,
+    code: &str,
+) -> bool {
+    if code.trim().is_empty() || tool_call_id.is_empty() { return false; }
+    let map_key = (session_key.to_string(), tool_call_id.to_string());
+    let mapped_ix = LIVE_TOOL_CELL_MAP.with(|m| m.borrow().get(&map_key).copied())
+        .filter(|&ix| ix < blocks.len() && matches!(blocks[ix], Block::CodeCell { .. }));
+    let target_ix = mapped_ix.or_else(|| {
+        // Only fall back to an unambiguous unmapped empty-code running cell near the tail.
+        let tail_start = blocks.len().saturating_sub(12);
+        let candidates: Vec<usize> = blocks.iter().enumerate().skip(tail_start).filter_map(|(ix, b)| match b {
+            Block::CodeCell { code: c, status, .. } if c.trim().is_empty() && status == "running" => {
+                let is_mapped = LIVE_TOOL_CELL_MAP.with(|m| m.borrow().iter().any(|(k, v)| k.0 == session_key && *v == ix));
+                if !is_mapped { Some(ix) } else { None }
+            }
+            _ => None,
+        }).collect();
+        if candidates.len() == 1 { candidates.first().copied() } else { None }
+    });
+    if let Some(ix) = target_ix {
+        if let Block::CodeCell { code: cell_code, persistent_vars, .. } = &mut blocks[ix] {
+            if cell_code.trim().is_empty() {
+                if persistent_vars.is_empty() { *persistent_vars = resolve_cell_persistent_vars(&[], code); }
+                *cell_code = code.to_string();
+                if mapped_ix.is_some() {
+                    LIVE_TOOL_CELL_CODE.with(|m| m.borrow_mut().insert((session_key.to_string(), ix), code.to_string()));
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn harvest_tool_codes_from_event(
+    inner_ev: &Value,
+    ev_type: &str,
+    conv_key: &str,
+    app: &PrimeAgentApp,
+    _target_idx: Option<usize>,
+) -> bool {
+    let mut found: Vec<(String, String, String)> = Vec::new();
+    let mut collect_tool_call = |c: &Value| {
+        if !matches!(c.get("type").and_then(Value::as_str), None | Some("toolCall" | "tool_call")) && c.get("arguments").is_none() && c.get("args").is_none() {
+            return;
+        }
+        let tc_id = c.get("id").and_then(Value::as_str).or_else(|| c.get("toolCallId").and_then(Value::as_str)).unwrap_or("");
+        if tc_id.is_empty() { return; }
+        let tname = c.get("name").and_then(Value::as_str).or_else(|| c.get("toolName").and_then(Value::as_str)).unwrap_or("ipython");
+        let p_args = c.get("arguments").or_else(|| c.get("args"));
+        if let Some(code) = tool_args_code(tname, p_args) {
+            found.push((tc_id.to_string(), tname.to_string(), code));
+        }
+    };
+
+    if matches!(ev_type, "message_start" | "message_end") {
+        let msg = inner_ev.get("message").unwrap_or(&Value::Null);
+        if msg.get("role").and_then(Value::as_str) == Some("assistant") {
+            if let Some(arr) = msg.get("content").and_then(Value::as_array) {
+                for part in arr { collect_tool_call(part); }
+            }
+        }
+    } else if ev_type == "message_update" {
+        let ame = inner_ev.get("assistantMessageEvent").unwrap_or(&Value::Null);
+        let subtype = ame.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(subtype, "toolcall_start" | "toolcall_delta" | "toolcall_end") {
+            if let Some(tc) = ame.get("toolCall") { collect_tool_call(tc); }
+            if let Some(cs) = inner_ev.get("contentStart").or_else(|| ame.get("contentStart")) { collect_tool_call(cs); }
+            let msg = inner_ev.get("message").unwrap_or(&Value::Null);
+            if let Some(arr) = msg.get("content").and_then(Value::as_array) {
+                let ci = ame.get("contentIndex").and_then(Value::as_u64).map(|n| n as usize);
+                if let Some(ci) = ci {
+                    if let Some(part) = arr.get(ci) { collect_tool_call(part); }
+                } else {
+                    for part in arr { collect_tool_call(part); }
+                }
+            }
+        }
+    } else if matches!(ev_type, "tool_execution_start" | "tool_execution_update" | "tool_execution_end") {
+        let tc_id = inner_ev.get("toolCallId").and_then(Value::as_str).unwrap_or("");
+        let tname = inner_ev.get("toolName").and_then(Value::as_str).unwrap_or("ipython");
+        for k in ["args", "input", "arguments"] {
+            if let Some(a) = inner_ev.get(k).filter(|v| !v.is_null()) {
+                if let Some(code) = tool_args_code(tname, Some(a)) {
+                    found.push((tc_id.to_string(), tname.to_string(), code));
+                }
+            }
+        }
+        if let Some(code) = inner_ev.get("code").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            if !tc_id.is_empty() { found.push((tc_id.to_string(), tname.to_string(), code.to_string())); }
+        }
+    }
+
+    if found.is_empty() { return false; }
+    for (tc_id, tname, code) in found {
+        remember_global_tool_code_by_id(&tc_id, &code);
+        let arg_obj = serde_json::json!({ "code": code });
+        remember_session_tool_code(conv_key, &tc_id, &tname, Some(&arg_obj));
+        remember_tool_code(app, &tc_id, &tname, Some(&arg_obj));
+        HISTORY_LAST_TOOL_CODE.with(|h| {
+            let mut hm = h.borrow_mut();
+            if hm.len() > 8192 { hm.clear(); }
+            hm.insert((conv_key.to_string(), tc_id.clone()), (tname.clone(), code.clone()));
+        });
+    }
+    true
+}
+
+fn backfill_existing_cells_from_cache(
+    app: &mut PrimeAgentApp,
+    idx: usize,
+    conv_key: &str,
+    only_tool_call_id: Option<&str>,
+) -> bool {
+    if idx >= app.sessions.len() { return false; }
+    let tool_ids: Vec<String> = if let Some(tid) = only_tool_call_id.filter(|s| !s.is_empty()) {
+        vec![tid.to_string()]
+    } else {
+        LIVE_TOOL_CELL_MAP.with(|m| {
+            m.borrow().iter().filter(|((k, _), _)| k == conv_key).map(|((_, tid), _)| tid.clone()).collect()
+        })
+    };
+    let mut resolved: Vec<(String, String)> = Vec::new();
+    for tid in tool_ids {
+        if let Some(code) = lookup_cached_tool_code_by_key(app, conv_key, &tid) {
+            resolved.push((tid, code));
+        }
+    }
+    let mut changed = false;
+    for (tid, code) in resolved {
+        if backfill_code_cells_for_tool_id(&mut app.sessions[idx].blocks, conv_key, &tid, &code) {
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn apply_session_stream_event_inner(app: &mut PrimeAgentApp, data: &Value, session_id: Option<&str>) -> (bool, Option<String>, String) {
     let mut inner_ev = unwrap_inner_session_event(data);
     if inner_ev.get("sequence").is_none() {
@@ -4474,6 +4877,17 @@ fn apply_session_stream_event_inner(app: &mut PrimeAgentApp, data: &Value, sessi
     let stream_key = canonical_sid_opt.clone().or_else(|| slot_asid.clone());
     let conv_key = stream_key.as_deref().unwrap_or("__default__");
     let ev_type = inner_ev.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+
+    // Learn toolCallId -> code from assistant toolCall parts / toolcall_* events before any early return.
+    // This covers missed tool_execution_start (watching mid-turn / reconnect) and supplies code before tools run.
+    if matches!(ev_type.as_str(), "message_start" | "message_end" | "message_update" | "tool_execution_start" | "tool_execution_end") {
+        let _ = harvest_tool_codes_from_event(&inner_ev, &ev_type, conv_key, app, target_idx.filter(|i| *i < app.sessions.len()));
+        if matches!(ev_type.as_str(), "message_end" | "message_update") {
+            if let Some(idx) = target_idx.filter(|i| *i < app.sessions.len()) {
+                let _ = backfill_existing_cells_from_cache(app, idx, conv_key, None);
+            }
+        }
+    }
 
     // Fast path for message_update deltas: avoid Vec<ProtocolUpdate> allocation, full ProtocolUpdate
     // match, and SessionLookup::from_app (which locks 5 mutexes and clones all session metadata per delta).
@@ -4539,6 +4953,9 @@ fn apply_session_stream_event_inner(app: &mut PrimeAgentApp, data: &Value, sessi
         } else if let Some(idx) = target_idx.filter(|i| *i < app.sessions.len()) {
             remember_tool_code(app, tc_id, tname, inner_ev.get("args"));
             remember_session_tool_code(conv_key, tc_id, tname, inner_ev.get("args"));
+            let _ = harvest_tool_codes_from_event(&inner_ev, &ev_type, conv_key, app, Some(idx));
+            // Backfill code on the live Block even if this update only carries stdout (or before returning early).
+            let _ = backfill_existing_cells_from_cache(app, idx, conv_key, Some(tc_id));
             let partial = inner_ev.get("partialResult").unwrap_or(&Value::Null);
             let details = partial.get("details").unwrap_or(&Value::Null);
             let st_details = details.get("status").and_then(Value::as_str).unwrap_or("");
@@ -4557,6 +4974,7 @@ fn apply_session_stream_event_inner(app: &mut PrimeAgentApp, data: &Value, sessi
             if let Some(ch) = chunk.filter(|s| !s.is_empty()) {
                 // Only handle directly when cell is mapped (or found running cell) and not closed; otherwise fall through.
                 append_live_tool_output(&mut app.sessions[idx].blocks, conv_key, tc_id, &ch, "stdout", is_snapshot);
+                let _ = backfill_existing_cells_from_cache(app, idx, conv_key, Some(tc_id));
                 return (true, Some(conv_key.to_string()), ev_type);
             }
             // Empty/startup partial: backfill empty code if needed, then let protocol path handle stats/cell mapping.
@@ -4591,6 +5009,11 @@ fn apply_session_stream_event_inner(app: &mut PrimeAgentApp, data: &Value, sessi
             reset_stream_open_block(conv_key);
         }
         apply_protocol_updates(conv_key, &mut app.sessions[idx], updates, &lookup);
+        if matches!(ev_type.as_str(), "tool_execution_start" | "tool_execution_end" | "message_end") {
+            let only_tid = inner_ev.get("toolCallId").and_then(Value::as_str)
+                .or_else(|| inner_ev.get("message").and_then(|m| m.get("toolCallId")).and_then(Value::as_str));
+            let _ = backfill_existing_cells_from_cache(app, idx, conv_key, only_tid);
+        }
         match ev_type.as_str() {
             "agent_start" | "turn_start" => {
                 app.sessions[idx].status = AgentStatus::Running;
@@ -4619,8 +5042,11 @@ fn apply_session_stream_event_inner(app: &mut PrimeAgentApp, data: &Value, sessi
 
 fn lookup_cached_tool_code_by_key(app: &PrimeAgentApp, conv_key: &str, tc_id: &str) -> Option<String> {
     session_cached_tool_code(conv_key, tc_id)
-        .or_else(|| lookup_cached_tool_code(app, tc_id))
         .map(|(_, code)| code)
+        .or_else(|| lookup_cached_tool_code(app, tc_id).map(|(_, code)| code))
+        .or_else(|| global_cached_tool_code_by_id(tc_id))
+        .or_else(|| crate::protocol::cached_tool_code_for_tool_id(tc_id))
+        .filter(|c| !c.trim().is_empty())
 }
 
 fn backfill_updates_code(updates: &mut [ProtocolUpdate], conv_key: &str, app: &PrimeAgentApp) {
@@ -5846,3 +6272,211 @@ mod priority_lane_stream_tests {
         assert!(is_realtime_stream_event(&msg_start));
     }
 }
+
+#[cfg(test)]
+mod image_dedupe_tests {
+    use super::*;
+
+    fn image_count(blocks: &[Block]) -> usize {
+        blocks.iter().filter(|b| matches!(b, Block::ImageCard { .. })).count()
+    }
+
+    #[test]
+    fn push_image_values_dedupes_batch_and_adjacent_strip() {
+        // Valid minimal PNG base64 (8-byte signature + chunk bytes is enough for hashing/materialize).
+        let b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let kernel_att = json!({ "mimeType": "image/png", "data": b64, "path": r"C:\Temp\whd_pw.png" });
+        let image_block = json!({ "type": "image", "mimeType": "image/png", "data": b64 });
+        let gui_val = json!({ "mimeType": "image/png", "dataBase64": b64 });
+
+        let mut blocks: Vec<Block> = Vec::new();
+        // Same image arriving 4 times in one batch via different envelope shapes.
+        push_image_values(&mut blocks, &[kernel_att.clone(), image_block.clone(), gui_val.clone(), image_block.clone()], "ipython");
+        assert_eq!(image_count(&blocks), 1, "4 duplicate copies in one push must yield 1 ImageCard: {blocks:?}");
+
+        // Consecutive separate pushes with different captions (AppendImage vs UpsertTool).
+        push_image_values(&mut blocks, std::slice::from_ref(&image_block), "Attachment");
+        push_image_values(&mut blocks, std::slice::from_ref(&kernel_att), "Tool image");
+        assert_eq!(image_count(&blocks), 1, "adjacent pushes of same image must collapse: {blocks:?}");
+
+        // A separate execution (new CodeCell block between images) MUST still render its own image.
+        blocks.push(Block::CodeCell {
+            code: "run #2".into(), status: "ok".into(), duration: "0.1s".into(),
+            stdout: String::new(), result: String::new(), stderr: String::new(),
+            internal_tools: Vec::new(), persistent_vars: Vec::new(),
+        });
+        push_image_values(&mut blocks, std::slice::from_ref(&image_block), "Output image");
+        assert_eq!(image_count(&blocks), 2, "a separate later cell producing the same image must not be dropped");
+    }
+
+    #[test]
+    fn live_tool_upsert_and_append_image_do_not_double_push() {
+        let b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let mk_im = || crate::protocol::ImageAttachment {
+            mime_type: "image/png".into(),
+            data_base64: Some(b64.into()),
+            path: Some(r"C:\Temp\whd_pw.png".into()),
+        };
+        let sk = "__test_img_dedup_live";
+        let tc = "tc-img-live-1";
+
+        let mut blocks: Vec<Block> = vec![Block::CodeCell {
+            code: "await attach_image(...)".into(), status: "ok".into(), duration: "0.1s".into(),
+            stdout: String::new(), result: "Loaded".into(), stderr: String::new(),
+            internal_tools: Vec::new(), persistent_vars: Vec::new(),
+        }];
+        // tool_execution_end via UpsertTool
+        let u1 = filter_tool_images_not_seen_for_tool(sk, tc, "ok", &[mk_im()]);
+        push_dedup_tool_images(&mut blocks, &u1);
+        // protocol.rs also emitted AppendImage for the same image in the same batch
+        push_image_values(&mut blocks, &[json!({ "mimeType": "image/png", "dataBase64": b64 })], "Attachment");
+        // late tool_execution_update / duplicate end for the same tool_call_id
+        let u2 = filter_tool_images_not_seen_for_tool(sk, tc, "ok", &[mk_im()]);
+        push_dedup_tool_images(&mut blocks, &u2);
+        assert_eq!(image_count(&blocks), 1, "live upsert + append + late update must keep 1 image: {blocks:?}");
+
+        // Independent tool call (new tool_call_id, new cell block): same image is allowed.
+        blocks.push(Block::CodeCell {
+            code: "await attach_image(...) again".into(), status: "ok".into(), duration: "0.1s".into(),
+            stdout: String::new(), result: "Loaded".into(), stderr: String::new(),
+            internal_tools: Vec::new(), persistent_vars: Vec::new(),
+        });
+        let u3 = filter_tool_images_not_seen_for_tool(sk, "tc-img-live-2", "ok", &[mk_im()]);
+        push_dedup_tool_images(&mut blocks, &u3);
+        assert_eq!(image_count(&blocks), 2, "a separate tool_call_id producing same image must render");
+    }
+
+    #[test]
+    fn history_tool_result_with_details_and_content_images_converts_once() {
+        let b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let history = json!({
+            "messages": [
+                { "role": "assistant", "content": [
+                    { "type": "toolCall", "id": "tc-h-img-1", "name": "ipython", "arguments": { "code": "await attach_image('whd_pw.png')" } }
+                ]},
+                { "role": "toolResult", "toolCallId": "tc-h-img-1", "toolName": "ipython", "isError": false,
+                  "content": [
+                      { "type": "text", "text": "Loaded 1 image(s)" },
+                      { "type": "image", "data": b64, "mimeType": "image/jpeg" }
+                  ],
+                  "details": {
+                      "status": "ok", "stdout": "", "result": "Loaded 1 image(s)",
+                      "attachments": [{ "mimeType": "image/jpeg", "data": b64, "path": r"C:\Temp\whd_pw.png" }]
+                  }
+                }
+            ]
+        });
+        let blocks = convert_history_blocks(&history);
+        assert_eq!(image_count(&blocks), 1, "history toolResult must produce 1 image for attach_image, got {blocks:?}");
+    }
+}
+
+#[cfg(test)]
+mod refinement_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn convert_history_refinement_outcome_produces_card_block() {
+        let msg = json!({
+            "type": "custom_message",
+            "id": "2dfb1ae5",
+            "parentId": "2c9a5b0d",
+            "timestamp": "2026-10-13T09:19:27.086Z",
+            "role": "custom",
+            "customType": "refinement_outcome",
+            "content": "Refinement complete: Update local wallhaven-daily deployment memory to reflect the completed public release.",
+            "display": true,
+            "details": {
+                "refinementId": "refine_20261013091841214",
+                "summary": "Update local wallhaven-daily deployment memory to reflect the completed public release.",
+                "scope": "local",
+                "edits": [
+                    {
+                        "action": "update",
+                        "kind": "memory",
+                        "id": "wallhaven-daily",
+                        "title": "wallhaven-daily deployment",
+                        "content": "SECRET_LONG_CONTENT_BODY_SHOULD_NOT_LEAK",
+                        "outcome": "updated"
+                    },
+                    {
+                        "action": "create",
+                        "kind": "skill",
+                        "id": "deploy-skill",
+                        "title": "Deploy Skill"
+                    }
+                ]
+            }
+        });
+        let blocks = convert_history_message(&msg);
+        assert_eq!(blocks.len(), 1, "expected exactly one card block, got {blocks:?}");
+        match &blocks[0] {
+            Block::Refinement { summary, scope, edits, time } => {
+                assert_eq!(summary, "Update local wallhaven-daily deployment memory to reflect the completed public release.");
+                assert_eq!(scope, "local");
+                assert_eq!(edits.len(), 2);
+                assert_eq!(edits[0], ("update".into(), "memory".into(), "wallhaven-daily deployment".into()));
+                assert_eq!(edits[1], ("create".into(), "skill".into(), "Deploy Skill".into()));
+                assert!(!format!("{:?}", blocks[0]).contains("SECRET_LONG_CONTENT_BODY_SHOULD_NOT_LEAK"));
+                assert_eq!(time, "09:19");
+            }
+            other => panic!("expected Block::Refinement, got {other:?}"),
+        }
+
+        // Raw JSONL custom_message entry without `role` field also becomes a card block.
+        let mut raw_entry = msg.clone();
+        raw_entry.as_object_mut().unwrap().remove("role");
+        let raw_blocks = convert_history_message(&raw_entry);
+        assert_eq!(raw_blocks.len(), 1);
+        assert!(matches!(raw_blocks[0], Block::Refinement { .. }), "got {raw_blocks:?}");
+
+        // Batch history path (convert_history_blocks) must also produce the card.
+        let batch = convert_history_blocks(&json!({ "messages": [msg.clone()] }));
+        assert_eq!(batch.len(), 1);
+        assert!(matches!(batch[0], Block::Refinement { .. }));
+    }
+
+    #[test]
+    fn convert_history_refinement_outcome_fallback_without_details() {
+        let msg = json!({
+            "role": "custom",
+            "customType": "refinement_outcome",
+            "content": "Refinement complete: abc",
+            "display": true
+        });
+        let blocks = convert_history_message(&msg);
+        assert_eq!(blocks.len(), 1);
+        assert!(matches!(&blocks[0], Block::Refinement { summary, scope, edits, .. }
+            if summary == "abc" && scope == "local" && edits.is_empty()));
+    }
+
+    #[test]
+    fn protocol_live_custom_refinement_emits_refinement_message_block() {
+        let ev = json!({
+            "type": "message_start",
+            "message": {
+                "role": "custom",
+                "customType": "refinement_outcome",
+                "content": "Refinement complete: Tweak prompt",
+                "display": true,
+                "timestamp": 1700000000000_u64,
+                "details": {
+                    "refinementId": "refine_live",
+                    "summary": "Tweak prompt",
+                    "scope": "global",
+                    "edits": [{ "action": "update", "kind": "prompt_note", "id": "p1", "title": "Prompt note", "content": "long body" }]
+                }
+            }
+        });
+        let updates = crate::protocol::convert_session_event(&ev);
+        let found = updates.iter().find_map(|u| match u {
+            crate::protocol::ProtocolUpdate::AppendBlock { block: crate::protocol::MessageBlock::Refinement { summary, scope, edits, .. } } => {
+                Some((summary.clone(), scope.clone(), edits.clone()))
+            }
+            _ => None,
+        });
+        assert_eq!(found, Some(("Tweak prompt".to_string(), "global".to_string(), vec![("update".into(), "prompt_note".into(), "Prompt note".into())])));
+    }
+}
+
+

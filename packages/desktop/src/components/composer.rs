@@ -138,7 +138,10 @@ pub fn subscribe_leaf_input_events_for_window(
         match event {
             InputEvent::Change => {
                 let text = emitter.read(cx).value().to_string();
-                if !live_leaf.is_empty() { this.composer_drafts.insert(live_leaf, text); }
+                if !live_leaf.is_empty() {
+                    crate::components::composer_history::note_text_changed(&live_leaf, &text);
+                    this.composer_drafts.insert(live_leaf, text);
+                }
             }
             InputEvent::PressEnter { shift: false, secondary: false, .. } => {
                 submit_leaf_input(this, emitter, &live_leaf, w, cx);
@@ -174,7 +177,10 @@ pub fn subscribe_leaf_input_events_for(
         match event {
             InputEvent::Change => {
                 let text = emitter.read(cx).value().to_string();
-                if !leaf_c.is_empty() { this.composer_drafts.insert(leaf_c.clone(), text); }
+                if !leaf_c.is_empty() {
+                    crate::components::composer_history::note_text_changed(&leaf_c, &text);
+                    this.composer_drafts.insert(leaf_c.clone(), text);
+                }
             }
             InputEvent::PressEnter { shift: false, secondary: false, .. } => {
                 // Defer outside the current App lease so we can resolve a live Window cleanly.
@@ -205,6 +211,21 @@ pub fn is_leaf_input_subscribed(entity: &Entity<TextareaState>) -> bool {
 }
 
 /// Shared submit logic for a specific leaf's input entity.
+fn apply_history_text_to_input(leaf_input: &gpui_kit::Entity<TextareaState>, text: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    let len = text.len();
+    leaf_input.update(cx, |s, cx| {
+        s.set_value(text.to_string(), window, cx);
+        s.set_selected_range(len..len, cx);
+    });
+}
+
+fn history_entries_for_agent(app: &crate::state::PrimeAgentApp, agent_idx: usize) -> Vec<String> {
+    app.sessions
+        .get(agent_idx)
+        .map(|s| crate::components::composer_history::history_entries_from_blocks(&s.blocks))
+        .unwrap_or_default()
+}
+
 pub fn submit_leaf_input(
     this: &mut crate::state::PrimeAgentApp,
     emitter: &Entity<TextareaState>,
@@ -236,6 +257,18 @@ pub fn submit_leaf_input(
     this.submit_composer_text_for_leaf(&text, leaf_id, target_agent, w, cx);
     if this.last_prompt_send_accepted {
         emitter.update(cx, |s, cx| s.set_value("", w, cx));
+        crate::components::composer_history::clear_history_browse(leaf_id);
+        // If target session is running or queue/steer was active, a prompt may sit in daemon queues:
+        // refresh queue shortly after submit so the Queue / Steer panel appears immediately.
+        let mode = current_delivery_mode();
+        let sid_hint = this.bridge.as_ref().and_then(|b| b.active_session_id_for_slot(target_agent).or_else(|| b.session_id_for(target_agent)));
+        if let Some(ref sid) = sid_hint {
+            crate::components::queue_panel::note_slot_session_id(target_agent, sid);
+            if target_agent < this.sessions.len() && matches!(this.sessions[target_agent].status, crate::mock::AgentStatus::Running) {
+                crate::components::queue_panel::note_local_submission(target_agent, Some(sid), &text, mode);
+            }
+            crate::components::queue_panel::schedule_queue_refresh_after_submit(target_agent, sid.clone());
+        }
         this.composer_drafts.insert(leaf_id.to_string(), String::new());
     } else {
         let cur = emitter.read(cx).value().to_string();
@@ -913,6 +946,36 @@ pub fn render_composer(
         }))
         .child(icon("paperclip", 13.0, p.c(&p.text_secondary)));
 
+    let history_badge_chip: Option<gpui_kit::AnyElement> = crate::components::composer_history::active_history_status(&props.leaf_id).map(|(idx, total)| {
+        let label = if total > 0 { format!("History {}/{}", idx + 1, total) } else { "History".to_string() };
+        let lid = props.leaf_id.clone();
+        let aidx = props.agent_idx;
+        div()
+            .id(SharedString::from(format!("composer-history-badge-{}", props.leaf_id)))
+            .debug_selector(|| "composer-history-badge".to_string())
+            .cursor_pointer()
+            .px_1p5()
+            .py(px(2.))
+            .mr_1p5()
+            .rounded(px(4.))
+            .bg(p.c(&p.bg_elevated))
+            .text_size(px(10.5))
+            .font_family(FONT_MONO)
+            .text_color(p.c(&p.text_secondary))
+            .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Browsing input history: Up/Down to navigate, Esc to restore draft").build(w, cx))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(draft) = crate::components::composer_history::cancel_history_browse(&lid) {
+                    let li = input_entity_for_leaf(&lid, aidx, &this.composer, cx);
+                    apply_history_text_to_input(&li, &draft, window, cx);
+                    this.composer_drafts.insert(lid.clone(), draft);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }))
+            .child(label)
+            .into_any_element()
+    });
+
     let toolbar = div()
         .w_full()
         .h(px(30.))
@@ -924,6 +987,7 @@ pub fn render_composer(
         .child(thinking_pill)
         .child(delivery_mode_badge(&props, p, cx))
         .child(div().flex_1())
+        .children(history_badge_chip)
         .child(
             div()
                 .relative()
@@ -1148,6 +1212,9 @@ pub fn render_composer(
         })
         .child(input_row);
 
+    // ---- Pending Queue / Steer prompts panel (above input row) ----
+    let queue_panel_el = crate::components::queue_panel::render_queue_panel(props.agent_idx, None, p, cx);
+
     // ---- Slash completion menu (float above the composer card) ----
     let outer_agent_idx = props.agent_idx;
     let cap_leaf_id = props.leaf_id.clone();
@@ -1194,10 +1261,14 @@ pub fn render_composer(
             // Normal text or non-menu slash input: propagate Enter so Textarea submits via PressEnter
             cx.propagate();
         }))
-        .capture_action(cx.listener(move |this, _: &MoveUp, _, cx| {
+        .capture_action(cx.listener(move |this, _: &MoveUp, window, cx| {
             if crate::components::model_selector::is_model_selector_open() { return; }
             let leaf_input = input_entity_for_leaf(&up_leaf_id, outer_agent_idx, &this.composer, cx);
-            let text = leaf_input.read(cx).value().to_string();
+            let (text, cursor_off) = {
+                let st = leaf_input.read(cx);
+                (st.value().to_string(), st.cursor())
+            };
+            // Slash menu open -> arrows navigate slash menu, never prompt history.
             if let Some((_, entries)) = slash_matches(&text) {
                 if menu_is_open_for_leaf(&up_leaf_id, &text, &entries) && !entries.is_empty() {
                     let len = entries.len();
@@ -1205,10 +1276,21 @@ pub fn render_composer(
                     set_slash_menu_selected(&up_leaf_id, (cur + len - 1) % len);
                     cx.notify();
                     cx.stop_propagation();
+                    return;
                 }
             }
+            // Only resolve target agent if session list has entries (avoid borrowing during empty state).
+            let target_agent = this.bound_agent(&up_leaf_id, outer_agent_idx).min(this.sessions.len().saturating_sub(1));
+            let entries = history_entries_for_agent(this, target_agent);
+            let at_first_line = crate::components::composer_history::cursor_is_on_first_line(&text, cursor_off);
+            if let Some((chosen, _)) = crate::components::composer_history::history_step_up(&up_leaf_id, &entries, &text, at_first_line) {
+                apply_history_text_to_input(&leaf_input, &chosen, window, cx);
+                this.composer_drafts.insert(up_leaf_id.clone(), chosen);
+                cx.stop_propagation();
+                cx.notify();
+            }
         }))
-        .capture_action(cx.listener(move |this, _: &MoveDown, _, cx| {
+        .capture_action(cx.listener(move |this, _: &MoveDown, window, cx| {
             if crate::components::model_selector::is_model_selector_open() { return; }
             let leaf_input = input_entity_for_leaf(&down_leaf_id, outer_agent_idx, &this.composer, cx);
             let text = leaf_input.read(cx).value().to_string();
@@ -1219,10 +1301,19 @@ pub fn render_composer(
                     set_slash_menu_selected(&down_leaf_id, (cur + 1) % len);
                     cx.notify();
                     cx.stop_propagation();
+                    return;
                 }
             }
+            let target_agent = this.bound_agent(&down_leaf_id, outer_agent_idx).min(this.sessions.len().saturating_sub(1));
+            let entries = history_entries_for_agent(this, target_agent);
+            if let Some((next_text, _)) = crate::components::composer_history::history_step_down(&down_leaf_id, &entries) {
+                apply_history_text_to_input(&leaf_input, &next_text, window, cx);
+                this.composer_drafts.insert(down_leaf_id.clone(), next_text);
+                cx.stop_propagation();
+                cx.notify();
+            }
         }))
-        .capture_action(cx.listener(move |this, _: &Escape, _, cx| {
+        .capture_action(cx.listener(move |this, _: &Escape, window, cx| {
             let leaf_input = input_entity_for_leaf(&esc_leaf_id, outer_agent_idx, &this.composer, cx);
             let text = leaf_input.read(cx).value().to_string();
             let mut handled = false;
@@ -1241,14 +1332,26 @@ pub fn render_composer(
                 cx.stop_propagation();
                 handled = true;
             }
+            if !handled {
+                if let Some(draft) = crate::components::composer_history::cancel_history_browse(&esc_leaf_id) {
+                    apply_history_text_to_input(&leaf_input, &draft, window, cx);
+                    this.composer_drafts.insert(esc_leaf_id.clone(), draft);
+                    handled = true;
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
             if !handled && this.py_mode {
                 this.py_mode = false;
                 cx.notify();
             }
         }));
 
+    let mut card_shell = div().w_full().relative().flex().flex_col().child(card);
+    let mut queue_above_card = true;
+    let _ = queue_above_card;
+
     if is_menu_open {
-        // Keep selected item inside the visible window of items.
         let total = entries_all.len();
         let window_start = if selected_idx >= SLASH_PAGE_SIZE {
             selected_idx + 1 - SLASH_PAGE_SIZE
@@ -1298,10 +1401,11 @@ pub fn render_composer(
                 p,
                 cx,
             ));
-        outer = outer.child(popover);
+        card_shell = card_shell.child(popover);
     }
 
-    outer.child(card).into_any_element()
+    outer = outer.children(queue_panel_el).child(card_shell);
+    outer.into_any_element()
 }
 
 
@@ -1383,3 +1487,7 @@ mod delivery_mode_tests {
 #[cfg(all(test, feature = "test-support"))]
 #[path = "composer_crash_tests.rs"]
 mod composer_crash_tests;
+
+#[cfg(all(test, feature = "test-support"))]
+#[path = "composer_history_tests.rs"]
+mod composer_history_tests;

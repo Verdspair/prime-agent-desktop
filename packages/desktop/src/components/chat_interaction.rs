@@ -168,6 +168,9 @@ struct ChatMenuState {
 
     peer_agent_idx: Option<usize>,
 
+    /// Plain read-only text mode: Copy Selection / Copy All / Copy as Plain Text (no chat Reply row).
+    plain_mode: bool,
+
 }
 
 
@@ -676,6 +679,106 @@ fn ordered_group_segments(group_key: &str, max_seq_age: u64) -> Vec<SegmentEntry
 
 
 
+/// Reconstruct the full logical text of a selectable group (joining painted segments with `\n`).
+pub fn group_logical_text(group_key: &str) -> Option<String> {
+    let segs = ordered_group_segments(group_key, 1200);
+    if segs.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = segs.iter().map(|e| e.text.as_str()).collect();
+    Some(parts.join("\n"))
+}
+
+/// Strip ANSI CSI/OSC escape sequences and normalize line endings to `\n` for plain-text copy.
+pub fn to_plain_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    while let Some(next_c) = chars.next() {
+                        if ('@'..='~').contains(&next_c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next_c) = chars.next() {
+                        if next_c == '\u{7}' {
+                            break;
+                        }
+                        if next_c == '\u{1b}' {
+                            if chars.peek().copied() == Some('\\') {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some('(') | Some(')') => {
+                    chars.next();
+                    chars.next();
+                }
+                _ => {
+                    chars.next();
+                }
+            }
+            continue;
+        }
+        if c == '\r' {
+            if chars.peek().copied() == Some('\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Open the plain read-only text right-click menu (Copy Selection / Copy All / Copy as Plain Text).
+pub fn open_plain_text_menu(
+    leaf_id: &str,
+    block_key: &str,
+    text: &str,
+    x: f32,
+    y: f32,
+) {
+    let sel = ACTIVE_SELECTION.with(|s| {
+        s.borrow()
+            .as_ref()
+            .filter(|s| (s.block_key == block_key || s.leaf_id == leaf_id) && !s.selected_text.is_empty())
+            .map(|s| s.selected_text.clone())
+    }).unwrap_or_else(|| selected_text_for_group(block_key));
+    let full = if text.is_empty() {
+        group_logical_text(block_key).unwrap_or_default()
+    } else {
+        text.to_string()
+    };
+    CHAT_MENU.with(|m| {
+        *m.borrow_mut() = Some(ChatMenuState {
+            x,
+            y,
+            leaf_id: leaf_id.to_string(),
+            block_key: block_key.to_string(),
+            text: full,
+            selected_text: sel,
+            agent_idx: 0,
+            peer_agent_idx: None,
+            plain_mode: true,
+        });
+    });
+}
+
+fn selected_text_for_group(group_key: &str) -> String {
+    // Selection from any segment in this group uses drag.block_key (the block key passed to SelectableText::new).
+    selected_text_for_block(group_key).unwrap_or_default()
+}
+
 fn hit_test_group(group_key: &str, pos: Point<Pixels>, preferred_seg: Option<&str>) -> Option<(SegmentEntry, usize)> {
 
     let segs = ordered_group_segments(group_key, 400);
@@ -872,6 +975,10 @@ pub struct SelectableText {
 
     font_overrides: Vec<(Range<usize>, SharedString)>,
 
+    plain_menu: bool,
+
+    right_menu_passthrough: bool,
+
 }
 
 
@@ -922,6 +1029,10 @@ impl SelectableText {
 
             font_overrides: Vec::new(),
 
+            plain_menu: false,
+
+            right_menu_passthrough: false,
+
         }
 
     }
@@ -951,6 +1062,18 @@ impl SelectableText {
 
 
     /// Display text may be `" "` for blank lines while logical text is `""` (keeps newline joining clean).
+
+    /// Mark this selectable segment as plain read-only output text (Copy Selection / Copy All / Copy as Plain Text).
+    pub fn with_plain_menu(mut self, plain: bool) -> Self {
+        self.plain_menu = plain;
+        self
+    }
+
+    /// Let right-click bubble to the parent container's menu handler (e.g. RichValue node menu).
+    pub fn with_right_menu_passthrough(mut self) -> Self {
+        self.right_menu_passthrough = true;
+        self
+    }
 
     pub fn with_logical_text(mut self, logical: &str) -> Self {
 
@@ -1272,6 +1395,10 @@ impl Element for SelectableText {
 
             let full_text = self.logical_text.to_string();
 
+            let plain_menu_flag = self.plain_menu;
+
+            let right_menu_passthrough = self.right_menu_passthrough;
+
             let agent_idx = self.agent_idx;
 
             let peer_agent_idx = self.peer_agent_idx;
@@ -1355,11 +1482,17 @@ window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx: &mut App|
 
                     MouseButton::Right => {
 
+                        if right_menu_passthrough {
+                            return;
+                        }
+
                         let sel = ACTIVE_SELECTION
 
-                            .with(|s| s.borrow().as_ref().filter(|s| s.leaf_id == leaf_id && !s.selected_text.is_empty()).map(|s| s.selected_text.clone()))
+                            .with(|s| s.borrow().as_ref().filter(|s| s.block_key == block_key || s.leaf_id == leaf_id).filter(|s| !s.selected_text.is_empty()).map(|s| s.selected_text.clone()))
 
                             .unwrap_or_default();
+
+                        let menu_text = if plain_menu_flag { group_logical_text(&group_key).unwrap_or_else(|| full_text.clone()) } else { full_text.clone() };
 
                         CHAT_MENU.with(|m| {
 
@@ -1373,13 +1506,15 @@ window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx: &mut App|
 
                                 block_key: block_key.clone(),
 
-                                text: full_text.clone(),
+                                text: menu_text,
 
                                 selected_text: sel,
 
                                 agent_idx,
 
                                 peer_agent_idx,
+
+                                plain_mode: plain_menu_flag,
 
                             });
 
@@ -1973,6 +2108,8 @@ pub fn open_context_menu_for_block(
 
             peer_agent_idx,
 
+            plain_mode: false,
+
         });
 
     });
@@ -2007,9 +2144,15 @@ pub fn render_chat_context_menu(
 
     let win_h = if app.last_vp_h > 1.0 { app.last_vp_h } else { 1080.0 };
 
-    let width = 216.0;
+    let width = if menu.plain_mode { 232.0 } else { 216.0 };
 
-    let row_count = if !menu.selected_text.is_empty() { 3 } else { 2 };
+    let row_count = if menu.plain_mode {
+        if !menu.selected_text.is_empty() { 3 } else { 2 }
+    } else if !menu.selected_text.is_empty() {
+        3
+    } else {
+        2
+    };
 
     let height = (row_count as f32 * 28.0) + 12.0;
 
@@ -2049,7 +2192,43 @@ pub fn render_chat_context_menu(
 
 
 
-    if has_sel {
+    if menu.plain_mode {
+        if has_sel {
+            let sel_text = menu.selected_text.clone();
+            panel = panel.child(menu_action_row(
+                format!("cm-copy-sel-{}", menu.block_key),
+                "copy",
+                "Copy Selection",
+                p,
+                cx,
+                move |_this, _w, cx| {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(sel_text.clone()));
+                },
+            ));
+        }
+        let all_text = menu.text.clone();
+        let all_text_plain = menu.text.clone();
+        panel = panel.child(menu_action_row(
+            format!("cm-copy-all-{}", menu.block_key),
+            "copy",
+            "Copy All",
+            p,
+            cx,
+            move |_this, _w, cx| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(all_text.clone()));
+            },
+        ));
+        panel = panel.child(menu_action_row(
+            format!("cm-copy-plain-{}", menu.block_key),
+            "code",
+            "Copy as Plain Text",
+            p,
+            cx,
+            move |_this, _w, cx| {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(to_plain_text(&all_text_plain)));
+            },
+        ));
+    } else if has_sel {
 
         let sel_text = menu.selected_text.clone();
 
@@ -2254,6 +2433,91 @@ pub fn render_chat_context_menu(
 
 
 
+
+/// Unified read-only selectable text block (default text component spec for read-only output/value text).
+///
+/// - Drag-selects across multiple lines (shares one `group_key` and monotonically ordered segments).
+/// - Supports Ctrl+C copy (via `ensure_chat_interaction_hooks`) and automatic clipboard write on drag end.
+/// - Right-click opens the plain text menu: Copy Selection (when a selection exists), Copy All, Copy as Plain Text.
+/// - Does NOT bind left-click handlers, so parent expand/collapse buttons and text selection never fight
+///   on mouse-up: `SelectableText` consumes left mouse-up when a drag was active.
+pub fn selectable_text_block(
+    text: &str,
+    block_key: &str,
+    session_idx: usize,
+    font_mono: bool,
+    text_size: f32,
+    line_height: f32,
+    text_color: Hsla,
+    sel_bg: Hsla,
+    max_lines: usize,
+) -> gpui_kit::Div {
+    let body = text.trim_end_matches(['\r', '\n']);
+    let total_lines = if body.is_empty() { 0 } else { body.split('\n').count() };
+    let mut col = div()
+        .debug_selector({
+            let bk = block_key.to_string();
+            move || format!("stb-debug-{}", bk)
+        })
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .text_size(px(text_size))
+        .line_height(px(line_height))
+        .text_color(text_color)
+        .cursor_text();
+    if font_mono {
+        col = col.font_family("Maple Mono NF CN");
+    }
+
+    for (li, raw_line) in body.split('\n').take(max_lines).enumerate() {
+        let line = raw_line.trim_end_matches('\r');
+        let display = if line.is_empty() { " " } else { line };
+        let seg_id = format!("stb-seg:{}:{}", block_key, li);
+        let seg = SelectableText::new(display, block_key, block_key, session_idx, None, sel_bg, Vec::new())
+            .with_plain_menu(true)
+            .with_group_key(block_key.to_string())
+            .with_segment_id(seg_id, li)
+            .with_logical_text(line);
+        col = col.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .h_auto()
+                .min_h(px(line_height))
+                .whitespace_normal()
+                .cursor_text()
+                .child(seg),
+        );
+    }
+
+    if total_lines > max_lines {
+        col = col.child(
+            div()
+                .w_full()
+                .min_h(px(line_height))
+                .font_family("Maple Mono NF CN")
+                .text_size(px(text_size))
+                .text_color(text_color)
+                .child(format!("... (showing first {} of {} lines; right-click Copy All for full text)", max_lines, total_lines)),
+        );
+    }
+
+    let bk_ctx = block_key.to_string();
+    let lid_ctx = block_key.to_string();
+    let full_ctx = text.to_string();
+    col.on_mouse_down(gpui_kit::MouseButton::Right, move |ev: &gpui_kit::MouseDownEvent, _w, cx| {
+        let t = group_logical_text(&bk_ctx).unwrap_or_else(|| full_ctx.clone());
+        open_plain_text_menu(&lid_ctx, &bk_ctx, &t, f32::from(ev.position.x), f32::from(ev.position.y));
+        window_refresh_and_stop(cx);
+    })
+}
+
+fn window_refresh_and_stop(cx: &mut App) {
+    cx.refresh_windows();
+    cx.stop_propagation();
+}
 
 /// Compute line-syntax + variable highlights for a Python code line (mirrors code_vars highlights)
 
@@ -2519,5 +2783,250 @@ mod selectable_stress_tests {
             let h = st.compute_highlights();
             assert!(h.is_empty());
         });
+    }
+}
+
+
+#[cfg(test)]
+mod selectable_block_tests {
+    use super::*;
+    use gpui_kit::{point, px, size, Modifiers, MouseButton, TestAppContext};
+
+    #[test]
+    fn plain_text_copy_strips_ansi_and_crlf() {
+        let raw = "\u{1b}[31mError:\u{1b}[0m bad line\r\nline two\r\n\u{1b}]0;title\u{7}done";
+        let plain = to_plain_text(raw);
+        assert_eq!(plain, "Error: bad line\nline two\ndone");
+    }
+
+    fn test_palette(cx: &mut gpui_kit::App) -> ThemePalette {
+        let themes: Vec<ThemePalette> = crate::bundled_assets_vec()
+            .iter()
+            .filter(|(k, _)| k.contains("themes/") && k.ends_with(".json"))
+            .filter_map(|(_, v)| serde_json::from_str(v).ok())
+            .collect();
+        if !cx.has_global::<crate::ThemeRegistry>() && !themes.is_empty() {
+            cx.set_global(crate::ThemeRegistry(themes.clone()));
+        }
+        cx.global::<crate::ThemeRegistry>().0.first().cloned().unwrap()
+    }
+
+    struct Probe {
+        app: gpui_kit::Entity<PrimeAgentApp>,
+        pal: ThemePalette,
+        body: String,
+        key: String,
+    }
+    impl gpui_kit::Render for Probe {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+            let bk = self.key.clone();
+            let pal = self.pal.clone();
+            let body = self.body.clone();
+            let app = self.app.clone();
+            div()
+                .w_full()
+                .h_full()
+                .p(px(16.))
+                .child(selectable_text_block(
+                    &body, &bk, 0, true, 12., 18.,
+                    pal.c(&pal.text_primary), pal.c(&pal.accent).alpha(0.38), 2000,
+                ))
+                .children(app.update(cx, |a, acx| render_chat_context_menu(a, "", &pal, acx)))
+                .into_any_element()
+        }
+    }
+
+    #[gpui_kit::test]
+    fn selectable_text_block_drag_copy_and_right_click_menu(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+            ensure_chat_interaction_hooks(cx);
+        });
+        let pal = cx.update(|cx| test_palette(cx));
+
+        let body = "alpha first line\n\u{1b}[32mbeta second\u{1b}[0m line\ngamma third line".to_string();
+        let bk = "test:plain-block:menu".to_string();
+
+        let (app_ent, _awcx) = cx.add_window_view(|w, cx| {
+            w.activate_window();
+            PrimeAgentApp::new(w, cx)
+        });
+        crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_ent.downgrade()));
+
+        let (_probe_ent, mut pcx) = cx.add_window_view(|_w, cx| Probe {
+            app: app_ent.clone(), pal: pal.clone(), body: body.clone(), key: bk.clone(),
+        });
+        pcx.simulate_resize(size(px(900.), px(600.)));
+        for _ in 0..4 {
+            pcx.update(|w, cx| crate::test_redraw(w, cx));
+            pcx.run_until_parked();
+        }
+
+        // Drag from line 1 into line 2.
+        let b1 = pcx.debug_bounds(Box::leak(format!("stb-debug-{}", bk).into_boxed_str())).expect("block bounds");
+        let x_start = b1.origin.x + px(6.0);
+        let y1 = b1.origin.y + px(9.0);
+        let y2 = b1.origin.y + px(27.0);
+        pcx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("BEFORE_DRAG".into()));
+        pcx.simulate_mouse_move(point(x_start, y1), None, Modifiers::default());
+        pcx.simulate_mouse_down(point(x_start, y1), MouseButton::Left, Modifiers::default());
+        pcx.simulate_mouse_move(point(x_start + px(40.), y1), MouseButton::Left, Modifiers::default());
+        pcx.simulate_mouse_move(point(x_start + px(200.), y2), MouseButton::Left, Modifiers::default());
+        pcx.simulate_mouse_up(point(x_start + px(200.), y2), MouseButton::Left, Modifiers::default());
+        pcx.run_until_parked();
+
+        let sel = active_selection_text().unwrap_or_default();
+        assert!(sel.contains("alpha first line"), "drag selection must contain line 1, got {:?}", sel);
+        assert!(sel.contains("beta"), "cross-line drag must reach line 2, got {:?}", sel);
+        let clip_after_drag = pcx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+        assert_eq!(clip_after_drag, sel, "drag end auto-copies selection");
+
+        // Ctrl+C writes active selection to clipboard via hooks.
+        pcx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("CLEARED".into()));
+        pcx.simulate_keystrokes("ctrl-c");
+        pcx.run_until_parked();
+        let clip_ctrl_c = pcx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+        assert_eq!(clip_ctrl_c, sel, "Ctrl+C copies selected text");
+
+        // Right-click on the text opens the plain menu with Copy Selection + Copy All + Copy as Plain Text.
+        pcx.simulate_mouse_down(point(x_start, y1), MouseButton::Right, Modifiers::default());
+        pcx.simulate_mouse_up(point(x_start, y1), MouseButton::Right, Modifiers::default());
+        pcx.run_until_parked();
+        for _ in 0..3 {
+            pcx.update(|w, cx| crate::test_redraw(w, cx));
+            pcx.run_until_parked();
+        }
+        assert!(context_menu_is_open_for_tests(), "right-click on block must open menu");
+
+        // Click "Copy All".
+        let all_row = pcx.debug_bounds(Box::leak(format!("debug-sel-cm-copy-all-{}", bk).into_boxed_str())).expect("Copy All row bounds");
+        pcx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("SENTINEL".into()));
+        pcx.simulate_click(point(all_row.origin.x + px(30.), all_row.origin.y + px(14.)), Modifiers::default());
+        pcx.run_until_parked();
+        let clip_all = pcx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+        assert!(clip_all.contains("alpha first line") && clip_all.contains("gamma third line"), "Copy All copies full block text: {:?}", clip_all);
+        assert!(!context_menu_is_open_for_tests(), "menu closes after action");
+
+        // Reopen with no selection -> Copy as Plain Text strips ANSI escape sequences.
+        clear_selection_public();
+        open_plain_text_menu(&bk, &bk, &body, 120.0, 120.0);
+        for _ in 0..3 {
+            pcx.update(|w, cx| crate::test_redraw(w, cx));
+            pcx.run_until_parked();
+        }
+        let plain_row = pcx.debug_bounds(Box::leak(format!("debug-sel-cm-copy-plain-{}", bk).into_boxed_str())).expect("Copy as Plain Text row bounds");
+        pcx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("SENTINEL2".into()));
+        pcx.simulate_click(point(plain_row.origin.x + px(30.), plain_row.origin.y + px(14.)), Modifiers::default());
+        pcx.run_until_parked();
+        let clip_plain = pcx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+        assert!(clip_plain.contains("beta second") && !clip_plain.contains('\u{1b}'), "Copy as Plain Text strips ANSI: {:?}", clip_plain);
+        CHAT_MENU.with(|m| *m.borrow_mut() = None);
+        clear_selection_public();
+    }
+
+    #[gpui_kit::test]
+    fn code_card_stdout_stderr_result_all_selectable_and_copyable(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+            ensure_chat_interaction_hooks(cx);
+        });
+        let (app_ent, mut wcx) = cx.add_window_view(|w, cx| {
+            w.activate_window();
+            PrimeAgentApp::new(w, cx)
+        });
+        crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_ent.downgrade()));
+
+        wcx.update(|_w, cx| {
+            app_ent.update(cx, |a, cx| {
+                let mut s = crate::mock::AgentSessionData::new_pending("root", "C:/qa-sel");
+                let mut bkey = String::new();
+                fn first_conv(n: &crate::state::TileNode) -> String {
+                    match n {
+                        crate::state::TileNode::Leaf { id, pane_type: crate::state::PaneType::Conversation, .. } => id.clone(),
+                        crate::state::TileNode::Leaf { .. } => String::new(),
+                        crate::state::TileNode::Split { first, second, .. } => {
+                            let l = first_conv(first);
+                            if !l.is_empty() { l } else { first_conv(second) }
+                        }
+                    }
+                }
+                bkey = format!("{}:0", first_conv(&a.bundle.trees[0]));
+                s.blocks = vec![crate::mock::Block::CodeCell {
+                    code: "print('hi')".to_string(),
+                    status: "error".to_string(),
+                    duration: "0.02s".to_string(),
+                    result: "plain_result_marker".to_string(),
+                    stdout: "stdout_line_one\nstdout_line_two".to_string(),
+                    stderr: "stderr_traceback_line_one\nstderr_traceback_line_two".to_string(),
+                    internal_tools: Vec::new(),
+                    persistent_vars: Vec::new(),
+                }];
+                s.status = crate::mock::AgentStatus::Idle;
+                a.sessions = vec![s];
+                a.focus_agent_idx = 0;
+                a.verbosity = crate::components::verbosity::Verbosity::Details;
+                a.expanded_blocks.insert(bkey.clone());
+                cx.notify();
+            });
+        });
+        for _ in 0..6 {
+            wcx.update(|w, cx| crate::test_redraw(w, cx));
+            wcx.run_until_parked();
+        }
+        wcx.simulate_resize(size(px(1100.), px(900.)));
+        for _ in 0..4 {
+            wcx.update(|w, cx| crate::test_redraw(w, cx));
+            wcx.run_until_parked();
+        }
+
+        let stderr_key = {
+            let bk: String = app_ent.read_with(wcx, |a, _| {
+                fn first_conv(n: &crate::state::TileNode) -> String {
+                    match n {
+                        crate::state::TileNode::Leaf { id, pane_type: crate::state::PaneType::Conversation, .. } => id.clone(),
+                        crate::state::TileNode::Leaf { .. } => String::new(),
+                        crate::state::TileNode::Split { first, second, .. } => {
+                            let l = first_conv(first);
+                            if !l.is_empty() { l } else { first_conv(second) }
+                        }
+                    }
+                }
+                format!("{}:0:stderr", first_conv(&a.bundle.trees[0]))
+            });
+            bk
+        };
+        let sel_key = stderr_key.clone();
+        let b_stderr = wcx.debug_bounds(Box::leak(format!("stdout-selectable-block-{}", sel_key).into_boxed_str()))
+            .expect("stderr selectable text block must be rendered in code card output");
+
+        let x0 = b_stderr.origin.x + px(6.0);
+        let y0 = b_stderr.origin.y + px(8.0);
+        let y1 = b_stderr.origin.y + px(25.0);
+        wcx.simulate_mouse_move(point(x0, y0), None, Modifiers::default());
+        wcx.simulate_mouse_down(point(x0, y0), MouseButton::Left, Modifiers::default());
+        wcx.simulate_mouse_move(point(x0 + px(60.0), y1), MouseButton::Left, Modifiers::default());
+        wcx.simulate_mouse_up(point(x0 + px(60.0), y1), MouseButton::Left, Modifiers::default());
+        wcx.run_until_parked();
+
+        let sel = active_selection_text().unwrap_or_default();
+        assert!(sel.contains("stderr_traceback_line_one"), "stderr drag selection works: {:?}", sel);
+
+        // Card must NOT collapse from selecting stderr text: block must still exist after click/drag.
+        wcx.simulate_mouse_down(point(x0, y0), MouseButton::Left, Modifiers::default());
+        wcx.simulate_mouse_up(point(x0, y0), MouseButton::Left, Modifiers::default());
+        wcx.run_until_parked();
+        for _ in 0..3 {
+            wcx.update(|w, cx| crate::test_redraw(w, cx));
+            wcx.run_until_parked();
+        }
+        assert!(wcx.debug_bounds(Box::leak(format!("stdout-selectable-block-{}", sel_key).into_boxed_str())).is_some(),
+            "clicking/dragging inside stderr output must not collapse the card output pane");
+
+        clear_selection_public();
+        CHAT_MENU.with(|m| *m.borrow_mut() = None);
     }
 }

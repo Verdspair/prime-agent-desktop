@@ -8,6 +8,26 @@ use super::tree::{Direction, Node};
 use super::DragState;
 use crate::state::{PrimeAgentApp, TileNode};
 use crate::theme::ThemePalette;
+
+/// Find a leaf by id in a tile tree (used to resolve `zoomed_leaf`).
+pub fn find_leaf_node<'a>(node: &'a TileNode, target_id: &str) -> Option<&'a TileNode> {
+    match node {
+        TileNode::Leaf { id, .. } if id == target_id => Some(node),
+        TileNode::Leaf { .. } => None,
+        TileNode::Split { first, second, .. } => {
+            find_leaf_node(first, target_id).or_else(|| find_leaf_node(second, target_id))
+        }
+    }
+}
+
+/// Resolve the tree to render for the workspace. When `zoomed_leaf` is set and exists in `tree`,
+/// returns an owned tree containing only that leaf so the normal workspace container renders it
+/// filling the full workspace. Falls back to `None` (render full tree) if the zoom target is gone.
+pub fn effective_workspace_tree(app: &PrimeAgentApp, tree: &TileNode) -> Option<TileNode> {
+    app.zoomed_leaf
+        .as_deref()
+        .and_then(|zid| find_leaf_node(tree, zid).cloned())
+}
 use gpui_kit::{
     bounds, canvas, div, fill, outline, point, prelude::*, px, size, AnyElement, App, BorderStyle,
     Context, CursorStyle, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
@@ -128,8 +148,11 @@ pub fn render_workspace_container(
     let weak_for_paint = cx.weak_entity();
     let gap_px = app.pane_dock.gap_px;
 
+    let zoomed_tree = effective_workspace_tree(app, tree);
+    let tree_to_render = zoomed_tree.as_ref().unwrap_or(tree);
+
     let body = render_tree_with_leaf(
-        tree,
+        tree_to_render,
         gap_px,
         p,
         cx,

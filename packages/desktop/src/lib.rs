@@ -342,8 +342,16 @@ mod qa_chat_full_tests;
 #[path = "qa_panels_settings_tests.rs"]
 mod qa_panels_settings_tests;
 
+#[cfg(all(test, feature = "test-support"))]
+#[path = "qa_pane_zoom_split_tests.rs"]
+mod qa_pane_zoom_split_tests;
+
 
 
 #[cfg(all(test, feature = "test-support"))]
 #[path = "components/a11y_diag_tests.rs"]
 mod a11y_diag_tests;
+
+#[cfg(all(test, feature = "test-support"))]
+#[path = "components/code_snapshot_fix_tests.rs"]
+mod code_snapshot_fix_tests;

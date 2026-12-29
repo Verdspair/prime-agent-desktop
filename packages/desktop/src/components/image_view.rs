@@ -93,6 +93,60 @@ pub fn close_image_modal(cx: &mut gpui_kit::Context<PrimeAgentApp>) {
 }
 
 /// Compact inline thumbnail card (~128px tall), multi-image friendly.
+/// Compact right-aligned thumbnail for images attached to a user prompt bubble.
+/// Click opens the full-size Lightbox (same modal as `image_preview_card`).
+pub fn user_attached_image_thumb(
+    p: &ThemePalette,
+    card_key: &str,
+    path: &str,
+    dimensions: &str,
+) -> impl gpui_kit::IntoElement {
+    let exists = std::path::Path::new(path).exists();
+    let path_buf = PathBuf::from(path.to_string());
+    let name = PathBuf::from(path).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "image".to_string());
+    let tip_name = name.clone();
+    let path_c = path.to_string();
+    let dims_c = dimensions.to_string();
+    let is_open = OPEN_IMAGE_MODAL.with(|m| m.borrow().as_ref().map(|o| o.image.path == path).unwrap_or(false));
+    let border_col = if is_open { p.c(&p.accent) } else { p.c(&p.border_subtle) };
+
+    let inner = if exists {
+        div()
+            .w_full()
+            .h_full()
+            .child(img(path_buf).w_full().h_full().object_fit(ObjectFit::Cover))
+            .into_any_element()
+    } else {
+        div()
+            .w_full()
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(p.c(&p.bg_base))
+            .child(icon("image", 20., p.c(&p.text_faint)))
+            .into_any_element()
+    };
+
+    div()
+        .id(SharedString::from(format!("user-attached-thumb-{}", card_key)))
+        .debug_selector(move || format!("user-attached-thumb-{}", card_key))
+        .w(px(184.))
+        .h(px(108.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(border_col)
+        .overflow_hidden()
+        .cursor_pointer()
+        .bg(p.c(&p.bg_card))
+        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(format!("View image: {}", tip_name)).build(w, cx))
+        .on_click(move |_ev, _w, cx: &mut gpui_kit::App| {
+            open_image_modal(&path_c, &dims_c);
+            cx.refresh_windows();
+        })
+        .child(inner)
+}
+
 pub fn image_preview_card(
     p: &ThemePalette,
     card_key: &str,

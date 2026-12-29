@@ -36,6 +36,19 @@ use crate::icons::icon;
 use crate::state::PrimeAgentApp;
 use crate::theme::ThemePalette;
 
+#[path = "chat_history_cache.rs"]
+pub(crate) mod chat_history_cache;
+
+#[cfg(test)]
+#[path = "chat_history_cache_tests.rs"]
+mod chat_history_cache_tests;
+
+#[path = "link_pills.rs"]
+pub(crate) mod link_pills;
+
+
+
+
 const MONO_FONT: &str = "Maple Mono NF CN";
 
 thread_local! {
@@ -216,6 +229,11 @@ fn render_markdown_impl(
             return div().w_full().min_w_0().child(col).child(menu_el).into_any_element();
         }
     }
+    if link_pills::link_pill_context_menu_is_open() {
+        if let Some(menu_el) = link_pills::render_link_pill_context_menu(p) {
+            return div().w_full().min_w_0().child(col).child(menu_el).into_any_element();
+        }
+    }
     col.into_any_element()
 }
 
@@ -241,6 +259,7 @@ fn parse_markdown_ast_uncached(markdown_text: &str) -> Vec<Node> {
         _ => vec![plain_fallback_root(markdown_text)],
     };
     sanitize_math_nodes(&mut root_children, markdown_text);
+    link_pills::repair_link_nodes(&mut root_children);
     root_children
 }
 
@@ -254,41 +273,57 @@ fn parse_markdown_root_arc(markdown_text: &str) -> Arc<Vec<Node>> {
 }
 
 thread_local! {
-    static MD_FULL_CACHE: RefCell<Vec<(Arc<str>, Arc<Vec<Node>>)>> = const { RefCell::new(Vec::new()) };
+    // Capacity for 1024+ distinct historical messages (previous capacity was 8 and never populated by
+    // `render_markdown`, causing a 0% cache hit rate across long chat histories).
+    static MD_FULL_CACHE: RefCell<chat_history_cache::StringKeyedCache<Vec<Node>>> =
+        RefCell::new(chat_history_cache::StringKeyedCache::new(1024, 24 * 1024 * 1024));
     static MD_STREAM_PREFIX: RefCell<Option<(Arc<str>, Arc<Vec<Node>>)>> = const { RefCell::new(None) };
+    static MD_CODE_HL_CACHE: RefCell<CodeHighlightLruCache> =
+        RefCell::new(chat_history_cache::ContentKeyedCache::new(1024, 64 * 1024 * 1024));
 }
 
 fn md_full_cache_get(text: &str) -> Option<Arc<Vec<Node>>> {
     if text.len() > 4 * 1024 * 1024 {
         return None;
     }
-    MD_FULL_CACHE.with(|c| {
-        let mut v = c.borrow_mut();
-        if let Some(idx) = v.iter().position(|(k, _)| k.as_ref() == text) {
-            let entry = v.remove(idx);
-            let res = entry.1.clone();
-            v.push(entry);
-            Some(res)
-        } else {
-            None
-        }
-    })
+    MD_FULL_CACHE.with(|c| c.borrow_mut().get(text))
 }
 
 fn md_full_cache_put(text: &str, nodes: Arc<Vec<Node>>) {
     if text.len() > 4 * 1024 * 1024 {
         return;
     }
-    MD_FULL_CACHE.with(|c| {
-        let mut v = c.borrow_mut();
-        if let Some(idx) = v.iter().position(|(k, _)| k.as_ref() == text) {
-            v.remove(idx);
-        }
-        v.push((Arc::from(text), nodes));
-        while v.len() > 8 {
-            v.remove(0);
-        }
-    });
+    let weight = text.len();
+    MD_FULL_CACHE.with(|c| c.borrow_mut().insert(Arc::from(text), nodes, weight));
+}
+
+#[cfg(test)]
+pub(crate) fn md_full_cache_stats_for_test() -> chat_history_cache::CacheStats {
+    MD_FULL_CACHE.with(|c| c.borrow().stats())
+}
+
+#[cfg(test)]
+pub(crate) fn clear_md_caches_for_test() {
+    MD_FULL_CACHE.with(|c| *c.borrow_mut() = chat_history_cache::StringKeyedCache::new(1024, 24 * 1024 * 1024));
+    MD_CODE_HL_CACHE.with(|c| *c.borrow_mut() = CodeHighlightLruCache::new(1024, 64 * 1024 * 1024));
+    MD_STREAM_PREFIX.with(|c| *c.borrow_mut() = None);
+}
+
+#[cfg(test)]
+pub(crate) fn code_hl_cache_stats_for_test() -> chat_history_cache::CacheStats {
+    MD_CODE_HL_CACHE.with(|c| c.borrow().stats())
+}
+
+#[cfg(test)]
+pub(crate) fn parse_markdown_for_render_for_test(text: &str) -> (Option<Arc<Vec<Node>>>, Arc<Vec<Node>>) {
+    parse_markdown_for_render(text)
+}
+
+#[cfg(test)]
+pub(crate) fn render_ast_for_test(text: &str) {
+    // Exercise the exact cached AST lookup used by `render_markdown_impl` without requiring a GPUI window.
+    let (_p, nodes) = parse_markdown_for_render(text);
+    std::hint::black_box(nodes.len());
 }
 
 /// Find a CommonMark-safe split byte offset for streaming prefix reuse:
@@ -423,10 +458,20 @@ fn parse_markdown_for_render(markdown_text: &str) -> (Option<Arc<Vec<Node>>>, Ar
         let mut tail_vec = parse_markdown_ast_uncached(tail_src);
         let line_off = tail_src_line_offset(prefix_src);
         shift_positions(&mut tail_vec, split, line_off);
+        // Memoize the fully assembled AST for static messages that happen to contain a heading split point,
+        // while still returning the split view on this initial build (callers rely on incremental prefix shape).
+        if markdown_text.len() <= 512 * 1024 {
+            let mut full_vec = Vec::with_capacity(prefix_nodes.len() + tail_vec.len());
+            full_vec.extend(prefix_nodes.iter().cloned());
+            full_vec.extend(tail_vec.iter().cloned());
+            md_full_cache_put(markdown_text, Arc::new(full_vec));
+        }
         let tail_nodes = Arc::new(tail_vec);
         return (Some(prefix_nodes), tail_nodes);
     }
-    (None, Arc::new(parse_markdown_ast_uncached(markdown_text)))
+    let full_arc = Arc::new(parse_markdown_ast_uncached(markdown_text));
+    md_full_cache_put(markdown_text, full_arc.clone());
+    (None, full_arc)
 }
 
 thread_local! {
@@ -689,7 +734,7 @@ fn render_block(
             if depth == 6 {
                 text_col = text_col.text_color(p.c(&p.text_secondary));
             }
-            text_col = text_col.child(build_styled_or_interactive(inline, ctx));
+            text_col = text_col.child(build_inline_mixed_pills(&inline, ctx, TextAlign::Left, false));
 
             if depth <= 2 {
                 let mut wrap = div()
@@ -717,7 +762,7 @@ fn render_block(
             cx,
         )),
         Node::Math(m) => {
-            let pretty = latex_to_unicode(&m.value);
+            let pretty = latex_to_unicode_cached(&m.value);
             Some(
                 div()
                     .w_full()
@@ -1144,7 +1189,7 @@ fn render_table(table: &mdast::Table, ctx: &RenderCtx<'_>, _cx: &mut Context<Pri
             } else {
                 cell_div = cell_div.text_color(ctx.base_color);
             }
-            cell_div = cell_div.child(build_styled_or_interactive(inline, ctx));
+            cell_div = cell_div.child(build_inline_mixed_pills(&inline, ctx, ta, false));
 
             row_div = row_div.child(cell_div);
         }
@@ -1180,6 +1225,9 @@ struct InlineBuffer {
     text: String,
     // (range, style, font_family_override)
     spans: Vec<(Range<usize>, InlineStyle)>,
+    // Byte ranges in `text` covered by an explicit Markdown Link (or LinkReference).
+    // These render as link pills rather than bare URL pills or underline text.
+    link_ranges: Vec<Range<usize>>,
 }
 
 impl InlineBuffer {
@@ -1280,9 +1328,25 @@ fn append_inline(
         match node {
             Node::Text(t) => {
                 // Replace soft newlines from CommonMark with a space for natural flow,
-                // unless already preceded by whitespace.
+                // unless already preceded by whitespace. InlineCode sets `code = true`
+                // and never comes through here, so backtick code is never linkified.
                 let v = normalize_soft_newlines(&t.value);
-                buf.push_str(&v, style);
+                if style.code || !v.contains("://") {
+                    buf.push_str(&v, style);
+                } else {
+                    for seg in link_pills::split_bare_urls_in_text(&v) {
+                        match seg {
+                            link_pills::BareUrlSegment::Text(s) => buf.push_str(&s, style),
+                            link_pills::BareUrlSegment::Url(u) => {
+                                let mut st = style.clone();
+                                if style.link.is_none() && u.to_ascii_lowercase().starts_with("file://") {
+                                    st.link = Some(u.clone());
+                                }
+                                buf.push_str(&u, &st);
+                            }
+                        }
+                    }
+                }
             }
             Node::Strong(s) => {
                 let mut st = style.clone();
@@ -1305,7 +1369,7 @@ fn append_inline(
                 buf.push_str(&c.value, &st);
             }
             Node::InlineMath(m) => {
-                let pretty = latex_to_unicode(&m.value);
+                let pretty = latex_to_unicode_cached(&m.value);
                 let mut st = style.clone();
                 st.code = true;
                 buf.push_str(&pretty, &st);
@@ -1316,13 +1380,21 @@ fn append_inline(
             Node::Link(l) => {
                 let mut st = style.clone();
                 st.link = Some(l.url.clone());
+                let start = buf.text.len();
                 append_inline(&l.children, &st, ctx, buf, depth + 1);
+                if buf.text.len() > start {
+                    buf.link_ranges.push(start..buf.text.len());
+                }
             }
             Node::LinkReference(lr) => {
                 if let Some(url) = ctx.definitions.get(&lr.identifier.to_lowercase()) {
                     let mut st = style.clone();
                     st.link = Some(url.clone());
+                    let start = buf.text.len();
                     append_inline(&lr.children, &st, ctx, buf, depth + 1);
+                    if buf.text.len() > start {
+                        buf.link_ranges.push(start..buf.text.len());
+                    }
                 } else {
                     append_inline(&lr.children, style, ctx, buf, depth + 1);
                 }
@@ -1398,7 +1470,7 @@ fn render_inline_element(inline: InlineBuffer, ctx: &RenderCtx<'_>, align: TextA
     let dbg_id = format!("md-body-{}-{}", ctx.id_prefix, MD_SEG_SEQ.with(|c| c.get()));
     let body = build_inline_or_path_pills(&inline, ctx, align);
     let block_key = ctx.id_prefix.clone();
-    let text_ctx = inline.text.clone();
+    let text_ctx = chat_history_cache::shared_block_text(&inline.text);
     div()
         .debug_selector(move || dbg_id)
         .w_full()
@@ -1410,13 +1482,15 @@ fn render_inline_element(inline: InlineBuffer, ctx: &RenderCtx<'_>, align: TextA
         .text_align(align)
         .cursor_text()
         .on_mouse_down(MouseButton::Right, move |ev: &gpui_kit::MouseDownEvent, _w, cx| {
-            if crate::components::path_pills::path_pill_context_menu_is_open() {
+            if crate::components::path_pills::path_pill_context_menu_is_open()
+                || link_pills::link_pill_context_menu_is_open()
+            {
                 return;
             }
             crate::components::chat_interaction::open_context_menu_for_block(
                 &block_key,
                 &block_key,
-                &text_ctx,
+                text_ctx.as_ref(),
                 f32::from(ev.position.x),
                 f32::from(ev.position.y),
                 0,
@@ -1435,14 +1509,187 @@ fn build_inline_or_path_pills(
     ctx: &RenderCtx<'_>,
     align: TextAlign,
 ) -> AnyElement {
-    if !crate::components::path_pills::path_pills_enabled() {
-        return build_styled_or_interactive(inline.clone(), ctx);
+    build_inline_mixed_pills(inline, ctx, align, true)
+}
+
+/// Render an inline buffer with interactive link pills for explicit Markdown
+/// `Link` ranges and bare URLs (never inline code), plus optional `path_pills`
+/// on remaining plain text runs.
+fn build_inline_mixed_pills(
+    inline: &InlineBuffer,
+    ctx: &RenderCtx<'_>,
+    align: TextAlign,
+    allow_path_pills: bool,
+) -> AnyElement {
+    // Collect non-overlapping (byte range, url, explicit label) link intervals
+    // from `inline.link_ranges` (explicit Markdown links), plus bare `http(s)://`
+    // and `file://` URLs appearing inside plain (non-code, non-link) text spans.
+    let mut link_hits: Vec<(Range<usize>, String, String)> = Vec::new();
+    for r in &inline.link_ranges {
+        if r.start < r.end && r.end <= inline.text.len() && inline.text.is_char_boundary(r.start) && inline.text.is_char_boundary(r.end) {
+            let label = inline.text[r.clone()].to_string();
+            let url = link_url_for_range(inline, r).unwrap_or_else(|| label.clone());
+            link_hits.push((r.clone(), url, label));
+        }
     }
-    use crate::components::path_pills::PathTextSegment;
-    let segs = crate::components::path_pills::split_inline_text_into_path_segments(&inline.text);
-    if !segs.iter().any(|s| matches!(s, PathTextSegment::Path { .. })) {
-        return build_styled_or_interactive(inline.clone(), ctx);
+    // Sort and merge/drop overlapping explicit ranges.
+    link_hits.sort_by_key(|h| h.0.start);
+    let mut merged: Vec<(Range<usize>, String, String)> = Vec::new();
+    for h in link_hits {
+        if let Some(last) = merged.last_mut() {
+            if h.0.start < last.0.end {
+                continue;
+            }
+        }
+        merged.push(h);
     }
+
+    // Scan non-code gaps for bare `http(s)://` URLs that survived GFM (e.g. after
+    // punctuation that GFM left outside, or inside non-Link text runs).
+    if inline.text.contains("://") {
+        // Exact scan over text spans with `code == false` and `link.is_none()`:
+        for (r, st) in &inline.spans {
+            if st.code || st.link.is_some() || r.start >= r.end || r.end > inline.text.len() {
+                continue;
+            }
+            if !inline.text.is_char_boundary(r.start) || !inline.text.is_char_boundary(r.end) {
+                continue;
+            }
+            let slice = &inline.text[r.clone()];
+            if !slice.contains("://") {
+                continue;
+            }
+            let mut off = 0usize;
+            for seg in link_pills::split_bare_urls_in_text(slice) {
+                match seg {
+                    link_pills::BareUrlSegment::Text(s) => off += s.len(),
+                    link_pills::BareUrlSegment::Url(u) => {
+                        let a = r.start + off;
+                        let b = a + u.len();
+                        off += u.len();
+                        if link_pills::is_supported_link_url(&u)
+                            && !merged.iter().any(|m| a < m.0.end && b > m.0.start)
+                        {
+                            merged.push((a..b, u.clone(), u));
+                        }
+                    }
+                }
+            }
+        }
+        merged.sort_by_key(|h| h.0.start);
+        merged.dedup_by_key(|h| h.0.start);
+    }
+
+    // Only produce link pills for URLs with a supported scheme; unsafe URLs
+    // (javascript:, etc.) stay styled plain text without a clickable capsule.
+    merged.retain(|(r, url, label)| {
+        link_pills::parsed_link_cached(url, Some(label.as_str()))
+            .or_else(|| link_pills::parsed_link_cached(url, None))
+            .is_some()
+            && inline.text.get(r.clone()).is_some()
+    });
+    let has_links = !merged.is_empty();
+
+    // Path pills: optional, skipped cleanly on segments overlapping link pills.
+    let allow_paths = allow_path_pills
+        && crate::components::path_pills::path_pills_enabled()
+        && inline.text.as_bytes().iter().any(|b| matches!(b, b'/' | b'\\'));
+
+    if !has_links && !allow_paths {
+        return build_styled_or_interactive(inline, ctx);
+    }
+    if has_links && !allow_paths {
+        return build_wrapping_rich_row(inline, ctx, align, &merged, None);
+    }
+
+    // Compute path hits only on non-link plain text so URL path segments never
+    // get misinterpreted as local file paths.
+    let mut non_link_segments: Vec<(usize, String)> = Vec::new();
+    let mut cur = 0usize;
+    for (r, _, _) in &merged {
+        if r.start > cur && inline.text.is_char_boundary(cur) && inline.text.is_char_boundary(r.start) {
+            non_link_segments.push((cur, inline.text[cur..r.start].to_string()));
+        }
+        cur = cur.max(r.end);
+    }
+    if cur < inline.text.len() {
+        non_link_segments.push((cur, inline.text[cur..].to_string()));
+    }
+
+    let mut path_hits: Vec<(Range<usize>, String, String, bool)> = Vec::new();
+    for (base_off, txt) in &non_link_segments {
+        if !txt.contains('/') && !txt.contains('\\') {
+            continue;
+        }
+        // Use running byte cursor over segment pieces.
+        let mut off = 0usize;
+        for pseg in crate::components::path_pills::split_inline_text_into_path_segments(txt) {
+            match pseg {
+                crate::components::path_pills::PathTextSegment::Text(t) => off += t.len(),
+                crate::components::path_pills::PathTextSegment::Path { full_path, display, is_dir } => {
+                    let a = base_off + off;
+                    let b = a + full_path.len();
+                    off = b - base_off;
+                    path_hits.push((a..b, full_path, display, is_dir));
+                }
+            }
+        }
+    }
+    path_hits.sort_by_key(|h| h.0.start);
+    if !has_links && path_hits.is_empty() {
+        return build_styled_or_interactive(inline, ctx);
+    }
+
+    build_wrapping_rich_row_with_paths(inline, ctx, align, &merged, &path_hits)
+}
+
+fn link_url_for_range(inline: &InlineBuffer, range: &Range<usize>) -> Option<String> {
+    // Prefer explicit URL stored on span covering range start.
+    for (r, st) in &inline.spans {
+        if r.start >= range.start && r.start < range.end || (range.start >= r.start && range.start < r.end) {
+            if let Some(u) = &st.link {
+                return Some(u.clone());
+            }
+        }
+    }
+    None
+}
+
+struct RichPillItem {
+    range: Range<usize>,
+    url: Option<String>,
+    label: String,
+    path: Option<(String, String, bool)>,
+}
+
+fn build_wrapping_rich_row(
+    inline: &InlineBuffer,
+    ctx: &RenderCtx<'_>,
+    align: TextAlign,
+    links: &[(Range<usize>, String, String)],
+    paths: Option<&[(Range<usize>, String, String, bool)]>,
+) -> AnyElement {
+    let mut items: Vec<RichPillItem> = links
+        .iter()
+        .map(|(r, u, l)| RichPillItem {
+            range: r.clone(),
+            url: Some(u.clone()),
+            label: l.clone(),
+            path: None,
+        })
+        .collect();
+    if let Some(ps) = paths {
+        for (r, fp, disp, is_dir) in ps {
+            items.push(RichPillItem {
+                range: r.clone(),
+                url: None,
+                label: disp.clone(),
+                path: Some((fp.clone(), disp.clone(), *is_dir)),
+            });
+        }
+    }
+    items.sort_by_key(|it| it.range.start);
+    items.dedup_by_key(|it| it.range.start);
 
     let row = div()
         .w_full()
@@ -1457,82 +1704,119 @@ fn build_inline_or_path_pills(
         .text_color(ctx.base_color)
         .text_align(align);
 
+    let row = render_rich_items_into_row(row, inline, ctx, &items);
+    row.into_any_element()
+}
+
+fn build_wrapping_rich_row_with_paths(
+    inline: &InlineBuffer,
+    ctx: &RenderCtx<'_>,
+    align: TextAlign,
+    links: &[(Range<usize>, String, String)],
+    paths: &[(Range<usize>, String, String, bool)],
+) -> AnyElement {
+    build_wrapping_rich_row(inline, ctx, align, links, Some(paths))
+}
+
+fn render_rich_items_into_row(
+    mut row: gpui_kit::Div,
+    inline: &InlineBuffer,
+    ctx: &RenderCtx<'_>,
+    items: &[RichPillItem],
+) -> gpui_kit::Div {
     let sel_bg = ctx.p.c(&ctx.p.accent).alpha(0.38);
     let group_key = ctx.id_prefix.clone();
-    let cwd_hint = std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned());
-    let mut row = row;
+    let mut cwd_hint_lazy: Option<Option<String>> = None;
     let mut byte_cursor = 0usize;
     let mut seg_ord = 0usize;
 
-    for (idx, seg) in segs.into_iter().enumerate() {
-        match seg {
-            PathTextSegment::Text(t) => {
-                let start = byte_cursor;
-                let end = start + t.len();
-                byte_cursor = end;
-                if t.is_empty() {
-                    continue;
-                }
-                let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-                let mut fonts: Vec<(Range<usize>, SharedString)> = Vec::new();
-                for (range, st) in &inline.spans {
-                    let a = range.start.max(start);
-                    let b = range.end.min(end);
-                    if a >= b || b > inline.text.len() || !inline.text.is_char_boundary(a) || !inline.text.is_char_boundary(b) {
+    let push_text = |row: gpui_kit::Div, t: &str, start: usize, end: usize, seg_ord: &mut usize| -> gpui_kit::Div {
+        if t.is_empty() || start >= end || end > inline.text.len() {
+            return row;
+        }
+        if !inline.text.is_char_boundary(start) || !inline.text.is_char_boundary(end) {
+            return row;
+        }
+        let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+        let mut fonts: Vec<(Range<usize>, SharedString)> = Vec::new();
+        for (range, st) in &inline.spans {
+            let a = range.start.max(start);
+            let b = range.end.min(end);
+            if a >= b || b > inline.text.len() || !inline.text.is_char_boundary(a) || !inline.text.is_char_boundary(b) {
+                continue;
+            }
+            if let Some(h) = st.to_highlight(ctx) {
+                let local = (a - start)..(b - start);
+                if let Some(last) = highlights.last_mut() {
+                    if last.0.end == local.start && last.1 == h {
+                        last.0.end = local.end;
                         continue;
                     }
-                    if let Some(h) = st.to_highlight(ctx) {
-                        let local = (a - start)..(b - start);
-                        if let Some(last) = highlights.last_mut() {
-                            if last.0.end == local.start && last.1 == h {
-                                last.0.end = local.end;
-                                continue;
-                            }
-                        }
-                        highlights.push((local, h));
-                    }
-                    if st.code {
-                        fonts.push(((a - start)..(b - start), SharedString::new_static(MONO_FONT)));
-                    }
                 }
-                let ord = next_md_seg_ord();
-                let seg_id = format!("{}-pillseg-{}-{}", ctx.id_prefix, idx, ord);
-                let sel = crate::components::chat_interaction::SelectableText::new(
-                    &t,
-                    &ctx.id_prefix,
-                    &ctx.id_prefix,
-                    0,
-                    None,
-                    sel_bg,
-                    highlights,
-                )
-                .with_group_key(group_key.clone())
-                .with_segment_id(seg_id, ord)
-                .with_font_family_overrides(fonts);
-                row = row.child(div().min_w_0().max_w_full().child(sel));
+                highlights.push((local, h));
             }
-            PathTextSegment::Path { full_path, display, is_dir } => {
-                byte_cursor += full_path.len();
-                let pill_id = format!("{}-pathpill-{}", ctx.id_prefix, seg_ord);
-                seg_ord += 1;
-                let app_cwd = cwd_hint.as_deref();
-                row = row.child(crate::components::path_pills::render_path_pill(
-                    pill_id,
-                    &full_path,
-                    &display,
-                    is_dir,
-                    ctx.body_size,
-                    ctx.p,
-                    app_cwd,
-                ));
+            if st.code {
+                fonts.push(((a - start)..(b - start), SharedString::new_static(MONO_FONT)));
+            }
+        }
+        let ord = next_md_seg_ord();
+        let seg_id = format!("{}-pillseg-{}-{}", ctx.id_prefix, seg_ord, ord);
+        *seg_ord += 1;
+        let sel = crate::components::chat_interaction::SelectableText::new(
+            t,
+            &ctx.id_prefix,
+            &ctx.id_prefix,
+            0,
+            None,
+            sel_bg,
+            highlights,
+        )
+        .with_group_key(group_key.clone())
+        .with_segment_id(seg_id, ord)
+        .with_font_family_overrides(fonts);
+        row.child(div().min_w_0().max_w_full().child(sel))
+    };
+
+    for item in items {
+        if item.range.start < byte_cursor || item.range.end > inline.text.len() {
+            continue;
+        }
+        if item.range.start > byte_cursor {
+            row = push_text(row, &inline.text[byte_cursor..item.range.start], byte_cursor, item.range.start, &mut seg_ord);
+        }
+        byte_cursor = item.range.end;
+        let pill_id = format!("{}-pill-{}", ctx.id_prefix, seg_ord);
+        seg_ord += 1;
+        if let Some((full_path, display, is_dir)) = &item.path {
+            let cwd_val = cwd_hint_lazy.get_or_insert_with(|| std::env::current_dir().ok().map(|p| p.to_string_lossy().into_owned()));
+            let app_cwd = cwd_val.as_deref();
+            row = row.child(crate::components::path_pills::render_path_pill(
+                pill_id,
+                full_path,
+                display,
+                *is_dir,
+                ctx.body_size,
+                ctx.p,
+                app_cwd,
+            ));
+        } else if let Some(url) = &item.url {
+            if let Some(pl) = link_pills::parsed_link_cached(url, Some(&item.label))
+                .or_else(|| link_pills::parsed_link_cached(url, None))
+            {
+                row = row.child(link_pills::render_link_pill(pill_id, &pl, ctx.body_size, ctx.p));
+            } else {
+                row = push_text(row, &inline.text[item.range.clone()], item.range.start, item.range.end, &mut seg_ord);
             }
         }
     }
 
-    row.into_any_element()
+    if byte_cursor < inline.text.len() {
+        row = push_text(row, &inline.text[byte_cursor..], byte_cursor, inline.text.len(), &mut seg_ord);
+    }
+    row
 }
 
-fn build_styled_or_interactive(inline: InlineBuffer, ctx: &RenderCtx<'_>) -> AnyElement {
+fn build_styled_or_interactive(inline: &InlineBuffer, ctx: &RenderCtx<'_>) -> AnyElement {
     use crate::components::chat_interaction::SelectableText;
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let mut fonts: Vec<(Range<usize>, SharedString)> = Vec::new();
@@ -1605,6 +1889,28 @@ fn open_external_url(cx: &mut gpui_kit::App, url: &str) {
 fn code_copied_map() -> &'static Mutex<HashMap<String, Instant>> {
     static MAP: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+type CodeHighlightLruCache = chat_history_cache::ContentKeyedCache<Vec<Vec<(Range<usize>, HighlightStyle)>>>;
+
+fn code_highlight_key(code: &str, lang_kind: LangKind, colors: &HlColors, quiet: bool) -> u64 {
+    let mut h = stable_hash64(code.as_bytes());
+    let lang_tag = lang_kind as u64 + 1;
+    h ^= lang_tag.wrapping_mul(0x9e3779b97f4a7c15);
+    h = h.rotate_left(17);
+    let channel_bits = [
+        colors.kw.h.to_bits(), colors.kw.s.to_bits(), colors.kw.l.to_bits(), colors.kw.a.to_bits(),
+        colors.string.h.to_bits(), colors.string.s.to_bits(), colors.string.l.to_bits(), colors.string.a.to_bits(),
+        colors.num.h.to_bits(), colors.num.s.to_bits(), colors.num.l.to_bits(), colors.num.a.to_bits(),
+        colors.comment.h.to_bits(), colors.comment.s.to_bits(), colors.comment.l.to_bits(), colors.comment.a.to_bits(),
+        colors.func.h.to_bits(), colors.func.s.to_bits(), colors.func.l.to_bits(), colors.func.a.to_bits(),
+        if quiet { 1 } else { 0 },
+    ];
+    for b in channel_bits {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 fn code_block_card(
@@ -1732,7 +2038,6 @@ fn code_block_card(
         .flex_col()
         .gap(px(0.));
 
-    let mut hl_state = HlState::default();
     let fg = if ctx.quiet {
         p.c(&p.text_secondary)
     } else {
@@ -1740,12 +2045,32 @@ fn code_block_card(
     };
     let colors = HlColors::from_palette(p);
 
+    // Cache cross-line syntax highlight runs per code block content + language + theme colors.
+    // Previously every frame re-lexed every line of every code block in the rendered history window.
+    let hl_cache_key = (code_highlight_key(code, lang_kind, &colors, ctx.quiet), code.len());
+    let cached_hl = MD_CODE_HL_CACHE.with(|c| c.borrow_mut().get(hl_cache_key));
+    let hl_lines: Arc<Vec<Vec<(Range<usize>, HighlightStyle)>>> = match cached_hl {
+        Some(entry) => entry,
+        None => {
+            let mut hl_state = HlState::default();
+            let computed = Arc::new(
+                code_lines
+                    .iter()
+                    .map(|line| highlight_code_line(line, lang_kind, &mut hl_state, &colors))
+                    .collect::<Vec<_>>(),
+            );
+            let weight = code.len().max(512) * 3;
+            MD_CODE_HL_CACHE.with(|c| c.borrow_mut().insert(hl_cache_key, computed.clone(), weight));
+            computed
+        }
+    };
+
     let code_group = format!("{}-code", elem_base);
     let code_sel_bg = p.c(&p.accent).alpha(0.38);
     let code_font_overrides: Vec<(Range<usize>, SharedString)> = Vec::new();
     for (li, line) in code_lines.iter().enumerate() {
         let display = if line.is_empty() { " " } else { line };
-        let hl = highlight_code_line(line, lang_kind, &mut hl_state, &colors);
+        let hl = hl_lines.get(li).cloned().unwrap_or_default();
         let seg = crate::components::chat_interaction::SelectableText::new(
             display,
             &code_group,
@@ -2088,6 +2413,20 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 // ---------------------------------------------------------------------------
 // Lightweight LaTeX-to-Unicode pretty text (readability for reasoning formulas)
 // ---------------------------------------------------------------------------
+
+fn latex_to_unicode_cached(src: &str) -> String {
+    thread_local! {
+        static LATEX_CACHE: std::cell::RefCell<chat_history_cache::ContentKeyedCache<String>> =
+            std::cell::RefCell::new(chat_history_cache::ContentKeyedCache::new(512, 4 * 1024 * 1024));
+    }
+    let key = (chat_history_cache::fnv1a64(src.as_bytes()), src.len());
+    if let Some(hit) = LATEX_CACHE.with(|c| c.borrow_mut().get(key)) {
+        return hit.as_ref().clone();
+    }
+    let out = latex_to_unicode(src);
+    LATEX_CACHE.with(|c| c.borrow_mut().insert(key, Arc::new(out.clone()), src.len().max(64) * 4));
+    out
+}
 
 fn latex_to_unicode(src: &str) -> String {
     let mut s = src.trim().replace("\n", " ");

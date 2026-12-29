@@ -46,7 +46,7 @@ thread_local! {
     static EXISTS_CACHE: RefCell<HashMap<String, (bool, bool, Instant)>> = RefCell::new(HashMap::new());
     static CANON_CACHE: RefCell<HashMap<String, (PathBuf, Instant)>> = RefCell::new(HashMap::new());
     static REL_DISPLAY_CACHE: RefCell<HashMap<String, (String, Instant)>> = RefCell::new(HashMap::new());
-    static SEG_SPLIT_CACHE: RefCell<Vec<(String, Vec<PathTextSegment>, Instant)>> = const { RefCell::new(Vec::new()) };
+    static SEG_SPLIT_CACHE: RefCell<HashMap<String, (Vec<PathTextSegment>, Instant)>> = RefCell::new(HashMap::new());
     static WORKSPACE_ROOT_HINT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static PILL_MENU: RefCell<Option<PillContextMenuState>> = const { RefCell::new(None) };
     static ESC_SUB_INSTALLED: Cell<bool> = const { Cell::new(false) };
@@ -517,17 +517,25 @@ pub fn split_inline_text_into_path_segments(text: &str) -> Vec<PathTextSegment> 
     let now = Instant::now();
     let ttl = Duration::from_secs(EXIST_POSITIVE_TTL_SECS);
     if let Some(cached) = SEG_SPLIT_CACHE.with(|c| {
-        c.borrow().iter().find(|(k, _, at)| k.as_str() == text && now.duration_since(*at) < ttl).map(|(_, v, _)| v.clone())
+        c.borrow().get(text).and_then(|(v, at)| {
+            if now.duration_since(*at) < ttl { Some(v.clone()) } else { None }
+        })
     }) {
         return cached;
     }
     let out = split_inline_text_into_path_segments_uncached(text);
     SEG_SPLIT_CACHE.with(|c| {
-        let mut v = c.borrow_mut();
-        if v.len() >= 32 {
-            v.clear();
+        let mut m = c.borrow_mut();
+        // Previous cache held only 32 entries and cleared all of them at 32, so 500+ history blocks
+        // (~5,000 paragraphs per frame) never hit on warm renders. Keep 2048 entries and evict old half in batches.
+        if m.len() >= 2048 {
+            let cutoff = now.checked_sub(Duration::from_secs(EXIST_POSITIVE_TTL_SECS)).unwrap_or(now);
+            m.retain(|_, (_, at)| *at >= cutoff);
+            if m.len() >= 2048 {
+                m.clear();
+            }
         }
-        v.push((text.to_string(), out.clone(), now));
+        m.insert(text.to_string(), (out.clone(), now));
     });
     out
 }

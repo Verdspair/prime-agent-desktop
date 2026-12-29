@@ -308,8 +308,10 @@ fn action_btn<F>(
 where
     F: Fn(&mut PrimeAgentApp, &mut Context<PrimeAgentApp>) + 'static,
 {
+    let debug_id = id.clone();
     div()
         .id(SharedString::from(id))
+        .debug_selector(move || debug_id.clone())
         .w(px(btn_size))
         .h(px(btn_size))
         .flex_shrink_0()
@@ -478,7 +480,7 @@ fn render_conversation_header(
     // Component-provided header drag handle (no GPUI on_drag, exact 8px arm threshold).
     let drag_spacer = crate::components::pane_dock::view::pane_header_drag_spacer(&props.leaf_id, cx);
 
-    let zoom_icon = "maximize";
+    let zoom_icon = if app.zoomed_leaf.as_deref() == Some(props.leaf_id.as_str()) { "minimize" } else { "maximize" };
     let zoom_tip = "Maximize or restore pane".to_string();
     let close_tip = if kb.close_pane.is_empty() { "Close pane view (keeps the agent session running)".to_string() } else { format!("Close pane view ({}) - keeps the agent session running", kb.close_pane) };
     let close_hover_bg = p.c(&p.error).opacity(0.22);
@@ -492,7 +494,47 @@ fn render_conversation_header(
         .items_center()
         .gap(px(2.))
         .flex_shrink_0();
-    actions = actions.child(crate::components::verbosity_pill::verbosity_pill_for(&props.leaf_id, p, app.verbosity, cx))
+    actions = actions.child(crate::components::verbosity_pill::verbosity_pill_for(&props.leaf_id, p, app.verbosity, cx));
+    if matches!(props.pane_type, PaneType::Conversation) {
+        let split_right_leaf_id = props.leaf_id.clone();
+        let split_down_leaf_id = props.leaf_id.clone();
+        actions = actions
+            .child(action_btn(
+                format!("pane-split-right-{}", props.leaf_id),
+                "split-right",
+                p.c(&p.text_secondary),
+                p.c(&p.bg_elevated),
+                v.icon_button_size_px,
+                v.icon_size_px,
+                "Split right".to_string(),
+                cx,
+                move |this, cx| { this.split_leaf_local(&split_right_leaf_id, true, cx); },
+            ))
+            .child(action_btn(
+                format!("pane-split-down-{}", props.leaf_id),
+                "split-down",
+                p.c(&p.text_secondary),
+                p.c(&p.bg_elevated),
+                v.icon_button_size_px,
+                v.icon_size_px,
+                "Split down".to_string(),
+                cx,
+                move |this, cx| { this.split_leaf_local(&split_down_leaf_id, false, cx); },
+            ));
+        let open_inspect_leaf_id = props.leaf_id.clone();
+        actions = actions.child(action_btn(
+            format!("pane-open-inspect-{}", props.leaf_id),
+            "layers",
+            p.c(&p.text_secondary),
+            p.c(&p.bg_elevated),
+            v.icon_button_size_px,
+            v.icon_size_px,
+            "Open Inspect panel".to_string(),
+            cx,
+            move |this, cx| { this.open_inspect_panel_for_leaf(&open_inspect_leaf_id, cx); },
+        ));
+    }
+    actions = actions
         .child(action_btn(
             format!("pane-zoom-{}", props.leaf_id),
             zoom_icon,
@@ -815,9 +857,10 @@ fn render_tool_header(
         .flex_shrink_0()
         .pl(px(4.))
         .child(crate::components::tool_link_badge::render_tool_link_badge(app, &props.leaf_id, p, cx));
+    let tool_zoom_icon = if app.zoomed_leaf.as_deref() == Some(props.leaf_id.as_str()) { "minimize" } else { "maximize" };
     right_actions = right_actions.child(action_btn(
             format!("pane-zoom-{}", props.leaf_id),
-            "maximize",
+            tool_zoom_icon,
             p.c(&p.text_secondary),
             p.c(&p.bg_hover),
             v.icon_button_size_px,

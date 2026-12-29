@@ -56,6 +56,12 @@ pub enum Block {
         dels: usize,
         lines: Vec<(char, String)>,
     },
+    Refinement {
+        summary: String,
+        scope: String,
+        edits: Vec<(String, String, String)>, // (action, kind, title)
+        time: String,
+    },
 }
 
 /// Pure UI session data container (populated ONLY from real daemon RPCs or explicit test fixtures).

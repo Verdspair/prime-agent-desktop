@@ -24,7 +24,8 @@ const protoRoot = process.env.PA_PROTO_DIR || path.resolve(repoRoot, "packages",
 
 const releaseStage = process.env.PA_RELEASE_STAGE || path.join(os.tmpdir(), "prime-agent-desktop-pack");
 
-const stageName = "prime-agent-desktop-0.9.8-desktop-3-win-x64";
+const pkgVersion = process.env.PA_DESKTOP_VERSION || JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8")).version;
+const stageName = `prime-agent-desktop-${pkgVersion}-win-x64`;
 
 const stagingDir = path.join(releaseStage, stageName);
 
@@ -397,7 +398,7 @@ const manifest = {
 
 	name: stageName,
 
-	version: "0.9.8-desktop-3",
+	version: pkgVersion,
 
 	platform: "win32",
 

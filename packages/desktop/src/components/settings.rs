@@ -2490,7 +2490,7 @@ pub fn render_settings_modal(
 
 
 
-    for i in 0..7usize {
+    for i in 0..TAB_I18N_KEYS.len() {
 
         let selected = active_tab == i;
 
@@ -2558,7 +2558,7 @@ pub fn render_settings_modal(
 
                         .text_color(txt_col)
 
-                        .child(crate::i18n::tr(match i { 0 => "settings.tab.general", 1 => "settings.tab.appearance", 2 => "settings.tab.model", 3 => "settings.tab.agents", 4 => "settings.tab.daemons", 5 => "settings.tab.layout", _ => "settings.tab.shortcuts" })),
+                        .child(crate::i18n::tr(TAB_I18N_KEYS[i])),
 
                 ),
 

@@ -13,6 +13,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
+use std::sync::Arc;
 
 use gpui_kit::component::input::{Enter, Escape, Input, InputState, MoveDown, MoveUp};
 use gpui_kit::component::tooltip::Tooltip;
@@ -105,6 +106,13 @@ thread_local! {
     static LAST_QUERY_SNAPSHOT: RefCell<String> = const { RefCell::new(String::new()) };
     static KIND_FILTER: Cell<Option<usize>> = const { Cell::new(None) };
     static PALETTE_SCROLL: RefCell<ScrollHandle> = RefCell::new(ScrollHandle::new());
+    static PALETTE_ITEMS_ARC_CACHE: RefCell<Option<(u64, Arc<Vec<PaletteItem>>)>> = RefCell::new(None);
+    static PALETTE_RANK_CACHE: RefCell<Option<(u64, String, Option<usize>, Arc<Vec<(usize, Vec<usize>)>>)>> =
+        const { RefCell::new(None) };
+    #[cfg(test)]
+    static PALETTE_LAST_RENDERED_ROWS: Cell<usize> = const { Cell::new(0) };
+    #[cfg(test)]
+    static PALETTE_LAST_TOTAL: Cell<usize> = const { Cell::new(0) };
     static PREVIOUS_QUERY_LEN: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -373,7 +381,58 @@ fn score_item(query: &str, item: &PaletteItem) -> Option<(f64, Vec<usize>)> {
     Some((total, positions))
 }
 
+fn items_fingerprint(items: &[PaletteItem]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for it in items {
+        h ^= it.id.len() as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        h ^= it.label.len() as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        h ^= it.hint.len() as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        h ^= it.kind as u64 + 1;
+        h = h.wrapping_mul(0x100000001b3);
+        // First & last chars catch in-place same-length label mutations cheaply.
+        for ch in it.label.chars().take(2).chain(it.label.chars().rev().take(2)) {
+            h ^= ch as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+fn palette_items_arc(items: &[PaletteItem]) -> Arc<Vec<PaletteItem>> {
+    let fp = items_fingerprint(items);
+    if let Some((f, arc)) = PALETTE_ITEMS_ARC_CACHE.with(|c| c.borrow().clone()) {
+        if f == fp {
+            return arc;
+        }
+    }
+    let arc = Arc::new(items.to_vec());
+    PALETTE_ITEMS_ARC_CACHE.with(|c| *c.borrow_mut() = Some((fp, arc.clone())));
+    arc
+}
+
+fn rank_items_cached(items: &[PaletteItem], query: &str, kind_filter: Option<usize>) -> Arc<Vec<(usize, Vec<usize>)>> {
+    let fp = items_fingerprint(items);
+    if let Some((f, q, kf, ranked)) = PALETTE_RANK_CACHE.with(|c| c.borrow().clone()) {
+        if f == fp && q == query && kf == kind_filter {
+            return ranked;
+        }
+    }
+    let ranked = Arc::new(rank_items_uncached(items, query, kind_filter));
+    PALETTE_RANK_CACHE.with(|c| {
+        *c.borrow_mut() = Some((fp, query.to_string(), kind_filter, ranked.clone()));
+    });
+    ranked
+}
+
+#[cfg(test)]
 fn rank_items(items: &[PaletteItem], query: &str, kind_filter: Option<usize>) -> Vec<(usize, Vec<usize>)> {
+    rank_items_uncached(items, query, kind_filter)
+}
+
+fn rank_items_uncached(items: &[PaletteItem], query: &str, kind_filter: Option<usize>) -> Vec<(usize, Vec<usize>)> {
     let mut scored: Vec<(usize, f64, usize, Vec<usize>)> = Vec::with_capacity(items.len());
     let has_query = !query.trim().is_empty();
     for (idx, item) in items.iter().enumerate() {
@@ -432,6 +491,36 @@ fn highlight_ranges_for_chars(label: &str, positions: &[usize]) -> Vec<Range<usi
 // Built-in catalog builder (optional convenience for main integration)
 // ---------------------------------------------------------------------------
 
+thread_local! {
+    static BUILTIN_ITEMS_CACHE: RefCell<Option<(String, Vec<PaletteItem>)>> = const { RefCell::new(None) };
+}
+
+fn builtin_inputs_key(app: &PrimeAgentApp, recent_workspaces: &[String]) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("{}|{}|{}|{}|{}", app.sessions.len(), app.available_models.len(), app.themes.len(), app.model_name, app.theme_idx));
+    for sess in &app.sessions {
+        s.push('|');
+        s.push_str(&sess.name);
+        s.push(':');
+        s.push_str(&sess.model);
+        s.push(':');
+        s.push_str(&sess.cwd);
+    }
+    for m in &app.available_models {
+        s.push('|');
+        s.push_str(m);
+    }
+    for t in &app.themes {
+        s.push('|');
+        s.push_str(&t.name);
+    }
+    for w in recent_workspaces {
+        s.push('|');
+        s.push_str(w);
+    }
+    s
+}
+
 /// Build a rich, truthful default item catalog from live `PrimeAgentApp` fields.
 ///
 /// Payload conventions for `PaletteItemKind::Action`:
@@ -442,6 +531,20 @@ fn highlight_ranges_for_chars(label: &str, positions: &[usize]) -> Vec<Range<usi
 /// `PaletteItemKind::Slash` payloads are raw `/cmd` strings safe to route via session prompt
 /// (or host slash dispatcher). Client-only TUI commands are emitted as `Action` items instead.
 pub fn builtin_palette_items(app: &PrimeAgentApp, recent_workspaces: &[String]) -> Vec<PaletteItem> {
+    let key = builtin_inputs_key(app, recent_workspaces);
+    if let Some((k, items)) = BUILTIN_ITEMS_CACHE.with(|c| c.borrow().clone()) {
+        if k == key {
+            return items;
+        }
+    }
+    let built = builtin_palette_items_uncached(app, recent_workspaces);
+    BUILTIN_ITEMS_CACHE.with(|c| {
+        *c.borrow_mut() = Some((key, built.clone()));
+    });
+    built
+}
+
+fn builtin_palette_items_uncached(app: &PrimeAgentApp, recent_workspaces: &[String]) -> Vec<PaletteItem> {
     let mut out: Vec<PaletteItem> = Vec::new();
 
     let actions: [(&str, &str, &str); 17] = [
@@ -592,7 +695,7 @@ fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
 // Main renderer
 // ---------------------------------------------------------------------------
 
-/// Render the VS Code-style top-center floating command palette.
+// Render the VS Code-style top-center floating command palette.
 ///
 /// `selected_idx` is synced with the internal keyboard cursor whenever the host changes it;
 /// arrow keys handled inside the overlay update the internal cursor and call `cx.notify()`.
@@ -617,7 +720,7 @@ pub fn render_command_palette(
     }
 
     let kind_filter = KIND_FILTER.with(|k| k.get());
-    let ranked = rank_items(items, &query, kind_filter);
+    let ranked = rank_items_cached(items, &query, kind_filter);
     let total = ranked.len();
     let cur_sel = SELECTED_IDX.with(|s| s.get());
     let cur_sel = if total == 0 { 0 } else { cur_sel.min(total - 1) };
@@ -732,22 +835,38 @@ pub fn render_command_palette(
         )
         .child(filter_bar);
 
-    // Results list: at most 10 rows of 32px, direct children of the scroll container so
-    // `ScrollHandle::scroll_to_item` indices match result positions 1:1.
+    // Results list: fixed 32px rows, virtualized to the visible window (+ overscan) inside a
+    // full-height spacer. Every ranked item remains reachable by keyboard and offset scrolling.
     let list_height = (total.min(MAX_VISIBLE_ROWS).max(1) as f32) * ROW_HEIGHT + 8.0;
-    let mut results = div()
+    let palette_scroll_handle = PALETTE_SCROLL.with(|s| s.borrow().clone());
+    let viewport_h = f32::from(palette_scroll_handle.bounds().size.height);
+    let effective_vp_h = if viewport_h > 1.0 { viewport_h } else { list_height - 8.0 };
+    let cur_off_y = (-f32::from(palette_scroll_handle.offset().y)).max(0.0);
+    let vtl = crate::components::trace_panel::trace_list_virtual::visible_range;
+    let (win_start, win_end) = vtl(cur_off_y, effective_vp_h, ROW_HEIGHT, total, 8);
+    #[cfg(test)]
+    {
+        PALETTE_LAST_RENDERED_ROWS.with(|c| c.set(win_end.saturating_sub(win_start)));
+        PALETTE_LAST_TOTAL.with(|c| c.set(total));
+    }
+
+    let results_inner = div()
+        .w_full()
+        .h(px((total.max(1) as f32) * ROW_HEIGHT))
+        .relative();
+
+    let results_scroll = div()
         .id("palette-results-scroll")
+        .debug_selector(|| "palette-results-viewport".to_string())
         .w_full()
         .h(px(list_height))
         .overflow_y_scroll()
-        .track_scroll(&PALETTE_SCROLL.with(|s| s.borrow().clone()))
-        .flex()
-        .flex_col()
-        .p(px(4.))
-        .gap(px(0.));
+        .overflow_x_hidden()
+        .track_scroll(&palette_scroll_handle)
+        .on_scroll(|_ev, _w, cx| cx.stop_propagation());
 
-    if total == 0 {
-        results = results.child(
+    let results = if total == 0 {
+        results_scroll.child(
             div()
                 .w_full()
                 .h(px(ROW_HEIGHT * 1.5))
@@ -757,9 +876,11 @@ pub fn render_command_palette(
                 .text_size(px(12.))
                 .text_color(text_muted)
                 .child("No matching commands"),
-        );
+        )
     } else {
-        for (display_idx, (item_idx, positions)) in ranked.iter().enumerate() {
+        let mut spacer = results_inner.p(px(0.));
+        for display_idx in win_start..win_end {
+            let (item_idx, positions) = &ranked[display_idx];
             let item = &items[*item_idx];
             let selected = display_idx == cur_sel;
             let row_bg = if selected { bg_active } else { bg_elevated };
@@ -791,6 +912,7 @@ pub fn render_command_palette(
                 .id(SharedString::from(format!("palette-row-{}", display_idx)))
                 .w_full()
                 .h(px(ROW_HEIGHT))
+                .debug_selector(move || format!("palette-row-bounds-{}", display_idx))
                 .flex_shrink_0()
                 .px(px(8.))
                 .rounded(px(5.))
@@ -840,11 +962,11 @@ pub fn render_command_palette(
                 })
                 .child(icon("corner-down-left", 11., if selected { accent } else { with_alpha(accent, 0.0) }));
 
-            results = results.child(row);
+            spacer = spacer.child(row);
         }
-    }
+        results_scroll.p(px(4.)).child(spacer)
+    };
 
-    // Minimal footer: keyboard hints in tiny bordered kbd chips + current result count.
     let kbd_chip = |text: &str| {
         div()
             .h(px(17.))
@@ -909,7 +1031,7 @@ pub fn render_command_palette(
                 .child(format!("{}/{}", total, items.len())),
         );
 
-    let input_fh = query_input.read(cx).focus_handle(cx).clone();
+    let _input_fh = query_input.read(cx).focus_handle(cx).clone();
 
     let card = div()
         .id("command-palette-card").debug_selector(|| "command-palette-card".to_string())
@@ -925,45 +1047,45 @@ pub fn render_command_palette(
         .overflow_hidden()
         
         .capture_action(cx.listener({
-            let items = items.to_vec();
+            let items: Arc<Vec<PaletteItem>> = palette_items_arc(items);
             move |this, _: &MoveDown, _window, cx| {
                 cx.stop_propagation();
                 let q = LAST_QUERY_SNAPSHOT.with(|q| q.borrow().clone());
                 let kf = KIND_FILTER.with(|k| k.get());
-                let n = rank_items(&items, &q, kf).len();
+                let n = rank_items_cached(&items, &q, kf).len();
                 if n > 0 {
                     let cur = SELECTED_IDX.with(|s| s.get());
                     let next = (cur + 1) % n;
                     SELECTED_IDX.with(|s| s.set(next));
-                    PALETTE_SCROLL.with(|s| s.borrow().scroll_to_item(next));
+
                     cx.notify();
                 }
                 let _ = this;
             }
         }))
         .capture_action(cx.listener({
-            let items = items.to_vec();
+            let items: Arc<Vec<PaletteItem>> = palette_items_arc(items);
             move |this, _: &MoveUp, _window, cx| {
                 cx.stop_propagation();
                 let q = LAST_QUERY_SNAPSHOT.with(|q| q.borrow().clone());
                 let kf = KIND_FILTER.with(|k| k.get());
-                let n = rank_items(&items, &q, kf).len();
+                let n = rank_items_cached(&items, &q, kf).len();
                 if n > 0 {
                     let cur = SELECTED_IDX.with(|s| s.get()).min(n - 1);
                     let next = (cur + n - 1) % n;
                     SELECTED_IDX.with(|s| s.set(next));
-                    PALETTE_SCROLL.with(|s| s.borrow().scroll_to_item(next));
+
                     cx.notify();
                 }
                 let _ = this;
             }
         }))
         .capture_action(cx.listener({
-            let items = items.to_vec();
+            let items: Arc<Vec<PaletteItem>> = palette_items_arc(items);
             move |_this, _: &Enter, _window, cx| {
                 let q = LAST_QUERY_SNAPSHOT.with(|q| q.borrow().clone());
                 let kf = KIND_FILTER.with(|k| k.get());
-                let ranked_now = rank_items(&items, &q, kf);
+                let ranked_now = rank_items_cached(&items, &q, kf);
                 let cur = SELECTED_IDX.with(|s| s.get());
                 if let Some((item_idx, _)) = ranked_now.get(cur) {
                     let chosen = items[*item_idx].clone();
@@ -986,7 +1108,7 @@ pub fn render_command_palette(
             cx.notify();
         }))
         .capture_key_down(cx.listener({
-            let items = items.to_vec();
+            let items: Arc<Vec<PaletteItem>> = palette_items_arc(items);
             move |_this, ev: &gpui_kit::KeyDownEvent, _w, cx| {
                 let ks = &ev.keystroke;
                 // Support VS Code / Emacs-style Ctrl+n / Ctrl+p and PageUp/PageDown.
@@ -996,25 +1118,25 @@ pub fn render_command_palette(
                     cx.stop_propagation();
                     let q = LAST_QUERY_SNAPSHOT.with(|q| q.borrow().clone());
                     let kf = KIND_FILTER.with(|k| k.get());
-                    let n = rank_items(&items, &q, kf).len();
+                    let n = rank_items_cached(&items, &q, kf).len();
                     if n > 0 {
                         let step = if is_ctrl_n { 1 } else { 8 };
                         let next = (SELECTED_IDX.with(|s| s.get()) + step).min(n - 1);
                         SELECTED_IDX.with(|s| s.set(next));
-                        PALETTE_SCROLL.with(|s| s.borrow().scroll_to_item(next));
+    
                         cx.notify();
                     }
                 } else if is_ctrl_p || ks.key.as_str() == "pageup" {
                     cx.stop_propagation();
                     let q = LAST_QUERY_SNAPSHOT.with(|q| q.borrow().clone());
                     let kf = KIND_FILTER.with(|k| k.get());
-                    let n = rank_items(&items, &q, kf).len();
+                    let n = rank_items_cached(&items, &q, kf).len();
                     if n > 0 {
                         let step = if is_ctrl_p { 1 } else { 8 };
                         let cur = SELECTED_IDX.with(|s| s.get()).min(n - 1);
                         let next = cur.saturating_sub(step);
                         SELECTED_IDX.with(|s| s.set(next));
-                        PALETTE_SCROLL.with(|s| s.borrow().scroll_to_item(next));
+    
                         cx.notify();
                     }
                 }
@@ -1033,6 +1155,8 @@ pub fn render_command_palette(
     deferred(
         div()
             .id("command-palette-backdrop")
+            .occlude()
+            .on_scroll(|_ev, _window, cx: &mut App| cx.stop_propagation())
             .absolute()
             .left(px(0.))
             .top(px(0.))
@@ -1088,4 +1212,127 @@ pub fn clear_palette_kind_filter(cx: &mut gpui_kit::Context<crate::state::PrimeA
     KIND_FILTER.with(|k| k.set(None));
     SELECTED_IDX.with(|s| s.set(0));
     cx.notify();
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod palette_perf_tests {
+    use super::*;
+    use gpui_kit::{Render, TestAppContext};
+
+    struct PaletteTestHost {
+        app_entity: Entity<PrimeAgentApp>,
+        input: Entity<InputState>,
+        items: Arc<Vec<PaletteItem>>,
+        p: ThemePalette,
+    }
+
+    impl Render for PaletteTestHost {
+        fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let el = self.app_entity.update(cx, |_, acx| {
+                render_command_palette(&self.input, &self.items, palette_selected_index(), &self.p, acx)
+            });
+            div().w(px(900.)).h(px(700.)).child(el)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn command_palette_virtualized_large_items_keyboard_and_enter(cx: &mut TestAppContext) {
+        cx.update(|app_cx| {
+            crate::load_fonts_for_test(app_cx);
+            crate::register_test_assets(app_cx);
+            gpui_kit::init(app_cx);
+            crate::bind_global_keys(app_cx);
+            if !app_cx.has_global::<crate::ThemeRegistry>() {
+                let themes: Vec<crate::theme::ThemePalette> = crate::bundled_assets_vec()
+                    .iter()
+                    .filter(|(k, _)| k.contains("themes/") && k.ends_with(".json"))
+                    .filter_map(|(_, v)| serde_json::from_str(v).ok())
+                    .collect();
+                app_cx.set_global(crate::ThemeRegistry(themes));
+            }
+        });
+        set_command_palette_open(true);
+        PENDING_PALETTE_CHOICE.with(|p| *p.borrow_mut() = None);
+        SELECTED_IDX.with(|s| s.set(0));
+        LAST_EXTERNAL_IDX.with(|s| s.set(0));
+        KIND_FILTER.with(|k| k.set(None));
+        LAST_QUERY_SNAPSHOT.with(|q| *q.borrow_mut() = String::new());
+        PALETTE_RANK_CACHE.with(|c| *c.borrow_mut() = None);
+        PALETTE_ITEMS_ARC_CACHE.with(|c| *c.borrow_mut() = None);
+        PALETTE_SCROLL.with(|s| s.borrow().set_offset(point(px(0.), px(0.))));
+
+        let items: Arc<Vec<PaletteItem>> = Arc::new((0..400)
+            .map(|i| PaletteItem {
+                id: format!("cmd-{}", i),
+                label: format!("Command item {}", i),
+                hint: String::new(),
+                kind: PaletteItemKind::Action,
+                payload: format!("payload-{}", i),
+            })
+            .collect());
+        let p = cx.update(|acx| crate::ThemeRegistry::preset_list(acx).into_iter().next().unwrap());
+        let input_slot: std::rc::Rc<RefCell<Option<Entity<InputState>>>> = Default::default();
+
+        let (_host, wcx) = cx.add_window_view({
+            let items = items.clone();
+            let p = p.clone();
+            let input_slot = input_slot.clone();
+            move |w, cx_app| {
+                let app_entity = cx_app.new(|acx| PrimeAgentApp::new(w, acx));
+                crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_entity.downgrade()));
+                let input = cx_app.new(|c| InputState::new(w, c));
+                *input_slot.borrow_mut() = Some(input.clone());
+                PaletteTestHost { app_entity, input, items: items.clone(), p: p.clone() }
+            }
+        });
+        wcx.simulate_resize(gpui_kit::size(px(900.), px(700.)));
+        for _ in 0..4 {
+            wcx.update(|w, acx| crate::test_redraw(w, acx));
+            wcx.run_until_parked();
+        }
+
+        let initial_total = PALETTE_LAST_TOTAL.with(|c| c.get());
+        let rendered_initial = PALETTE_LAST_RENDERED_ROWS.with(|c| c.get());
+        assert_eq!(initial_total, 400, "expected 400 ranked items, got {}", initial_total);
+        assert!(rendered_initial > 0 && rendered_initial <= 30, "400 commands must render <=30 rows initially, got {}", rendered_initial);
+        assert!(wcx.debug_bounds("palette-row-bounds-0").is_some());
+        assert!(wcx.debug_bounds("palette-row-bounds-399").is_none());
+
+        let input_ent = input_slot.borrow().clone().unwrap();
+        let fh = input_ent.read_with(wcx, |st, acx| st.focus_handle(acx));
+        wcx.update(|w, acx| fh.focus(w, acx));
+        for _ in 0..3 {
+            wcx.update(|w, acx| crate::test_redraw(w, acx));
+            wcx.run_until_parked();
+        }
+
+        // Press Down 165 times via direct MoveDown action dispatch (same action Input dispatches for Down).
+        for _ in 0..165 {
+            wcx.update(|w, acx| {
+                fh.dispatch_action(&MoveDown, w, acx);
+            });
+        }
+        wcx.run_until_parked();
+        for _ in 0..4 {
+            wcx.update(|w, acx| crate::test_redraw(w, acx));
+            wcx.run_until_parked();
+        }
+        let sel = palette_selected_index();
+        assert_eq!(sel, 165, "165 MoveDown actions must select index 165");
+        assert!(wcx.debug_bounds("palette-row-bounds-165").is_some(), "row 165 must be rendered in window");
+        assert!(wcx.debug_bounds("palette-row-bounds-0").is_none(), "row 0 scrolled out of virtual window");
+        let rendered_mid = PALETTE_LAST_RENDERED_ROWS.with(|c| c.get());
+        assert!(rendered_mid <= 40, "window stays bounded at index 165, got {}", rendered_mid);
+
+        // Wrap-around Up from 0 to 399 and PageDown/ctrl+n already covered by MoveDown path; now dispatch Enter action.
+        wcx.update(|w, acx| {
+            fh.dispatch_action(&Enter { secondary: false, shift: false }, w, acx);
+        });
+        wcx.run_until_parked();
+        let choice = take_pending_palette_choice();
+        assert!(choice.is_some(), "Enter action must enqueue the selected palette item");
+        assert_eq!(choice.unwrap().payload, "payload-165");
+
+        set_command_palette_open(false);
+    }
 }

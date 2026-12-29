@@ -203,6 +203,13 @@ pub enum MessageBlock {
         dels: u32,
         lines: Vec<String>,
     },
+    #[serde(rename = "refinement", rename_all = "camelCase")]
+    Refinement {
+        summary: String,
+        scope: String,
+        edits: Vec<(String, String, String)>,
+        time: String,
+    },
     #[serde(rename = "tool_call", rename_all = "camelCase")]
     ToolCall {
         name: String,
@@ -782,7 +789,11 @@ fn content_text_and_images(content: &Value) -> (String, Vec<ImageAttachment>) {
                     }
                 }
             }
-            (texts.join("\n"), images)
+            let mut deduped = Vec::new();
+            for img in images {
+                push_unique_image(&mut deduped, img);
+            }
+            (texts.join("\n"), deduped)
         }
         _ => (String::new(), Vec::new()),
     }
@@ -792,43 +803,98 @@ fn image_from_value(v: &Value) -> Option<ImageAttachment> {
     if !v.is_object() {
         return None;
     }
+    // Kernel display envelope: { "application/vnd.prime-agent.attachment+json": { mime_type, data, path } }
+    if let Some(env) = v
+        .get("application/vnd.prime-agent.attachment+json")
+        .filter(|e| e.is_object())
+    {
+        if let Some(img) = image_from_value(env) {
+            return Some(img);
+        }
+    }
     // Standard ImageContent: { type: "image", data: "<base64>", mimeType: "image/png" }
     // KernelAttachment: { mimeType, data, path? }
     // Explicit GUI shape: { mimeType, dataBase64, path? }
-    let mime = v
+    let mut mime = v
         .get("mimeType")
         .or_else(|| v.get("mime_type"))
+        .or_else(|| v.get("mediaType"))
         .and_then(Value::as_str)
         .map(str::to_string);
-    let data_b64 = v
+
+    let is_img_type = matches!(
+        v.get("type").and_then(Value::as_str),
+        Some("image") | Some("image_url")
+    ) || mime.as_deref().is_some_and(|m| m.starts_with("image/"));
+
+    let explicit_b64 = v
         .get("dataBase64")
         .or_else(|| v.get("data_base64"))
-        .or_else(|| {
-            if v.get("type").and_then(Value::as_str) == Some("image") {
-                v.get("data")
-            } else {
-                // KernelAttachment has data: string (base64). Generic tool objects
-                // with arbitrary `data` are only treated as images when they have
-                // an image/* mimeType or type == "image".
-                v.get("data")
-            }
-        })
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_string);
+    // Only treat generic `data` as base64 image bytes when the object is image-typed,
+    // so arbitrary `{ data: "..." }` tool payloads are not mistaken for images.
+    let mut data_b64 = explicit_b64.or_else(|| {
+        if is_img_type {
+            v.get("data")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        }
+    });
+
+    let data_url = data_b64
+        .as_deref()
+        .filter(|s| s.starts_with("data:") && s.contains(";base64,"))
+        .map(str::to_string)
+        .or_else(|| {
+            let iu = v.get("image_url");
+            let url = iu
+                .and_then(|x| x.get("url").or(Some(x)))
+                .and_then(Value::as_str)
+                .or_else(|| v.get("url").and_then(Value::as_str));
+            url
+                .filter(|u| u.starts_with("data:") && u.contains(";base64,"))
+                .map(str::to_string)
+        });
+    if let Some(du) = data_url {
+        if let Some((head, tail)) = du.split_once(";base64,") {
+            if mime.is_none() {
+                mime = head
+                    .strip_prefix("data:")
+                    .map(str::to_string)
+                    .filter(|m| m.starts_with("image/"));
+            }
+            data_b64 = Some(tail.to_string());
+        }
+    }
+
     let path = v
         .get("path")
         .or_else(|| v.get("filePath"))
+        .or_else(|| v.get("file_path"))
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let is_img_type = v.get("type").and_then(Value::as_str) == Some("image")
-        || v.get("type").and_then(Value::as_str) == Some("image_url")
-        || mime.as_deref().is_some_and(|m| m.starts_with("image/"));
-
-    if !is_img_type && data_b64.is_none() {
-        return None;
+    if data_b64.as_deref().is_some_and(str::is_empty) {
+        data_b64 = None;
     }
     if data_b64.is_none() && path.is_none() {
+        return None;
+    }
+    let path_is_image = path.as_deref().is_some_and(|p| {
+        let lower = p.to_ascii_lowercase();
+        [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+    });
+    if !is_img_type && data_b64.is_none() && !path_is_image {
         return None;
     }
 
@@ -839,9 +905,57 @@ fn image_from_value(v: &Value) -> Option<ImageAttachment> {
     })
 }
 
+pub(crate) fn normalized_image_path(p: &str) -> String {
+    let trimmed = p.trim().trim_start_matches("file://");
+    let mut norm = trimmed.replace('\\', "/");
+    while norm.contains("//") && !norm.starts_with("//") {
+        norm = norm.replace("//", "/");
+    }
+    while norm.len() > 1 && norm.ends_with('/') {
+        norm.pop();
+    }
+    // Windows drive-letter paths are case-insensitive.
+    if norm.as_bytes().get(1).copied() == Some(b':') {
+        norm = norm.to_lowercase();
+    }
+    norm
+}
+
+/// Content-identity comparison for ImageAttachment across KernelAttachment,
+/// ImageContent and GUI `{ dataBase64, path }` representations.
+/// Byte-identical base64 (same mime) OR identical normalized non-empty path.
+pub(crate) fn image_attachments_same_content(a: &ImageAttachment, b: &ImageAttachment) -> bool {
+    if let (Some(dx), Some(dy)) = (
+        a.data_base64.as_deref().filter(|d| !d.is_empty()),
+        b.data_base64.as_deref().filter(|d| !d.is_empty()),
+    ) {
+        // When both carry bytes, byte identity is authoritative (same source path
+        // may have been overwritten between two images in the same cell).
+        return dx == dy;
+    }
+    match (
+        a.path.as_deref().map(str::trim).filter(|p| !p.is_empty()),
+        b.path.as_deref().map(str::trim).filter(|p| !p.is_empty()),
+    ) {
+        (Some(px), Some(py)) => {
+            let nx = normalized_image_path(px);
+            !nx.is_empty() && nx == normalized_image_path(py)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn push_unique_image(list: &mut Vec<ImageAttachment>, img: ImageAttachment) {
+    if !list.iter().any(|e| image_attachments_same_content(e, &img)) {
+        list.push(img);
+    }
+}
+
 /// Recursively collect images from an arbitrary JSON value (`attachments`,
 /// `images`, `content` arrays, `{ type: "image" }` blocks, KernelAttachment
-/// `{ mimeType, data, path }`, etc.). Never turns images into `[image]` strings.
+/// `{ mimeType, data, path }`, `application/vnd.prime-agent.attachment+json`
+/// envelopes, etc.). Deduplicates by content identity while preserving order.
+/// Never turns images into `[image]` strings.
 fn collect_images_deep(v: &Value, out: &mut Vec<ImageAttachment>, depth: usize) {
     if depth > 6 {
         return;
@@ -854,15 +968,23 @@ fn collect_images_deep(v: &Value, out: &mut Vec<ImageAttachment>, depth: usize) 
         }
         Value::Object(map) => {
             if let Some(img) = image_from_value(v) {
-                if !out.contains(&img) {
-                    out.push(img);
-                }
+                push_unique_image(out, img);
+                // Once an object is recognized as a complete image/attachment
+                // envelope, do not recurse into its children and re-collect the
+                // same base64 or nested attachment a second time.
                 return;
             }
             for (k, val) in map {
                 if matches!(
                     k.as_str(),
-                    "attachments" | "images" | "content" | "partialResult" | "result" | "details" | "blocks"
+                    "attachments"
+                        | "images"
+                        | "content"
+                        | "partialResult"
+                        | "result"
+                        | "details"
+                        | "blocks"
+                        | "application/vnd.prime-agent.attachment+json"
                 ) {
                     collect_images_deep(val, out, depth + 1);
                 }
@@ -1034,22 +1156,21 @@ fn emit_tool_end_payload(
     let content = result.get("content").unwrap_or(&Value::Null);
     let (content_text, content_images) = content_text_and_images(content);
     let mut all_images = content_images;
+    for img in all_images.drain(..).collect::<Vec<_>>() {
+        push_unique_image(&mut all_images, img);
+    }
+    // Merge details attachments, content image blocks and result-level images by
+    // content identity so the same image is never emitted 2-4 times.
     for img in collect_images(details) {
-        if !all_images.contains(&img) {
-            all_images.push(img);
-        }
+        push_unique_image(&mut all_images, img);
     }
     // Some tool results put images directly on `result`.
     for img in collect_images(result) {
-        if !all_images.contains(&img) {
-            all_images.push(img);
-        }
+        push_unique_image(&mut all_images, img);
     }
 
-    let code = args
-        .and_then(|a| a.get("code"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let code_owned = extract_tool_code_str(tool_name, args).unwrap_or_default();
+    let code = code_owned.as_str();
     let duration_ms = details
         .get("durationMs")
         .and_then(Value::as_u64)
@@ -1107,7 +1228,12 @@ fn emit_tool_end_payload(
             images: all_images.clone(),
         });
         // Surface standalone image cards so image-only tool cells always render.
+        let mut appended: Vec<ImageAttachment> = Vec::new();
         for img in all_images {
+            if appended.iter().any(|prev| image_attachments_same_content(prev, &img)) {
+                continue;
+            }
+            appended.push(img.clone());
             updates.push(ProtocolUpdate::AppendImage { image: img });
         }
 
@@ -1139,7 +1265,12 @@ fn emit_tool_end_payload(
         code_block: None,
         images: all_images.clone(),
     });
+    let mut appended: Vec<ImageAttachment> = Vec::new();
     for img in all_images {
+        if appended.iter().any(|prev| image_attachments_same_content(prev, &img)) {
+            continue;
+        }
+        appended.push(img.clone());
         updates.push(ProtocolUpdate::AppendImage { image: img });
     }
     updates
@@ -1195,6 +1326,66 @@ fn sent_agent_message_to_block(m: &Value) -> MessageBlock {
     agent_message_block_from_parts("out", peer_name, peer_role, peer_sid, body, delivery, None)
 }
 
+fn custom_type_is_refinement(msg: &Value) -> bool {
+    let ct = as_str(msg, "customType").unwrap_or("");
+    if ct == "refinement_outcome" {
+        return true;
+    }
+    if ct.is_empty() {
+        let (content_str, _) = content_text_and_images(msg.get("content").unwrap_or(&Value::Null));
+        let details = msg.get("details").unwrap_or(&Value::Null);
+        return content_str.trim_start().starts_with("Refinement complete:")
+            && (details.get("refinementId").is_some() || details.get("edits").is_some());
+    }
+    false
+}
+
+fn refinement_message_to_block(msg: &Value) -> Option<MessageBlock> {
+    let custom_type = as_str(msg, "customType").unwrap_or("");
+    let (content_str, _) = content_text_and_images(msg.get("content").unwrap_or(&Value::Null));
+    let stripped = content_str.trim().strip_prefix("Refinement complete:").map(str::trim);
+    let details = msg.get("details").unwrap_or(&Value::Null);
+    let has_details = details.get("refinementId").is_some() || details.get("edits").is_some();
+    if !(custom_type == "refinement_outcome" || (custom_type.is_empty() && stripped.is_some() && has_details)) {
+        return None;
+    }
+    let summary = as_str(details, "summary")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| stripped.filter(|s| !s.is_empty()))
+        .unwrap_or("Harness refinement applied")
+        .to_string();
+    let scope = as_str(details, "scope")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local")
+        .to_string();
+    let mut edits = Vec::new();
+    if let Some(arr) = details.get("edits").and_then(Value::as_array) {
+        for e in arr {
+            let action = as_str(e, "action").unwrap_or("update").to_string();
+            let kind = as_str(e, "kind").unwrap_or("memory").to_string();
+            let title = as_str(e, "title")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| as_str(e, "id"))
+                .unwrap_or(summary.as_str());
+            let title: String = title.chars().take(120).collect();
+            edits.push((action, kind, title));
+        }
+    }
+    let ts = msg.get("timestamp");
+    let time = ts
+        .and_then(Value::as_u64)
+        .map(|ms| format_time_from_ms(Some(ms)))
+        .or_else(|| ts.and_then(Value::as_str).and_then(|s| {
+            let tpos = s.find('T')?;
+            let rest = &s[tpos + 1..];
+            if rest.len() >= 5 { Some(rest[..5].to_string()) } else { None }
+        }))
+        .unwrap_or_default();
+    Some(MessageBlock::Refinement { summary, scope, edits, time })
+}
+
 fn convert_message_start_or_end(msg: &Value, is_end: bool) -> Vec<ProtocolUpdate> {
     let mut out = Vec::new();
     let role = as_str(msg, "role").unwrap_or("");
@@ -1222,6 +1413,12 @@ fn convert_message_start_or_end(msg: &Value, is_end: bool) -> Vec<ProtocolUpdate
             // Tool calls are handled by `tool_execution_*` events.
         }
         "custom" => {
+            if custom_type_is_refinement(msg) {
+                if let Some(block) = refinement_message_to_block(msg) {
+                    out.push(ProtocolUpdate::AppendBlock { block });
+                }
+                return out;
+            }
             if msg.get("display").and_then(Value::as_bool) == Some(false) {
                 return out;
             }
@@ -1320,6 +1517,71 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
     static TOOL_CODE_PERSISTENT: std::cell::RefCell<std::collections::HashMap<String, serde_json::Value>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Extract non-empty code/command from tool args (object or JSON-encoded object string).
+pub(crate) fn extract_tool_code_str(tool_name: &str, args: Option<&Value>) -> Option<String> {
+    let a = args?;
+    if let Some(obj_a) = a.as_object() {
+        let keys: &[&str] = if tool_name == "bash" { &["command", "code"] } else { &["code", "command", "script", "source"] };
+        for k in keys {
+            if let Some(s) = obj_a.get(*k).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                return Some(s.to_string());
+            }
+        }
+        return None;
+    }
+    if let Some(s) = a.as_str() {
+        let t = s.trim();
+        if t.starts_with('{') {
+            if let Ok(parsed) = serde_json::from_str::<Value>(t) {
+                return extract_tool_code_str(tool_name, Some(&parsed));
+            }
+        }
+    }
+    None
+}
+
+fn tool_args_have_code(tool_name: &str, args: Option<&Value>) -> bool {
+    extract_tool_code_str(tool_name, args).is_some()
+}
+
+/// Non-consuming lookup of cached code for `toolCallId` across arg and persistent caches.
+pub fn cached_tool_code_for_tool_id(tool_call_id: &str) -> Option<String> {
+    if tool_call_id.is_empty() { return None; }
+    let from_args = TOOL_ARGS_CACHE.with(|cache| {
+        let m = cache.borrow();
+        m.get(tool_call_id).and_then(|v| extract_tool_code_str("", Some(v)))
+    });
+    if from_args.is_some() { return from_args; }
+    TOOL_CODE_PERSISTENT.with(|cache| {
+        cache.borrow().get(tool_call_id)
+            .and_then(|v| v.get("code")).and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty()).map(str::to_string)
+    })
+}
+
+fn remember_tool_args_in_cache(tool_name: &str, id: &str, a: &Value) {
+    if id.is_empty() || a.is_null() { return; }
+    let has_code = tool_args_have_code(tool_name, Some(a));
+    TOOL_ARGS_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() > 1024 { map.clear(); }
+        // Never overwrite previously known non-empty args with an empty/partial args object.
+        if has_code || !map.get(id).map(|prev| tool_args_have_code(tool_name, Some(prev))).unwrap_or(false) {
+            map.insert(id.to_string(), a.clone());
+        }
+    });
+    if let Some(code) = extract_tool_code_str(tool_name, Some(a)) {
+        TOOL_CODE_PERSISTENT.with(|cache| {
+            let mut m = cache.borrow_mut();
+            if m.len() > 1024 { m.clear(); }
+            m.insert(id.to_string(), serde_json::json!({ "code": code }));
+        });
+    }
+}
+
+thread_local! {
     /// Tracks whether text deltas already streamed for each assistant message,
     /// keyed by session identity so concurrent sessions never clear each other's flag.
     static ASSISTANT_DELTA_SEEN: std::cell::RefCell<std::collections::HashMap<String, bool>> =
@@ -1441,6 +1703,16 @@ fn convert_inner(ev: &Value, session_key: &str) -> Vec<ProtocolUpdate> {
                         }]
                     }
                 }
+                "toolcall_end" => {
+                    if let Some(tc) = ame.get("toolCall") {
+                        let tc_id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+                        let tc_name = tc.get("name").and_then(Value::as_str).unwrap_or("tool");
+                        if !tc_id.is_empty() {
+                            if let Some(pa) = tc.get("arguments").or_else(|| tc.get("args")) { remember_tool_args_in_cache(tc_name, tc_id, pa); }
+                        }
+                    }
+                    Vec::new()
+                }
                 "done" | "error" => Vec::new(),
                 _ => Vec::new(),
             }
@@ -1466,6 +1738,20 @@ fn convert_inner(ev: &Value, session_key: &str) -> Vec<ProtocolUpdate> {
                                             out.push(ProtocolUpdate::AppendText { text: t.to_string() });
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+                    // Cache toolCall arguments from the finalized assistant message (arrives BEFORE
+                    // tool_execution_start, and may be the only place args appear if start was missed).
+                    if let Some(arr) = msg.get("content").and_then(Value::as_array) {
+                        for part in arr {
+                            if matches!(part.get("type").and_then(Value::as_str), Some("toolCall" | "tool_call")) {
+                                let tc_id = part.get("id").and_then(Value::as_str).unwrap_or("");
+                                let tc_name = part.get("name").and_then(Value::as_str).or_else(|| part.get("toolName").and_then(Value::as_str)).unwrap_or("tool");
+                                let p_args = part.get("arguments").or_else(|| part.get("args"));
+                                if !tc_id.is_empty() {
+                                    if let Some(pa) = p_args { remember_tool_args_in_cache(tc_name, tc_id, pa); }
                                 }
                             }
                         }
@@ -1508,34 +1794,13 @@ fn convert_inner(ev: &Value, session_key: &str) -> Vec<ProtocolUpdate> {
             let name = as_str(ev, "toolName").unwrap_or("tool");
             let args = ev.get("args");
             if let Some(a) = args {
-                TOOL_ARGS_CACHE.with(|cache| {
-                    let mut map = cache.borrow_mut();
-                    if map.len() > 1024 {
-                        map.clear();
-                    }
-                    map.insert(id.to_string(), a.clone());
-                });
-                let has_code = a.get("code").and_then(Value::as_str).map(|s| !s.is_empty()).unwrap_or(false);
-                let has_cmd = a.get("command").and_then(Value::as_str).map(|s| !s.is_empty()).unwrap_or(false);
-                if has_code || has_cmd || is_ipython_tool(name) {
-                    let normalized = if has_code {
-                        serde_json::json!({ "code": a.get("code").and_then(Value::as_str).unwrap_or("") })
-                    } else {
-                        serde_json::json!({ "code": a.get("command").and_then(Value::as_str).unwrap_or("") })
-                    };
-                    TOOL_CODE_PERSISTENT.with(|cache| {
-                        let mut m = cache.borrow_mut();
-                        if m.len() > 1024 { m.clear(); }
-                        m.insert(id.to_string(), normalized);
-                    });
-                }
+                remember_tool_args_in_cache(name, id, a);
             }
             let mut out = Vec::new();
             if is_ipython_tool(name) {
-                let code = args
-                    .and_then(|a| a.get("code"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let cached_start_code = cached_tool_code_for_tool_id(id).unwrap_or_default();
+                let code_str = extract_tool_code_str(name, args).unwrap_or(cached_start_code);
+                let code = code_str.as_str();
                 let cell = build_code_cell(
                     code,
                     "running",
@@ -1603,6 +1868,8 @@ fn convert_inner(ev: &Value, session_key: &str) -> Vec<ProtocolUpdate> {
             let images = collect_images(partial);
             let (text, _) = content_text_and_images(partial.get("content").unwrap_or(&Value::Null));
             if is_ipython_tool(name) {
+                if let Some(a) = ev.get("args") { remember_tool_args_in_cache(name, id, a); }
+                let upd_code = cached_tool_code_for_tool_id(id).unwrap_or_default();
                 let stdout = partial
                     .get("details")
                     .and_then(|d| d.get("stdout"))
@@ -1610,7 +1877,7 @@ fn convert_inner(ev: &Value, session_key: &str) -> Vec<ProtocolUpdate> {
                     .map(str::to_string)
                     .unwrap_or_default();
                 let cell = build_code_cell(
-                    "",
+                    &upd_code,
                     "running",
                     None,
                     None,
@@ -1653,9 +1920,10 @@ fn convert_inner(ev: &Value, session_key: &str) -> Vec<ProtocolUpdate> {
             let name = as_str(ev, "toolName").unwrap_or("tool");
             let result = ev.get("result").unwrap_or(&Value::Null);
             let is_error = ev.get("isError").and_then(Value::as_bool).unwrap_or(false);
-            let cached_args = TOOL_ARGS_CACHE.with(|cache| cache.borrow_mut().remove(id)).or_else(|| {
-                TOOL_CODE_PERSISTENT.with(|cache| cache.borrow().get(id).cloned())
-            });
+            if let Some(a) = ev.get("args") { remember_tool_args_in_cache(name, id, a); }
+            let cached_args = TOOL_ARGS_CACHE.with(|cache| cache.borrow_mut().remove(id))
+                .filter(|a| tool_args_have_code(name, Some(a)))
+                .or_else(|| cached_tool_code_for_tool_id(id).map(|c| serde_json::json!({ "code": c })));
             emit_tool_end_payload(name, cached_args.as_ref(), result, is_error, id)
         }
         "ipython_sent_agent_message" => {
@@ -2462,6 +2730,142 @@ mod tests {
         let ev_ser = serde_json::to_value(&ev).unwrap();
         assert_eq!(ev_ser["sessionId"], "s1");
         assert_eq!(ev_ser["data"][0]["type"], "update_stats");
+    }
+
+
+    #[test]
+    fn collect_images_dedupes_details_content_and_mime_envelope() {
+        let b64 = "SU1HRUpQRy1BT1ZF";
+        let same_path = r"C:\Users\nkanf\AppData\Local\Temp\whd_pw.png";
+        let payload = json!({
+            "application/vnd.prime-agent.attachment+json": {
+                "mime_type": "image/jpeg",
+                "data": b64,
+                "path": same_path,
+                "attachments": [{ "mimeType": "image/jpeg", "data": b64 }]
+            },
+            "details": {
+                "attachments": [
+                    { "mimeType": "image/jpeg", "data": b64, "path": same_path }
+                ]
+            },
+            "result": {
+                "content": [
+                    { "type": "text", "text": "'Loaded 1 image(s) into context: whd_pw.png'" },
+                    { "type": "image", "data": b64, "mimeType": "image/jpeg" }
+                ],
+                "attachments": [
+                    { "dataBase64": b64, "mimeType": "image/jpeg" }
+                ]
+            }
+        });
+        let imgs = collect_images(&payload);
+        assert_eq!(imgs.len(), 1, "same image must be collected once, got {imgs:?}");
+
+        // Cross-representation content match inside a single list: path from
+        // KernelAttachment, data-only ImageContent, and data-url ImageContent.
+        let mixed = json!([
+            { "mimeType": "image/jpeg", "data": b64, "path": "C:/temp/out.png" },
+            { "type": "image", "data": b64, "mimeType": "image/jpeg" },
+            { "type": "image_url", "image_url": { "url": "data:image/jpeg;base64,SU1HRUpQRy1BT1ZF" } }
+        ]);
+        let mixed_imgs = collect_images(&mixed);
+        assert_eq!(mixed_imgs.len(), 1, "mixed envelopes of same image should merge: {mixed_imgs:?}");
+        assert_eq!(mixed_imgs[0].data_base64.as_deref(), Some(b64));
+        assert_eq!(mixed_imgs[0].mime_type, "image/jpeg");
+    }
+
+    #[test]
+    fn emit_tool_end_payload_keeps_two_distinct_images_once_each() {
+        let b1 = "SU1HRTEtQUFB";
+        let b2 = "SU1HRzItQkJC";
+        let start = json!({
+            "type": "tool_execution_start",
+            "toolCallId": "tc-img-dedup-2",
+            "toolName": "ipython",
+            "args": { "code": "await attach_image('a.png', 'b.png')" }
+        });
+        let _ = convert_session_event(&start);
+        let end = json!({
+            "type": "tool_execution_end",
+            "toolCallId": "tc-img-dedup-2",
+            "toolName": "ipython",
+            "isError": false,
+            "result": {
+                "content": [
+                    { "type": "text", "text": "Loaded 2 image(s)" },
+                    { "type": "image", "data": b1, "mimeType": "image/png" },
+                    { "type": "image", "data": b2, "mimeType": "image/png" }
+                ],
+                "details": {
+                    "status": "ok",
+                    "stdout": "",
+                    "attachments": [
+                        { "mimeType": "image/png", "data": b1, "path": "/tmp/a.png" },
+                        { "mimeType": "image/png", "data": b2, "path": "/tmp/b.png" }
+                    ]
+                }
+            }
+        });
+        let updates = convert_session_event(&end);
+        let appends = updates
+            .iter()
+            .filter(|u| matches!(u, ProtocolUpdate::AppendImage { .. }))
+            .count();
+        assert_eq!(appends, 2, "two distinct images should produce two AppendImage updates, got {appends}");
+        let cell = find_code_block(&updates).expect("completed code cell");
+        match cell {
+            MessageBlock::CodeCell { images, .. } => {
+                assert_eq!(images.len(), 2, "cell must carry exactly 2 distinct images, got {images:?}");
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn emit_tool_end_payload_attach_image_copies_collapse_to_one() {
+        let b64 = "SU1HMzUzMzQ2ZjlR";
+        let start = json!({
+            "type": "tool_execution_start",
+            "toolCallId": "tc-attach-dedup-1",
+            "toolName": "ipython",
+            "args": { "code": r"await attach_image(r'C:\Users\nkanf\AppData\Local\Temp\whd_pw.png')" }
+        });
+        let _ = convert_session_event(&start);
+        // Exact real kernel shape: content has ImageContent (no path), details.attachments
+        // has KernelAttachment (with source path) for the same JPEG bytes.
+        let end = json!({
+            "type": "tool_execution_end",
+            "toolCallId": "tc-attach-dedup-1",
+            "toolName": "ipython",
+            "isError": false,
+            "result": {
+                "content": [
+                    { "type": "text", "text": "'Loaded 1 image(s) into context: ...'" },
+                    { "type": "image", "data": b64, "mimeType": "image/jpeg" }
+                ],
+                "details": {
+                    "status": "ok",
+                    "durationMs": 100,
+                    "stdout": "",
+                    "result": "'Loaded 1 image(s) into context: ...'",
+                    "attachments": [
+                        { "mimeType": "image/jpeg", "data": b64, "path": r"C:\Users\nkanf\AppData\Local\Temp\whd_pw.png" }
+                    ]
+                }
+            }
+        });
+        let updates = convert_session_event(&end);
+        let appends = updates
+            .iter()
+            .filter(|u| matches!(u, ProtocolUpdate::AppendImage { .. }))
+            .count();
+        assert_eq!(appends, 1, "attach_image output must produce exactly 1 AppendImage, got {updates:?}");
+        let cell = find_code_block(&updates).expect("completed code cell");
+        match cell {
+            MessageBlock::CodeCell { images, .. } => assert_eq!(images.len(), 1),
+            _ => unreachable!(),
+        }
     }
 }
 

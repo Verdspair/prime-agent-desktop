@@ -9,6 +9,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     deferred, div, prelude::*, px, AnyElement, AnyView, App, FocusHandle, FontWeight, Hsla,
@@ -21,11 +23,14 @@ use crate::theme::ThemePalette;
 
 const MONO_FONT: &str = "Maple Mono NF CN";
 const TREE_CARD_W: f32 = 680.0;
-const TREE_MAX_H: f32 = 560.0;
-const LIST_MAX_H: f32 = 436.0;
-const TREE_ROW_H: f32 = 36.0;
-const FORK_ROW_H: f32 = 50.0;
-const FORK_VISIBLE_ROWS: usize = 10;
+const TREE_MAX_H: f32 = 600.0;
+const LIST_MAX_H: f32 = 420.0;
+const TREE_ROW_H: f32 = 30.0;
+const FORK_ROW_H: f32 = 44.0;
+const FORK_VISIBLE_ROWS: usize = 9;
+const VIRTUAL_OVERSCAN: usize = 6;
+const MAX_CONNECTOR_COLS: usize = 6;
+const CONNECTOR_SLOT_W: f32 = 16.0;
 const PREVIEW_MAX_CHARS: usize = 160;
 
 const BOOKKEEPING_TYPES: &[&str] = &[
@@ -70,6 +75,10 @@ thread_local! {
     static FORK_INIT_DONE: Cell<bool> = const { Cell::new(false) };
     static TREE_SCROLL: RefCell<ScrollHandle> = RefCell::new(ScrollHandle::new());
     static FORK_SCROLL: RefCell<ScrollHandle> = RefCell::new(ScrollHandle::new());
+    static TREE_MODEL_CACHE: RefCell<CachedTreeRows> = RefCell::new(CachedTreeRows::default());
+    static TREE_LAST_RENDERED_ROWS: Cell<usize> = const { Cell::new(0) };
+    static LAST_CLICK_INFO: Cell<(usize, u64)> = const { Cell::new((0, 0)) };
+    static LAST_SCROLL_ANCHOR: Cell<(usize, usize)> = const { Cell::new((usize::MAX, usize::MAX)) };
     static TREE_FOCUS: RefCell<Option<FocusHandle>> = const { RefCell::new(None) };
     static FOCUS_PENDING: Cell<bool> = const { Cell::new(false) };
     static LAST_STATUS: RefCell<String> = const { RefCell::new(String::new()) };
@@ -90,6 +99,7 @@ pub fn set_session_tree_view_open(open: bool) {
         LAST_EXTERNAL_SEL.with(|s| s.set(usize::MAX));
         TREE_SEARCH.with(|q| q.borrow_mut().clear());
         LAST_STATUS.with(|s| s.borrow_mut().clear());
+        reset_tree_scroll_offsets();
     }
 }
 
@@ -108,6 +118,13 @@ pub fn session_fork_view_is_open() -> bool {
 pub fn toggle_session_tree_tools_filter() {
     TREE_FILTER_TOOLS.with(|f| f.set(!f.get()));
     TREE_LOCAL_SEL.with(|s| s.set(0));
+    reset_tree_scroll_offsets();
+}
+
+fn reset_tree_scroll_offsets() {
+    LAST_SCROLL_ANCHOR.with(|a| a.set((usize::MAX, usize::MAX)));
+    TREE_SCROLL.with(|s| s.borrow().set_offset(gpui_kit::point(px(0.), px(0.))));
+    FORK_SCROLL.with(|s| s.borrow().set_offset(gpui_kit::point(px(0.), px(0.))));
 }
 
 pub fn session_tree_tools_filter_enabled() -> bool {
@@ -151,8 +168,11 @@ pub struct TreeDisplayRow {
     pub label: String,
     pub is_current_leaf: bool,
     pub is_user: bool,
+    pub timestamp: String,
+    pub has_prior_sibling: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 struct RawNode {
     entry_id: String,
@@ -184,15 +204,71 @@ fn extract_text_from_content(content: &serde_json::Value) -> String {
                 if btype == "text" || btype == "input_text" || btype.is_empty() {
                     if let Some(t) = obj.get("text").and_then(|v| v.as_str()) {
                         out.push_str(t);
+                        out.push(' ');
                     }
                 }
             } else if let Some(s) = block.as_str() {
                 out.push_str(s);
+                out.push(' ');
             }
         }
         return out;
     }
+    if let Some(obj) = content.as_object() {
+        if let Some(t) = obj.get("text").and_then(|v| v.as_str()) {
+            return t.to_string();
+        }
+    }
     String::new()
+}
+
+/// Secondary text used when an assistant turn has no visible `text` blocks:
+/// summarizes thinking-only turns, tool calls, image attachments, or summary fields
+/// so a rendered row never ends up with an invisible/empty label.
+fn fallback_message_text(msg: &serde_json::Value, obj: &serde_json::Value, entry_id: &str) -> String {
+    let content = msg.get("content").unwrap_or(&serde_json::Value::Null);
+    if let Some(arr) = content.as_array() {
+        let mut tool_names: Vec<&str> = Vec::new();
+        let mut thinking_text = String::new();
+        let mut image_count = 0usize;
+        for b in arr {
+            if let Some(bo) = b.as_object() {
+                let bt = bo.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if bt == "toolCall" || bt == "tool_call" {
+                    let n = bo.get("name").or_else(|| bo.get("toolName")).and_then(|v| v.as_str()).unwrap_or("tool");
+                    tool_names.push(n);
+                } else if bt == "thinking" && thinking_text.is_empty() {
+                    if let Some(th) = bo.get("thinking").and_then(|v| v.as_str()) {
+                        thinking_text = normalize_ws(th);
+                    }
+                } else if bt == "image" {
+                    image_count += 1;
+                }
+            }
+        }
+        if !tool_names.is_empty() {
+            let head = tool_names[0];
+            if tool_names.len() > 1 {
+                return truncate_chars(&format!("[{}] (+{} more tool calls)", head, tool_names.len() - 1), PREVIEW_MAX_CHARS);
+            }
+            return truncate_chars(&format!("[{} call]", head), PREVIEW_MAX_CHARS);
+        }
+        if !thinking_text.is_empty() {
+            return truncate_chars(&format!("(thinking) {}", thinking_text), PREVIEW_MAX_CHARS);
+        }
+        if image_count > 0 {
+            return format!("[{} image attachment{}]", image_count, if image_count > 1 { "s" } else { "" });
+        }
+    }
+    for key in ["summary", "title", "text", "label", "preview", "content"] {
+        if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+            let norm = normalize_ws(s);
+            if !norm.is_empty() {
+                return truncate_chars(&norm, PREVIEW_MAX_CHARS);
+            }
+        }
+    }
+    format!("(no text message {})", short_id(entry_id))
 }
 
 fn normalize_ws(s: &str) -> String {
@@ -251,12 +327,15 @@ fn parse_raw_node(flat: &serde_json::Value, idx: usize, leaf_id: Option<&str>) -
     let parent_id = obj
         .get("parentId")
         .or_else(|| obj.get("parent_id"))
+        .or_else(|| flat.get("parentId"))
+        .or_else(|| flat.get("parent_id"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty() && *s != entry_id.as_str())
         .map(|s| s.to_string());
 
     let timestamp = obj
         .get("timestamp")
+        .or_else(|| flat.get("timestamp"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
@@ -329,10 +408,8 @@ fn parse_raw_node(flat: &serde_json::Value, idx: usize, leaf_id: Option<&str>) -
                         "(aborted)".to_string()
                     } else if let Some(err) = msg.get("errorMessage").and_then(|v| v.as_str()).filter(|e| !e.is_empty()) {
                         truncate_chars(&normalize_ws(err), 80)
-                    } else if is_current_leaf {
-                        "(assistant)".to_string()
                     } else {
-                        String::new()
+                        fallback_message_text(msg, entry, &entry_id)
                     };
                     ("assistant".into(), body)
                 }
@@ -366,7 +443,8 @@ fn parse_raw_node(flat: &serde_json::Value, idx: usize, leaf_id: Option<&str>) -
             let custom_type = obj.get("customType").or_else(|| obj.get("custom_type")).and_then(|v| v.as_str()).unwrap_or("custom");
             let text = normalize_ws(&extract_text_from_content(obj.get("content").unwrap_or(&serde_json::Value::Null)));
             has_text = !text.is_empty();
-            ("note".to_string(), truncate_chars(&format!("[{}] {}", custom_type, text), PREVIEW_MAX_CHARS))
+            let body = if text.is_empty() { format!("[{}] (no content)", custom_type) } else { format!("[{}] {}", custom_type, text) };
+            ("message".to_string(), truncate_chars(&body, PREVIEW_MAX_CHARS))
         }
         "model_change" => {
             let m = obj.get("modelId").or_else(|| obj.get("model_id")).and_then(|v| v.as_str()).unwrap_or("unknown");
@@ -382,12 +460,30 @@ fn parse_raw_node(flat: &serde_json::Value, idx: usize, leaf_id: Option<&str>) -
         }
         "custom" => {
             let ct = obj.get("customType").or_else(|| obj.get("custom_type")).and_then(|v| v.as_str()).unwrap_or("custom");
-            ("custom".to_string(), format!("Custom: {}", ct))
+            let detail = obj.get("data").and_then(|d| d.get("summary").or_else(|| d.get("message"))).and_then(|v| v.as_str()).unwrap_or("");
+            let text = if detail.is_empty() { format!("Custom: {}", ct) } else { format!("[{}] {}", ct, normalize_ws(detail)) };
+            ("custom".to_string(), truncate_chars(&text, PREVIEW_MAX_CHARS))
+        }
+        "service_tier_change" => {
+            let tier = obj.get("serviceTier").or_else(|| obj.get("service_tier")).and_then(|v| v.as_str()).unwrap_or("default");
+            ("service tier".to_string(), format!("Service tier: {}", tier))
+        }
+        "session_info" => {
+            let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("untitled");
+            ("session".to_string(), format!("Title: {}", name))
         }
         other => {
-            let preview = obj.get("summary").and_then(|v| v.as_str()).map(normalize_ws).unwrap_or_else(|| other.to_string());
-            ("entry".to_string(), truncate_chars(&preview, PREVIEW_MAX_CHARS))
+            let preview = obj.get("summary").and_then(|v| v.as_str()).map(normalize_ws).filter(|s| !s.is_empty())
+                .unwrap_or_else(|| other.replace('_', " "));
+            let text = if preview.is_empty() { format!("[{} {}]", other, short_id(&entry_id)) } else { preview };
+            ("entry".to_string(), truncate_chars(&text, PREVIEW_MAX_CHARS))
         }
+    };
+
+    let preview = if preview.trim().is_empty() {
+        format!("[{} {}]", role_label, short_id(&entry_id))
+    } else {
+        preview
     };
 
     let is_bookkeeping = BOOKKEEPING_TYPES.contains(&entry_type.as_str());
@@ -420,6 +516,13 @@ struct TreeIndex {
 
 impl TreeIndex {
     fn build(tree_result: &serde_json::Value) -> Self {
+        // Unwrap common RPC envelopes `{ data: { flatNodes... } }` or `{ result: { flatNodes... } }` defensively.
+        let inner = ["data", "result"]
+            .iter()
+            .filter_map(|k| tree_result.get(*k))
+            .find(|v| v.get("flatNodes").is_some() || v.get("flat_nodes").is_some() || v.get("tree").is_some())
+            .unwrap_or(tree_result);
+        let tree_result = inner;
         let leaf_id = tree_result
             .get("leafId")
             .or_else(|| tree_result.get("leaf_id"))
@@ -456,34 +559,45 @@ impl TreeIndex {
 
         let mut children_all: HashMap<usize, Vec<usize>> = HashMap::new();
         let mut roots_all: Vec<usize> = Vec::new();
+        // Memoized cycle detection over parent links so a 500-node chain is O(N), never O(N^2).
+        let mut parent_state: Vec<u8> = vec![0; raws.len()]; // 0=unknown, 1=visiting, 2=acyclic, 3=cyclic
+        let mut cyclic_node: Vec<bool> = vec![false; raws.len()];
+        for start in 0..raws.len() {
+            if parent_state[start] != 0 { continue; }
+            let mut chain: Vec<usize> = Vec::new();
+            let mut cur = Some(start);
+            let mut end_state = 2u8;
+            while let Some(c) = cur {
+                if parent_state[c] == 1 {
+                    if let Some(cyc_start) = chain.iter().position(|&x| x == c) {
+                        for &cn in &chain[cyc_start..] { cyclic_node[cn] = true; }
+                    }
+                    break;
+                }
+                if parent_state[c] >= 2 {
+                    end_state = parent_state[c];
+                    break;
+                }
+                parent_state[c] = 1;
+                chain.push(c);
+                cur = raws[c].parent_id.as_ref().and_then(|pid| by_id.get(pid).copied()).filter(|&p| p != c);
+            }
+            for cn in chain {
+                parent_state[cn] = if cyclic_node[cn] { 3 } else { end_state.min(2) };
+            }
+        }
 
         for (i, n) in raws.iter().enumerate() {
             let p = n
                 .parent_id
                 .as_ref()
                 .and_then(|pid| by_id.get(pid).copied())
-                .filter(|&p| p != i);
+                .filter(|&p| p != i && !cyclic_node[p]);
 
             if let Some(p) = p {
-                // Cycle guard along ancestor chain
-                let mut cur = Some(p);
-                let mut steps = 0;
-                let mut cyclic = false;
-                while let Some(c) = cur {
-                    steps += 1;
-                    if c == i || steps > raws.len() {
-                        cyclic = true;
-                        break;
-                    }
-                    cur = raws[c].parent_id.as_ref().and_then(|pid| by_id.get(pid).copied());
-                }
-                if cyclic {
-                    roots_all.push(i);
-                } else {
-                    children_all.entry(p).or_default().push(i);
-                }
+                children_all.entry(p).or_default().push(i);
             } else {
-                // Missing parent (orphan) or null parentId: attach as root
+                // Missing parent (orphan) or cyclic link: attach as root
                 roots_all.push(i);
             }
         }
@@ -579,7 +693,7 @@ pub fn build_filtered_tree_rows(
                     n.is_current_leaf
                 } else if n.is_tool {
                     show_tool_rows || n.is_current_leaf
-                } else if n.role_label == "assistant" && !n.has_text && !n.is_error_or_aborted && n.preview.is_empty() {
+                } else if n.role_label == "assistant" && n.preview.trim().is_empty() {
                     n.is_current_leaf
                 } else {
                     true
@@ -613,11 +727,11 @@ pub fn build_filtered_tree_rows(
 
     let mut result = Vec::new();
     let roots_visible = visible_children.get(&None).cloned().unwrap_or_default();
-    let mut stack: Vec<(usize, usize, bool)> = Vec::new();
+    let mut stack: Vec<(usize, usize, bool, bool)> = Vec::new();
     for (pos, &r) in roots_visible.iter().enumerate().rev() {
-        stack.push((r, 0, pos + 1 == roots_visible.len()));
+        stack.push((r, 0, pos + 1 == roots_visible.len(), pos > 0));
     }
-    while let Some((idx, depth, is_last)) = stack.pop() {
+    while let Some((idx, depth, is_last, has_prior)) = stack.pop() {
         let n = &ti.raws[idx];
         result.push(TreeDisplayRow {
             entry_id: n.entry_id.clone(),
@@ -629,10 +743,12 @@ pub fn build_filtered_tree_rows(
             label: n.label.clone(),
             is_current_leaf: n.is_current_leaf,
             is_user: n.is_user,
+            timestamp: n.timestamp.clone(),
+            has_prior_sibling: has_prior,
         });
         if let Some(ch) = visible_children.get(&Some(idx)) {
             for (pos, &c) in ch.iter().enumerate().rev() {
-                stack.push((c, depth + 1, pos + 1 == ch.len()));
+                stack.push((c, depth + 1, pos + 1 == ch.len(), pos > 0));
             }
         }
     }
@@ -673,6 +789,7 @@ pub fn build_fork_rows_from_user_messages(value: &serde_json::Value, query: &str
     for item in list {
         let entry_id = item
             .get("entryId")
+            .or_else(|| item.get("entry_id"))
             .or_else(|| item.get("id"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
@@ -682,19 +799,23 @@ pub fn build_fork_rows_from_user_messages(value: &serde_json::Value, query: &str
         }
         let text = normalize_ws(item.get("text").and_then(|v| v.as_str()).unwrap_or(""));
         if !q.is_empty() && !text.to_lowercase().contains(&q) {
-            continue;
+            let lbl = item.get("label").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+            if !lbl.contains(&q) { continue; }
         }
         let label = item.get("label").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let preview = if text.is_empty() { "(empty message)".to_string() } else { truncate_chars(&text, 220) };
         rows.push(TreeDisplayRow {
             entry_id,
             depth: 0,
             is_last_sibling: true,
             role_label: "user".into(),
-            preview: truncate_chars(&text, 220),
+            preview,
             has_label: !label.is_empty(),
             label,
             is_current_leaf: false,
             is_user: true,
+            timestamp: String::new(),
+            has_prior_sibling: false,
         });
     }
     rows
@@ -847,22 +968,188 @@ fn select_entry_at(
     }
 }
 
+
+#[derive(Default)]
+struct CachedTreeRows {
+    json_ptr: usize,
+    is_fork: bool,
+    tools_visible: bool,
+    filter_user: bool,
+    filter_labeled: bool,
+    query: String,
+    rows: Vec<TreeDisplayRow>,
+    built_once: bool,
+}
+
+fn rows_for_render(
+    tree_json: Option<&serde_json::Value>,
+    is_fork_mode: bool,
+    tools_visible: bool,
+    filter_user: bool,
+    filter_labeled: bool,
+    query: &str,
+) -> Vec<TreeDisplayRow> {
+    let ptr = tree_json.map(|t| t as *const serde_json::Value as usize).unwrap_or(0);
+    let hit = TREE_MODEL_CACHE.with(|c| {
+        let c = c.borrow();
+        c.built_once
+            && c.json_ptr == ptr
+            && c.is_fork == is_fork_mode
+            && c.tools_visible == tools_visible
+            && c.filter_user == filter_user
+            && c.filter_labeled == filter_labeled
+            && c.query == query
+    });
+    if hit {
+        return TREE_MODEL_CACHE.with(|c| c.borrow().rows.clone());
+    }
+
+    let rows: Vec<TreeDisplayRow> = if is_fork_mode {
+        match tree_json {
+            Some(tree) => {
+                let has_flat = tree.get("flatNodes").is_some()
+                    || tree.get("flat_nodes").is_some()
+                    || tree.is_array()
+                    || tree.get("tree").is_some();
+                if has_flat {
+                    build_fork_display_rows(tree, query)
+                } else {
+                    build_fork_rows_from_user_messages(tree, query)
+                }
+            }
+            None => Vec::new(),
+        }
+    } else {
+        let filter_mode: u8 = if filter_user { 1 } else if filter_labeled { 2 } else { 0 };
+        match tree_json {
+            Some(tree) => build_filtered_tree_rows(tree, tools_visible, filter_mode, query),
+            None => Vec::new(),
+        }
+    };
+    let out = rows.clone();
+    TREE_MODEL_CACHE.with(|c| {
+        *c.borrow_mut() = CachedTreeRows {
+            json_ptr: ptr,
+            is_fork: is_fork_mode,
+            tools_visible,
+            filter_user,
+            filter_labeled,
+            query: query.to_string(),
+            rows: out,
+            built_once: true,
+        };
+    });
+    rows
+}
+
 fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
-fn scroll_selection_into_view(sh: &ScrollHandle, cur_sel: usize, total: usize, max_visible: usize, row_h: f32) {
-    if total == 0 {
+fn scroll_selection_into_view(sh: &ScrollHandle, cur_sel: usize, total: usize, viewport_h: f32, row_h: f32) {
+    if total == 0 || viewport_h <= 0.0 || row_h <= 0.0 {
         return;
     }
-    let cur_off_y = sh.offset().y.to_f64() as f32;
-    let top_row = (-cur_off_y / row_h).floor().max(0.0) as usize;
-    let vis = max_visible.min(total).max(1);
-    if cur_sel < top_row {
-        sh.set_offset(gpui_kit::point(px(0.), px(-(cur_sel as f32) * row_h)));
+    let cur_off_y = f32::from(sh.offset().y).abs().min(sh.max_offset().y.to_f64() as f32);
+    let max_off_y = sh.max_offset().y.to_f64() as f32;
+    let top_row = (cur_off_y / row_h).floor().max(0.0) as usize;
+    let vis = ((viewport_h / row_h).floor() as usize).max(1);
+    let target_off = if cur_sel < top_row {
+        (cur_sel as f32) * row_h
     } else if cur_sel >= top_row + vis {
-        sh.set_offset(gpui_kit::point(px(0.), px(-((cur_sel + 1 - vis) as f32) * row_h)));
+        ((cur_sel + 1 - vis) as f32) * row_h
+    } else {
+        cur_off_y
+    };
+    let clamped = target_off.clamp(0.0, if max_off_y > 0.0 { max_off_y } else { (total as f32) * row_h - viewport_h }.max(0.0));
+    if (clamped - cur_off_y).abs() > 0.5 {
+        sh.set_offset(gpui_kit::point(px(0.), px(-clamped)));
     }
+}
+
+/// Compute the virtualized row window `[start, end)` for a vertical scroll offset in pixels.
+/// `offset_px` is the positive scroll distance from the top. Overscan rows are included
+/// above and below the viewport so fast scrolling and wheel ticks never show blank gaps.
+pub fn visible_range(offset_px: f32, viewport_h: f32, row_h: f32, total: usize, overscan: usize) -> (usize, usize) {
+    if total == 0 || row_h <= 0.0 || viewport_h <= 0.0 {
+        return (0, 0);
+    }
+    let first = (offset_px.max(0.0) / row_h).floor() as usize;
+    let span = (viewport_h / row_h).ceil() as usize + 1;
+    let start = first.saturating_sub(overscan).min(total);
+    let end = (first.saturating_add(span).saturating_add(overscan)).min(total);
+    (start, end.max(start))
+}
+
+/// Connector continuation flags for at most `max_cols` visual gutter columns of a row at
+/// `index` with visual `depth`, without any O(depth) backward scan per row.
+fn connector_flags_for_row(rows: &[TreeDisplayRow], index: usize, depth: usize, max_cols: usize) -> Vec<bool> {
+    if depth == 0 || max_cols == 0 {
+        return Vec::new();
+    }
+    // Display indentation: for huge linear chains we compress visual columns so text is never pushed out.
+    let vis_depth = visual_depth(depth);
+    let target_cols = vis_depth.min(max_cols);
+    if target_cols == 0 {
+        return Vec::new();
+    }
+    let mut flags = vec![true; target_cols];
+    // Outermost (leftmost) gutter continuation: find nearest ancestor with visible sibling below.
+    // Walk backwards at most to the start of the current contiguous block or until we find levels.
+    let mut levels_found: Vec<usize> = Vec::new();
+    if target_cols <= depth {
+        for j in (0..index).rev() {
+            let d = visual_depth(rows[j].depth);
+            if d < vis_depth {
+                // Found an ancestor at display level d (if not already recorded)
+                if !levels_found.contains(&d) {
+                    // Only relevant when d maps to one of our leftmost columns
+                    if d >= 1 {
+                        let col = (d - 1).min(target_cols - 1);
+                        if col < target_cols {
+                            flags[col] = !rows[j].is_last_sibling;
+                        }
+                    }
+                    levels_found.push(d);
+                    if levels_found.len() >= target_cols {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // Current level stem continues iff this row has a later sibling
+    if let Some(last) = flags.last_mut() {
+        *last = !rows[index].is_last_sibling;
+    }
+    flags
+}
+
+/// Compress deep linear chains into bounded visual indentation so row text stays inside the card.
+/// 0..=8 levels indent normally; beyond 8 levels it steps by 1 per 4 levels up to 14 columns,
+/// and the renderer caps painted connector columns at `MAX_CONNECTOR_COLS`.
+fn visual_depth(raw_depth: usize) -> usize {
+    if raw_depth <= 8 {
+        raw_depth
+    } else {
+        8 + (raw_depth - 8) / 4
+    }
+}
+
+/// Effective indent slot count actually drawn for a row (capped so text always fits).
+fn effective_indent_cols(depth: usize) -> usize {
+    visual_depth(depth).min(MAX_CONNECTOR_COLS)
+}
+
+fn format_short_time(ts: &str) -> String {
+    // ISO8601 "2026-12-29T11:27:13.873Z" -> "11:27"
+    if let Some(t_pos) = ts.find('T') {
+        let t = &ts[t_pos + 1..];
+        if t.len() >= 5 {
+            return t[..5].to_string();
+        }
+    }
+    String::new()
 }
 
 /// Render the session tree overlay when open. Returns an empty `AnyElement` when closed so
@@ -884,25 +1171,15 @@ pub fn render_session_tree_view(
     let filter_labeled = TREE_FILTER_LABELED.with(|f| f.get());
     let query = TREE_SEARCH.with(|q| q.borrow().clone());
 
-    // Build visible rows
-    let rows: Vec<TreeDisplayRow> = if is_fork_mode {
-        if let Some(tree) = tree_json {
-            let has_flat = tree.get("flatNodes").is_some() || tree.get("flat_nodes").is_some() || tree.is_array() || tree.get("tree").is_some();
-            if has_flat {
-                build_fork_display_rows(tree, &query)
-            } else {
-                build_fork_rows_from_user_messages(tree, &query)
-            }
-        } else {
-            Vec::new()
-        }
-    } else {
-        let filter_mode: u8 = if filter_user { 1 } else if filter_labeled { 2 } else { 0 };
-        match tree_json {
-            Some(tree) => build_filtered_tree_rows(tree, tools_visible, filter_mode, &query),
-            None => Vec::new(),
-        }
-    };
+    // Build visible rows (cached per JSON pointer + filter state so hover/wheel frames do not re-parse 419+ nodes)
+    let rows: Vec<TreeDisplayRow> = rows_for_render(
+        tree_json,
+        is_fork_mode,
+        tools_visible,
+        filter_user,
+        filter_labeled,
+        &query,
+    );
 
     let total = rows.len();
     let cur_sel = if total == 0 {
@@ -936,7 +1213,14 @@ pub fn render_session_tree_view(
     } else {
         TREE_SCROLL.with(|s| s.borrow().clone())
     };
-    scroll_selection_into_view(&scroll_handle, cur_sel, total, FORK_VISIBLE_ROWS, if is_fork_mode { FORK_ROW_H } else { TREE_ROW_H });
+    let row_h = if is_fork_mode { FORK_ROW_H } else { TREE_ROW_H };
+    let visible_cap = if is_fork_mode { FORK_VISIBLE_ROWS } else { 12 };
+    let list_h = ((total.min(visible_cap).max(1) as f32) * row_h + 12.0).min(LIST_MAX_H);
+    let anchor = (cur_sel, total);
+    if LAST_SCROLL_ANCHOR.with(|a| a.get()) != anchor {
+        scroll_selection_into_view(&scroll_handle, cur_sel, total, list_h, row_h);
+        LAST_SCROLL_ANCHOR.with(|a| a.set(anchor));
+    }
 
     let focus_handle = ensure_focus_handle(cx);
     if FOCUS_PENDING.with(|p| p.get()) {
@@ -1078,7 +1362,7 @@ pub fn render_session_tree_view(
         );
 
     // Optional filter/search bar (only shown when user typed a query or toggled a non-default filter)
-    let has_search_or_filter = !query.is_empty() || filter_user || filter_labeled;
+    let has_search_or_filter = !query.is_empty() || filter_user || filter_labeled || (!tools_visible && !is_fork_mode);
     let mut search_bar_opt: Option<gpui_kit::Div> = None;
     if has_search_or_filter {
         let mut bar = div()
@@ -1127,44 +1411,36 @@ pub fn render_session_tree_view(
                     .child("labeled"),
             );
         }
+        if !tools_visible && !is_fork_mode {
+            bar = bar.child(
+                div()
+                    .px(px(6.))
+                    .py(px(1.))
+                    .rounded(px(4.))
+                    .bg(accent_soft)
+                    .text_size(px(10.))
+                    .text_color(accent)
+                    .child("No tools (Ctrl+T to show)"),
+            );
+        }
         search_bar_opt = Some(bar);
     }
 
-    // ---- List body ----
-    let row_h = if is_fork_mode { FORK_ROW_H } else { TREE_ROW_H };
-    let visible_count = if is_fork_mode { FORK_VISIBLE_ROWS } else { 11 };
-    let list_h = (total.min(visible_count).max(1) as f32) * row_h + 12.0;
+    // ---- List body (virtualized + scrollbar) ----
+    let offset_y = (-f32::from(scroll_handle.offset().y)).max(0.0);
 
-    let mut list = div()
-        .id("session-tree-list-scroll")
-        .w_full()
-        .max_h(px(LIST_MAX_H.min(list_h + 40.0)))
-        .h(px(list_h))
-        .overflow_y_scroll()
-        .track_scroll(&scroll_handle)
-        .flex()
-        .flex_col()
-        .p(px(6.))
-        .gap(px(1.));
-
-    if loading && total == 0 {
-        list = list.child(
-            div()
-                .w_full()
-                .h(px(140.))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(10.))
-                .child(icon("branch", 22.0, text_faint))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(text_muted)
-                        .child("Loading session tree..."),
-                ),
-        );
+    let list_viewport: AnyElement = if loading && total == 0 {
+        div()
+            .w_full()
+            .h(px(180.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .child(icon("branch", 22.0, text_faint))
+            .child(div().text_size(px(12.)).text_color(text_muted).child("Loading session tree..."))
+            .into_any_element()
     } else if total == 0 {
         let empty_text = if is_fork_mode {
             "No user messages available to fork from"
@@ -1173,135 +1449,142 @@ pub fn render_session_tree_view(
         } else {
             "No nodes match the current filter"
         };
-        list = list.child(
-            div()
-                .w_full()
-                .h(px(140.))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(10.))
-                .child(icon("message", 22.0, text_faint))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(text_muted)
-                        .child(empty_text),
-                ),
-        );
+        div()
+            .w_full()
+            .h(px(180.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .child(icon("message", 22.0, text_faint))
+            .child(div().text_size(px(12.)).text_color(text_muted).child(empty_text))
+            .into_any_element()
     } else {
-        for (idx, row) in rows.iter().enumerate() {
+        let (win_start, win_end) = visible_range(offset_y, list_h, row_h, total, VIRTUAL_OVERSCAN);
+        TREE_LAST_RENDERED_ROWS.with(|c| c.set(win_end.saturating_sub(win_start)));
+        LAST_SCROLL_ANCHOR.with(|a| a.set((cur_sel, total)));
+
+        // Precompute visible children presence per row index (O(1) lookup instead of per-row scan)
+        let mut spacer = div()
+            .w_full()
+            .relative()
+            .h(px((total as f32) * row_h));
+
+        for idx in win_start..win_end {
+            let row = &rows[idx];
             let selected = idx == cur_sel;
             let is_user = row.is_user;
             let is_current_leaf = row.is_current_leaf;
             let entry_id = row.entry_id.clone();
-            let row_is_in_branch = row.depth > 0 && row_ancestor_has_siblings(&rows, idx);
             let preview = row.preview.clone();
             let label_text = row.label.clone();
             let has_label = row.has_label;
-            let depth = row.depth;
+            let role_label = row.role_label.clone();
+            let short_time = format_short_time(&row.timestamp);
 
-            let row_bg = if selected {
-                bg_selected
-            } else {
-                bg_card
-            };
-            let row_border = if selected { alpha(accent, 0.45) } else { gpui_kit::Hsla::transparent_black() };
             let icon_col = if is_user {
                 accent
-            } else if row.role_label == "compaction" {
+            } else if role_label == "compaction" {
                 warning
             } else if is_current_leaf {
                 accent
             } else {
                 text_muted
             };
-            let icon_name = icon_for_role(&row.role_label, is_user);
-            let text_col = if selected { text_primary } else { text_primary };
+            let icon_name = icon_for_role(&role_label, is_user);
 
+            let mut main_row = div()
+                .w_full()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .overflow_hidden();
 
-            // Build connector columns for depth levels 1..depth.
-            // A vertical line at level L continues below this row only when an ancestor at level L
-            // has another sibling after the current subtree (i.e. `is_last_sibling` of that ancestor is false).
-            let mut connectors = div().flex().flex_row().items_stretch().h_full().flex_shrink_0();
-            if !is_fork_mode && depth > 0 {
-                for level in 1..=depth {
-                    let is_cur_level = level == depth;
-                    let cont = row_ancestor_continues(&rows, idx, level);
-                    let line_color = if is_current_leaf { alpha(accent, 0.5) } else { border_strong };
-                    let slot_w = px(16.);
+            // Tree connectors + optional branch dot + role icon
+            let indent_cols = if is_fork_mode { 0 } else { effective_indent_cols(row.depth) };
+            let mut indent_wrap = div().flex().flex_row().items_center().flex_shrink_0();
+            if indent_cols > 0 {
+                let flags = connector_flags_for_row(&rows, idx, row.depth, MAX_CONNECTOR_COLS);
+                let line_color = if is_current_leaf { alpha(accent, 0.55) } else { border_strong };
+                for (level_i, cont) in flags.iter().enumerate() {
+                    let is_cur_level = level_i + 1 == indent_cols;
                     let mut col = div()
-                        .w(slot_w)
-                        .h_full()
+                        .w(px(CONNECTOR_SLOT_W))
+                        .h(px(row_h))
                         .flex_shrink_0()
                         .relative();
                     if !is_cur_level {
-                        if cont {
+                        if *cont {
                             col = col.child(div().absolute().left(px(7.)).top_0().bottom_0().w(px(1.)).bg(line_color));
                         }
                     } else {
-                        // Upper stem + horizontal branch bar into the node
                         col = col
-                            .child(div().absolute().left(px(7.)).top_0().h(px(17.)).w(px(1.)).bg(line_color))
-                            .child(div().absolute().left(px(7.)).top(px(17.)).w(px(9.)).h(px(1.)).bg(line_color))
-                            .when(cont, |d| {
-                                d.child(div().absolute().left(px(7.)).top(px(17.)).bottom_0().w(px(1.)).bg(line_color))
+                            .child(div().absolute().left(px(7.)).top_0().h(px(row_h / 2.0)).w(px(1.)).bg(line_color))
+                            .child(div().absolute().left(px(7.)).top(px(row_h / 2.0)).w(px(7.)).h(px(1.)).bg(line_color))
+                            .when(*cont, |d| {
+                                d.child(div().absolute().left(px(7.)).top(px(row_h / 2.0)).bottom_0().w(px(1.)).bg(line_color))
                             });
                     }
-                    connectors = connectors.child(col);
+                    indent_wrap = indent_wrap.child(col);
                 }
             }
 
             let mut icon_cell = div()
-                .w(px(24.))
-                .h_full()
+                .w(px(22.))
+                .h(px(22.))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center();
-            if row_is_in_branch {
-                icon_cell = icon_cell.child(
-                    div()
-                        .w(px(5.))
-                        .h(px(5.))
-                        .rounded(px(2.5))
-                        .bg(if is_current_leaf { accent } else { alpha(accent, 0.65) })
-                        .mr(px(2.)),
-                );
-            }
             icon_cell = icon_cell.child(icon(icon_name, 13.5, icon_col));
 
-            let mut main_col = div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .justify_center()
-                .gap(px(1.));
-
-            let preview_div = div()
-                .w_full()
-                .text_size(px(12.))
-                .line_clamp(if is_fork_mode { 1 } else { 1 })
-                .text_ellipsis()
-                .font_weight(if selected || is_current_leaf { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                .text_color(if row.role_label == "tool" && !selected { text_secondary } else { text_col })
-                .child(preview.clone());
-
-            if is_fork_mode {
-                main_col = main_col.child(preview_div).child(
-                    div()
-                        .text_size(px(10.))
-                        .font_family(MONO_FONT)
-                        .text_color(text_muted)
-                        .child(format!("Message {} of {}", idx + 1, total)),
-                );
+            // Compact role tag badge
+            let role_badge_text: &'static str = if is_user {
+                "User"
+            } else if role_label == "assistant" {
+                "Asst"
+            } else if role_label == "tool" {
+                "Tool"
+            } else if role_label == "bash" {
+                "Bash"
+            } else if role_label == "compaction" {
+                "Compact"
             } else {
-                main_col = main_col.child(preview_div);
-            }
+                "Note"
+            };
 
-            // Right side accessories: label badge, fork-on-hover icon (user rows), current-leaf check
+            main_row = main_row
+                .child(indent_wrap)
+                .child(icon_cell)
+                .child(
+                    div()
+                        .w(px(44.))
+                        .flex_shrink_0()
+                        .text_size(px(10.))
+                        .text_color(if is_user { accent } else { text_muted })
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(role_badge_text),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .font_weight(if selected || is_current_leaf { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                        .text_color(if role_label == "tool" && !selected { text_secondary } else { text_primary })
+                        .child(preview.clone()),
+                );
+
+            // Right side accessories: label badge, timestamp, fork button, current-leaf marker
             let mut right_side = div()
                 .flex()
                 .flex_row()
@@ -1312,7 +1595,7 @@ pub fn render_session_tree_view(
             if has_label {
                 right_side = right_side.child(
                     div()
-                        .max_w(px(140.))
+                        .max_w(px(130.))
                         .px(px(6.))
                         .h(px(19.))
                         .rounded(px(9.5))
@@ -1327,9 +1610,28 @@ pub fn render_session_tree_view(
                         .child(label_text.clone()),
                 );
             }
+            if !short_time.is_empty() {
+                right_side = right_side.child(
+                    div()
+                        .text_size(px(10.))
+                        .font_family(MONO_FONT)
+                        .text_color(text_faint)
+                        .child(short_time),
+                );
+            }
 
-            let fork_entry_id = entry_id.clone();
+            if is_fork_mode {
+                right_side = right_side.child(
+                    div()
+                        .text_size(px(10.))
+                        .font_family(MONO_FONT)
+                        .text_color(text_muted)
+                        .child(format!("#{}", idx + 1)),
+                );
+            }
+
             if is_user {
+                let fork_entry_id = entry_id.clone();
                 let fork_bg = bg_input;
                 let fork_hover_bg = accent_soft;
                 let fork_btn = div()
@@ -1358,34 +1660,94 @@ pub fn render_session_tree_view(
                 right_side = right_side.child(icon("check", 14.0, accent));
             }
 
+            // Selected indicator bar (2px accent on left edge)
+            let left_bar = div().w(px(2.)).h(px(row_h - 10.)).flex_shrink_0().rounded(px(1.)).bg(if selected { accent } else { gpui_kit::Hsla::transparent_black() });
+
+            let row_bg = if selected {
+                bg_selected
+            } else {
+                gpui_kit::Hsla::transparent_black()
+            };
+
+            let row_idx = idx;
+            let click_entry_id = entry_id.clone();
+            let click_preview = preview.clone();
             let row_el = div()
                 .id(SharedString::from(format!("tree-row-{}", idx)))
-                .w_full()
-                .h(px(row_h))
-                .px(px(8.))
+                .debug_selector(move || format!("session-tree-row-{}", row_idx))
+                .absolute()
+                .left(px(4.))
+                .right(px(16.))
+                .top(px(idx as f32 * row_h + 3.))
+                .h(px(row_h - 4.))
+                .pl(px(4.))
+                .pr(px(8.))
                 .rounded(px(5.))
-                .border_1()
-                .border_color(row_border)
                 .bg(row_bg)
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(4.))
+                .gap(px(6.))
+                .overflow_hidden()
                 .cursor_pointer()
-                .hover(move |s| s.bg(bg_hover))
+                .hover(move |s| s.bg(if selected { bg_selected } else { bg_hover }))
                 .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                .on_click(cx.listener(move |_this, ev: &gpui_kit::ClickEvent, _w, cx| {
                     cx.stop_propagation();
-                    select_row_fields(entry_id.clone(), preview.clone(), is_current_leaf, is_user, is_fork_mode, cx);
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let prev_click = LAST_CLICK_INFO.with(|c| c.get());
+                    LAST_CLICK_INFO.with(|c| c.set((row_idx, now_ms)));
+                    TREE_LOCAL_SEL.with(|s| s.set(row_idx));
+                    LAST_SCROLL_ANCHOR.with(|a| a.set((row_idx, total)));
+                    cx.notify();
+                    if ev.click_count() >= 2 || (now_ms.saturating_sub(prev_click.1) < 320 && prev_click.0 == row_idx) {
+                        select_row_fields(
+                            click_entry_id.clone(),
+                            click_preview.clone(),
+                            is_current_leaf,
+                            is_user,
+                            is_fork_mode,
+                            cx,
+                        );
+                    }
                 }))
-                .child(connectors)
-                .child(icon_cell)
-                .child(main_col)
+                .child(left_bar)
+                .child(main_row)
                 .child(right_side);
 
-            list = list.child(row_el);
+            spacer = spacer.child(row_el);
         }
-    }
+
+        div()
+            .relative()
+            .w_full()
+            .h(px(list_h))
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("session-tree-list-scroll")
+                    .debug_selector(|| "session-tree-list-viewport".to_string())
+                    .w_full()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .track_scroll(&scroll_handle)
+                    .on_scroll(cx.listener(move |_this, _ev: &gpui_kit::ScrollEvent, _w, cx| {
+                        // Consume scroll inside the modal so background chat never scrolls together.
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(spacer),
+            )
+            .child(Scrollbar::vertical(&scroll_handle).mode(ScrollbarMode::Always))
+            .into_any_element()
+    };
 
     // ---- Footer status bar ----
     let status_override = LAST_STATUS.with(|s| s.borrow().clone());
@@ -1448,7 +1810,7 @@ pub fn render_session_tree_view(
                         .items_center()
                         .gap(px(4.))
                         .child(kbd_chip("Ctrl+T", p))
-                        .child(div().text_size(px(10.)).text_color(text_faint).child(if tools_visible { "No tools" } else { "Tools" })),
+                        .child(div().text_size(px(10.)).text_color(text_faint).child(if tools_visible { "No tools" } else { "With tools" })),
                 )
                 .child(
                     div()
@@ -1489,7 +1851,9 @@ pub fn render_session_tree_view(
 
     let mut card = div()
         .id("session-tree-card")
+        .debug_selector(|| "session-tree-card".to_string())
         .w(px(TREE_CARD_W))
+        .min_w(px(520.))
         .max_w_full()
         .max_h(px(TREE_MAX_H))
         .rounded(px(8.))
@@ -1501,6 +1865,15 @@ pub fn render_session_tree_view(
         .flex_col()
         .overflow_hidden()
         .track_focus(&focus_handle)
+        .on_prepaint({
+            let fh = focus_handle.clone();
+            move |_bounds, window, cx| {
+                if FOCUS_PENDING.with(|p| p.get()) {
+                    FOCUS_PENDING.with(|p| p.set(false));
+                    fh.focus(window, cx);
+                }
+            }
+        })
         .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
             cx.stop_propagation();
         })
@@ -1539,6 +1912,7 @@ pub fn render_session_tree_view(
                         cx.stop_propagation();
                         TREE_FILTER_LABELED.with(|f| f.set(!f.get()));
                         TREE_LOCAL_SEL.with(|s| s.set(0));
+                        reset_tree_scroll_offsets();
                         cx.notify();
                     }
                     "a" => {
@@ -1547,6 +1921,7 @@ pub fn render_session_tree_view(
                         TREE_FILTER_LABELED.with(|f| f.set(false));
                         TREE_FILTER_TOOLS.with(|f| f.set(true));
                         TREE_LOCAL_SEL.with(|s| s.set(0));
+                        reset_tree_scroll_offsets();
                         cx.notify();
                     }
                     "d" => {
@@ -1566,60 +1941,53 @@ pub fn render_session_tree_view(
                 return;
             }
 
-            // Compute current visible count for wrap-around movement
+            // Compute current visible count for movement (no wrap-around on Up/Down like VS Code)
             let n_now = rows_for_keys.len();
+            let page_step = if is_fork_mode { FORK_VISIBLE_ROWS } else { 12 };
+            let move_to = |next: usize, sh: &ScrollHandle, cx: &mut gpui_kit::Context<PrimeAgentApp>| {
+                let clamped = next.min(n_now.saturating_sub(1));
+                TREE_LOCAL_SEL.with(|s| s.set(clamped));
+                // Anchor tracking ensures scroll_selection_into_view only runs on selection change.
+                LAST_SCROLL_ANCHOR.with(|a| a.set((clamped, n_now)));
+                scroll_selection_into_view(sh, clamped, n_now, page_step as f32 * row_h + 12.0, row_h);
+                cx.notify();
+            };
             match key {
                 "up" => {
                     cx.stop_propagation();
                     if n_now > 0 {
                         let cur = TREE_LOCAL_SEL.with(|s| s.get()).min(n_now - 1);
-                        TREE_LOCAL_SEL.with(|s| s.set((cur + n_now - 1) % n_now));
-                        scroll_handle.scroll_to_item(TREE_LOCAL_SEL.with(|s| s.get()));
+                        move_to(cur.saturating_sub(1), &scroll_handle, cx);
                     }
-                    cx.notify();
                 }
                 "down" => {
                     cx.stop_propagation();
                     if n_now > 0 {
                         let cur = TREE_LOCAL_SEL.with(|s| s.get()).min(n_now - 1);
-                        TREE_LOCAL_SEL.with(|s| s.set((cur + 1) % n_now));
-                        scroll_handle.scroll_to_item(TREE_LOCAL_SEL.with(|s| s.get()));
+                        move_to(cur + 1, &scroll_handle, cx);
                     }
-                    cx.notify();
                 }
                 "pageup" => {
                     cx.stop_propagation();
                     if n_now > 0 {
                         let cur = TREE_LOCAL_SEL.with(|s| s.get()).min(n_now - 1);
-                        let next = cur.saturating_sub(FORK_VISIBLE_ROWS);
-                        TREE_LOCAL_SEL.with(|s| s.set(next));
-                        scroll_handle.scroll_to_item(next);
+                        move_to(cur.saturating_sub(page_step), &scroll_handle, cx);
                     }
-                    cx.notify();
                 }
                 "pagedown" => {
                     cx.stop_propagation();
                     if n_now > 0 {
                         let cur = TREE_LOCAL_SEL.with(|s| s.get()).min(n_now - 1);
-                        let next = (cur + FORK_VISIBLE_ROWS).min(n_now - 1);
-                        TREE_LOCAL_SEL.with(|s| s.set(next));
-                        scroll_handle.scroll_to_item(next);
+                        move_to(cur + page_step, &scroll_handle, cx);
                     }
-                    cx.notify();
                 }
                 "home" => {
                     cx.stop_propagation();
-                    TREE_LOCAL_SEL.with(|s| s.set(0));
-                    scroll_handle.scroll_to_item(0);
-                    cx.notify();
+                    if n_now > 0 { move_to(0, &scroll_handle, cx); }
                 }
                 "end" => {
                     cx.stop_propagation();
-                    if n_now > 0 {
-                        TREE_LOCAL_SEL.with(|s| s.set(n_now - 1));
-                        scroll_handle.scroll_to_item(n_now - 1);
-                    }
-                    cx.notify();
+                    if n_now > 0 { move_to(n_now - 1, &scroll_handle, cx); }
                 }
                 "enter" => {
                     cx.stop_propagation();
@@ -1633,6 +2001,7 @@ pub fn render_session_tree_view(
                         b.pop();
                     });
                     TREE_LOCAL_SEL.with(|s| s.set(0));
+                    reset_tree_scroll_offsets();
                     cx.notify();
                 }
                 _ => {
@@ -1643,6 +2012,7 @@ pub fn render_session_tree_view(
                                 cx.stop_propagation();
                                 TREE_SEARCH.with(|q| q.borrow_mut().push_str(ch_str));
                                 TREE_LOCAL_SEL.with(|s| s.set(0));
+                                reset_tree_scroll_offsets();
                                 cx.notify();
                             }
                         }
@@ -1656,7 +2026,7 @@ pub fn render_session_tree_view(
     if let Some(bar) = search_bar_opt {
         card = card.child(bar);
     }
-    card = card.child(list).child(footer);
+    card = card.child(list_viewport).child(footer);
 
     let mut scrim = p.c(&p.bg_window);
     scrim.a = 0.52;
@@ -1664,6 +2034,8 @@ pub fn render_session_tree_view(
     deferred(
         div()
             .id("session-tree-backdrop")
+            // Occlude background hitboxes so wheel scrolling never scrolls the chat behind this modal.
+            .occlude()
             .absolute()
             .left(px(0.))
             .top(px(0.))
@@ -1704,6 +2076,7 @@ fn row_ancestor_continues(rows: &[TreeDisplayRow], idx: usize, level: usize) -> 
     !rows[anc_idx].is_last_sibling
 }
 
+#[allow(dead_code)]
 fn row_ancestor_has_siblings(rows: &[TreeDisplayRow], idx: usize) -> bool {
     let d = rows[idx].depth;
     // check siblings above
@@ -1724,12 +2097,8 @@ fn ensure_focus_handle(cx: &mut gpui_kit::Context<PrimeAgentApp>) -> FocusHandle
     })
 }
 
-fn request_focus(fh: FocusHandle, cx: &mut gpui_kit::Context<PrimeAgentApp>) {
-    if let Some(h) = cx.windows().into_iter().next() {
-        let _ = h.update(cx, move |_view, window, app| {
-            fh.focus(window, app);
-        });
-    }
+fn request_focus(_fh: FocusHandle, _cx: &mut gpui_kit::Context<PrimeAgentApp>) {
+    // Focus is applied synchronously in the card's prepaint pass on the exact window rendering the modal.
 }
 
 
@@ -2009,5 +2378,227 @@ mod tests {
         assert!(row_ancestor_continues(&rows, 2, 1));
         // Row b2 (depth 1, last): level 1 stem stops
         assert!(!row_ancestor_continues(&rows, 3, 1));
+    }
+
+    #[test]
+    fn visible_range_boundaries_and_overscan() {
+        assert_eq!(visible_range(0.0, 300.0, 30.0, 0, 6), (0, 0));
+        assert_eq!(visible_range(0.0, 0.0, 30.0, 100, 6), (0, 0));
+        assert_eq!(visible_range(0.0, 300.0, 30.0, 100, 6), (0, 17));
+        // middle: offset 600 -> first=20, start=14, end=20+12=32
+        assert_eq!(visible_range(600.0, 300.0, 30.0, 100, 6), (14, 37));
+        // near end: never out of bounds and end >= start
+        let (s, e) = visible_range(100_000.0, 300.0, 30.0, 419, 6);
+        assert!(s <= e && e == 419);
+        // small list smaller than overscan
+        assert_eq!(visible_range(0.0, 300.0, 30.0, 5, 6), (0, 5));
+    }
+
+    #[test]
+    fn deep_linear_chain_compresses_indent_and_never_produces_empty_labels() {
+        // 419-node linear chain like the real session screenshot (targetId 9b4d4ce5, count 419)
+        let mut flat = Vec::new();
+        for i in 0..419 {
+            let parent = if i == 0 { None } else { Some(format!("n{:03}", i - 1)) };
+            flat.push(serde_json::json!({
+                "entry": {
+                    "id": format!("n{:03}", i),
+                    "parentId": parent,
+                    "type": "message",
+                    "timestamp": "2026-12-29T11:00:00Z",
+                    "message": { "role": if i % 2 == 0 { "user" } else { "assistant" }, "content": [{"type": "text", "text": format!("step {}", i)}] }
+                }
+            }));
+        }
+        let tree = serde_json::json!({ "leafId": "n418", "flatNodes": flat });
+        let rows = build_tree_display_rows(&tree, true);
+        assert_eq!(rows.len(), 419);
+        assert!(rows.iter().all(|r| !r.preview.trim().is_empty()));
+        assert!(rows.iter().all(|r| effective_indent_cols(r.depth) <= MAX_CONNECTOR_COLS));
+        // The last node in a 419-long chain previously had depth 418 -> 6688px of indent!
+        assert!(effective_indent_cols(418) * 16 <= 200);
+
+        // Assistant nodes with thinking-only content or tool-only content must also have non-empty labels
+        let special = serde_json::json!({
+            "flatNodes": [
+                {"entry": {"id": "a1", "type": "message", "message": {"role": "assistant", "content": [{"type": "thinking", "thinking": "Let me think through this problem"}]}}},
+                {"entry": {"id": "a2", "type": "message", "message": {"role": "assistant", "content": [{"type": "toolCall", "name": "ipython", "arguments": {"code": "1+1"}}]}}},
+                {"entry": {"id": "c1", "type": "custom_message", "customType": "agent_message", "content": "child progress update"}},
+                {"entry": {"id": "g1", "type": "git_state", "git": {"branch": "main"}}},
+                {"entry": {"id": "x1", "type": "custom", "customType": "prime.refinement", "data": {"summary": "checkpoint summary"}}}
+            ]
+        });
+        let r2 = build_filtered_tree_rows(&special, true, 3, "");
+        assert!(r2.iter().all(|r| !r.preview.trim().is_empty()), "fallback labels must be non-empty: {:?}", r2);
+        assert!(r2.iter().any(|r| r.preview.contains("thinking")));
+        assert!(r2.iter().any(|r| r.preview.contains("ipython")));
+        assert!(r2.iter().any(|r| r.preview.contains("agent_message")));
+        assert!(r2.iter().any(|r| r.preview.contains("checkpoint summary")));
+
+        // Wrapped payload forms also parse cleanly (data wrapper / nested tree with entry wrapper)
+        let wrapped = serde_json::json!({
+            "data": { "leafId": "z2", "flatNodes": [
+                {"entry": {"id": "z1", "type": "message", "message": {"role": "user", "content": "hello"}}},
+                {"id": "z2", "parentId": "z1", "type": "message", "message": {"role": "assistant", "content": "world"}}
+            ]}
+        });
+        let r3 = build_tree_display_rows(&wrapped, true);
+        assert_eq!(r3.len(), 2);
+        assert!(r3.iter().all(|r| !r.preview.is_empty()));
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod gpui_session_tree_tests {
+    use super::*;
+    use gpui_kit::{Entity, TestAppContext};
+
+    fn setup(cx: &mut TestAppContext) {
+        cx.update(|cx: &mut App| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+            crate::bind_global_keys(cx);
+        });
+    }
+
+    fn make_chain_tree(n: usize) -> serde_json::Value {
+        let mut flat = Vec::with_capacity(n);
+        for i in 0..n {
+            let parent = if i == 0 { serde_json::Value::Null } else { serde_json::Value::String(format!("id{:04}", i - 1)) };
+            let (role, text) = if i % 3 == 0 {
+                ("user", format!("User prompt number {} with visible label text", i))
+            } else if i % 3 == 1 {
+                ("assistant", format!("Assistant reply {} explaining the branch result clearly", i))
+            } else {
+                ("toolResult", format!("tool stdout result {}", i))
+            };
+            flat.push(serde_json::json!({
+                "entry": {
+                    "id": format!("id{:04}", i),
+                    "parentId": parent,
+                    "type": "message",
+                    "timestamp": format!("2026-12-29T11:{:02}:{:02}Z", (i / 60) % 60, i % 60),
+                    "message": { "role": role, "content": [{"type": "text", "text": text}] }
+                },
+                "label": if i % 25 == 0 { serde_json::json!(format!("checkpoint-{}", i)) } else { serde_json::Value::Null }
+            }));
+        }
+        let last_id = format!("id{:04}", n.saturating_sub(1));
+        serde_json::json!({ "leafId": last_id, "flatNodes": flat })
+    }
+
+    fn tree_focus_handle(wcx: &mut gpui_kit::VisualTestContext) -> FocusHandle {
+        let _ = wcx;
+        TREE_FOCUS.with(|f| f.borrow().clone().expect("focus handle created"))
+    }
+    fn redraw(wcx: &mut gpui_kit::VisualTestContext) {
+        for _ in 0..4 {
+            wcx.update(|w, cx| crate::test_redraw(w, cx));
+            wcx.run_until_parked();
+        }
+    }
+
+    fn mount_app<'a>(cx: &'a mut TestAppContext, tree: serde_json::Value) -> (Entity<PrimeAgentApp>, &'a mut gpui_kit::VisualTestContext) {
+        setup(cx);
+        set_session_tree_view_open(false);
+        let (app_ent, wcx) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+        crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_ent.downgrade()));
+        wcx.simulate_resize(gpui_kit::size(px(1280.0), px(900.0)));
+        app_ent.update(wcx, |app, _| {
+            app.sidebar_open = false;
+            app.settings_open = false;
+            app.open_dropdown = None;
+            app.session_tree_json = Some(tree);
+            app.session_tree_loading = false;
+        });
+        set_session_tree_view_open(true);
+        TREE_FILTER_TOOLS.with(|f| f.set(true));
+        TREE_FILTER_USER.with(|f| f.set(false));
+        TREE_FILTER_LABELED.with(|f| f.set(false));
+        reset_tree_scroll_offsets();
+        TREE_INIT_DONE.with(|i| i.set(false));
+        redraw(wcx);
+        (app_ent, wcx)
+    }
+
+    #[gpui_kit::test]
+    fn session_tree_virtualizes_5000_rows_and_shows_rows(cx: &mut TestAppContext) {
+        let tree5000 = make_chain_tree(5000);
+        let (_app_ent, wcx) = mount_app(cx, tree5000);
+        assert!(wcx.debug_bounds("session-tree-card").is_some(), "modal card must render");
+        assert!(wcx.debug_bounds("session-tree-list-viewport").is_some(), "list viewport must render");
+        let rendered = TREE_LAST_RENDERED_ROWS.with(|c| c.get());
+        assert!(rendered > 0 && rendered <= 60, "virtualized rendered row count {} must be in 1..=60", rendered);
+
+        // Initial selection is current leaf (index 4999), so bottom rows are rendered and visible
+        assert!(wcx.debug_bounds("session-tree-row-4999").is_some(), "selected leaf row rendered in virtual window");
+
+        // Scroll to top and verify row bounds exist with healthy width/height
+        TREE_LOCAL_SEL.with(|s| s.set(0));
+        LAST_SCROLL_ANCHOR.with(|a| a.set((0, 5000)));
+        let sh = TREE_SCROLL.with(|s| s.borrow().clone());
+        scroll_selection_into_view(&sh, 0, 5000, LIST_MAX_H, TREE_ROW_H);
+        redraw(wcx);
+        let b0 = wcx.debug_bounds("session-tree-row-0").expect("row 0 rendered");
+        assert!(f32::from(b0.size.width) > 200.0, "row width should be wide enough for text, got {}", f32::from(b0.size.width));
+        assert!(f32::from(b0.size.height) >= 20.0, "row height must be >=20, got {}", f32::from(b0.size.height));
+
+        // Focus modal card directly and simulate Down keys on its window
+        let fh = tree_focus_handle(wcx);
+        wcx.update(|w, cx_app| fh.focus(w, cx_app));
+        redraw(wcx);
+        for _ in 0..5 {
+            wcx.simulate_keystrokes("down");
+        }
+        redraw(wcx);
+        assert_eq!(TREE_LOCAL_SEL.with(|s| s.get()), 5);
+        assert!(wcx.debug_bounds("session-tree-row-5").is_some(), "selected row 5 rendered after down keys");
+
+        // Scroll wheel event over the list viewport moves offset and virtualized window
+        let vp_b = wcx.debug_bounds("session-tree-list-viewport").expect("viewport bounds");
+        let off_before = -f32::from(sh.offset().y);
+        wcx.simulate_event(gpui_kit::ScrollEvent {
+            position: vp_b.center(),
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-600.))),
+            modifiers: gpui_kit::Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            source: gpui_kit::ScrollSource::Pointer,
+        });
+        redraw(wcx);
+        let off_after = -f32::from(sh.offset().y);
+        assert!(off_after > off_before + 100.0, "wheel scroll must advance scroll offset: {} -> {}", off_before, off_after);
+        let rendered_after = TREE_LAST_RENDERED_ROWS.with(|c| c.get());
+        assert!(rendered_after <= 60, "still virtualized after wheel scroll, rendered {}", rendered_after);
+
+        // Press End jumps selection to last row and scrolls viewport to bottom
+        let fh2 = tree_focus_handle(wcx);
+        wcx.update(|w, cx_app| fh2.focus(w, cx_app));
+        wcx.simulate_keystrokes("end");
+        redraw(wcx);
+        assert_eq!(TREE_LOCAL_SEL.with(|s| s.get()), 4999);
+        assert!(wcx.debug_bounds("session-tree-row-4999").is_some(), "End key brings last row into view");
+        set_session_tree_view_open(false);
+    }
+
+    #[gpui_kit::test]
+    fn session_tree_419_deep_chain_rows_fit_card_width(cx: &mut TestAppContext) {
+        let tree419 = make_chain_tree(419);
+        let rows = build_tree_display_rows(&tree419, true);
+        assert_eq!(rows.len(), 419);
+        assert!(rows.iter().all(|r| !r.preview.trim().is_empty()), "every node preview must be non-empty");
+        assert!(effective_indent_cols(rows.last().unwrap().depth) <= MAX_CONNECTOR_COLS);
+
+        let (_ent, wcx) = mount_app(cx, tree419);
+        TREE_LOCAL_SEL.with(|s| s.set(0));
+        LAST_SCROLL_ANCHOR.with(|a| a.set((0, 419)));
+        let sh = TREE_SCROLL.with(|s| s.borrow().clone());
+        scroll_selection_into_view(&sh, 0, 419, LIST_MAX_H, TREE_ROW_H);
+        redraw(wcx);
+        let rb = wcx.debug_bounds("session-tree-row-1").expect("row 1 rendered");
+        let card_b = wcx.debug_bounds("session-tree-card").expect("card rendered");
+        assert!(f32::from(rb.origin.x + rb.size.width) <= f32::from(card_b.origin.x + card_b.size.width) + 1.0,
+            "deep chain row must fit inside card width without pushing text out");
+        set_session_tree_view_open(false);
     }
 }

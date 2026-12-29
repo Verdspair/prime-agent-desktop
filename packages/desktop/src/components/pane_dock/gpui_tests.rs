@@ -178,11 +178,10 @@ fn e2e_pane_dock_header_drag_to_right_half_restructures_tree(cx: &mut TestAppCon
     });
     pump(wcx);
 
-    // Tool header grip handle for tool-c (Trace) must exist.
+    // Tool header grip handle for tool-c (Trace) must exist while tool-c is zoomed.
     let grip = wcx.debug_bounds("pane-head-grip-tool-c").expect("Trace tool header grip handle must exist");
-    // Also verify Graph tool header has a spacer and grip.
-    assert!(wcx.debug_bounds("pane-head-drag-tool-d").is_some(), "Graph header must have drag spacer");
-    assert!(wcx.debug_bounds("pane-head-grip-tool-d").is_some(), "Graph header must have drag grip");
+    // While zoomed into tool-c, sibling Graph pane tool-d is not rendered; it reappears after unzoom below.
+    assert!(wcx.debug_bounds("pane-head-drag-tool-d").is_none(), "Graph pane is hidden while zoomed into tool-c");
 
     // Turn zoom off before computing target coordinates? No: first small move auto-unzooms.
     // First move to center of workspace (away from target right-half edge band) to trigger unzoom, then move to right half of tool-b (Inspect).
@@ -195,6 +194,8 @@ fn e2e_pane_dock_header_drag_to_right_half_restructures_tree(cx: &mut TestAppCon
     let is_unzoomed = app_ent.read_with(wcx, |a, _| a.zoomed_leaf.is_none());
     assert!(is_unzoomed, "dragging past threshold must automatically unzoom");
     pump(wcx);
+    assert!(wcx.debug_bounds("pane-head-drag-tool-d").is_some(), "Graph header must have drag spacer after unzoom");
+    assert!(wcx.debug_bounds("pane-head-grip-tool-d").is_some(), "Graph header must have drag grip after unzoom");
 
     // After unzoom, compute real full-tree layout from root_bounds and find right-half point of target leaf "tool-b".
     let (target_pt, expected_preview) = app_ent.read_with(wcx, |a, _| {

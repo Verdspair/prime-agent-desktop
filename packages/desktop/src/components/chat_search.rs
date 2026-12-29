@@ -427,6 +427,18 @@ fn block_search_text(b: &crate::mock::Block) -> String {
             for (_, l) in lines { s.push('\n'); s.push_str(l); }
             s
         }
+        crate::mock::Block::Refinement { summary, scope, edits, .. } => {
+            let mut s = format!("Refinement complete {} {}", scope, summary);
+            for (action, kind, title) in edits {
+                s.push('\n');
+                s.push_str(action);
+                s.push(' ');
+                s.push_str(kind);
+                s.push(' ');
+                s.push_str(title);
+            }
+            s
+        }
     }
 }
 

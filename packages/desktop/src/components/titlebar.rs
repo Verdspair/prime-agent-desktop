@@ -133,26 +133,9 @@ pub fn render_titlebar(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> Any
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(text_secondary)
                 .whitespace_nowrap()
-                .child("Prime Agent"),
+                .child("Prime Agent Desktop"),
         );
 
-    let workspace_btn = div()
-        .id("titlebar-workspace")
-        .cursor_pointer()
-        .w(px(28.))
-        .h(px(26.))
-        .ml(px(2.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(4.))
-        .hover(move |s| s.bg(hover_bg))
-        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Workspaces and projects").build(w, cx))
-        .on_click(cx.listener(|_this, _ev, _w, cx| {
-            crate::components::workspace_picker::toggle_workspace_picker(cx);
-            cx.notify();
-        }))
-        .child(icon("folder", 14., icon_color));
 
     let left_cluster = div()
         .h_full()
@@ -161,7 +144,6 @@ pub fn render_titlebar(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> Any
         .flex_shrink_0()
         .child(sidebar_btn)
         .child(brand_drag)
-        .child(workspace_btn)
         .child(
             div()
                 .h_full()

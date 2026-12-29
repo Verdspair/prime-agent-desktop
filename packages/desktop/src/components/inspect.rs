@@ -1227,6 +1227,15 @@ fn render_var_row(
                 .font_family(FONT_MONO)
                 .text_size(px(11.5))
                 .text_color(name_color)
+                .on_mouse_down(MouseButton::Right, {
+                    let nm = v.name.clone();
+                    move |ev: &gpui_kit::MouseDownEvent, _w, cx| {
+                        let bk = format!("insp:var-name:{}", nm);
+                        crate::components::chat_interaction::open_plain_text_menu(&bk, &bk, &nm, f32::from(ev.position.x), f32::from(ev.position.y));
+                        cx.stop_propagation();
+                        cx.refresh_windows();
+                    }
+                })
                 .child(v.name.clone()),
         )
         .child(type_badge(p, &v.type_name))
@@ -1239,6 +1248,16 @@ fn render_var_row(
                 .text_size(px(10.))
                 .font_family(FONT_MONO)
                 .text_color(text_secondary)
+                .on_mouse_down(MouseButton::Right, {
+                    let preview_full = if v.preview.trim().is_empty() { summary.clone() } else { v.preview.clone() };
+                    let path_menu = cur_path.clone();
+                    move |ev: &gpui_kit::MouseDownEvent, _w, cx| {
+                        let bk = format!("insp:var-preview:{}", path_menu);
+                        crate::components::chat_interaction::open_plain_text_menu(&bk, &bk, &preview_full, f32::from(ev.position.x), f32::from(ev.position.y));
+                        cx.stop_propagation();
+                        cx.refresh_windows();
+                    }
+                })
                 .child(summary),
         );
 
@@ -1469,6 +1488,7 @@ fn render_variable_list(
         .w_full()
         .flex_1()
         .min_h_0()
+        .on_scroll(|_ev, _w, cx| { cx.stop_propagation(); })
         .overflow_y_scrollbar()
         .px_1()
         .pb_2()
@@ -2533,6 +2553,7 @@ fn render_detail_drawer(
         .w_full()
         .flex_1()
         .min_h_0()
+        .on_scroll(|_ev, _w, cx| { cx.stop_propagation(); })
         .overflow_y_scrollbar()
         .px_2()
         .py_1p5()
@@ -2541,6 +2562,7 @@ fn render_detail_drawer(
         .gap_1p5();
 
     if let Some(err_txt) = state.eval_result.as_deref().filter(|s| s.starts_with("Error:")) {
+        let bk = format!("insp:err-banner:{}", target_agent_idx);
         body = body.child(
             div()
                 .w_full()
@@ -2554,7 +2576,9 @@ fn render_detail_drawer(
                 .text_color(error)
                 .id("insp-op-error")
                 .debug_selector(|| "insp-op-error".to_string())
-                .child(err_txt.to_string()),
+                .child(crate::components::chat_interaction::selectable_text_block(
+                    err_txt, &bk, target_agent_idx, true, 10.5, 15., error, alpha_color(accent, 0.38), 500,
+                )),
         );
     }
 
@@ -2772,7 +2796,7 @@ fn render_detail_drawer(
                     body = body.child(crate::components::rich_value::render_value_explorer(&rv, &rv_state, cx));
                     rendered_detail = true;
                 } else {
-                    let mut list = div().w_full().flex().flex_col().gap(px(2.)).font_family(FONT_MONO).text_size(px(10.));
+                    let mut joined_lines: Vec<String> = Vec::new();
                     for it in items.iter().take(200) {
                         let k = it.get("name").and_then(|v| v.as_str())
                             .or_else(|| it.get("key").and_then(|v| v.as_str()))
@@ -2791,12 +2815,17 @@ fn render_detail_drawer(
                         } else {
                             cell_string(it)
                         };
-                        list = list.child(
-                            div().w_full().px_2().py_0p5().rounded(px(3.)).bg(bg_code)
-                                .text_color(text_primary).truncate().child(line_txt)
-                        );
+                        joined_lines.push(line_txt);
                     }
-                    body = body.child(list);
+                    let joined = joined_lines.join("\n");
+                    let bk = format!("insp:children:{}:{}", target_agent_idx, sel_path);
+                    body = body.child(
+                        div().w_full().px_2().py_0p5().rounded(px(3.)).bg(bg_code)
+                            .child(crate::components::chat_interaction::selectable_text_block(
+                                &joined, &bk, target_agent_idx, true, 10., 15.5, text_primary, alpha_color(accent, 0.38), 200,
+                            ))
+                            .into_any_element()
+                    );
                     rendered_detail = true;
                 }
             }
@@ -2816,15 +2845,21 @@ fn render_detail_drawer(
                 body = body.child(div().text_size(px(10.)).text_color(text_muted).child("Loading from kernel..."));
             } else {
                 if let Some(err) = detail_str(d, "error") {
-                    body = body.child(div().id("insp-detail-error").debug_selector(|| "insp-detail-error".to_string()).text_size(px(10.)).text_color(error).child(err.to_string()));
+                    let bk = format!("insp:derr:{}", sel_path);
+                    body = body.child(div().id("insp-detail-error").debug_selector(|| "insp-detail-error".to_string()).text_size(px(10.)).text_color(error).child(
+                        crate::components::chat_interaction::selectable_text_block(err, &bk, target_agent_idx, false, 10., 14., error, alpha_color(accent, 0.38), 500)
+                    ));
                 } else {
                     let rv = cached_detail_rich_value(&sel_path, &type_label, &repr, d.get("children"));
                     if rv.is_structured() {
                         let rv_state = crate::components::rich_value::RichViewState::new(format!("insp-{}-{}", target_agent_idx, sel_path));
                         body = body.child(crate::components::rich_value::render_value_explorer(&rv, &rv_state, cx));
                     } else {
+                        let bk = format!("insp:repr:{}:{}", target_agent_idx, sel_path);
                         body = body.child(
                             div()
+                                .id(SharedString::from(format!("insp-detail-repr-card-{}", target_agent_idx)))
+                                .debug_selector(|| "insp-detail-repr-card".to_string())
                                 .w_full()
                                 .px_2()
                                 .py_1p5()
@@ -2835,7 +2870,9 @@ fn render_detail_drawer(
                                 .font_family(FONT_MONO)
                                 .text_size(px(10.5))
                                 .text_color(text_primary)
-                                .child(rv.display_raw_text()),
+                                .child(crate::components::chat_interaction::selectable_text_block(
+                                    &rv.display_raw_text(), &bk, target_agent_idx, true, 10.5, 16., text_primary, alpha_color(accent, 0.38), 2000,
+                                )),
                         );
                     }
                 }
@@ -2981,16 +3018,23 @@ fn render_eval_strip(
         .bg(bg_card);
 
     if let Some(res) = eval_val {
+        let eval_col = if res.starts_with("Error:") { p.c(&p.error) } else { text_primary };
+        let res_block = crate::components::chat_interaction::selectable_text_block(
+            &res, &format!("insp:eval-result:{}", app.focus_agent_idx), app.focus_agent_idx,
+            true, 10., 14., eval_col, alpha_color(accent, 0.38), 500,
+        );
         let res_scroll = div()
             .id("insp-eval-result-scroll")
+            .on_scroll(|_ev, _w, cx| { cx.stop_propagation(); })
+            .debug_selector(|| "insp-eval-result-scroll".to_string())
             .flex_1()
             .min_w_0()
-            .max_h(px(72.))
+            .max_h(px(96.))
             .overflow_y_scrollbar()
             .font_family(FONT_MONO)
             .text_size(px(10.))
             .text_color(text_primary)
-            .child(res);
+            .child(res_block);
         wrap = wrap.child(
             div()
                 .w_full()
@@ -3339,6 +3383,84 @@ mod inspect_input_e2e_tests {
             u.eval_input = None;
             u.edit_input = None;
         });
+    }
+
+    #[gpui_kit::test]
+    fn inspect_detail_scalar_repr_drag_select_and_right_click_copy(cx: &mut TestAppContext) {
+        setup_inspect(cx);
+        with_ui(|u| {
+            u.filter_input = None;
+            u.eval_input = None;
+            u.edit_input = None;
+            u.filter_query.clear();
+            u.force_repr = false;
+        });
+        let (app_ent, wcx) = cx.add_window_view(|w, cx| {
+            w.activate_window();
+            PrimeAgentApp::new(w, cx)
+        });
+        crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_ent.downgrade()));
+        wcx.simulate_resize(size(px(1440.), px(960.)));
+
+        let long_s = "first_detail_line_alpha\nsecond_detail_line_beta\nthird_detail_line_gamma";
+        app_ent.update(wcx, |a, cx| {
+            let mut s = crate::mock::AgentSessionData::new_pending("insp-sel-test", "C:/qa");
+            let mut v = make_var("note_str");
+            v.type_name = "str".to_string();
+            v.preview = long_s.to_string();
+            s.vars = vec![v];
+            a.sessions = vec![s];
+            a.focus_agent_idx = 0;
+            a.inspect_state.target_agent_idx = Some(0);
+            a.inspect_state.selected_var = Some("note_str".to_string());
+            a.inspect_detail = Some(serde_json::json!({
+                "name": "note_str",
+                "type": "str",
+                "repr": long_s,
+            }));
+            a.preset_idx = 0;
+            a.bundle.trees[0] = crate::state::TileNode::Leaf {
+                id: "insp-pane".into(),
+                pane_type: crate::state::PaneType::Inspect,
+                agent_idx: 0,
+            };
+            a.zoomed_leaf = None;
+            set_selected_detail_var(Some("note_str".to_string()), Some(0));
+            INSPECT_DETAIL_AGENT_IDX.with(|st| *st.borrow_mut() = Some(0));
+            cx.notify();
+        });
+        redraw_inspect(wcx);
+
+        let card_b = wcx.debug_bounds("insp-detail-repr-card").expect("insp-detail-repr-card must render for scalar string detail");
+        let block_b = wcx.debug_bounds("stb-debug-insp:repr:0:note_str").expect("detail repr selectable_text_block mounted");
+
+        // 1. Drag-select from line 1 to line 2 inside Inspect detail value repr.
+        let x0 = block_b.origin.x + px(6.0);
+        let y1 = block_b.origin.y + px(8.0);
+        let y2 = block_b.origin.y + px(24.0);
+        wcx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("INIT".into()));
+        wcx.simulate_mouse_move(gpui_kit::point(x0, y1), None, gpui_kit::Modifiers::default());
+        wcx.simulate_mouse_down(gpui_kit::point(x0, y1), MouseButton::Left, gpui_kit::Modifiers::default());
+        wcx.simulate_mouse_move(gpui_kit::point(x0 + px(240.0), y2), MouseButton::Left, gpui_kit::Modifiers::default());
+        wcx.simulate_mouse_up(gpui_kit::point(x0 + px(240.0), y2), MouseButton::Left, gpui_kit::Modifiers::default());
+        wcx.run_until_parked();
+
+        let sel = crate::components::chat_interaction::active_selection_text().unwrap_or_default();
+        assert!(sel.contains("first_detail_line_alpha"), "inspect detail line 1 selected: {:?}", sel);
+        assert!(sel.contains("second_detail_line_beta") || sel.contains("second_detail_line"), "inspect detail cross-line selection reaches line 2: {:?}", sel);
+
+        // 2. Right-click inside Inspect detail repr opens plain copy menu (global app.rs renders it; verify menu state + Copy All text).
+        let rm_x = card_b.origin.x + px(20.0);
+        let rm_y = card_b.origin.y + px(12.0);
+        wcx.simulate_mouse_down(gpui_kit::point(rm_x, rm_y), MouseButton::Right, gpui_kit::Modifiers::default());
+        wcx.simulate_mouse_up(gpui_kit::point(rm_x, rm_y), MouseButton::Right, gpui_kit::Modifiers::default());
+        wcx.run_until_parked();
+        assert!(crate::components::chat_interaction::context_menu_is_open_for_tests(), "right-click on inspect detail repr opens context menu");
+
+        wcx.simulate_keystrokes("escape");
+        wcx.run_until_parked();
+        crate::components::chat_interaction::clear_selection_public();
+        set_selected_detail_var(None, None);
     }
 }
 

@@ -1,3 +1,6 @@
+#[path = "components/chat_virtualizer.rs"]
+pub(crate) mod chat_virtualizer;
+
 use crate::icons::icon;
 
 use crate::components::pane_local_state as pls;
@@ -221,11 +224,34 @@ thread_local! {
 }
 const DEFAULT_HISTORY_RENDER_BLOCKS: usize = 500;
 
+thread_local! {
+    static SELECTION_NAV_SIG: std::cell::RefCell<std::collections::HashMap<String, (String, usize, usize)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+thread_local! {
+    static RENDERED_BLOCK_COUNTER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LAST_BUILT_BLOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of blocks instantiated during the most recent `render_conversation_blocks` call.
+pub fn debug_last_built_block_count() -> usize {
+    LAST_BUILT_BLOCKS.with(|c| c.get())
+}
+#[cfg(feature = "test-support")]
+thread_local! {
+    static LEGACY_WINDOW_OVERRIDE_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(feature = "test-support")]
+pub fn set_legacy_window_override_for_test(n: usize) {
+    LEGACY_WINDOW_OVERRIDE_FOR_TEST.with(|c| c.set(n));
+}
+
 fn render_budget_for_leaf(leaf_id: &str) -> usize {
     HISTORY_RENDER_BUDGET.with(|m| m.borrow().get(leaf_id).copied().unwrap_or(DEFAULT_HISTORY_RENDER_BLOCKS))
 }
 
-fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usize, cx: &mut Context<PrimeAgentApp>) -> impl IntoElement {
+pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usize, cx: &mut Context<PrimeAgentApp>) -> impl IntoElement {
     if let Some(sid) = app.session_id_for_agent(agent_idx) {
         if let Some(ctrl) = app.bridge.as_ref() {
             if let Ok(cache) = ctrl.session_list_cache.lock() {
@@ -254,27 +280,166 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
         }
         return render_conversation_empty_state(app).into_any_element();
     };
+
     let mut col = div().w_full().px_4().py_3p5().flex().flex_col().gap_3p5();
-
     let mut pending_imgs: Vec<gpui_kit::AnyElement> = Vec::new();
-    col = crate::components::chat_search::attach_chat_search_to_column(col, leaf_id, &s.blocks, verbosity.show_thinking(), p.c(&p.accent));
 
-    let mut seen_spawn_children: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // Windowed history rendering: cap rendered blocks to the most recent window (preserving
-    // absolute b_idx indices so chat_search block-index mapping stays exact). Users can expand
-    // older history with the top button, or opening Ctrl+F automatically widens the window.
     let total_blocks = s.blocks.len();
-    let mut budget = render_budget_for_leaf(leaf_id);
-    if crate::components::chat_search::chat_search_is_open(leaf_id) {
-        if let Some(sel_b_idx) = crate::components::chat_search::active_selected_match_for_leaf(leaf_id) {
-            let needed = total_blocks.saturating_sub(sel_b_idx).saturating_add(120);
-            if needed > budget { budget = needed; }
+    let handle = conv_scroll_handle_for(leaf_id);
+    let _budget_compat = render_budget_for_leaf(leaf_id);
+
+    // Keep `CS_UI` match indices populated against the FULL global block list so
+    // `active_selected_match_for_leaf` returns an exact global `b_idx` even for off-screen matches.
+    let search_open = crate::components::chat_search::chat_search_is_open(leaf_id);
+    let search_query = if search_open {
+        let q = crate::components::chat_search::active_search_query_for_leaf(leaf_id);
+        crate::components::chat_search::compute_matches_for_leaf(leaf_id, &s.blocks);
+        q
+    } else { String::new() };
+    let has_active_search = search_open && !search_query.trim().is_empty();
+    let sel_b_idx = if has_active_search {
+        crate::components::chat_search::active_selected_match_for_leaf(leaf_id)
+    } else { None };
+
+    chat_virtualizer::with_leaf_state(leaf_id, |st| {
+        match st.model.as_mut() {
+            Some(m) => m.ensure_len(total_blocks),
+            None => st.model = Some(chat_virtualizer::HeightModel::new(total_blocks, chat_virtualizer::DEFAULT_BLOCK_HEIGHT)),
         }
-        budget = budget.max(total_blocks.min(1200));
+        if let Some(m) = st.model.as_mut() {
+            for (i, b) in s.blocks.iter().enumerate() {
+                if m.is_measured(i) { continue; }
+                let (is_code, is_th, is_user, tlen) = match b {
+                    Block::CodeCell { .. } => (true, false, false, 0usize),
+                    Block::Thinking { text } => (false, true, false, text.len()),
+                    Block::AssistantText { text } => (false, false, false, text.len()),
+                    Block::UserText { text, .. } => (false, false, true, text.len()),
+                    _ => (false, false, false, 120usize),
+                };
+                m.set_estimate(i, chat_virtualizer::default_estimate_for_kind(is_code, is_th, is_user, tlen));
+            }
+        }
+    });
+
+    let live_vh = f32::from(handle.bounds().size.height);
+    let viewport_h = if live_vh > 32.0 {
+        chat_virtualizer::with_leaf_state(leaf_id, |st| st.viewport_h = live_vh);
+        live_vh
+    } else {
+        chat_virtualizer::with_leaf_state(leaf_id, |st| st.viewport_h)
+    };
+    const OVERSCAN_PX: f32 = 900.0;
+
+    let sig_now: usize = s.blocks.iter().map(|b| match b {
+        Block::AssistantText { text } => text.len(),
+        Block::Thinking { text } => text.len(),
+        Block::CodeCell { code, stdout, stderr, result, .. } => code.len() + stdout.len() + stderr.len() + result.len(),
+        Block::UserText { text, .. } => text.len(),
+        _ => 24,
+    }).sum::<usize>() + s.blocks.len() * 97;
+    let (sig_changed, is_first_mount) = pls::record_scroll_signature(leaf_id, sig_now);
+
+    // Detect Ctrl+F match navigation (query or selected ordinal changed) so we jump to off-screen matches.
+    let mut sel_changed_nav = false;
+    if has_active_search {
+        let ord = crate::components::chat_search::selected_match_ordinal_for_leaf(leaf_id);
+        let nav_sig = SELECTION_NAV_SIG.with(|m| {
+            let mut map = m.borrow_mut();
+            let prev = map.get(leaf_id).cloned();
+            let cur = (search_query.clone(), ord, sel_b_idx.unwrap_or(0));
+            map.insert(leaf_id.to_string(), cur.clone());
+            if prev.as_ref() != Some(&cur) {
+                prev.map(|(pq, po, pi): (String, usize, usize)| pq != cur.0 || po != cur.1 || pi != cur.2).unwrap_or(false)
+            } else { false }
+        });
+        sel_changed_nav = nav_sig;
     }
-    let window_start = total_blocks.saturating_sub(budget);
-    if window_start > 0 {
-        let hidden_count = window_start;
+
+    let jump_req = pls::scroll_jump_requested(leaf_id);
+    let follow_flag = pls::scroll_follow_bottom(leaf_id);
+    let off_y_now = f32::from(handle.offset().y);
+    let max_y_prev = f32::from(handle.max_offset().y);
+    let at_bottom_px = max_y_prev <= 32.0 || (off_y_now + max_y_prev).abs() <= 32.0;
+
+    if jump_req || is_first_mount || (sig_changed && follow_flag) || (follow_flag && !pls::scroll_up_intent(leaf_id) && at_bottom_px) {
+        handle.scroll_to_bottom();
+        let max_y = f32::from(handle.max_offset().y);
+        if max_y > 0.0 {
+            handle.set_offset(gpui_kit::point(px(0.), px(-max_y)));
+        }
+        pls::set_scroll_follow_bottom(leaf_id, true);
+        pls::set_scroll_up_intent(leaf_id, false);
+        pls::set_scroll_jump_requested(leaf_id, false);
+    }
+
+    // If Ctrl+F selected a match that is far outside our current pixel position, center the
+    // estimated offset of that block so the selected block lands inside the window immediately.
+    if let Some(sb) = sel_b_idx.filter(|i| *i < total_blocks) {
+        let cur_y = (-f32::from(handle.offset().y)).max(0.0);
+        let target_center_y = chat_virtualizer::with_leaf_state(leaf_id, |st| {
+            st.model.as_ref().map(|m| m.offset_of(sb)).unwrap_or(0.0)
+        });
+        let target_scroll = (target_center_y - viewport_h * 0.45).max(0.0);
+        if sel_changed_nav || (cur_y - target_scroll).abs() > (viewport_h * 1.5 + 900.0) {
+            handle.set_offset(gpui_kit::point(px(0.), px(-target_scroll)));
+            pls::set_scroll_follow_bottom(leaf_id, false);
+            pls::set_scroll_up_intent(leaf_id, false);
+            pls::set_scroll_jump_requested(leaf_id, false);
+        }
+    }
+
+    let use_tail_window = sel_b_idx.is_none()
+        && ((pls::scroll_follow_bottom(leaf_id) && !pls::scroll_up_intent(leaf_id)) || is_first_mount);
+
+    let (win_first, win_last, top_spacer_h, bottom_spacer_h) = chat_virtualizer::with_leaf_state(leaf_id, |st| {
+        let m = st.model.as_mut().expect("model initialized");
+        let vw = if use_tail_window {
+            // Bottom-anchored pixel window: ends exactly at total model height so bottom_spacer == 0
+            // and tail blocks sit flush at the bottom under `handle.scroll_to_bottom()`.
+            let bottom_y = (m.total_height() - viewport_h).max(0.0);
+            m.visible_window(bottom_y, viewport_h, OVERSCAN_PX)
+        } else {
+            let scroll_y = (-f32::from(handle.offset().y)).max(0.0);
+            m.visible_window(scroll_y, viewport_h, OVERSCAN_PX)
+        };
+        st.last_frame_window = vw;
+        (vw.first, vw.last_exclusive, vw.top_spacer, vw.bottom_spacer)
+    });
+    let mut win_first = win_first;
+    let mut win_last = win_last;
+    let mut top_spacer_h = top_spacer_h;
+    let mut bottom_spacer_h = bottom_spacer_h;
+    if let Some(sb) = sel_b_idx.filter(|i| *i < total_blocks) {
+        if sb < win_first || sb >= win_last {
+            let f = win_first.min(sb.saturating_sub(20));
+            let l = win_last.max((sb + 21).min(total_blocks)).min((f + 180).max(sb + 1).min(total_blocks));
+            let f2 = if l < sb + 1 { sb.saturating_sub(20) } else { f };
+            chat_virtualizer::with_leaf_state(leaf_id, |st| {
+                let m = st.model.as_ref().unwrap();
+                let vw2 = m.range_window(f2, l.max(sb + 1).min(total_blocks));
+                win_first = vw2.first;
+                win_last = vw2.last_exclusive;
+                top_spacer_h = vw2.top_spacer;
+                bottom_spacer_h = vw2.bottom_spacer;
+                st.last_frame_window = vw2;
+            });
+        }
+    }
+
+    // Note on spacers and flex `gap_3p5` (14px):
+    // `col` has `gap(px(14.))`. Between `N` direct children there are `N - 1` gaps of 14px.
+    // In our HeightModel `offset_of(i)` sums block heights WITHOUT adding inter-block gaps.
+    // When spacers are present:
+    //   [top_spacer, block_first..block_last, bottom_spacer]
+    // actual content height above `block_first` = top_spacer + 14 (gap between spacer and first block).
+    // We therefore subtract one gap (14px) from the top spacer so `top_spacer + 14 == offset_of(win_first)`.
+    // When `win_first == 0`, no top spacer is inserted so `block_0` sits at content origin exactly.
+    const COL_GAP_PX: f32 = 14.0;
+    // Load-earlier compatibility entry + top spacer: shown together whenever `win_first > 0` so
+    // `col`'s child ordinal mapping is a pure affine function of `b_idx`:
+    //   ord(b_idx) = (b_idx - win_first) + 2  when win_first > 0, else (b_idx - win_first).
+    if win_first > 0 {
+        let hidden_count = win_first;
         let lid_more = leaf_id.to_string();
         col = col.child(
             div()
@@ -282,7 +447,6 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
                 .flex()
                 .items_center()
                 .justify_center()
-                .py_1p5()
                 .child(
                     div()
                         .id(SharedString::from(format!("history-load-earlier-{}", leaf_id)))
@@ -303,26 +467,43 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
                                 let cur = map.get(&lid_more).copied().unwrap_or(DEFAULT_HISTORY_RENDER_BLOCKS);
                                 map.insert(lid_more.clone(), cur.saturating_add(DEFAULT_HISTORY_RENDER_BLOCKS));
                             });
-                            cx.refresh_windows();
+                            let h = conv_scroll_handle_for(&lid_more);
+                            let cur_y = f32::from(h.offset().y);
+                            h.set_offset(gpui_kit::point(px(0.), px(cur_y + 45_000.0)));
+                            pls::set_scroll_follow_bottom(&lid_more, false);
+                            pls::set_scroll_up_intent(&lid_more, true);
+                            cx.notify();
                         })),
                 ),
         );
+        let h = (top_spacer_h - COL_GAP_PX).max(1.0);
+        col = col.child(
+            div().w_full().h(px(h)).min_h(px(0.)).flex_shrink_0()
+                .id(SharedString::from(format!("chat-virt-top-spacer-{}", leaf_id)))
+        );
     }
+    #[cfg(feature = "test-support")]
+    {
+        let ov = LEGACY_WINDOW_OVERRIDE_FOR_TEST.with(|c| c.get());
+        if ov > 0 {
+            win_first = total_blocks.saturating_sub(ov);
+            win_last = total_blocks;
+            bottom_spacer_h = 0.0;
+        }
+    }
+    let mut consumed_attached_imgs: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut seen_spawn_children: std::collections::HashSet<String> = std::collections::HashSet::new();
+    RENDERED_BLOCK_COUNTER.with(|c| c.set(0));
     for (b_idx, b_ref) in s.blocks.iter().enumerate() {
-        if b_idx < window_start {
+        if b_idx < win_first || b_idx >= win_last {
             continue;
         }
         let b: &crate::mock::Block = b_ref;
         let key = format!("{}:{}", leaf_id, b_idx);
         let heal_key = format!("block-render-{}:{}", leaf_id, b_idx);
         let guarded = crate::diagnostics::run_guarded(&heal_key, "block-render", || {
+            RENDERED_BLOCK_COUNTER.with(|c| c.set(c.get() + 1));
             let mut __els: Vec<gpui_kit::AnyElement> = Vec::new();
-            
-        if b_idx < window_start {
-            return __els;
-        }
-        let b: &crate::mock::Block = b_ref;
-        let key = format!("{}:{}", leaf_id, b_idx);
         if !matches!(b, Block::ImageCard { .. }) && !pending_imgs.is_empty() {
             let imgs = std::mem::take(&mut pending_imgs);
             __els.push(gpui_kit::IntoElement::into_any_element(div().w_full().flex().flex_row().flex_wrap().gap_2p5().children(imgs).into_any_element()));
@@ -337,11 +518,41 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
                 let u_btns = div().flex().flex_row().gap_1().items_center()
                     .child(crate::components::chat_interaction::reply_block_button(&key, text, None, &p, cx))
                     .child(crate::components::chat_interaction::copy_block_button(&key, text, &p, cx));
-                __els.push(gpui_kit::IntoElement::into_any_element(
-                    div().w_full().flex().flex_col().items_end().gap(px(2.))
-                        .child(u_btns)
-                        .child(cards::user_card_selectable(&p, text.as_str(), &key, agent_idx, cx))
-                ));
+                // Gather immediately-following user-attached image cards to render under this bubble (right-aligned)
+                let mut attached_thumbs: Vec<gpui_kit::AnyElement> = Vec::new();
+                let mut peek = b_idx + 1;
+                while peek < s.blocks.len() {
+                    if let Block::ImageCard { path, caption, dimensions } = &s.blocks[peek] {
+                        if caption == "Attached image" {
+                            consumed_attached_imgs.insert(peek);
+                            let thumb_key = format!("{}-uimg-{}", key, peek);
+                            attached_thumbs.push(crate::components::image_view::user_attached_image_thumb(&p, &thumb_key, path, dimensions).into_any_element());
+                            peek += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                let mut bubble_col = div().w_full().flex().flex_col().items_end().gap(px(2.));
+                if !text.trim().is_empty() {
+                    bubble_col = bubble_col.child(u_btns).child(cards::user_card_selectable(&p, text.as_str(), &key, agent_idx, cx));
+                }
+                if !attached_thumbs.is_empty() {
+                    bubble_col = bubble_col.child(
+                        div()
+                            .id(SharedString::from(format!("user-attached-imgs-{}", key)))
+                            .debug_selector(|| "user-attached-imgs".to_string())
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap(px(6.))
+                            .mt(px(2.))
+                            .children(attached_thumbs),
+                    );
+                }
+                __els.push(gpui_kit::IntoElement::into_any_element(bubble_col));
             }
             Block::AssistantText { text } => {
                 let is_thinking = text.starts_with("[thinking] ");
@@ -353,14 +564,14 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
                     .child(crate::components::chat_interaction::copy_block_button(&key, text, &p, cx));
                 let leaf_ctx = leaf_id.to_string();
                 let key_ctx = key.clone();
-                let text_ctx = text.clone();
+                let text_ctx = crate::components::markdown::chat_history_cache::shared_block_text(text);
                 __els.push(gpui_kit::IntoElement::into_any_element(
                     div().w_full().pl_3p5().flex().flex_col().gap(px(2.))
                         .child(div().flex().flex_row().justify_end().child(a_btns))
                         .child(
                             div().w_full()
                                 .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |_t, ev: &gpui_kit::MouseDownEvent, _w, cx| {
-                                    crate::components::chat_interaction::open_context_menu_for_block(&leaf_ctx, &key_ctx, &text_ctx, f32::from(ev.position.x), f32::from(ev.position.y), agent_idx, None);
+                                    crate::components::chat_interaction::open_context_menu_for_block(&leaf_ctx, &key_ctx, text_ctx.as_ref(), f32::from(ev.position.x), f32::from(ev.position.y), agent_idx, None);
                                     cx.notify();
                                 }))
                                 .child(crate::components::markdown::render_markdown_with_id(&format!("msg-{}", key), text, None, &p, cx))
@@ -412,19 +623,20 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
                 __els.push(gpui_kit::IntoElement::into_any_element(cards::spawn_card(&p, &props, cx).into_any_element()));
             }
             Block::CodeCell { code, status, duration, result, stdout, stderr, persistent_vars, .. } => {
-                let props = crate::components::types::CodeCellProps {
-                    card_key: key.clone(),
+                let expanded = cards::code_cell_is_expanded(&key, app.expanded_blocks.contains(&key) || (crate::components::code_display_prefs::code_expanded_by_default() && verbosity.expand_tool_details()));
+                let fields = cards::CodeCellRefProps {
+                    card_key: &key,
                     session_idx: agent_idx,
-                    code: code.clone(),
-                    status: status.clone(),
-                    duration: duration.clone(),
-                    result: result.clone(),
-                    stdout: stdout.clone(),
-                    stderr: stderr.clone(),
-                    expanded: cards::code_cell_is_expanded(&key, app.expanded_blocks.contains(&key) || (crate::components::code_display_prefs::code_expanded_by_default() && verbosity.expand_tool_details())),
-                    persistent_vars: persistent_vars.clone(),
+                    code: code.as_str(),
+                    status: status.as_str(),
+                    duration: duration.as_str(),
+                    result: result.as_str(),
+                    stdout: stdout.as_str(),
+                    stderr: stderr.as_str(),
+                    expanded,
+                    persistent_vars: persistent_vars.as_slice(),
                 };
-                __els.push(gpui_kit::IntoElement::into_any_element(cards::code_cell_card(&p, &props, cx).into_any_element()));
+                __els.push(gpui_kit::IntoElement::into_any_element(cards::code_cell_card_ref(&p, &fields, cx).into_any_element()));
             }
             Block::ImageCard { path, caption, dimensions } => {
                 pending_imgs.push(crate::components::image_view::image_preview_card(&p, &key, path.as_str(), caption.as_str(), dimensions.as_str(), false, cx).into_any_element());
@@ -433,77 +645,187 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
                 let props = crate::components::types::DiffProps { file: file.clone(), adds: *adds, dels: *dels, lines: lines.clone() };
                 __els.push(gpui_kit::IntoElement::into_any_element(cards::diff_card(&p, &props).into_any_element()));
             }
+            Block::Refinement { summary, scope, edits, time } => {
+                __els.push(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(crate::components::refinement_card::refinement_card(&p, &key, summary, scope, edits, time, cx))
+                        .into_any_element(),
+                );
+            }
         }
     
             __els
         });
         match guarded {
             crate::diagnostics::HealOutcome::Ok(items) => {
-                for item in items {
-                    col = col.child(item);
-                }
+                let wrap = div().w_full().flex().flex_col().children(items);
+                col = col.child(wrap);
             }
             crate::diagnostics::HealOutcome::TransientRetry { .. } => {
-                // Self-healing: skip only this block for one frame; next frame retries automatically.
+                col = col.child(div().w_full().h(px(16.)));
             }
             crate::diagnostics::HealOutcome::FallbackRecommended { .. } => {
-                // Quarantined component: render cheap plain-text fallback so user still sees content.
                 if let Block::AssistantText { text } = b {
                     let short_txt: String = text.chars().take(2000).collect();
                     col = col.child(div().w_full().text_size(px(12.)).text_color(p.c(&p.text_secondary)).child(short_txt));
+                } else {
+                    col = col.child(div().w_full().h(px(16.)));
                 }
             }
         }
     }
-    if !pending_imgs.is_empty() {
-        col = col.child(div().w_full().flex().flex_row().flex_wrap().gap_2p5().children(pending_imgs).into_any_element());
+    if bottom_spacer_h > 0.5 || win_last < total_blocks {
+        let h = (bottom_spacer_h - if bottom_spacer_h > 0.5 { COL_GAP_PX } else { 0.0 }).max(1.0);
+        col = col.child(
+            div().w_full().h(px(h)).min_h(px(0.)).flex_shrink_0()
+                .id(SharedString::from(format!("chat-virt-bottom-spacer-{}", leaf_id)))
+        );
     }
+    LAST_BUILT_BLOCKS.with(|c| c.set(RENDERED_BLOCK_COUNTER.with(|r| r.get())));
 
     crate::components::code_vars::update_peek_snapshot(app);
-    let handle = conv_scroll_handle_for(leaf_id);
-
-    // Content signature to detect new messages / streaming text growth
-    let sig_now: usize = s.blocks.iter().map(|b| match b {
-        Block::AssistantText { text } => text.len(),
-        Block::Thinking { text } => text.len(),
-        Block::CodeCell { code, stdout, stderr, result, .. } => code.len() + stdout.len() + stderr.len() + result.len(),
-        Block::UserText { text, .. } => text.len(),
-        _ => 24,
-    }).sum::<usize>() + s.blocks.len() * 97;
-
-    let (sig_changed, is_first_mount) = pls::record_scroll_signature(leaf_id, sig_now);
-
-    let follow_flag_before = pls::scroll_follow_bottom(leaf_id);
-    if (is_first_mount || sig_changed) && (is_first_mount || follow_flag_before) {
-        handle.scroll_to_bottom();
-        let max_y = f32::from(handle.max_offset().y);
-        if max_y > 0.0 {
-            handle.set_offset(gpui_kit::point(px(0.), px(-max_y)));
-        }
-        pls::set_scroll_follow_bottom(leaf_id, true);
-    }
-
-    let jump_req = pls::scroll_jump_requested(leaf_id);
-    if jump_req {
-        handle.scroll_to_bottom();
-        let jmax = f32::from(handle.max_offset().y);
-        handle.set_offset(gpui_kit::point(px(0.), px(-jmax)));
-        pls::set_scroll_follow_bottom(leaf_id, true);
-    }
-
-    // Compute jump button visibility from live scroll offset (bottom is negative offset: off_y + max_y == 0).
+    let model_total_h = chat_virtualizer::with_leaf_state(leaf_id, |st| {
+        st.model.as_ref().map(|m| m.total_height()).unwrap_or(0.0)
+    });
     let off_y = f32::from(handle.offset().y);
-    let max_y_after = f32::from(handle.max_offset().y);
+    let live_max_y = f32::from(handle.max_offset().y);
+    let est_max_y = (model_total_h - viewport_h).max(0.0);
+    let max_y_after = live_max_y.max(est_max_y);
     let near_bottom_after = max_y_after <= 1.0 || (off_y + max_y_after).abs() <= 32.0;
-    if near_bottom_after {
+    if near_bottom_after && !pls::scroll_up_intent(leaf_id) {
         pls::set_scroll_follow_bottom(leaf_id, true);
-        pls::set_scroll_up_intent(leaf_id, false);
     }
     let up_intent = pls::scroll_up_intent(leaf_id);
     let show_jump_btn = max_y_after > 32.0 && !near_bottom_after && up_intent;
 
+    // Prepaint callback on `col`: measures every rendered block wrapper's exact height into
+    // HeightModel and (when Ctrl+F is open) centers + outlines the selected block.
+    let search_leaf = leaf_id.to_string();
+    let search_accent = p.c(&p.accent);
+    let prepaint_win_first = win_first;
+    let prepaint_win_last = win_last;
+    let has_prefix_children = win_first > 0;
+    let col_with_search = col.on_children_prepainted(move |children_bounds, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let prefix_ord = if has_prefix_children { 2usize } else { 0usize };
+            let mut heights_dirty = false;
+            let mut prev_top_sum = 0.0_f32;
+            chat_virtualizer::with_leaf_state(&search_leaf, |st| {
+                let Some(m) = st.model.as_mut() else { return; };
+                prev_top_sum = m.offset_of(prepaint_win_first);
+                let mut sig = 1u64;
+                for b_idx in prepaint_win_first..prepaint_win_last {
+                    let ord = (b_idx - prepaint_win_first) + prefix_ord;
+                    if let Some(cb) = children_bounds.get(ord).copied() {
+                        let h = f32::from(cb.size.height);
+                        sig = sig.wrapping_mul(1_000_003);
+                        if m.record_measured(b_idx, h, sig) {
+                            heights_dirty = true;
+                        }
+                    }
+                }
+                if has_active_search {
+                    let vb = conv_scroll_handle_for(&search_leaf).bounds();
+                    if vb.size.height <= px(0.) {
+                        return;
+                    }
+                    let vh = f32::from(vb.size.height);
+                    let mut target_bounds = sel_b_idx.and_then(|sb| {
+                        if sb < prepaint_win_first || sb >= prepaint_win_last { return None; }
+                        let ord = (sb - prepaint_win_first) + prefix_ord;
+                        children_bounds.get(ord).copied()
+                    });
+                    if target_bounds.is_none() && sel_changed_nav {
+                        // Scroll immediately to estimated offset of `sb` so next frame renders it.
+                        if let Some(sb) = sel_b_idx {
+                            let off = m.offset_of(sb);
+                            let max_off = f32::from(conv_scroll_handle_for(&search_leaf).max_offset().y).max(0.0);
+                            let new_off_y = (-(off - vh * 0.45).max(0.0)).max(-max_off);
+                            let h = conv_scroll_handle_for(&search_leaf);
+                            h.set_offset(gpui_kit::point(px(0.), px(new_off_y)));
+                        }
+                        return;
+                    }
+                    if let Some(cb) = target_bounds.take() {
+                        let handle = conv_scroll_handle_for(&search_leaf);
+                        let max_y = f32::from(handle.max_offset().y).max(0.0);
+                        let cur_off_y = f32::from(handle.offset().y);
+                        let ch = f32::from(cb.size.height);
+                        let rel_top = f32::from(cb.origin.y - vb.origin.y);
+                        let desired_rel_top = if ch < vh - 48.0 { (vh - ch) * 0.5 } else { 20.0 };
+                        let mut shift_y = 0.0f32;
+                        // Only auto-center on navigation change; never fight user wheel scrolling.
+                        let is_far_offscreen = rel_top < -vh * 0.75 || rel_top > vh * 1.75;
+                        if sel_changed_nav || is_far_offscreen {
+                            let want_delta = desired_rel_top - rel_top;
+                            let new_off_y = (cur_off_y + want_delta).clamp(-max_y, 0.0);
+                            shift_y = new_off_y - cur_off_y;
+                            if shift_y.abs() > 0.25 {
+                                handle.set_offset(gpui_kit::point(px(0.), px(new_off_y)));
+                            }
+                            pls::set_scroll_follow_bottom(&search_leaf, false);
+                            pls::set_scroll_up_intent(&search_leaf, false);
+                            pls::set_scroll_jump_requested(&search_leaf, false);
+                            window.on_next_frame(|w, _cx| w.refresh());
+                        }
+
+                        let x0 = cb.origin.x - px(3.);
+                        let y0 = cb.origin.y + px(shift_y) - px(3.);
+                        let w = cb.size.width + px(6.);
+                        let h = cb.size.height + px(6.);
+                        if w > px(0.) && h > px(0.) {
+                            let box_bounds = gpui_kit::Bounds { origin: gpui_kit::point(x0, y0), size: gpui_kit::size(w, h) };
+                            let inter = box_bounds.intersect(&vb);
+                            if inter.size.width > px(0.) && inter.size.height > px(0.) {
+                                let mask = Some(window.content_mask());
+                                let mut outline = div()
+                                    .w(w)
+                                    .h(h)
+                                    .rounded(px(6.))
+                                    .bg(search_accent.alpha(0.10))
+                                    .border_1()
+                                    .border_color(search_accent.alpha(0.95))
+                                    .into_any_element();
+                                outline.request_layout(window, cx);
+                                window.defer_draw(outline, box_bounds.origin, 50, mask);
+                            }
+                        }
+                    }
+                }
+            });
+            if heights_dirty {
+                // Keep the anchor block (the first rendered block) visually stationary when
+                // heights of unmeasured blocks above it get corrected by prepaint measurements.
+                let delta_top = chat_virtualizer::with_leaf_state(&search_leaf, |st| {
+                    st.model.as_ref().map(|m| m.offset_of(prepaint_win_first) - prev_top_sum).unwrap_or(0.0)
+                });
+                if !has_active_search && !pls::scroll_follow_bottom(&search_leaf) && prepaint_win_first > 0 && delta_top.abs() > 1.0 {
+                    let h = conv_scroll_handle_for(&search_leaf);
+                    let cur_y = f32::from(h.offset().y);
+                    let max_y = f32::from(h.max_offset().y).max(0.0);
+                    let new_y = (cur_y - delta_top).clamp(-max_y, 0.0);
+                    h.set_offset(gpui_kit::point(px(0.), px(new_y)));
+                    // Disable tail follow so next frame computes window from corrected offset.
+                    pls::set_scroll_up_intent(&search_leaf, true);
+                }
+                // Ask for one extra paint next frame so spacers / visible window converge to exact measured heights.
+                window.on_next_frame(|w, _cx| w.refresh());
+            }
+        }));
+    });
+
     let lid_scroll = leaf_id.to_string();
+    let lid_vh = leaf_id.to_string();
     let scroll_box = div()
+        .on_children_prepainted(move |_children_bounds, _w: &mut gpui_kit::Window, _cx: &mut gpui_kit::App| {
+            let vb_h = f32::from(conv_scroll_handle_for(&lid_vh).bounds().size.height);
+            if vb_h > 32.0 {
+                chat_virtualizer::with_leaf_state(&lid_vh, |st| st.viewport_h = vb_h);
+            }
+        })
         .id(SharedString::from(format!("conv-scroll-{}", leaf_id)))
         .debug_selector({
             let sel = format!("conv-scroll-{}", leaf_id);
@@ -513,25 +835,22 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
         .overflow_y_scroll()
         .track_scroll(&handle)
         .on_scroll(move |ev: &gpui_kit::ScrollEvent, window, cx| {
-            // Ignore scroll events generated by layout reflow during pane divider drag/resize:
-            // they are not user wheel scrolling and must not cancel bottom follow.
-            if pls::is_divider_resize_active(&lid_scroll) {
-                return;
+            let dy = ev.delta.pixel_delta(window.line_height()).y;
+            if !pls::is_divider_resize_active(&lid_scroll) {
+                if f32::from(dy) > 0.5 {
+                    pls::set_scroll_follow_bottom(&lid_scroll, false);
+                    pls::set_scroll_jump_requested(&lid_scroll, false);
+                    pls::set_scroll_up_intent(&lid_scroll, true);
+                } else if f32::from(dy) < -0.5 {
+                    pls::set_scroll_up_intent(&lid_scroll, false);
+                }
             }
-            let delta_y = ev.delta.pixel_delta(window.line_height()).y;
-            if f32::from(delta_y) > 0.5 {
-                pls::set_scroll_follow_bottom(&lid_scroll, false);
-                pls::set_scroll_jump_requested(&lid_scroll, false);
-                pls::set_scroll_up_intent(&lid_scroll, true);
-                cx.refresh_windows();
-                window.refresh();
-            } else if f32::from(delta_y) < -0.5 {
-                pls::set_scroll_up_intent(&lid_scroll, false);
-                cx.refresh_windows();
-                window.refresh();
-            }
+            // Stop wheel propagation to enclosing panels/modals AFTER our own scroll intent handling.
+            // Note: GPUI's built-in scroll listener is registered right after `on_scroll` on the same
+            // div, so it runs earlier in bubble `.rev()` and still updates ScrollHandle.
+            cx.stop_propagation();
         })
-        .child(col);
+        .child(col_with_search);
 
     let lid_btn = leaf_id.to_string();
     let jump_sel = format!("jump-bottom-{}", leaf_id);
@@ -542,11 +861,9 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
         .on_children_prepainted(move |children_bounds, _w: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
             let lid_c = lid_resize.clone();
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                // Measure widest direct child width (the scroll viewport width reflects current pane width)
                 let max_w = children_bounds.iter().map(|b| f32::from(b.size.width)).fold(0.0_f32, f32::max);
                 if pls::record_viewport_width_change(&lid_c, max_w) {
                     pls::mark_divider_resize_activity(&lid_c);
-                    // During pane resize, keep bottom-locked view anchored to the bottom (after this frame's layout)
                     if pls::scroll_follow_bottom(&lid_c) && !pls::scroll_up_intent(&lid_c) {
                         let h = conv_scroll_handle_for(&lid_c);
                         h.scroll_to_bottom();
@@ -581,15 +898,14 @@ fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usi
                     .shadow_md()
                     .flex().flex_row().items_center().justify_center().gap(px(4.))
                     .hover(move |s| s.bg(p_hover.c(&p_hover.bg_hover)))
-                    .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |_this, _, window, cx| {
+                    .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |_this, _, _window, cx| {
                         let h = conv_scroll_handle_for(&lid_c);
                         let max_y = f32::from(h.max_offset().y);
                         h.set_offset(gpui_kit::point(px(0.), px(-max_y)));
                         h.scroll_to_bottom();
                         pls::set_scroll_follow_bottom(&lid_c, true);
                         pls::set_scroll_up_intent(&lid_c, false);
-                        cx.refresh_windows();
-                        window.refresh();
+                        cx.notify();
                         cx.stop_propagation();
                     }))
                     .child(icon("chevron-down", 12., p.c(&p.accent)))
@@ -1348,3 +1664,7 @@ fn alpha_color_bg(p: &crate::theme::ThemePalette, a: f32) -> gpui_kit::Hsla {
     c.a = a;
     c
 }
+
+#[cfg(all(test, feature = "test-support"))]
+#[path = "components/chat_virtual_tests.rs"]
+mod chat_virtual_tests;

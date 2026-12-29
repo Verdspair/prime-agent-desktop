@@ -1016,6 +1016,7 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
             self.sessions[idx].status = AgentStatus::Running;
         }
         let mode = crate::components::composer::current_delivery_mode();
+        let images_for_local_echo = images.clone();
         let build_params = move |sid: &str| {
             let mut params = serde_json::json!({
                 "text": prompt_text,
@@ -1043,6 +1044,18 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
                 let block_label = raw_text.clone();
                 if let Some(s) = self.sessions.get_mut(idx) {
                     s.blocks.push(Block::UserText { text: block_label.clone(), time: now_hm() });
+                    for img_val in &images_for_local_echo {
+                        if let Some(path) = img_val.get("path").and_then(|v| v.as_str()) {
+                            let dims = img_val.get("mimeType").and_then(|v| v.as_str()).unwrap_or("image/png").to_string();
+                            s.blocks.push(Block::ImageCard {
+                                path: path.to_string(),
+                                caption: "Attached image".to_string(),
+                                dimensions: dims,
+                            });
+                        } else {
+                            crate::bridge_state::push_image_values_for_state(&mut s.blocks, std::slice::from_ref(img_val), "Attached image");
+                        }
+                    }
                     s.status = AgentStatus::Running;
                 }
                 crate::components::activity_status::note_local_send(idx);

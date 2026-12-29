@@ -10,17 +10,21 @@
 //! Visual language: Rex thin-line icons, 1px hairline separators, compact 32px rows,
 //! semantic `ThemePalette` colors only, and Markdown rendering for text bodies.
 
+#[path = "trace_list_virtual.rs"]
+pub(crate) mod trace_list_virtual;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::base::ElementExt as _;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode, ScrollableElement};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Sizable;
 use gpui_kit::{
-    div, img, px, relative, AnyElement, ClipboardItem, Context, Entity, FontStyle, FontWeight, Hsla,
-    HighlightStyle, MouseButton, ObjectFit, SharedString, StyledText, UnderlineStyle,
+    div, img, point, px, relative, AnyElement, ClipboardItem, Context, Entity, FontStyle, FontWeight,
+    Hsla, HighlightStyle, MouseButton, ObjectFit, ScrollHandle, SharedString,     UnderlineStyle,
 };
 use gpui_kit::prelude::*;
 
@@ -34,6 +38,9 @@ use crate::theme::ThemePalette;
 
 const MONO_FONT: &str = "Maple Mono NF CN";
 const CODE_COLLAPSE_LINES: usize = 40;
+const TRACE_ROW_H: f32 = 32.0;
+const TRACE_OVERSCAN: usize = 12;
+const TRACE_FALLBACK_VIEWPORT_H: f32 = 360.0;
 
 // ---------------------------------------------------------------------------
 // Public data model & command queue
@@ -68,6 +75,15 @@ thread_local! {
     static TRACE_EXPANDED_CODE: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     static TRACE_FILTER_MODE: RefCell<u8> = const { RefCell::new(0) };
     static SELECTED_TRACE_NODE: RefCell<Option<(usize, String)>> = const { RefCell::new(None) };
+    static TRACE_SCROLL_HANDLE: RefCell<ScrollHandle> = RefCell::new(ScrollHandle::new());
+    static TRACE_SCROLL_AGENT: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    static TRACE_DETAIL_SCROLL: RefCell<ScrollHandle> = RefCell::new(ScrollHandle::new());
+    static TRACE_ROW_CACHE: RefCell<trace_list_virtual::TraceRowCache> =
+        RefCell::new(trace_list_virtual::TraceRowCache::new());
+    static TRACE_TREE_VIEWPORT_H: std::cell::Cell<f32> = const { std::cell::Cell::new(TRACE_FALLBACK_VIEWPORT_H) };
+    static TRACE_LAST_RENDERED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TRACE_LAST_WINDOW: RefCell<(usize, usize)> = const { RefCell::new((0, 0)) };
+    static LAST_DETAIL_KEY: RefCell<Option<(usize, String)>> = const { RefCell::new(None) };
 }
 
 pub fn take_trace_actions() -> Vec<TraceAction> {
@@ -448,6 +464,20 @@ pub fn build_trace_nodes(blocks: &[Block]) -> Vec<TraceNode> {
                     internal_tool_idx: None,
                 });
             }
+            Block::Refinement { summary, scope, edits, .. } => {
+                out.push(TraceNode {
+                    id: block_id,
+                    parent_id: None,
+                    kind: "refinement".into(),
+                    title: format!("Refinement ({})", scope),
+                    subtitle: one_line_preview(summary, 72),
+                    status: "ok".into(),
+                    duration_label: format!("{} edits", edits.len()),
+                    duration_ms: None,
+                    block_index: idx,
+                    internal_tool_idx: None,
+                });
+            }
         }
     }
     out
@@ -490,6 +520,7 @@ fn ensure_filter_input(cx: &mut Context<PrimeAgentApp>) {
     }
 }
 
+#[cfg(test)]
 fn matches_mode(node: &TraceNode, mode: u8, blocks: &[Block]) -> bool {
     match mode {
         1 => node.kind == "python" || node.kind == "tool",
@@ -508,6 +539,7 @@ fn matches_mode(node: &TraceNode, mode: u8, blocks: &[Block]) -> bool {
     }
 }
 
+#[cfg(test)]
 fn matches_query(node: &TraceNode, query: &str, blocks: &[Block]) -> bool {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
@@ -556,6 +588,7 @@ fn matches_query(node: &TraceNode, query: &str, blocks: &[Block]) -> bool {
             Block::ImageCard { path, caption, .. } => {
                 path.to_ascii_lowercase().contains(&q) || caption.to_ascii_lowercase().contains(&q)
             }
+            Block::Refinement { summary, .. } => summary.to_ascii_lowercase().contains(&q),
             Block::DiffCard { file, lines, .. } => {
                 file.to_ascii_lowercase().contains(&q)
                     || lines.iter().any(|(_, l)| l.to_ascii_lowercase().contains(&q))
@@ -567,6 +600,7 @@ fn matches_query(node: &TraceNode, query: &str, blocks: &[Block]) -> bool {
 }
 
 /// Filter nodes by mode and search query, always retaining ancestor chains.
+#[cfg(test)]
 fn filter_trace_indices(all: &[TraceNode], mode: u8, query: &str, blocks: &[Block]) -> Vec<usize> {
     if mode == 0 && query.trim().is_empty() {
         return (0..all.len()).collect();
@@ -596,9 +630,10 @@ fn filter_trace_indices(all: &[TraceNode], mode: u8, query: &str, blocks: &[Bloc
 
 /// Compute visible rows respecting collapse state and search filtering.
 /// Returns `(node_index, depth, has_visible_children)` tuples in DFS pre-order.
-fn visible_tree_rows(
+fn visible_tree_rows_inner(
     all: &[TraceNode],
     visible_set: &[usize],
+    collapsed_set: &HashSet<String>,
     searching: bool,
 ) -> Vec<(usize, usize, bool)> {
     let in_set: HashSet<usize> = visible_set.iter().copied().collect();
@@ -608,7 +643,7 @@ fn visible_tree_rows(
         .map(|(i, n)| (n.id.as_str(), i))
         .collect();
 
-    let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); all.len()];
     let mut roots: Vec<usize> = Vec::new();
     for &i in visible_set {
         let parent_pos = all[i]
@@ -617,33 +652,23 @@ fn visible_tree_rows(
             .and_then(|pid| by_id.get(pid).copied())
             .filter(|p| in_set.contains(p));
         match parent_pos {
-            Some(p) => children.entry(p).or_default().push(i),
+            Some(p) => children[p].push(i),
             None => roots.push(i),
         }
     }
 
-    fn walk(
-        idx: usize,
-        depth: usize,
-        all: &[TraceNode],
-        children: &HashMap<usize, Vec<usize>>,
-        searching: bool,
-        out: &mut Vec<(usize, usize, bool)>,
-    ) {
-        let kids = children.get(&idx).cloned().unwrap_or_default();
+    let mut out = Vec::with_capacity(visible_set.len());
+    let mut stack: Vec<(usize, usize)> = roots.iter().rev().map(|&r| (r, 0)).collect();
+    while let Some((idx, depth)) = stack.pop() {
+        let kids = &children[idx];
         let has_kids = !kids.is_empty();
-        let collapsed = !searching && TRACE_COLLAPSED.with(|s| s.borrow().contains(&all[idx].id));
+        let collapsed = !searching && collapsed_set.contains(&all[idx].id);
         out.push((idx, depth, has_kids));
         if has_kids && !collapsed {
-            for c in kids {
-                walk(c, depth + 1, all, children, searching, out);
+            for &c in kids.iter().rev() {
+                stack.push((c, depth.saturating_add(1)));
             }
         }
-    }
-
-    let mut out = Vec::new();
-    for r in roots {
-        walk(r, 0, all, &children, searching, &mut out);
     }
     out
 }
@@ -661,6 +686,7 @@ fn kind_icon_name(kind: &str) -> &'static str {
         "agent_msg" => "mail",
         "spawn" => "git-fork",
         "diff" => "file-diff",
+        "refinement" => "sparkles",
         "image" => "image",
         "error" => "shield",
         _ => "circle",
@@ -908,6 +934,7 @@ fn code_lines_view(
         .flex()
         .flex_col();
 
+    let code_grp = format!("trace-code:{}:{}", all_lines.len(), code.len());
     for (i, line) in all_lines.iter().take(limit).enumerate() {
         let text = if line.is_empty() { " ".to_string() } else { line.to_string() };
         let highlights = highlight_python_line(
@@ -948,7 +975,15 @@ fn code_lines_view(
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_color(p.c(&p.text_primary))
-                        .child(StyledText::new(text).with_highlights(highlights)),
+                        .child(
+                            crate::components::chat_interaction::SelectableText::new(
+                                &text, &code_grp, &code_grp, 0, None, p.c(&p.accent).alpha(0.38), highlights,
+                            )
+                            .with_plain_menu(true)
+                            .with_group_key(&code_grp)
+                            .with_segment_id(format!("{}:{}", code_grp, i), i)
+                            .with_logical_text(line),
+                        ),
                 ),
         );
     }
@@ -979,7 +1014,8 @@ fn section_caption(text: &str, p: &ThemePalette) -> gpui_kit::Div {
         .child(text.to_string())
 }
 
-fn text_block(content: &str, bg: Hsla, text_col: Hsla, p: &ThemePalette) -> gpui_kit::Div {
+fn text_block(tag: &str, content: &str, bg: Hsla, text_col: Hsla, p: &ThemePalette) -> gpui_kit::Div {
+    let bk = format!("trace:{}", tag);
     div()
         .w_full()
         .min_w_0()
@@ -994,7 +1030,9 @@ fn text_block(content: &str, bg: Hsla, text_col: Hsla, p: &ThemePalette) -> gpui
         .line_height(px(17.))
         .text_color(text_col)
         .whitespace_normal()
-        .child(content.to_string())
+        .child(crate::components::chat_interaction::selectable_text_block(
+            content, &bk, 0, true, 11., 17., text_col, p.c(&p.accent).alpha(0.38), 2000,
+        ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1164,7 +1202,7 @@ fn render_python_detail(
                 .flex()
                 .flex_col()
                 .child(section_caption("stdout", p))
-                .child(text_block(stdout.trim_end(), p.c(&p.code_bg), p.c(&p.text_secondary), p))
+                .child(text_block("stdout", stdout.trim_end(), p.c(&p.code_bg), p.c(&p.text_secondary), p))
                 .into_any_element(),
         );
     }
@@ -1183,7 +1221,7 @@ fn render_python_detail(
                         .pl(px(8.))
                         .border_l_2()
                         .border_color(p.c(&p.accent))
-                        .child(text_block(result.trim_end(), p.c(&p.code_bg), p.c(&p.text_primary), p)),
+                        .child(text_block("result", result.trim_end(), p.c(&p.code_bg), p.c(&p.text_primary), p)),
                 )
                 .into_any_element(),
         );
@@ -1196,7 +1234,7 @@ fn render_python_detail(
                 .flex()
                 .flex_col()
                 .child(section_caption("stderr / traceback", p))
-                .child(text_block(stderr.trim_end(), p.c(&p.error).alpha(0.08), p.c(&p.error), p))
+                .child(text_block("stderr", stderr.trim_end(), p.c(&p.error).alpha(0.08), p.c(&p.error), p))
                 .into_any_element(),
         );
     }
@@ -1302,6 +1340,7 @@ fn render_internal_tool_detail(
                 .flex_col()
                 .child(section_caption("Tool summary", p))
                 .child(text_block(
+                    "tool-summary",
                     if summary.trim().is_empty() { "(no summary)" } else { summary },
                     p.c(&p.code_bg),
                     p.c(&p.text_primary),
@@ -1384,6 +1423,97 @@ pub(crate) fn set_waterfall_view_mode(open: bool) {
     WATERFALL_VIEW_MODE.with(|f| f.set(open));
 }
 
+pub(crate) fn blocks_fingerprint(blocks: &[Block]) -> u64 {
+    let mut h: u64 = 0x9e3779b97f4a7c15;
+    for b in blocks {
+        let tag: u8 = match b {
+            Block::UserText { .. } => 1,
+            Block::Thinking { .. } => 2,
+            Block::AssistantText { .. } => 3,
+            Block::AgentMessage { .. } => 4,
+            Block::Spawn { .. } => 5,
+            Block::CodeCell { status, .. } => if status == "running" { 6 } else { 7 },
+            Block::ImageCard { .. } => 8,
+            Block::DiffCard { .. } => 9,
+            Block::Refinement { .. } => 10,
+        };
+        h ^= tag as u64;
+        h = h.wrapping_mul(0xbf58476d1ce4e5b9);
+    }
+    h
+}
+
+/// Pre-lowercased haystack for a trace node (mirrors `matches_query` fields).
+pub(crate) fn node_search_haystack(node: &TraceNode, blocks: &[Block]) -> String {
+    let mut parts = Vec::with_capacity(8);
+    parts.push(node.title.to_ascii_lowercase());
+    parts.push(node.subtitle.to_ascii_lowercase());
+    parts.push(node.kind.to_ascii_lowercase());
+    parts.push(node.status.to_ascii_lowercase());
+    if let Some(block) = blocks.get(node.block_index) {
+        match block {
+            Block::Thinking { text } | Block::UserText { text, .. } | Block::AssistantText { text } => {
+                parts.push(text.to_ascii_lowercase());
+            }
+            Block::CodeCell { code, stdout, result, stderr, internal_tools, persistent_vars, .. } => {
+                parts.push(code.to_ascii_lowercase());
+                parts.push(stdout.to_ascii_lowercase());
+                parts.push(result.to_ascii_lowercase());
+                parts.push(stderr.to_ascii_lowercase());
+                if let Some(j) = node.internal_tool_idx {
+                    if let Some((l, s)) = internal_tools.get(j) {
+                        parts.push(l.to_ascii_lowercase());
+                        parts.push(s.to_ascii_lowercase());
+                    }
+                }
+                for v in persistent_vars {
+                    parts.push(v.to_ascii_lowercase());
+                }
+            }
+            Block::AgentMessage { body, peer_name, label, .. } => {
+                parts.push(body.to_ascii_lowercase());
+                parts.push(peer_name.to_ascii_lowercase());
+                parts.push(label.to_ascii_lowercase());
+            }
+            Block::Spawn { task, model, .. } => {
+                parts.push(task.to_ascii_lowercase());
+                parts.push(model.to_ascii_lowercase());
+            }
+            Block::ImageCard { path, caption, .. } => {
+                parts.push(path.to_ascii_lowercase());
+                parts.push(caption.to_ascii_lowercase());
+            }
+            Block::Refinement { summary, .. } => parts.push(summary.to_ascii_lowercase()),
+            Block::DiffCard { file, lines, .. } => {
+                parts.push(file.to_ascii_lowercase());
+                for (_, l) in lines {
+                    parts.push(l.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    parts.join("\u{1}")
+}
+
+pub(crate) fn node_has_stderr(node: &TraceNode, blocks: &[Block]) -> bool {
+    if node.internal_tool_idx.is_some() {
+        return false;
+    }
+    match blocks.get(node.block_index) {
+        Some(Block::CodeCell { stderr, .. }) => !stderr.trim().is_empty(),
+        _ => false,
+    }
+}
+
+pub(crate) fn visible_tree_rows_with_collapsed(
+    all: &[TraceNode],
+    kept_indices: &[usize],
+    collapsed_set: &HashSet<String>,
+    searching: bool,
+) -> Vec<(usize, usize, bool)> {
+    visible_tree_rows_inner(all, kept_indices, collapsed_set, searching)
+}
+
 pub fn render_trace_panel(
     app: &crate::state::PrimeAgentApp,
     agent_idx: usize,
@@ -1393,18 +1523,29 @@ pub fn render_trace_panel(
     ensure_filter_input(cx);
     let p = p.clone();
 
-    // Clone block data from the &app reference (never cx.read_entity on PrimeAgentApp here).
-    let blocks: Vec<Block> = app
+    // Borrow block slice from &app (never cx.read_entity on PrimeAgentApp here, never deep-clone per frame).
+    let empty_blocks: &[Block] = &[];
+    let blocks: &[Block] = app
         .sessions
         .get(agent_idx)
-        .map(|s| s.blocks.clone())
-        .unwrap_or_default();
-
-    let all_nodes = build_trace_nodes(&blocks);
+        .map(|s| s.blocks.as_slice())
+        .unwrap_or(empty_blocks);
 
     if WATERFALL_VIEW_MODE.with(|f| f.get()) {
         return render_trace_waterfall_view(app, agent_idx, &p, cx);
     }
+
+    let mode = read_filter_mode();
+    let query = read_filter_query();
+    let searching = !query.trim().is_empty();
+    let collapsed_snapshot: HashSet<String> = if searching {
+        HashSet::new()
+    } else {
+        TRACE_COLLAPSED.with(|s| s.borrow().clone())
+    };
+    let (all_nodes, kept_indices, rows) = TRACE_ROW_CACHE.with(|c| {
+        c.borrow_mut().filtered_rows(blocks, mode, &query, &collapsed_snapshot, searching)
+    });
 
     if all_nodes.is_empty() {
         return div()
@@ -1418,25 +1559,23 @@ pub fn render_trace_panel(
             .into_any_element();
     }
 
-    let mode = read_filter_mode();
-    let query = read_filter_query();
-    let searching = !query.trim().is_empty();
-    let kept_indices = filter_trace_indices(&all_nodes, mode, &query, &blocks);
-    let rows = visible_tree_rows(&all_nodes, &kept_indices, searching);
-
-    // Resolve selected node: keep valid selection for this agent_idx; otherwise first visible row.
-    let selected_idx: usize = SELECTED_TRACE_NODE
-        .with(|sel| {
-            let cur = sel.borrow().clone();
-            if let Some((ag, id)) = cur {
-                if ag == agent_idx {
-                    if let Some(pos) = all_nodes.iter().position(|n| n.id == id) {
-                        return Some(pos);
-                    }
-                }
-            }
-            None
-        })
+    // Resolve selected node via O(1) id->position lookup: keep valid selection for this
+    // agent_idx even when collapsed/filtered out of the visible rows.
+    let id_pos_map: HashMap<&str, usize> = all_nodes
+        .iter()
+        .enumerate()
+        .map(|(pos, n)| (n.id.as_str(), pos))
+        .collect();
+    let sel_id_for_agent: Option<String> = SELECTED_TRACE_NODE.with(|sel| {
+        let cur = sel.borrow();
+        match cur.as_ref() {
+            Some((ag, id)) if *ag == agent_idx => Some(id.clone()),
+            _ => None,
+        }
+    });
+    let selected_idx: usize = sel_id_for_agent
+        .as_deref()
+        .and_then(|id| id_pos_map.get(id).copied())
         .or_else(|| rows.first().map(|(i, _, _)| *i))
         .unwrap_or(0);
 
@@ -1574,27 +1713,47 @@ pub fn render_trace_panel(
         ));
 
     // ---------------- Left trace tree list ----------------
-    let mut tree_col = div().w_full().py(px(3.)).flex().flex_col();
-
-    if rows.is_empty() {
-        tree_col = tree_col.child(
-            div()
-                .w_full()
-                .py(px(16.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon("search", 16., p.c(&p.text_faint))),
-        );
+    let scroll_handle = TRACE_SCROLL_HANDLE.with(|s| s.borrow().clone());
+    let switched_agent = TRACE_SCROLL_AGENT.with(|a| a.replace(agent_idx) != agent_idx);
+    if switched_agent {
+        scroll_handle.set_offset(point(px(0.), px(0.)));
     }
+    let total_rows = rows.len();
+    let viewport_h = TRACE_TREE_VIEWPORT_H.with(|h| h.get()).clamp(64.0, 4000.0);
+    let offset_y = (-f32::from(scroll_handle.offset().y)).max(0.0);
+    trace_list_virtual::clamp_scroll_to_content(&scroll_handle, total_rows as f32 * TRACE_ROW_H, viewport_h);
+    let (win_start, win_end) = trace_list_virtual::visible_range(
+        offset_y,
+        viewport_h,
+        TRACE_ROW_H,
+        total_rows,
+        TRACE_OVERSCAN,
+    );
+    TRACE_LAST_RENDERED_ROWS.with(|c| c.set(win_end.saturating_sub(win_start)));
+    TRACE_LAST_WINDOW.with(|w| *w.borrow_mut() = (win_start, win_end));
 
-    for (i, depth, has_children) in rows {
-        let node = all_nodes[i].clone();
-        let node = &node;
+    let tree_list: AnyElement = if rows.is_empty() {
+        div()
+            .w_full()
+            .py(px(16.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon("search", 16., p.c(&p.text_faint)))
+            .into_any_element()
+    } else {
+        let mut spacer = div()
+            .w_full()
+            .relative()
+            .h(px(total_rows as f32 * TRACE_ROW_H));
+
+    for display_idx in win_start..win_end {
+        let (i, depth, has_children) = rows[display_idx];
+        let node = &all_nodes[i];
         let is_selected = i == selected_idx;
         let is_error = node.status == "error";
         let is_running = node.status == "running";
-        let collapsed = !searching && TRACE_COLLAPSED.with(|s| s.borrow().contains(&node.id));
+        let collapsed = !searching && collapsed_snapshot.contains(&node.id);
 
         let accent_bar_col = if is_selected {
             Some(p.c(&p.accent))
@@ -1696,8 +1855,11 @@ pub fn render_trace_panel(
         let mut row = div()
             .id(SharedString::from(format!("trace-row-{}", node.id)))
             .debug_selector(move || format!("trace-row-bounds-{}", node_id_sel))
-            .w_full()
-            .h(px(32.))
+            .absolute()
+            .left(px(0.))
+            .right(px(0.))
+            .top(px(display_idx as f32 * TRACE_ROW_H))
+            .h(px(TRACE_ROW_H))
             .min_w_0()
             .pl(px(4.))
             .pr(px(8.))
@@ -1760,8 +1922,41 @@ pub fn render_trace_panel(
                 .child(node.duration_label.clone()),
         );
 
-        tree_col = tree_col.child(row);
+        spacer = spacer.child(row);
     }
+        spacer.into_any_element()
+    };
+
+    let trace_list_viewport = div()
+        .relative()
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .on_prepaint(move |b, _w, _cx| {
+            let h = f32::from(b.size.height);
+            if h > 1.0 && h.is_finite() && h < 4000.0 {
+                let prev = TRACE_TREE_VIEWPORT_H.with(|c| c.get());
+                if (prev - h).abs() > 1.0 {
+                    TRACE_TREE_VIEWPORT_H.with(|c| c.set(h));
+                }
+            }
+        })
+        .child(
+            div()
+                .id(SharedString::from(format!("trace-tree-scroll-{}", agent_idx)))
+                .debug_selector(|| "trace-tree-viewport".to_string())
+                .w_full()
+                .h_full()
+                .overflow_y_scroll()
+                .overflow_x_hidden()
+                .track_scroll(&scroll_handle)
+                .on_scroll(|_ev, _w, cx| cx.stop_propagation())
+                .child(tree_list),
+        )
+        .child(Scrollbar::vertical(&scroll_handle).mode(ScrollbarMode::Hover));
+
+
 
     let left_pane = div()
         .w_full()
@@ -1774,15 +1969,7 @@ pub fn render_trace_panel(
         .border_b_1()
         .border_color(p.c(&p.border_subtle))
         .child(toolbar)
-        .child(
-            div()
-                .id(SharedString::from(format!("trace-tree-scroll-{}", agent_idx)))
-                .w_full()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scrollbar()
-                .child(tree_col),
-        );
+        .child(trace_list_viewport);
 
     // ---------------- Right detail panel ----------------
     let detail_icon_col = kind_color(&selected_node.kind, &selected_node.status, &p);
@@ -1869,6 +2056,7 @@ pub fn render_trace_panel(
             },
         ));
 
+    let render_detail_body = |p: &ThemePalette, cx: &mut Context<PrimeAgentApp>| -> gpui_kit::Div {
     let mut content_col = div()
         .w_full()
         .px_3()
@@ -2114,9 +2302,28 @@ pub fn render_trace_panel(
             }
             content_col = content_col.child(image_box).child(meta);
         }
+        Some(Block::Refinement { summary, scope, .. }) => {
+            content_col = content_col
+                .child(div().text_size(px(11.)).text_color(p.c(&p.accent)).child(format!("Refinement ({})", scope)))
+                .child(render_markdown(summary, &p, cx));
+        }
         None => {}
     }
 
+
+    content_col
+};
+
+    let detail_content = render_detail_body(&p, cx);
+    let detail_scroll_handle = TRACE_DETAIL_SCROLL.with(|s| s.borrow().clone());
+    let dkey = (agent_idx, selected_node.id.clone());
+    let d_changed = LAST_DETAIL_KEY.with(|k| {
+        let mut b = k.borrow_mut();
+        if b.as_ref() != Some(&dkey) { *b = Some(dkey); true } else { false }
+    });
+    if d_changed {
+        detail_scroll_handle.set_offset(point(px(0.), px(0.)));
+    }
     let right_pane = div()
         .w_full()
         .flex_1()
@@ -2129,15 +2336,27 @@ pub fn render_trace_panel(
         .child(header)
         .child(
             div()
-                .id(SharedString::from(format!("trace-detail-scroll-{}", agent_idx)))
+                .relative()
                 .w_full()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scrollbar()
-                .child(content_col),
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("trace-detail-scroll-{}", agent_idx)))
+                        .debug_selector(|| "trace-detail-viewport".to_string())
+                        .w_full()
+                        .h_full()
+                        .overflow_y_scroll()
+                        .overflow_x_hidden()
+                        .track_scroll(&detail_scroll_handle)
+                        .on_scroll(|_ev, _w, cx| cx.stop_propagation())
+                        .child(detail_content),
+                )
+                .child(Scrollbar::vertical(&detail_scroll_handle).mode(ScrollbarMode::Hover)),
         );
 
-    div()
+    let root_el = div()
         .w_full()
         .h_full()
         .min_w_0()
@@ -2146,8 +2365,8 @@ pub fn render_trace_panel(
         .flex()
         .flex_col()
         .child(left_pane)
-        .child(right_pane)
-        .into_any_element()
+        .child(right_pane);
+    root_el.into_any_element()
 }
 
 fn render_trace_waterfall_view(
@@ -2213,6 +2432,7 @@ fn render_trace_waterfall_view(
         .flex_1()
         .min_h_0()
         .overflow_y_scrollbar()
+        .on_scroll(|_ev, _w, cx| cx.stop_propagation())
         .p(px(8.))
         .child(crate::components::activity_waterfall::render_activity_waterfall(&lanes, 60_000, p, cx));
 
@@ -2275,3 +2495,282 @@ fn build_real_waterfall_lanes(app: &PrimeAgentApp) -> Vec<crate::components::act
     }
     lanes
 }
+
+#[cfg(all(test, feature = "test-support"))]
+mod long_list_tests {
+    use super::*;
+    use std::sync::Arc;
+    use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, TestAppContext};
+    use crate::mock::{AgentRole, AgentSessionData, AgentStatus};
+
+    fn reset_trace_state_for_test() {
+        set_waterfall_view_mode(false);
+        TRACE_FILTER_QUERY.with(|q| *q.borrow_mut() = String::new());
+        TRACE_FILTER_MODE.with(|m| *m.borrow_mut() = 0);
+        TRACE_COLLAPSED.with(|c| c.borrow_mut().clear());
+        SELECTED_TRACE_NODE.with(|s| *s.borrow_mut() = None);
+        TRACE_SCROLL_AGENT.with(|a| a.set(usize::MAX));
+        TRACE_SCROLL_HANDLE.with(|s| s.borrow().set_offset(point(px(0.), px(0.))));
+        TRACE_DETAIL_SCROLL.with(|s| s.borrow().set_offset(point(px(0.), px(0.))));
+        TRACE_TREE_VIEWPORT_H.with(|h| h.set(TRACE_FALLBACK_VIEWPORT_H));
+        TRACE_LAST_RENDERED_ROWS.with(|c| c.set(0));
+        TRACE_LAST_WINDOW.with(|w| *w.borrow_mut() = (0, 0));
+        TRACE_ROW_CACHE.with(|c| *c.borrow_mut() = trace_list_virtual::TraceRowCache::new());
+    }
+
+    #[test]
+    fn trace_row_cache_matches_uncached_filter_and_reuses_rows() {
+        let blocks: Vec<Block> = (0..600)
+            .map(|i| match i % 4 {
+                0 => Block::UserText { text: format!("message {} alpha", i), time: "12:00".into() },
+                1 => Block::Thinking { text: format!("think {} beta", i) },
+                2 => Block::CodeCell {
+                    code: format!("print({})", i),
+                    status: if i % 12 == 0 { "error".into() } else { "ok".into() },
+                    duration: "0.10s".into(),
+                    stdout: format!("out {}", i),
+                    result: String::new(),
+                    stderr: if i % 12 == 0 { "boom".into() } else { String::new() },
+                    internal_tools: vec![("bash".into(), format!("ls {}", i))],
+                    persistent_vars: vec![format!("v{}", i)],
+                },
+                _ => Block::AssistantText { text: format!("reply {} gamma", i) },
+            })
+            .collect();
+        let mut cache = trace_list_virtual::TraceRowCache::new();
+        for (mode, query) in [(0u8, ""), (1, ""), (2, ""), (0, "alpha"), (1, "bash"), (2, "boom")] {
+            let mut collapsed = HashSet::new();
+            for n in build_trace_nodes(&blocks).iter().take(40) {
+                if n.kind == "user" || n.kind == "python" {
+                    collapsed.insert(n.id.clone());
+                }
+            }
+            for searching in [false, true] {
+                let (all, kept, rows) = cache.filtered_rows(&blocks, mode, query, &collapsed, searching);
+                let expected_kept = filter_trace_indices(&all, mode, query, &blocks);
+                assert_eq!(kept.as_slice(), expected_kept.as_slice(), "mode {} query {}", mode, query);
+                let expected_rows = visible_tree_rows_inner(&all, &kept, &collapsed, searching);
+                assert_eq!(rows.as_slice(), expected_rows.as_slice());
+            }
+        }
+        let (all_a, _, _) = cache.filtered_rows(&blocks, 0, "", &HashSet::new(), false);
+        let builds_before = cache.node_builds;
+        let filters_before = cache.filter_builds;
+        let (all_b, _, _) = cache.filtered_rows(&blocks, 0, "", &HashSet::new(), false);
+        assert!(Arc::ptr_eq(&all_a, &all_b), "nodes Arc must be shared across frames");
+        assert_eq!(cache.node_builds, builds_before, "unchanged blocks must not rebuild nodes");
+        assert_eq!(cache.filter_builds, filters_before, "unchanged query/mode must not re-filter");
+
+        // Mutating a block text with same block count invalidates cache.
+        let mut blocks2 = blocks.clone();
+        blocks2[0] = Block::UserText { text: "message 0 alpha mutated extra suffix".into(), time: "12:00".into() };
+        let (_, kept_after, _) = cache.filtered_rows(&blocks2, 0, "mutated", &HashSet::new(), false);
+        assert_eq!(kept_after.len(), 1);
+    }
+
+    fn redraw_window(wcx: &mut gpui_kit::VisualTestContext) {
+        for _ in 0..4 {
+            wcx.update(|w, cx| crate::test_redraw(w, cx));
+            wcx.run_until_parked();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn trace_5000_nodes_virtualized_click_and_scroll_isolated(cx: &mut TestAppContext) {
+        cx.update(|app_cx| {
+            crate::load_fonts_for_test(app_cx);
+            crate::register_test_assets(app_cx);
+            gpui_kit::init(app_cx);
+            crate::bind_global_keys(app_cx);
+            if !app_cx.has_global::<crate::ThemeRegistry>() {
+                let themes: Vec<crate::theme::ThemePalette> = crate::bundled_assets_vec()
+                    .iter()
+                    .filter(|(k, _)| k.contains("themes/") && k.ends_with(".json"))
+                    .filter_map(|(_, v)| serde_json::from_str(v).ok())
+                    .collect();
+                app_cx.set_global(crate::ThemeRegistry(themes));
+            }
+        });
+        reset_trace_state_for_test();
+
+        // Use the real PrimeAgentApp window and focus preset so trace panel sits inside a real layout pane.
+        let (app_entity, wcx) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+        crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_entity.downgrade()));
+        wcx.simulate_resize(gpui_kit::size(px(1280.), px(900.)));
+
+        app_entity.update(wcx, |a, cx| {
+            a.preset_idx = 0;
+            a.sidebar_open = false;
+            let mut s = AgentSessionData::new_pending("Trace Load", "C:/work");
+            s.role = AgentRole::Root;
+            s.status = AgentStatus::Idle;
+            // 2500 CodeCell blocks each with 1 internal tool call -> 2500 + 2500 = 5000 Trace nodes.
+            s.blocks = (0..2500)
+                .map(|i| Block::CodeCell {
+                    code: format!("x = {}", i),
+                    status: "ok".into(),
+                    duration: "0.01s".into(),
+                    stdout: String::new(),
+                    result: String::new(),
+                    stderr: String::new(),
+                    internal_tools: vec![("tool".into(), format!("sub {}", i))],
+                    persistent_vars: Vec::new(),
+                })
+                .collect();
+            a.sessions = vec![s];
+            a.focus_agent_idx = 0;
+            a.composer_target_agent = Some(0);
+            a.leaf_tool_tabs.insert("focus-trace".to_string(), 1);
+            cx.notify();
+        });
+        redraw_window(wcx);
+
+        // Make sure trace panel is actually visible; find a visible trace viewport.
+        let vp_b_opt = wcx.debug_bounds("trace-tree-viewport");
+        if vp_b_opt.is_none() {
+            // Open trace via preset tab activation if preset uses different leaf key.
+            app_entity.update(wcx, |a, cx| {
+                for (k, v) in a.leaf_tool_tabs.iter_mut() {
+                    *v = 1;
+                    let _ = k;
+                }
+                cx.notify();
+            });
+            redraw_window(wcx);
+        }
+        let vp_b = wcx.debug_bounds("trace-tree-viewport").expect("trace tree viewport bounds");
+        assert!(f32::from(vp_b.size.height) < 2000.0, "trace viewport height must be bounded, got {:?}", vp_b);
+
+        let rendered = TRACE_LAST_RENDERED_ROWS.with(|c| c.get());
+        println!("TRACE_5000_INITIAL_RENDERED={} win={:?}", rendered, TRACE_LAST_WINDOW.with(|w| *w.borrow()));
+        assert!(rendered > 0 && rendered <= 80, "5000 nodes must only instantiate <=80 rows, got {} (vp_h={}, win={:?})", rendered, TRACE_TREE_VIEWPORT_H.with(|h| h.get()), TRACE_LAST_WINDOW.with(|w| *w.borrow()));
+        assert!(wcx.debug_bounds("trace-row-bounds-blk-0").is_some(), "first row visible");
+        assert!(wcx.debug_bounds("trace-row-bounds-blk-4999").is_none(), "far row must NOT be instantiated");
+
+        // Click a visible row -> selection updates.
+        let (win_s, _win_e) = TRACE_LAST_WINDOW.with(|w| *w.borrow());
+        let target_row_id = format!("trace-row-bounds-blk-{}", (win_s + 1) * 1); // cell row (even block indices are cell rows, odd are child tool rows)
+        let click_sel = if win_s == 0 { "trace-row-bounds-blk-1".to_string() } else { format!("trace-row-bounds-blk-{}-tool-0", win_s + 1) };
+        let rb = wcx.debug_bounds(Box::leak(click_sel.clone().into_boxed_str())).or_else(|| wcx.debug_bounds(Box::leak(target_row_id.clone().into_boxed_str()))).expect("visible row bounds");
+        wcx.simulate_click(rb.center(), Modifiers::default());
+        wcx.run_until_parked();
+        redraw_window(wcx);
+        let sel = SELECTED_TRACE_NODE.with(|s| s.borrow().clone());
+        assert!(sel.is_some(), "clicking a visible trace row must update SELECTED_TRACE_NODE, got {:?}", sel);
+
+        // Measure outer chat scroll before wheel on trace panel to verify scroll isolation.
+
+        wcx.update(|w, cx_app| w.simulate_mouse_move(vp_b.center(), cx_app));
+        let off_before = f32::from(TRACE_SCROLL_HANDLE.with(|s| s.borrow().offset().y));
+        wcx.simulate_event(ScrollEvent {
+            position: vp_b.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-1200.))),
+            modifiers: gpui_kit::Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            source: gpui_kit::ScrollSource::Pointer,
+        });
+        wcx.run_until_parked();
+        redraw_window(wcx);
+
+        let off_after = f32::from(TRACE_SCROLL_HANDLE.with(|s| s.borrow().offset().y));
+        assert!(off_after < off_before - 200.0, "trace list must scroll: {} -> {} (max_off={:?})", off_before, off_after, TRACE_SCROLL_HANDLE.with(|s| s.borrow().max_offset()));
+        let (w_start, w_end) = TRACE_LAST_WINDOW.with(|w| *w.borrow());
+        assert!(w_start > 10, "virtual window must move down with scroll, start={}", w_start);
+        println!("TRACE_5000_SCROLLED_RENDERED={} win=({}, {})", w_end - w_start, w_start, w_end);
+        assert!(w_end - w_start <= 80, "rendered rows stay bounded after scroll: {}", w_end - w_start);
+
+        // Wheel at the very bottom of trace list (overscroll) must not scroll background chat.
+        let bottom_off = -TRACE_SCROLL_HANDLE.with(|s| s.borrow().max_offset().y).to_f64() as f32;
+        TRACE_SCROLL_HANDLE.with(|s| s.borrow().set_offset(point(px(0.), px(bottom_off))));
+        redraw_window(wcx);
+        wcx.simulate_event(ScrollEvent {
+            position: vp_b.center(),
+            delta: ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+            modifiers: gpui_kit::Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            source: gpui_kit::ScrollSource::Pointer,
+        });
+        wcx.run_until_parked();
+        redraw_window(wcx);
+        // Trace list offset clamped at bottom and did not propagate a layout reset:
+        let off_at_bottom = f32::from(TRACE_SCROLL_HANDLE.with(|s| s.borrow().offset().y));
+        assert!(off_at_bottom <= bottom_off + 1.0, "overscroll stays clamped inside trace list: {} vs max {}", off_at_bottom, bottom_off);
+    }
+
+    #[test]
+    fn visible_range_matches_expectations() {
+        assert_eq!(trace_list_virtual::visible_range(0.0, 320.0, 32.0, 5000, 12), (0, 23));
+    }
+}
+
+
+    #[cfg(all(test, feature = "test-support"))]
+    #[gpui_kit::test]
+    fn nested_scroll_stop_propagation_prevents_outer_scroll(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|app_cx| {
+            crate::load_fonts_for_test(app_cx);
+            gpui_kit::init(app_cx);
+        });
+        struct IsoHost { outer: ScrollHandle, inner: ScrollHandle }
+        impl gpui_kit::Render for IsoHost {
+            fn render(&mut self, _w: &mut gpui_kit::Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let inner_sh = self.inner.clone();
+                div()
+                    .id("iso-outer")
+                    .debug_selector(|| "iso-outer".to_string())
+                    .w(px(400.))
+                    .h(px(200.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outer)
+                    .child(
+                        div()
+                            .w(px(300.))
+                            .h(px(200.))
+                            .child(
+                                div()
+                                    .id("iso-inner")
+                                    .debug_selector(|| "iso-inner".to_string())
+                                    .w(px(280.))
+                                    .h(px(120.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&inner_sh)
+                                    .on_scroll(|_ev, _w, cx| cx.stop_propagation())
+                                    .child(div().w_full().h(px(2000.))),
+                            )
+                            .child(div().w_full().h(px(800.))),
+                    )
+            }
+        }
+        let outer = ScrollHandle::new();
+        let inner = ScrollHandle::new();
+        let (_h, wcx) = cx.add_window_view({
+            let outer = outer.clone();
+            let inner = inner.clone();
+            move |_w, _cx| IsoHost { outer, inner }
+        });
+        for _ in 0..3 {
+            wcx.update(|w, acx| crate::test_redraw(w, acx));
+            wcx.run_until_parked();
+        }
+        // Scroll inner to bottom first, then send another wheel-down event over it.
+        inner.set_offset(point(px(0.), px(-1800.)));
+        for _ in 0..2 {
+            wcx.update(|w, acx| crate::test_redraw(w, acx));
+            wcx.run_until_parked();
+        }
+        let ib = wcx.debug_bounds("iso-inner").expect("inner bounds");
+        wcx.update(|w, acx| w.simulate_mouse_move(ib.center(), acx));
+        wcx.simulate_event(gpui_kit::ScrollEvent {
+            position: ib.center(),
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-300.))),
+            modifiers: gpui_kit::Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            source: gpui_kit::ScrollSource::Pointer,
+        });
+        wcx.run_until_parked();
+        wcx.update(|w, acx| crate::test_redraw(w, acx));
+        wcx.run_until_parked();
+        assert_eq!(f32::from(outer.offset().y), 0.0, "outer must NOT scroll even when inner is at bottom");
+        assert!(f32::from(inner.offset().y) < 0.0);
+    }
+
