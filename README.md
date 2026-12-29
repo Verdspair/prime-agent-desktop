@@ -1,113 +1,83 @@
 # Prime Agent Desktop
 
-**Version 0.9.8-desktop-3** | Native GPU desktop client for [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent)
+A native GPU-rendered desktop client for [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent), built with **Rust + GPUI** and a lightweight TypeScript Named Pipe bridge.
 
-Prime Agent Desktop is a native, GPU-rendered desktop client built on the official Prime Agent TypeScript monorepo. The interface is written in **Rust + GPUI**: no Electron, no Chromium process tree, and no WebView2 runtime. It communicates with the Prime Agent TypeScript daemon over a local Windows Named Pipe bridge, so sessions, subagents, Python cells, and kernel variables belong to a real Prime Agent daemon and persistent IPython kernels.
+No Electron, no Chromium process tree, and no WebView2 — sessions, subagents, Python cells, and live kernel variables run directly against a real Prime Agent daemon and persistent IPython kernels.
 
 ![Prime Agent Desktop workspace](docs/screenshots/01-main-workspace.png)
 
-## Highlights
+## Key Features
 
-- **Self-healing rendering and poison-pill isolation**: a panic inside any single message block, card, or bridge event is caught and skipped on that frame (with automatic retry on the next frame), so one malformed block never crashes the whole window. Persistent poison-pill events are quarantined and logged rather than looping.
-- **Diagnostics bundle export and one-click GitHub Issue reporting**: Settings > About now includes a **Diagnostics & Crash Reports** card. It exports a redacted `.zip` error bundle (structured `report.json`, `panic.log`, `bridge.log`, recent action breadcrumbs, system info) to the Desktop and reveals it in Explorer. **Report Issue on GitHub** opens a pre-filled issue page and also copies the full report to the clipboard. Global panic hooks now append full symbolized backtraces instead of overwriting logs.
-- **Streaming performance and live Python output**: bridge pump coalesces token deltas with a 4 ms frame budget and stops forced 33 fps redraws when idle; Markdown rendering uses AST and streaming prefix caching (~10x faster streaming parses); path pills cache existence checks with zero disk IO on warm frames and skip unreachable UNC network paths; inline code variable lookup uses HashSet caching. Live Python `stdout` from `user_python_output` and tool progress now streams into the running code cell and auto-expands its output pane.
-- **Workspace and layout stability**: conversation history renders a windowed tail (500 blocks by default, click **Load earlier history** to expand, Ctrl+F widens automatically); Inspect uses fixed-width tracks for type badges and previews to eliminate horizontal column jitter and suppresses floating-point tail-number repaint loops.
+- **Native GPU UI (`packages/desktop`)**: Written in Rust with GPUI (`gpui` / `gpui-kit`), featuring custom window chrome, bundled Maple Mono NF CN fonts, dark/light themes, and self-healing frame isolation so a malformed block never crashes the window.
+- **Multi-Agent & Multi-Pane Workspace**: Project-grouped session sidebar, agent topology canvas, session tree modal, split/zoom/drag-docking panes with per-pane input drafts, attachments, scroll position, and verbosity controls (`Overview` / `Details` / `All`).
+- **Steer & Queue Prompting**: Send follow-up instructions while an agent is running — steer the active turn immediately (`Alt+S` / `/steer`) or queue follow-up turns (`/queue`), with composer history (`Up` / `Down`) and clipboard image/file paste (`Ctrl+V`).
+- **IPython-First Experience**: Syntax-highlighted Python cells with live streaming `stdout`, direct `/py <code>` execution outside LLM context, inline variable tooltips, and collapsible Tree/Table rendering for structured Python values (`RichValue`).
+- **Debugger-Grade Inspect & Trace Panels**: Watch, pin, filter, and inline-edit live kernel variables; inspect activity waterfall, background tasks, heartbeats, and execution traces.
+- **Isolated Desktop Bridge (`packages/gui-host`)**: Connects the Rust client to an isolated desktop daemon (`~/.local/share/prime-agent-desktop`) over Windows Named Pipes without interfering with terminal CLI sessions.
+- **Built-in Updater & Diagnostics**: Seamless in-app update checks against GitHub Releases, plus one-click redacted diagnostics `.zip` export and pre-filled GitHub Issue reporting under **Settings > About**.
 
-- **Native GPU rendering and custom chrome**: self-drawn title bar, bundled Maple Mono NF CN typography, custom SVG icon set, and dark / light theme palettes.
-- **Agents as first-class citizens**: project-grouped topology sidebar for parent and spawned child agents, context menus, Spawn cards with task previews, and inline Agent Message cards with jump actions.
-- **Subagent lifecycle and pane independence**: open child agents in the main pane or beside the current conversation. Each pane keeps its own input draft, attachments, expansion state, verbosity dropdown, and scroll position while sharing live transcript data when two panes view the same session.
-- **Steer and Queue input**: send follow-up messages while an agent is working. Default **Steer** mode (`steer`) steers the active turn immediately; switch to **Queue** mode (`followUp`) with the composer badge, `Alt+S`, or `/steer` and `/queue`. Failed or rejected sends restore the draft instead of dropping input silently.
-- **Clipboard image and file paste**: paste screenshots or images (`Ctrl+V`) as real PNG attachments and paste files copied from Explorer directly into the composer, with per-pane attachment chips.
-- **IPython as the foundation**: rich Python cells with syntax highlighting, selectable text output, structured result previews, and `/py <code>` direct kernel execution that never touches the LLM context.
-- **Inline variable inspection**: hover over variables in Python cells for live value tooltips, and click a variable name to focus it in the Inspect debugger panel.
-- **Structured Python value visualization**: dictionaries, lists, tuples, and data structures render as collapsible Tree or Table components (`Rich` / `Text` toggle). Multiple `print` outputs are rendered as separate structured blocks interleaved with selectable plain text.
-- **Code density preference**: by default tool cards stay compact with concise receipts (like the TUI). Toggle **Settings > Appearance > Expand code blocks by default** to open full Python code by default.
-- **Debugger-grade Inspect panel**: watch and pin variables, double-click inline editing, safe delete confirmation, mini expression evaluation, and target session locking.
-- **Tiling pane workspace**: independent split and tile panes (`pane_dock` controller) with linear-proportional splitter dragging, live drop-position preview, window-outside or `Esc` drop cancellation, and layout presets (`Alt+1` Focus, `Alt+2` Command, `Alt+3` Debug).
-- **Agent topology graph and trace**: live graph nodes with Beside opening, multi-agent waterfall lane view, and trace tree with Markdown-clean previews.
-- **Visual model selector and Provider configuration**: two-column provider and model picker with global search and capability badges. In **Settings > Model**, manage providers visually (`models.json`): add or edit `baseUrl`, `apiKey`, and API protocol, fetch remote models from the provider's `/models` endpoint, and select models to import into your configuration without hand-editing JSON.
-- **Seamless auto-update and Settings > About**: background version check via `latest.json`, silent zip download with SHA-256 verification, non-modal banner below the title bar with **Restart & Update** and **Later**, plus an About settings tab with manual check and auto-update toggles.
-- **Graph scale and Scope selector**: Workspace / All / Session scope switch, Sugiyama layered layout, PAVA coordinate assignment, quadtree culling, LOD clustering and batched canvas rendering.
-- **Background tasks panel**: manage running subagents, abort bash, and control Cron and Heartbeat jobs from the Trace toolbar.
-- **File path pills and Explorer integration**: left click opens the folder (or reveals a file with native Shell selection, no stray Explorer windows), right click copies absolute or relative paths.
-- **Inspect reliability and detail context menu**: namespace listing via official attachment envelopes with base64/zlib chunking (no 64 KB stdout truncation), no blinking modified dots, Tree/Raw right-click menu (Copy Value, Copy Python repr, Copy JSON, Copy Path), selectable Raw text, and session-id alias routing.
-- **Workspace isolation on session open**: opening an inactive session from another workspace preserves its original recorded working directory instead of moving it into the current workspace.
-- **Full settings center and i18n**: real persistence to desktop `settings.json` and local preferences across 8 tabs (General, Appearance, Model, Agents, Daemons, Layout, Shortcuts, About), with English and Simplified Chinese UI switching.
-- **Multi-daemon support**: discover and switch between Prime Agent daemons from Settings without terminating background daemons.
+## Installation (Windows x64)
 
-## Desktop environment isolation
+Download the latest release from [**Releases**](https://github.com/nkanf-dev/prime-agent-desktop/releases/latest):
 
-Prime Agent Desktop uses its own dedicated runtime endpoints so it never interferes with your terminal-based Prime Agent sessions:
+- **Installer (Recommended)**: `prime-agent-desktop-<version>-win-x64-setup.exe` — installs to `%LOCALAPPDATA%\Programs\Prime Agent Desktop` with Start Menu / Desktop shortcuts and automatic updates.
+- **Portable**: `prime-agent-desktop-<version>-win-x64.zip` — extract anywhere and launch `prime-agent-desktop.exe`.
 
-| Resource | Desktop value | Host CLI default (untouched) |
-| --- | --- | --- |
-| Daemon pipe | `\\.\pipe\prime-agent-desktop-daemon` | `\\.\pipe\prime-agent-daemon` |
-| GUI bridge pipe | `\\.\pipe\prime-agent-gui-desktop` | N/A |
-| Desktop `agentDir` | `~/.local/share/prime-agent-desktop/agent-home` | `~/.prime/agent` |
-| Desktop `sessionDir` | `<agentDir>/sessions` | `~/.prime/agent/sessions` |
-| Kernel virtualenv | `<prime-agent-desktop>/kernel-venv` | Global `kernel-venv` |
+## Repository Layout
 
-On first launch, the desktop bridge creates the isolated `agent-home` directory and seeds `settings.json`, `models.json`, and `auth.json` as initial configuration templates, without copying session transcripts from the host directory.
+| Path | Description |
+| --- | --- |
+| `packages/desktop` | Native Rust + GPUI desktop application (`prime-agent-desktop`) |
+| `packages/gui-host` | TypeScript Named Pipe JSON-RPC bridge and daemon hub |
+| `packages/coding-agent`, `packages/agent`, `packages/ai`, `packages/tui` | Core Prime Agent runtime & daemon packages (based on v0.9.8) |
+| `prime-agent-runtime` | Persistent Python IPython / RLM kernel runtime |
 
-## Architecture
+## Development
 
-```
-+-----------------------------+      Named Pipe       +---------------------+      +-------------------------+
-| prime-agent-desktop.exe     |  <-- JSON-RPC/NDJSON ->| gui-host (Node.js)  |<---->| Prime Agent daemon(s)   |
-| Rust + GPUI native client   |   pipe: gui-desktop   | session-daemon-hub  | pipe | + IPython kernel venvs   |
-+-----------------------------+                       +---------------------+      +-------------------------+
+### Prerequisites
+
+- **Rust** nightly toolchain (`rustup toolchain install nightly-2026-10-31`)
+- **Node.js** 22+ and `npm`
+- **Python** 3.11+ (for dev watch / test runner scripts)
+
+### Build & Run
+
+```bash
+# 1. Build the TypeScript gui-host bridge
+cd packages/gui-host
+npm run typecheck
+npm run build
+
+# 2. Check & run the native Rust desktop client
+cd ../desktop
+rustup run nightly-2026-10-31 cargo check --lib --bins
+python scripts/dev_watch.py --once
 ```
 
-- **`packages/desktop`**: Rust + GPUI native client crate (`prime-agent-desktop` binary).
-  - `src/components/pane_dock/`: stateful tiling layout controller and splitter drag machine.
-  - `src/components/rich_value/`: UTF-8-safe Python literal and JSON parser with Tree / Table views.
-  - `src/components/pane_local_state.rs`: per-leaf UI state (dropdowns, verbosity, scroll) independent of session data.
-  - `src/components/paste_attachments.rs`: clipboard image and file paste pipeline.
-  - `src/i18n.rs` + `locales/`: embedded English and Simplified Chinese message catalogs.
-- **`packages/gui-host`**: Node.js bridge translating GUI JSON-RPC commands to Prime Agent daemon connections (`daemon-bridge.ts`, `session-daemon-hub.ts`, `settings-store.ts`, `daemon-isolation.ts`).
+### Testing
 
-## Building from source
+```bash
+# gui-host unit tests
+cd packages/gui-host
+node --import tsx --test test/*.test.ts
 
-Requirements:
-- Rust nightly toolchain (pinned via `rust-toolchain.toml` or run with `rustup run nightly-2026-10-31`)
-- Node.js 24+ and repository dependencies installed (`npm install`)
-- Windows 10 / 11 x64 with DirectX 11 support
-
-Build the GUI host bridge and release binary:
-
-```powershell
-node packages/gui-host/scripts/build.mjs
-rustup run nightly-2026-10-31 cargo build --release --manifest-path packages/desktop/Cargo.toml --bin prime-agent-desktop
+# Desktop isolated Rust test suite (555+ tests)
+cd ../desktop
+python scripts/run_all_tests.py --workers 8
 ```
 
-Build the portable release zip (bundles the executable, assets, fonts, `gui-host.mjs`, Node runtime packages, and Python runtime files):
+### Packaging Portable Release (Windows)
 
-```powershell
-node packages/desktop/scripts/pack-portable.mjs
+```bash
+cd packages/desktop
+rustup run nightly-2026-10-31 cargo build --release --bin prime-agent-desktop
+node scripts/pack-portable.mjs
 ```
 
-Output: `packages/desktop/release/prime-agent-desktop-0.9.8-desktop-3-win-x64.zip`.
+## Issues & Feedback
 
-## Running from the portable zip
+Bug reports and feature requests are welcome in [**GitHub Issues**](https://github.com/nkanf-dev/prime-agent-desktop/issues). When reporting a bug or crash, please attach the redacted diagnostics archive from **Settings > About > Diagnostics**.
 
-1. Download `prime-agent-desktop-0.9.8-desktop-3-win-x64.zip` from GitHub Releases and extract it.
-2. Run `start-prime-agent-desktop.cmd` (starts `prime-agent-gui-host` on `\\.\pipe\prime-agent-gui-desktop` and launches `prime-agent-desktop.exe`).
-3. Keep `assets/`, `prime-agent-gui-host.mjs`, and `runtime/` next to the executable.
+## Credits & License
 
-## Testing
-
-Run the Rust unit and GPUI interaction test suite from `packages/desktop`:
-
-```powershell
-rustup run nightly-2026-10-31 cargo test --features test-support
-```
-
-Run the GUI host bridge tests from the repository root:
-
-```powershell
-npx tsx --test packages/gui-host/test/*.test.ts
-```
-
-## License
-
-MIT License. Based on the official [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent) project.
+Built on top of [Prime Agent](https://github.com/PrimeIntellect-ai/prime-agent) (v0.9.8). See [LICENSE](LICENSE) for license details.
