@@ -87,7 +87,7 @@ export function prepareDesktopAgentHome(
 			if (fileName === "settings.json") {
 				// Drop any host sessionDir override from the seeded copy; PRIME_AGENT_SESSION_DIR also enforces it.
 				const parsed = JSON.parse(readFileSync(source, "utf8")) as Record<string, unknown>;
-				if (parsed && typeof parsed === "object") {
+				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
 					delete parsed.sessionDir;
 					writeFileSync(dest, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
 					continue;

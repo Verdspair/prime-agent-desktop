@@ -39,15 +39,23 @@ thread_local! {
 }
 
 pub fn register_split_span(path: &[usize], span_px: f32) {
+    if !span_px.is_finite() {
+        return;
+    }
     SPLIT_SPANS.with(|m| { m.borrow_mut().insert(path.to_vec(), span_px.max(40.0)); });
 }
 
 pub fn begin_splitter_mouse_down(path: Vec<usize>, horizontal: bool, start_pos: (f32, f32), current_ratio: f32) {
-    let span = SPLIT_SPANS.with(|m| m.borrow().get(&path).copied().unwrap_or(800.0)).max(80.0);
+    let span = SPLIT_SPANS
+        .with(|m| m.borrow().get(&path).copied().unwrap_or(800.0));
+    let span = if span.is_finite() { span.max(80.0) } else { 800.0 };
+    let ratio = if current_ratio.is_finite() { current_ratio.clamp(0.12, 0.88) } else { 0.5 };
+    let start_axis = if horizontal { start_pos.0 } else { start_pos.1 };
+    let start_axis = if start_axis.is_finite() { start_axis } else { 0.0 };
     STATE.with(|d| {
         let mut b = d.borrow_mut();
-        b.live_ratio = current_ratio;
-        b.active_split = Some((path, horizontal, current_ratio, if horizontal { start_pos.0 } else { start_pos.1 }, span));
+        b.live_ratio = ratio;
+        b.active_split = Some((path, horizontal, ratio, start_axis, span));
         b.split_drag_started = true;
     });
 }
@@ -58,7 +66,11 @@ pub fn update_splitter_from_mouse(mouse: (f32, f32)) -> Option<f32> {
         let mut b = d.borrow_mut();
         let (path, horiz, start_ratio, start_m, span) = b.active_split.clone()?;
         let cur = if horiz { mouse.0 } else { mouse.1 };
-        let nr = (start_ratio + (cur - start_m) / span).clamp(0.12, 0.88);
+        if !cur.is_finite() || !span.is_finite() || span <= 0.0 {
+            return Some(b.live_ratio);
+        }
+        let raw = start_ratio + (cur - start_m) / span;
+        let nr = if raw.is_finite() { raw.clamp(0.12, 0.88) } else { b.live_ratio };
         b.live_ratio = nr;
         let _ = path;
         Some(nr)
@@ -314,8 +326,20 @@ mod tests {
         end_splitter_drag();
         assert!(update_splitter_from_mouse((200.0, 50.0)).is_none(), "no drag state after release");
     }
+
+    #[test]
+    fn splitter_guards_non_finite_span_ratio_and_mouse() {
+        register_split_span(&[9], f32::NAN);
+        register_split_span(&[9], f32::INFINITY);
+        begin_splitter_mouse_down(vec![9], true, (f32::NAN, 0.0), f32::NAN);
+        let r_nan = update_splitter_from_mouse((f32::NAN, 0.0)).unwrap();
+        assert!(r_nan.is_finite() && (0.12..=0.88).contains(&r_nan));
+        let r_ok = update_splitter_from_mouse((80.0, 0.0)).unwrap();
+        assert!(r_ok.is_finite() && (0.12..=0.88).contains(&r_ok));
+        end_splitter_drag();
+    }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(test, feature = "test-support"))]
 #[path = "e2e_drag_tests.rs"]
 mod e2e_drag_tests;

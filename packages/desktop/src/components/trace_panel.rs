@@ -1415,10 +1415,12 @@ fn render_internal_tool_detail(
 
 thread_local! { static WATERFALL_VIEW_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
+#[allow(dead_code)]
 pub(crate) fn is_waterfall_view_mode() -> bool {
     WATERFALL_VIEW_MODE.with(|f| f.get())
 }
 
+#[allow(dead_code)]
 pub(crate) fn set_waterfall_view_mode(open: bool) {
     WATERFALL_VIEW_MODE.with(|f| f.set(open));
 }
@@ -2451,19 +2453,30 @@ fn render_trace_waterfall_view(
         .into_any_element()
 }
 
+fn parse_cell_duration_ms(duration: &str) -> i64 {
+    let t = duration.trim();
+    let raw_ms = if let Some(ms_str) = t.strip_suffix("ms") {
+        ms_str.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.round() as i64)
+    } else if let Some(sec_str) = t.strip_suffix('s') {
+        sec_str.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| (v * 1000.0).round() as i64)
+    } else {
+        t.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| (v * 1000.0).round() as i64)
+    };
+    raw_ms.unwrap_or(0).clamp(200, 60_000)
+}
+
 fn build_real_waterfall_lanes(app: &PrimeAgentApp) -> Vec<crate::components::activity_waterfall::AgentLane> {
     use crate::components::activity_waterfall::{AgentLane, SpanBar};
     let mut lanes = Vec::new();
     // Use a relative 60s window ending now; place completed cells at their relative duration estimate from block sequence
-    // Only show real CodeCell durations (parse c.duration like "0.38s") and running cells as live bars at the end!
-    let mut cursor_ms = 0i64;
+    // Only show real CodeCell durations (parse c.duration like "0.38s" or "250ms") and running cells as live bars at the end!
     for (idx, s) in app.sessions.iter().take(12).enumerate() {
         let mut spans = Vec::new();
-        cursor_ms = 0;
+        let mut cursor_ms = 0i64;
         for (bi, b) in s.blocks.iter().enumerate() {
             match b {
                 crate::mock::Block::CodeCell { code, status, duration, .. } => {
-                    let dur_ms: i64 = duration.trim_end_matches("s").parse::<f64>().map(|v| (v * 1000.0) as i64).unwrap_or(0).clamp(200, 60_000);
+                    let dur_ms = parse_cell_duration_ms(duration);
                     let is_live = status == "running";
                     spans.push(SpanBar {
                         span_id: format!("{}-cell-{}", s.name, bi),
@@ -2474,7 +2487,7 @@ fn build_real_waterfall_lanes(app: &PrimeAgentApp) -> Vec<crate::components::act
                         is_live,
                         is_error: status == "error",
                     });
-                    cursor_ms += dur_ms;
+                    cursor_ms = cursor_ms.saturating_add(dur_ms);
                 }
                 crate::mock::Block::AssistantText { text } if s.status == crate::mock::AgentStatus::Running && bi == s.blocks.len() - 1 => {
                     spans.push(SpanBar {
@@ -2772,5 +2785,20 @@ mod long_list_tests {
         wcx.run_until_parked();
         assert_eq!(f32::from(outer.offset().y), 0.0, "outer must NOT scroll even when inner is at bottom");
         assert!(f32::from(inner.offset().y) < 0.0);
+    }
+
+    #[cfg(test)]
+    mod waterfall_duration_tests {
+        use super::parse_cell_duration_ms;
+
+        #[test]
+        fn parse_cell_duration_ms_handles_seconds_milliseconds_and_bounds() {
+            assert_eq!(parse_cell_duration_ms("0.38s"), 380);
+            assert_eq!(parse_cell_duration_ms("250ms"), 250);
+            assert_eq!(parse_cell_duration_ms("1500ms"), 1500);
+            assert_eq!(parse_cell_duration_ms("50ms"), 200);
+            assert_eq!(parse_cell_duration_ms("120s"), 60_000);
+            assert_eq!(parse_cell_duration_ms("invalid"), 200);
+        }
     }
 

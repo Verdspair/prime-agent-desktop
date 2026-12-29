@@ -1,5 +1,4 @@
-use gpui_kit::Focusable;
-use gpui_kit::{Entity, AppContext};
+use gpui_kit::Entity;
 use gpui_kit::component::input::TextareaState;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -51,15 +50,17 @@ pub fn load_preset_bundle(assets: &[(String, String)]) -> PresetBundle {
 
     fn parse(n: &JsonNode, focus_idx: usize, sessions: &[AgentSessionData]) -> TileNode {
         if n.node_type == "split" {
-            let horiz = n.direction.as_deref() != Some("column");
-            let ch = n.children.as_ref().unwrap();
-            TileNode::Split {
-                horizontal: horiz,
-                ratio: n.ratio.unwrap_or(0.5),
-                first: Box::new(parse(&ch[0], focus_idx, sessions)),
-                second: Box::new(parse(&ch[1], focus_idx, sessions)),
+            if let Some(ch) = n.children.as_ref().filter(|c| c.len() >= 2) {
+                let horiz = n.direction.as_deref() != Some("column");
+                return TileNode::Split {
+                    horizontal: horiz,
+                    ratio: n.ratio.unwrap_or(0.5),
+                    first: Box::new(parse(&ch[0], focus_idx, sessions)),
+                    second: Box::new(parse(&ch[1], focus_idx, sessions)),
+                };
             }
-        } else {
+        }
+        {
             let role = n.agent_role.as_deref().unwrap_or("focus");
             let agent_idx = if role == "child_of_focus" {
                 sessions.iter().position(|s| s.parent_idx == Some(focus_idx)).unwrap_or(focus_idx)
@@ -1478,14 +1479,24 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
     }
 
     pub fn close_leaf(&mut self, leaf_id: &str, cx: &mut gpui_kit::Context<Self>) {
-        if let Some(tree) = self.bundle.trees.get(self.preset_idx) {
-            self.undo_close_tree_stack.push(tree.clone());
+        let Some(tree) = self.bundle.trees.get(self.preset_idx) else {
+            return;
+        };
+        let before_count = crate::tile_ops::all_leaf_ids(tree).len();
+        if before_count <= 1 {
+            return;
         }
+        let prev = tree.clone();
         Self::remove_leaf_from(&mut self.bundle.trees[self.preset_idx], leaf_id);
+        if crate::tile_ops::all_leaf_ids(&self.bundle.trees[self.preset_idx]).len() == before_count {
+            return;
+        }
+        self.undo_close_tree_stack.push(prev);
         self.locked_leaves.remove(leaf_id);
         self.leaf_locked_agents.remove(leaf_id);
         self.leaf_tool_tabs.remove(leaf_id);
         if self.zoomed_leaf.as_deref() == Some(leaf_id) { self.zoomed_leaf = None; }
+        self.prune_orphaned_pane_local_state();
         cx.notify();
     }
 
@@ -2076,6 +2087,7 @@ pub fn extract_code_assigned_vars(code: &str) -> Vec<String> {
             if b_depth != 0 { continue; }
             let rest = &stmt[idx..];
             if rest.starts_with("==") || rest.starts_with("!=") || rest.starts_with("<=") || rest.starts_with(">=") || rest.starts_with(":=") || rest.starts_with("->") {
+                let _ = chars.next();
                 continue;
             }
             if rest.starts_with('=') {
@@ -2366,7 +2378,6 @@ mod leaf_attachment_tests {
     #[cfg(feature = "test-support")]
     #[gpui_kit::test]
     fn attachments_are_isolated_per_leaf_and_cleared_per_leaf(cx: &mut gpui_kit::TestAppContext) {
-        use gpui_kit::AppContext;
         cx.update(|cx| {
             crate::load_fonts_for_test(cx);
             crate::register_test_assets(cx);
@@ -2515,5 +2526,17 @@ mod inspect_vars_state_tests {
             app.request_inspect_refresh_for(1, cx);
             app.request_inspect_refresh_for(5, cx); // out of range is safe no-op
         });
+    }
+}
+
+#[cfg(test)]
+mod code_var_scanner_tests {
+    use super::extract_code_assigned_vars;
+
+    #[test]
+    fn comparison_operators_do_not_produce_false_assignments() {
+        let code = "a, b == 1\nx, y != 2\np, q <= 3\nm, n >= 4\nreal_var = 42\n";
+        let vars = extract_code_assigned_vars(code);
+        assert_eq!(vars, vec!["real_var".to_string()]);
     }
 }

@@ -146,6 +146,7 @@ impl BridgeController {
             Ok(id) => {
                 if let Some(tag) = op_tag {
                     if let Ok(mut map) = self.pending_ops.lock() {
+                        if map.len() > 2048 { map.clear(); }
                         map.insert(id.clone(), tag);
                     }
                 }
@@ -178,23 +179,35 @@ impl BridgeController {
     }
 
     pub fn active_session_id_for_slot(&self, idx: usize) -> Option<String> {
-        // Prefer a key in session_list_cache (keyed by activeSessionId) that resolves to this slot.
-        if let Ok(cache) = self.session_list_cache.lock() {
-            if !cache.is_empty() {
-                let mut matches: Vec<&String> = cache.keys().filter(|asid| self.session_index_for_id(asid) == Some(idx)).collect();
-                matches.sort();
-                if let Some(first) = matches.first() { return Some((*first).clone()); }
+        // Snapshot keys and drop `session_list_cache` before calling `session_index_for_id` (no nested locks).
+        let cached_keys: Vec<String> = self
+            .session_list_cache
+            .lock()
+            .map(|cache| cache.keys().cloned().collect())
+            .unwrap_or_default();
+        if !cached_keys.is_empty() {
+            let mut matches: Vec<String> = cached_keys
+                .into_iter()
+                .filter(|asid| self.session_index_for_id(asid) == Some(idx))
+                .collect();
+            matches.sort();
+            if let Some(first) = matches.into_iter().next() {
+                return Some(first);
             }
         }
-        if let Ok(map) = self.session_ids.lock() {
-            if let Some(s) = map.get(&idx).filter(|s| !s.is_empty()) {
-                if let Ok(aliases) = self.session_alias_ids.lock() {
-                    if let Some(asid) = aliases.get(s.as_str()).filter(|a| !a.is_empty()) {
-                        return Some(asid.clone());
-                    }
+        // Snapshot slot id and drop `session_ids` before locking `session_alias_ids` to prevent AB-BA deadlocks.
+        let slot_sid = self
+            .session_ids
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&idx).filter(|s| !s.is_empty()).cloned());
+        if let Some(s) = slot_sid {
+            if let Ok(aliases) = self.session_alias_ids.lock() {
+                if let Some(asid) = aliases.get(s.as_str()).filter(|a| !a.is_empty()) {
+                    return Some(asid.clone());
                 }
-                return Some(s.clone());
             }
+            return Some(s);
         }
         None
     }
@@ -234,12 +247,12 @@ impl BridgeController {
                 if v == sid { return Some(idx); }
             }
         }
-        if let Ok(aliases) = self.session_alias_ids.lock() {
-            if let Some(target) = aliases.get(sid) {
-                if let Ok(map) = self.session_ids.lock() {
-                    for (&idx, v) in map.iter() {
-                        if v == target { return Some(idx); }
-                    }
+        // Release `session_alias_ids` before acquiring `session_ids` to avoid AB-BA lock inversion.
+        let alias_target = self.session_alias_ids.lock().ok().and_then(|a| a.get(sid).cloned());
+        if let Some(target) = alias_target {
+            if let Ok(map) = self.session_ids.lock() {
+                for (&idx, v) in map.iter() {
+                    if v == &target { return Some(idx); }
                 }
             }
         }
@@ -255,16 +268,19 @@ impl BridgeController {
 
     pub fn unwatch_all_except(&self, keep_sids: &[String]) {
         if let Some(c) = self.get_client() {
-            let mut keep: Vec<String> = keep_sids.to_vec();
-            if let Ok(map) = self.session_ids.lock() {
-                for sid in map.values() {
-                    if !keep.contains(sid) {
-                        let _ = c.send_request("session.unwatch", json!({ "sessionId": sid }));
-                    }
-                }
+            let to_unwatch: Vec<String> = self
+                .session_ids
+                .lock()
+                .map(|map| {
+                    map.values()
+                        .filter(|sid| !keep_sids.iter().any(|k| k == *sid))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            for sid in to_unwatch {
+                let _ = c.send_request("session.unwatch", json!({ "sessionId": sid }));
             }
-            keep.sort();
-            keep.dedup();
         }
     }
 
@@ -631,18 +647,22 @@ fn now_time_label() -> String {
 
 fn format_timestamp_label(msg: &Value) -> String {
     if let Some(ts) = msg.get("timestamp") {
-        if let Some(ms) = ts.as_f64() {
+        if let Some(ms) = ts.as_f64().filter(|v| v.is_finite() && *v >= 0.0) {
             let secs = (ms / 1000.0) as u64;
             let hm = (secs % 86400) / 60;
             return format!("{:02}:{:02}", hm / 60, hm % 60);
         }
         if let Some(s) = ts.as_str() {
-            // ISO8601: take HH:MM portion if present
+            // ISO8601: take HH:MM portion safely by char count (never byte-slice multi-byte UTF-8)
             if let Some(tpos) = s.find('T') {
                 let rest = &s[tpos + 1..];
-                if rest.len() >= 5 { return rest[..5].to_string(); }
+                let hhmm: String = rest.chars().take(5).collect();
+                if hhmm.chars().count() == 5 { return hhmm; }
             }
-            if s.len() >= 16 { return s[s.len().saturating_sub(5)..].to_string(); }
+            let char_count = s.chars().count();
+            if char_count >= 16 {
+                return s.chars().skip(char_count - 5).collect();
+            }
         }
     }
     now_time_label()
@@ -815,8 +835,6 @@ thread_local! {
     static LIVE_TOOL_CELL_MAP: std::cell::RefCell<HashMap<(String, String), usize>> = std::cell::RefCell::new(HashMap::new());
     /// Tracks non-cell generic tool cards by (canonical_session_key, tool_call_id) -> (block_index, signature).
     static LIVE_TOOL_CARD_MAP: std::cell::RefCell<HashMap<(String, String), (usize, String)>> = std::cell::RefCell::new(HashMap::new());
-    /// Maps running cell block index -> code text at the time the cell started (for safe post-stream fallback matching).
-    static LIVE_TOOL_CELL_CODE: std::cell::RefCell<HashMap<(String, usize), String>> = std::cell::RefCell::new(HashMap::new());
     static STREAM_OPEN_BLOCKS: std::cell::RefCell<HashMap<String, StreamOpenBlock>> = std::cell::RefCell::new(HashMap::new());
 }
 
@@ -1515,9 +1533,10 @@ fn tool_args_code(tool_name: &str, args: Option<&Value>) -> Option<String> {
 fn remember_tool_code_in_map(map: &mut HashMap<String, (String, String)>, tool_call_id: &str, tool_name: &str, args: Option<&Value>) {
     if tool_call_id.is_empty() { return; }
     if let Some(code) = tool_args_code(tool_name, args) {
+        if map.len() >= 4096 && !map.contains_key(tool_call_id) {
+            map.clear();
+        }
         map.insert(tool_call_id.to_string(), (tool_name.to_string(), code));
-    } else if map.len() > 4096 {
-        map.retain(|_, _| false);
     }
 }
 
@@ -1577,16 +1596,11 @@ fn backfill_history_tool_codes(msgs: &[&Value], slot_key: Option<&str>) {
     }
     if found.is_empty() { return; }
     if let Some(key) = slot_key {
-        TOOL_CODE_BY_SESSION.with(|cache| {
-            let mut cm = cache.borrow_mut();
-            let map = cm.entry(key.to_string()).or_default();
-            for (id, tn, code) in &found {
-                if !id.is_empty() {
-                    map.insert(id.clone(), (tn.clone(), code.clone()));
-                    remember_global_tool_code_by_id(id, code);
-                }
+        for (id, tn, code) in &found {
+            if !id.is_empty() {
+                insert_session_tool_code(key, id, tn, code);
             }
-        });
+        }
     }
 }
 
@@ -1627,17 +1641,22 @@ fn session_cached_tool_code(session_key: &str, tool_call_id: &str) -> Option<(St
         .map(|c| (String::new(), c))
 }
 
+fn insert_session_tool_code(session_key: &str, tool_call_id: &str, tool_name: &str, code: &str) {
+    if tool_call_id.is_empty() || code.trim().is_empty() { return; }
+    remember_global_tool_code_by_id(tool_call_id, code);
+    TOOL_CODE_BY_SESSION.with(|c| {
+        let mut cm = c.borrow_mut();
+        if cm.len() > 64 && !cm.contains_key(session_key) { cm.clear(); }
+        let map = cm.entry(session_key.to_string()).or_default();
+        if map.len() > 4096 && !map.contains_key(tool_call_id) { map.clear(); }
+        map.insert(tool_call_id.to_string(), (tool_name.to_string(), code.to_string()));
+    });
+}
+
 fn remember_session_tool_code(session_key: &str, tool_call_id: &str, tool_name: &str, args: Option<&Value>) {
     if tool_call_id.is_empty() { return; }
     if let Some(code) = tool_args_code(tool_name, args) {
-        remember_global_tool_code_by_id(tool_call_id, &code);
-        TOOL_CODE_BY_SESSION.with(|c| {
-            let mut cm = c.borrow_mut();
-            if cm.len() > 64 { cm.clear(); }
-            let map = cm.entry(session_key.to_string()).or_default();
-            if map.len() > 4096 { map.clear(); }
-            map.insert(tool_call_id.to_string(), (tool_name.to_string(), code));
-        });
+        insert_session_tool_code(session_key, tool_call_id, tool_name, &code);
     }
 }
 
@@ -1782,7 +1801,6 @@ fn apply_protocol_updates(
                             if !tool_call_id.is_empty() {
                                 LIVE_TOOL_CELL_MAP.with(|m| m.borrow_mut().insert(map_key.clone(), target_ix));
                             }
-                            LIVE_TOOL_CELL_CODE.with(|m| m.borrow_mut().insert((session_key.to_string(), target_ix), code.clone()));
                             if !code.is_empty() { remember_global_tool_code_by_id(&tool_call_id, &code); }
                             let prev_status = existing.map(|ix| match &session.blocks[ix] { Block::CodeCell { status: pst, .. } => pst.clone(), _ => String::new() }).unwrap_or_default();
                             let eff_status = if cs == "running" && (prev_status == "ok" || prev_status == "error") { prev_status } else { cs.clone() };
@@ -1888,7 +1906,7 @@ fn apply_protocol_updates(
                             if let Some(a) = &args { summary = summarize_args_fallback(a); }
                         }
                         let body_text = output.clone().unwrap_or_else(|| summary.clone());
-                        let label = if tool_call_id.is_empty() { name.clone() } else { format!("{} [{}]", name, &tool_call_id[..tool_call_id.len().min(8)]) };
+                        let label = if tool_call_id.is_empty() { name.clone() } else { format!("{} [{}]", name, short_chars(&tool_call_id, 8)) };
                         let text = if status == "running" {
                             format!("[tool running] {}", short_chars(&summary, 120))
                         } else if is_error || status == "error" {
@@ -2824,6 +2842,34 @@ fn stash_deferred_events(events: impl IntoIterator<Item = BridgeEvent>) {
     });
 }
 
+fn clear_deferred_events() {
+    PUMP_DEFERRED_EVENTS.with(|q| q.borrow_mut().clear());
+}
+
+fn handle_bridge_disconnect(app: &mut PrimeAgentApp, reason: Option<&str>) {
+    if let Some(ctrl) = app.bridge.as_ref() {
+        if let Ok(mut slot) = ctrl.client.lock() { *slot = None; }
+        ctrl.set_state(BridgeConnectionState::OfflineMock);
+        if let Ok(mut f) = ctrl.list_refresh_in_flight.lock() { *f = false; }
+        if let Ok(mut t) = ctrl.last_list_refresh.lock() {
+            *t = std::time::Instant::now() - std::time::Duration::from_secs(20);
+        }
+        if let Ok(mut ops) = ctrl.pending_ops.lock() { ops.clear(); }
+        if let Ok(mut pending) = ctrl.inspect_attach_pending.lock() { pending.clear(); }
+    }
+    clear_deferred_events();
+    if let Some(msg) = reason {
+        log_bridge(&format!("bridge disconnected: {}", msg));
+    }
+    app.bridge_connected = false;
+    app.bridge_state_label = "pending connection".into();
+    app.bridge_status_color = 0x94a3b8;
+    crate::components::activity_status::clear_all_activities();
+    for s in app.sessions.iter_mut() {
+        if s.status == AgentStatus::Running { s.status = AgentStatus::Idle; }
+    }
+}
+
 /// Fast-path slot resolution for stream deltas. Avoids `related_session_ids` graph walk and
 /// `session_list_cache` scans when the envelope already carries a directly-mapped id.
 fn fast_slot_index_for_stream(app: &PrimeAgentApp, data: &Value, session_id: Option<&str>) -> Option<usize> {
@@ -2899,7 +2945,7 @@ fn is_text_or_thinking_delta_ev(ev: &BridgeEvent) -> bool {
 
 /// Extract (conv_key_hint, delta_kind, content_index, delta_text) from a pure message_update delta
 /// without cloning the JSON payload.
-fn borrow_delta_info<'a>(data: &'a Value) -> Option<(usize, bool, &str)> {
+fn borrow_delta_info<'a>(data: &'a Value) -> Option<(usize, bool, &'a str)> {
     fn find_ame(v: &Value, depth: usize) -> Option<&Value> {
         if depth > 3 { return None; }
         let t = v.get("type").and_then(Value::as_str).unwrap_or("");
@@ -3122,7 +3168,6 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
         }
     }
     // Process realtime lane FIRST, then process as many non-realtime events from backlog as fit in budget.
-    let realtime_count = realtime_lane.len();
     let mut work: std::collections::VecDeque<BridgeEvent> = realtime_lane;
     work.extend(backlog_lane);
     let mut coalescer = DeltaCoalescer::default();
@@ -3197,20 +3242,7 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
             let mut __ev_changed = false;
                     match ev {
             BridgeEvent::Disconnected(msg) => {
-                if let Some(ctrl) = app.bridge.as_ref() {
-                    if let Ok(mut slot) = ctrl.client.lock() { *slot = None; }
-                    ctrl.set_state(BridgeConnectionState::OfflineMock);
-                    if let Ok(mut f) = ctrl.list_refresh_in_flight.lock() { *f = false; }
-                    if let Ok(mut t) = ctrl.last_list_refresh.lock() { *t = std::time::Instant::now() - std::time::Duration::from_secs(20); }
-                }
-                log_bridge(&format!("bridge disconnected: {}", msg));
-                app.bridge_connected = false;
-                app.bridge_state_label = "pending connection".into();
-                app.bridge_status_color = 0x94a3b8;
-                crate::components::activity_status::clear_all_activities();
-                for s in app.sessions.iter_mut() {
-                    if s.status == AgentStatus::Running { s.status = AgentStatus::Idle; }
-                }
+                handle_bridge_disconnect(app, Some(&msg));
                 __ev_changed = true;
             }
             BridgeEvent::Response { id, ok, result, error } => {
@@ -3434,10 +3466,8 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                             }
                         } else {
                             let err_s: String = error.clone().or_else(|| backend_err.map(|s| s.to_string())).unwrap_or_default();
-                            if let Some(sid) = tag_sid_opt.clone().or_else(|| fallback_idx.and_then(|i| session_id_of_slot(app, i))) {
-                                // Fetch failed (kernel error or attach error): never wipe existing cached vars with [].
-                                // Keep previous vars on transient failure; retry on next on-change event or manual refresh.
-                            }
+                            // Fetch failed (kernel error or attach error): never wipe existing cached vars with [].
+                            // Keep previous vars on transient failure; retry on next on-change event or manual refresh.
                             if err_s.contains("session_not_found") || err_s.contains("Session is not attached") {
                                 let req_sid = tag_sid_opt.or_else(|| fallback_idx.and_then(|i| session_id_of_slot(app, i)));
                                 if let (Some(sid), Some(ctrl)) = (req_sid, app.bridge.as_ref()) {
@@ -3739,9 +3769,7 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                         } else {
                             app.inspect_state.editing_var = None;
                             app.inspect_state.confirm_delete = None;
-                            if let Some(sid) = session_id_of_slot(app, target_idx) {
-                                // Keep previous vars on transient failure; retry on next on-change event or manual refresh.
-                            }
+                            // Keep previous vars on transient failure; retry on next on-change event or manual refresh.
                             app.request_inspect_refresh_for(target_idx, cx);
                         }
                         __ev_changed = true;
@@ -3751,10 +3779,8 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                         crate::components::settings_real::on_settings_rpc_response(&tag, ok, &result, error.clone());
                         __ev_changed = true;
                     } else if tag.starts_with("inspect.assign:") || tag.starts_with("inspect.delete:") {
-                            if let Some(sid) = session_id_of_slot(app, app.inspect_state.target_agent_idx.unwrap_or(app.focus_agent_idx)) {
-                                // Keep previous vars on transient failure; retry on next on-change event or manual refresh.
-                            }
-                        }
+                        // Keep previous vars on transient failure; retry on next on-change event or manual refresh.
+                    }
                         if tag.starts_with("model.set:") || tag.starts_with("thinking.set:") {
                             // Refresh authoritative model/thinking state after set (targeting the focused session).
                             request_initial_state_refresh(app);
@@ -3905,17 +3931,7 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                         __ev_changed = true;
                     }
                 } else if event == "daemon.disconnected" {
-                    if let Some(ctrl) = app.bridge.as_ref() {
-                        if let Ok(mut slot) = ctrl.client.lock() { *slot = None; }
-                        ctrl.set_state(BridgeConnectionState::OfflineMock);
-                    }
-                    app.bridge_connected = false;
-                    app.bridge_state_label = "pending connection".into();
-                    app.bridge_status_color = 0x94a3b8;
-                    crate::components::activity_status::clear_all_activities();
-                    for s in app.sessions.iter_mut() {
-                        if s.status == AgentStatus::Running { s.status = AgentStatus::Idle; }
-                    }
+                    handle_bridge_disconnect(app, None);
                     __ev_changed = true;
                 } else if event == "daemon.ready" {
                     if let Some(sid) = data.get("activeSessionId").and_then(Value::as_str).map(|s| s.to_string()) {
@@ -4731,9 +4747,7 @@ fn backfill_code_cells_for_tool_id(
             if cell_code.trim().is_empty() {
                 if persistent_vars.is_empty() { *persistent_vars = resolve_cell_persistent_vars(&[], code); }
                 *cell_code = code.to_string();
-                if mapped_ix.is_some() {
-                    LIVE_TOOL_CELL_CODE.with(|m| m.borrow_mut().insert((session_key.to_string(), ix), code.to_string()));
-                }
+                let _ = mapped_ix;
                 return true;
             }
         }
@@ -5099,14 +5113,14 @@ fn apply_delta_updates_only(session_key: &str, blocks: &mut Vec<Block>, updates:
     }
 }
 
+#[cfg(test)]
 fn supplement_tool_result_updates(inner_ev: &Value, updates: &mut Vec<ProtocolUpdate>) {
     supplement_tool_result_updates_ex(inner_ev, updates, "__default__", None);
 }
 
 fn supplement_tool_result_updates_ex(inner_ev: &Value, updates: &mut Vec<ProtocolUpdate>, conv_key: &str, app: Option<&PrimeAgentApp>) {
     let ev_type = inner_ev.get("type").and_then(Value::as_str).unwrap_or("");
-    if ev_type != "message_end" && ev_type != "message_start" { return; }
-    if ev_type == "message_start" { return; }
+    if ev_type != "message_end" { return; }
     let msg = inner_ev.get("message").unwrap_or(&Value::Null);
     if msg.get("role").and_then(Value::as_str) != Some("toolResult") { return; }
     let tc_id = msg.get("toolCallId").and_then(Value::as_str).unwrap_or("").to_string();
@@ -5985,7 +5999,7 @@ mod stream_perf_stress_tests {
         assert!(expected_total.len() > 200_000, "payload must exceed 200KB, got {}", expected_total.len());
 
         // --- Baseline A: original full per-event pump path (resolve_slot_index_for_event + activity feed + inner apply per delta) ---
-        entity.update(cx, |app, _| {
+        entity.update(cx, |_app, _| {
             reset_stream_open_block("act-perf");
             crate::components::activity_status::clear_all_activities();
         });
@@ -6476,6 +6490,57 @@ mod refinement_outcome_tests {
             _ => None,
         });
         assert_eq!(found, Some(("Tweak prompt".to_string(), "global".to_string(), vec![("update".into(), "prompt_note".into(), "Prompt note".into())])));
+    }
+
+    #[test]
+    fn format_timestamp_label_utf8_safe_no_panic() {
+        assert_eq!(format_timestamp_label(&json!({ "timestamp": "2026-12-29T23:05:11Z" })), "23:05");
+        assert_eq!(format_timestamp_label(&json!({ "timestamp": "2026T中文时间测试" })), "中文时间测");
+        assert_eq!(format_timestamp_label(&json!({ "timestamp": "2026-12-29 晚间中文时间记录" })), "文时间记录");
+        assert_eq!(short_chars("调用-1234567890", 8), "调用-12345");
+    }
+
+    #[test]
+    fn remember_tool_code_in_map_enforces_upper_bound() {
+        let mut map: HashMap<String, (String, String)> = HashMap::new();
+        for i in 0..4200usize {
+            let args = json!({ "code": format!("x = {i}") });
+            remember_tool_code_in_map(&mut map, &format!("tc-{i}"), "ipython", Some(&args));
+        }
+        assert!(map.len() <= 4096, "tool_code_by_id cache must stay bounded, got {}", map.len());
+        assert_eq!(map.get("tc-4199").map(|(_, c)| c.as_str()), Some("x = 4199"));
+    }
+
+    #[test]
+    fn bridge_controller_session_lookup_has_no_nested_lock_deadlock() {
+        let ctrl = Arc::new(BridgeController::new());
+        ctrl.register_session_index(0, "pers-0");
+        {
+            let mut aliases = ctrl.session_alias_ids.lock().unwrap();
+            aliases.insert("pers-0".into(), "act-0".into());
+            aliases.insert("act-0".into(), "pers-0".into());
+        }
+        {
+            let mut cache = ctrl.session_list_cache.lock().unwrap();
+            cache.insert("act-0".into(), json!({ "activeSessionId": "act-0", "sessionId": "pers-0" }));
+        }
+        let c1 = ctrl.clone();
+        let c2 = ctrl.clone();
+        let t1 = std::thread::spawn(move || {
+            for _ in 0..500 {
+                let _ = c1.active_session_id_for_slot(0);
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for _ in 0..500 {
+                let _ = c2.session_index_for_id("act-0");
+                let _ = c2.session_index_for_id("pers-0");
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(ctrl.active_session_id_for_slot(0).as_deref(), Some("act-0"));
+        assert_eq!(ctrl.session_index_for_id("act-0"), Some(0));
     }
 }
 

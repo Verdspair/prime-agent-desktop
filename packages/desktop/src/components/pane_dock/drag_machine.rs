@@ -10,6 +10,7 @@ use super::tree::{
     contains_leaf, reduce_with_history, LayoutHistory, Node, PaneCommand, RatioBounds, SplitId,
 };
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct SplitterArmed {
     pub split_id: SplitId,
@@ -20,6 +21,7 @@ pub struct SplitterArmed {
     pub pointer_inside_bar: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct SplitterDragging {
     pub split_id: SplitId,
@@ -33,6 +35,7 @@ pub struct SplitterDragging {
     pub history_recorded: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaneArmed {
     pub leaf_id: String,
@@ -40,6 +43,7 @@ pub struct PaneArmed {
     pub start_mouse: Point2,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaneDragging {
     pub src_leaf_id: String,
@@ -49,6 +53,7 @@ pub struct PaneDragging {
     pub gesture_id: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum DockDragState {
     Idle,
@@ -102,6 +107,7 @@ impl DockConfig {
 
 
 /// Effects returned to the GPUI shell without embedding generic `T` in the UI-facing effect type.
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum DockShellEffect {
     None,
@@ -110,6 +116,7 @@ pub enum DockShellEffect {
     TreeChanged { structural: bool },
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct DockGestureMachine<T> {
     pub state: DockDragState,
@@ -119,6 +126,7 @@ pub struct DockGestureMachine<T> {
     click_suppress_until_seq: u64,
 }
 
+#[allow(dead_code)]
 impl<T: Clone> DockGestureMachine<T> {
     pub fn new(config: DockConfig) -> Self {
         Self {

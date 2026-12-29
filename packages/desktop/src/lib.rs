@@ -37,7 +37,7 @@ pub fn bundled_assets_vec() -> &'static Vec<(String, String)> {
     VEC.get_or_init(|| BUNDLED_ASSETS.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
 }
 
-use gpui_kit::{App, AppContext, Application, WindowOptions, px};
+use gpui_kit::{App, AppContext, WindowOptions, px};
 
 pub struct ThemeRegistry(pub Vec<theme::ThemePalette>);
 impl gpui_kit::Global for ThemeRegistry {}

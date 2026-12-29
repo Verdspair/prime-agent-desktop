@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use gpui_kit::{prelude::*, svg, Hsla, SharedString, px};
+use gpui_kit::{prelude::*, svg, Hsla, px};
 
 // Registry holds SVG bytes loaded from external files in assets/icons/.
 // Populated once at startup by load_assets (via HTTP fetch on Web, fs read on Native).
@@ -31,6 +31,7 @@ pub fn load_theme_json(json_str: &str) -> Option<crate::theme::ThemePalette> {
     serde_json::from_str(json_str).ok()
 }
 
+#[allow(dead_code)]
 pub fn brand_icon(name: &str, size_px: f32) -> gpui_kit::Svg {
     let data = {
         let m = store().lock().unwrap();

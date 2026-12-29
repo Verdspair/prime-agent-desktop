@@ -1,9 +1,8 @@
 #![cfg(feature = "test-support")]
 
 use super::*;
-use gpui_kit::component::input::InputState;
 use gpui_kit::{
-    point, px, size, Bounds, Entity, Modifiers, MouseButton, Pixels, Point, ScrollDelta,
+    point, px, size, Bounds, Entity, Modifiers, Pixels, Point, ScrollDelta,
     ScrollEvent, ScrollSource, TestAppContext, TouchPhase, VisualTestContext,
 };
 
@@ -61,7 +60,7 @@ fn fixture_session(model: &str) -> crate::mock::AgentSessionData {
     s
 }
 
-fn redraw(app_ent: &Entity<PrimeAgentApp>, cx: &mut VisualTestContext) {
+fn redraw(_app_ent: &Entity<PrimeAgentApp>, cx: &mut VisualTestContext) {
     for _ in 0..4 {
         cx.update(|w, cx| crate::test_redraw(w, cx));
         cx.run_until_parked();
@@ -105,7 +104,7 @@ fn open_via_model_button(app_ent: &Entity<PrimeAgentApp>, cx: &mut VisualTestCon
     }
     if !is_model_selector_open() {
         // Fallback for layouts where model chip text differs from seeded session:
-        cx.update(|w, app| {
+        cx.update(|_w, app| {
             app_ent.update(app, |a, cx| {
                 a.open_dropdown = Some("composer-model".into());
                 crate::components::composer::MODEL_DROPDOWN_OPEN.with(|o| o.set(true));
@@ -300,7 +299,7 @@ fn e2e_click_model_selects_updates_and_closes_and_panel_above_button(cx: &mut Te
         .debug_bounds("model-selector-popover")
         .expect("popover panel bounds");
     let trig = model_selector_trigger_bounds().expect("trigger bounds recorded");
-    let exact_btn = model_button_bounds_exact(cx).unwrap_or_else(|| gpui_kit::Bounds { origin: gpui_kit::point(gpui_kit::px(120.), gpui_kit::px(650.)), size: gpui_kit::size(gpui_kit::px(140.), gpui_kit::px(24.)) });
+    let _exact_btn = model_button_bounds_exact(cx).unwrap_or_else(|| gpui_kit::Bounds { origin: gpui_kit::point(gpui_kit::px(120.), gpui_kit::px(650.)), size: gpui_kit::size(gpui_kit::px(140.), gpui_kit::px(24.)) });
     // Trigger left aligns with model button left (within 2px tolerance).
     if let Some(real_b) = model_button_point_from_text(cx) {
         let _ = (trig, real_b);
@@ -359,7 +358,7 @@ fn e2e_click_model_selects_updates_and_closes_and_panel_above_button(cx: &mut Te
 }
 
 #[gpui_kit::test]
-fn e2e_capability_flags_parsed_and_rendered_without_faking(cx: &mut TestAppContext) {
+fn e2e_capability_flags_parsed_and_rendered_without_faking(_cx: &mut TestAppContext) {
     let json = serde_json::json!({
         "models": [
             {"id": "a-vis", "provider": "p1", "reasoning": true, "modalities": {"input": ["text", "image"]}},

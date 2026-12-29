@@ -15,7 +15,7 @@
 //!   paragraph fallback so the UI never crashes or loses text.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::ops::Range;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     div, px, AnyElement, ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, Hsla,
-    InteractiveText, MouseButton, SharedString, StrikethroughStyle, StyledText, TextAlign,
+    MouseButton, SharedString, StrikethroughStyle, TextAlign,
     UnderlineStyle,
 };
 use gpui_kit::prelude::*;
@@ -241,6 +241,7 @@ fn render_markdown_impl(
 /// math post-processing and fallback plain-text recovery.
 /// Exact-input results are cached (LRU, 8 entries) so re-rendering unchanged
 /// messages never re-parses the AST.
+#[allow(dead_code)]
 pub(crate) fn parse_markdown_ast(markdown_text: &str) -> Vec<Node> {
     if let Some(hit) = md_full_cache_get(markdown_text) {
         return hit.as_ref().clone();
@@ -263,6 +264,7 @@ fn parse_markdown_ast_uncached(markdown_text: &str) -> Vec<Node> {
     root_children
 }
 
+#[allow(dead_code)]
 fn parse_markdown_root_arc(markdown_text: &str) -> Arc<Vec<Node>> {
     if let Some(hit) = md_full_cache_get(markdown_text) {
         return hit;
@@ -310,6 +312,7 @@ pub(crate) fn clear_md_caches_for_test() {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn code_hl_cache_stats_for_test() -> chat_history_cache::CacheStats {
     MD_CODE_HL_CACHE.with(|c| c.borrow().stats())
 }
@@ -1778,7 +1781,11 @@ fn render_rich_items_into_row(
     };
 
     for item in items {
-        if item.range.start < byte_cursor || item.range.end > inline.text.len() {
+        if item.range.start < byte_cursor
+            || item.range.end > inline.text.len()
+            || !inline.text.is_char_boundary(item.range.start)
+            || !inline.text.is_char_boundary(item.range.end)
+        {
             continue;
         }
         if item.range.start > byte_cursor {
@@ -1870,11 +1877,13 @@ fn build_styled_or_interactive(inline: &InlineBuffer, ctx: &RenderCtx<'_>) -> An
         .into_any_element()
 }
 
+#[allow(dead_code)]
 fn is_safe_link(url: &str) -> bool {
     let u = url.trim().to_ascii_lowercase();
     u.starts_with("http://") || u.starts_with("https://") || u.starts_with("mailto:")
 }
 
+#[allow(dead_code)]
 fn open_external_url(cx: &mut gpui_kit::App, url: &str) {
     if !is_safe_link(url) {
         return;

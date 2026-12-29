@@ -80,6 +80,7 @@ impl RichViewState {
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_expanded(&self, path: &str) -> bool {
         is_node_expanded(self, path)
     }
@@ -109,20 +110,27 @@ impl RichViewState {
         }
     }
 
+    #[allow(dead_code)]
     pub fn matches_filter(&self, value: &RichValue) -> bool {
         value.matches_query(&self.query)
     }
 }
 
 fn collect_container_paths(v: &RichValue, out: &mut Vec<String>) {
-    if !v.entries.is_empty() || !v.items.is_empty() {
-        out.push(v.path.clone());
-    }
-    for (_, c) in &v.entries {
-        collect_container_paths(c, out);
-    }
-    for c in &v.items {
-        collect_container_paths(c, out);
+    let mut stack = vec![v];
+    while let Some(node) = stack.pop() {
+        if out.len() >= super::MAX_TOTAL_RICH_NODES {
+            break;
+        }
+        if !node.entries.is_empty() || !node.items.is_empty() {
+            out.push(node.path.clone());
+        }
+        for (_, c) in node.entries.iter().rev() {
+            stack.push(c);
+        }
+        for c in node.items.iter().rev() {
+            stack.push(c);
+        }
     }
 }
 
@@ -188,6 +196,19 @@ fn is_node_expanded(state: &RichViewState, path: &str) -> bool {
     state.expanded.contains(path) || default_expanded_for_path(path)
 }
 
+fn is_str_leaf_expanded(state: &RichViewState, path: &str) -> bool {
+    if state.explicit_collapsed.contains(path) {
+        return false;
+    }
+    if state.expanded.contains(path) {
+        return true;
+    }
+    if state.explicit_collapsed.contains("$") {
+        return false;
+    }
+    !state.query.trim().is_empty()
+}
+
 // ---------------------------------------------------------------------------
 // Thread-local instance store (never touches PrimeAgentApp fields or bridge_state.rs)
 // ---------------------------------------------------------------------------
@@ -224,6 +245,7 @@ fn is_expanded_in_store(instance_id: &str, path: &str) -> bool {
 }
 
 /// Read active explorer mode for tests or host integration.
+#[allow(dead_code)]
 pub fn explorer_mode_for_instance(instance_id: &str) -> RichViewMode {
     INSTANCE_STATES.with(|s| s.borrow().get(instance_id).map(|st| st.mode).unwrap_or(RichViewMode::Tree))
 }
@@ -699,7 +721,7 @@ fn render_rich_node_menu_overlay(p: &ThemePalette) -> Option<AnyElement> {
             close_rich_value_context_menu(cx);
             cx.stop_propagation();
         })
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+        .on_scroll(|_, _, cx| cx.stop_propagation());
 
     let root = div()
         .w(px(0.))
@@ -747,14 +769,49 @@ thread_local! {
     static RV_ROOT_SIG: RefCell<HashMap<String, (usize, usize, usize, usize)>> = RefCell::new(HashMap::new());
 }
 
+fn fast_bytes_mix(bytes: &[u8]) -> usize {
+    let mut h: usize = 0x517cc1b7;
+    let take_head = bytes.len().min(32);
+    for &b in &bytes[..take_head] {
+        h = h.wrapping_mul(31).wrapping_add(b as usize);
+    }
+    if bytes.len() > 32 {
+        for &b in &bytes[bytes.len() - 16..] {
+            h = h.wrapping_mul(31).wrapping_add(b as usize);
+        }
+    }
+    h
+}
+
+fn root_content_sig(value: &RichValue) -> usize {
+    let mut h = (value.kind as usize).wrapping_mul(131)
+        ^ value.raw_text.len().wrapping_mul(17)
+        ^ value.preview.len().wrapping_mul(31)
+        ^ fast_bytes_mix(value.preview.as_bytes())
+        ^ fast_bytes_mix(value.raw_text.as_bytes()).rotate_left(7);
+    if let Some((k, v)) = value.entries.first() {
+        h ^= fast_bytes_mix(k.as_bytes()).rotate_left(3) ^ fast_bytes_mix(v.preview.as_bytes());
+    }
+    if let Some((k, v)) = value.entries.last() {
+        h ^= fast_bytes_mix(k.as_bytes()).rotate_left(11) ^ fast_bytes_mix(v.preview.as_bytes()).rotate_left(5);
+    }
+    if let Some(it) = value.items.first() {
+        h ^= fast_bytes_mix(it.preview.as_bytes()).rotate_left(13);
+    }
+    if let Some(it) = value.items.last() {
+        h ^= fast_bytes_mix(it.preview.as_bytes()).rotate_left(19);
+    }
+    h
+}
+
 fn cache_root_for_menu(instance_id: &str, value: &RichValue) {
-    // O(1) signature check: skip deep snapshot rebuild on steady-state frames where the caller
-    // passes the same `&RichValue` buffer. Clones at most once when the value actually changes.
+    // O(1) signature check: skip deep snapshot rebuild on steady-state frames while also
+    // mixing root content so stack-reused RichValues of identical length never stay stale.
     let sig = (
         value as *const RichValue as usize,
         value.entries.len(),
         value.items.len(),
-        value.raw_text.len() ^ value.preview.len().wrapping_mul(31),
+        root_content_sig(value),
     );
     let needs_update = RV_ROOT_SIG.with(|s| s.borrow().get(instance_id).copied() != Some(sig));
     if needs_update {
@@ -1332,10 +1389,7 @@ fn render_node_rows(
         let expandable_str = str_ref.map(|s| s.len() > 90 || s.contains('\n')).unwrap_or(false);
         let path = v.path.clone();
         let expanded = expandable_str && INSTANCE_STATES.with(|s| {
-            s.borrow().get(instance_id).map(|st| {
-                if st.explicit_collapsed.contains("$") || st.explicit_collapsed.contains(&path) { false }
-                else { st.expanded.contains(&path) || !st.query.trim().is_empty() }
-            }).unwrap_or(false)
+            s.borrow().get(instance_id).map(|st| is_str_leaf_expanded(st, &path)).unwrap_or(false)
         });
 
         let chevron_icon = if expandable_str {
@@ -1356,8 +1410,7 @@ fn render_node_rows(
                 .on_mouse_down(MouseButton::Left, |_ev, _w, cx| { cx.stop_propagation(); })
                 .on_click(cx.listener(move |_this, _ev, _w, cx| {
                     with_instance(&inst_c, |st| {
-                        let is_open = st.expanded.contains(&path_c)
-                            && !st.explicit_collapsed.contains(&path_c);
+                        let is_open = is_str_leaf_expanded(st, &path_c);
                         st.toggle_expanded(&path_c, is_open);
                     });
                     cx.notify();
@@ -1576,6 +1629,34 @@ mod rich_context_menu_tests {
         assert!(truncate_rv_str("short", 10) == "short");
         assert!(truncate_rv_str(&"a".repeat(40), 10).ends_with("..."));
     }
+
+    #[test]
+    fn str_leaf_expansion_stays_consistent_with_filter_and_collapse_all() {
+        let mut st = RichViewState::new("str-leaf-test");
+        st.query = "needle".to_string();
+        assert!(is_str_leaf_expanded(&st, "$.body"), "active filter expands matching string leaf");
+        let open = is_str_leaf_expanded(&st, "$.body");
+        st.toggle_expanded("$.body", open);
+        assert!(!is_str_leaf_expanded(&st, "$.body"), "first click collapses filtered string leaf");
+
+        st.query.clear();
+        st.collapse_all();
+        assert!(!is_str_leaf_expanded(&st, "$.body"));
+        let open2 = is_str_leaf_expanded(&st, "$.body");
+        st.toggle_expanded("$.body", open2);
+        assert!(is_str_leaf_expanded(&st, "$.body"), "explicit expand works even after collapse_all");
+    }
+
+    #[test]
+    fn cache_root_for_menu_refreshes_on_same_length_content_change() {
+        let v1 = RichValue::from_text_repr("{'a': '1111'}");
+        let v2 = RichValue::from_text_repr("{'b': '2222'}");
+        assert_ne!(root_content_sig(&v1), root_content_sig(&v2));
+        cache_root_for_menu("same-len-cache-test", &v1);
+        cache_root_for_menu("same-len-cache-test", &v2);
+        let root = RV_LAST_ROOTS.with(|m| m.borrow().get("same-len-cache-test").cloned()).unwrap();
+        assert!(find_node_by_path(&root, "$.b").is_some());
+    }
 }
 
 
@@ -1727,7 +1808,7 @@ mod rich_perf_stress_tests {
     mod gpui_stress {
         use super::*;
         use crate::state::PrimeAgentApp;
-        use gpui_kit::{div, prelude::*, px, size, TestAppContext, VisualTestContext};
+        use gpui_kit::{div, px, size, TestAppContext, VisualTestContext};
 
         struct StressProbe {
             app_ent: gpui_kit::Entity<PrimeAgentApp>,
@@ -1737,7 +1818,7 @@ mod rich_perf_stress_tests {
         }
 
         impl gpui_kit::Render for StressProbe {
-            fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+            fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) -> impl gpui_kit::IntoElement {
                 let app_ent = self.app_ent.clone();
                 let val = self.value.clone();
                 let init = self.st.clone();
@@ -1876,7 +1957,7 @@ mod rich_value_selectable_tests {
         pal: ThemePalette,
     }
     impl gpui_kit::Render for RvHost {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             set_active_render_palette(&self.pal);
             let val = self.val.clone();
             let st = self.state.clone();

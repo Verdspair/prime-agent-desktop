@@ -77,7 +77,7 @@ pub struct AgentLane {
 #[derive(Clone, Debug)]
 pub enum WaterfallAction {
     FocusAgent(usize),
-    InspectSpan { agent_idx: usize, span_id: String },
+    InspectSpan { agent_idx: usize, #[allow(dead_code)] span_id: String },
 }
 
 pub fn take_waterfall_actions() -> Vec<WaterfallAction> {
@@ -160,7 +160,7 @@ pub fn render_activity_waterfall(
 
     // Shared vertical grid lines + time ruler (6 ticks = 5 equal intervals).
     let ticks: Vec<String> = (0..=5)
-        .map(|i| format_tick_ms(win_ms * i as i64 / 5))
+        .map(|i| format_tick_ms(win_ms.saturating_mul(i as i64) / 5))
         .collect();
 
     let mut ruler_row = div()

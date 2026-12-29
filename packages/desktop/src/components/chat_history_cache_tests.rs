@@ -3,18 +3,14 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui_kit::{div, prelude::*, px, AnyElement, Context, TestAppContext};
+use gpui_kit::TestAppContext;
 
 use super::chat_history_cache::{
     self, ContentKeyedCache, StringKeyedCache,
 };
-use crate::components::cards;
 use crate::components::markdown;
-use crate::components::types::CodeCellProps;
-use crate::components::verbosity::Verbosity;
 use crate::mock::{AgentSessionData, Block};
 use crate::state::PrimeAgentApp;
-use crate::theme::ThemePalette;
 
 fn fixture_markdown(i: usize) -> String {
     format!(

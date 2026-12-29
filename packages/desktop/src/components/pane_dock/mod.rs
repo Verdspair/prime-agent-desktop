@@ -11,9 +11,13 @@ pub mod tree;
 pub mod bridge;
 pub mod view;
 
+#[allow(unused_imports)]
 pub use bridge::{from_tile_node, to_tile_node, PaneMeta};
+#[allow(unused_imports)]
 pub use drag_machine::{DockConfig, DockDragState, DockGestureMachine, DockShellEffect};
+#[allow(unused_imports)]
 pub use geometry::{compute_layout, ComputedLayout, DropZoneConfig, Point2, Rect};
+#[allow(unused_imports)]
 pub use tree::{Direction, DropEdge, LeafData, Node, PaneCommand, RatioBounds, Side, SplitId};
 
 use crate::agent_gui::LayoutSnapshot;

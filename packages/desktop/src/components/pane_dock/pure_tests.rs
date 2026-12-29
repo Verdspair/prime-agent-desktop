@@ -538,3 +538,24 @@ fn t20_center_drop_is_swap_never_merge_and_double_click_equalize() {
     assert!((r_ratio - 0.5).abs() < 1e-6);
     assert_eq!(l.leaves.len(), 3);
 }
+
+#[test]
+fn t21_ratio_bounds_and_mouse_delta_guard_nan_zero_span_and_inverted_bounds() {
+    let b = RatioBounds::default();
+    let r1 = b.clamp_for_span(f32::NAN, 800.0);
+    assert!(r1.is_finite() && (b.min..=b.max).contains(&r1));
+    let r2 = b.clamp_for_span(f32::NAN, 0.0);
+    assert!(r2.is_finite() && (b.min..=b.max).contains(&r2));
+    let inverted = RatioBounds { min: 0.8, max: 0.2, min_leaf_px: 80.0 };
+    let r3 = inverted.clamp_default(0.5);
+    assert!((r3 - 0.5).abs() < 1e-6);
+    let r4 = ratio_from_mouse_delta(
+        f32::NAN,
+        Point2::new(0.0, 0.0),
+        Point2::new(f32::NAN, 0.0),
+        Direction::Horizontal,
+        0.0,
+        b,
+    );
+    assert!(r4.is_finite() && (b.min..=b.max).contains(&r4));
+}

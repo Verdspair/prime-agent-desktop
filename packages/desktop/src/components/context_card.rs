@@ -140,9 +140,12 @@ pub fn context_card_data_from_stats(
 
     // Only draw a percentage bar when we know the occupancy is real.
     // If tokens is explicitly null after compaction, contextUsage.percent is null too.
-    let context_percent = match (context_percent, context_tokens) {
+    let context_percent = match (context_percent.filter(|p| p.is_finite()), context_tokens) {
         (Some(p), _) => Some(p.clamp(0.0, 100.0)),
-        (None, Some(used)) => context_window.map(|w| ((used as f64 / w as f64) * 100.0) as f32),
+        (None, Some(used)) => context_window.and_then(|w| {
+            let pct = ((used as f64 / w as f64) * 100.0) as f32;
+            pct.is_finite().then(|| pct.clamp(0.0, 100.0))
+        }),
         (None, None) => None,
     };
 
@@ -231,8 +234,7 @@ fn tokens_or_dash(n: Option<u64>) -> String {
 fn format_cost(c: Option<f64>) -> String {
     match c {
         Some(v) if v.is_finite() && v > 0.0 && v < 0.0001 => "<$0.0001".to_string(),
-        Some(v) if v.is_finite() && v < 0.01 => format!("${:.4}", v),
-        Some(v) if v.is_finite() => format!("${:.4}", v),
+        Some(v) if v.is_finite() && v >= 0.0 => format!("${:.4}", v),
         _ => "--".to_string(),
     }
 }
@@ -805,9 +807,20 @@ pub fn context_card_anchor_point(
     pill: Option<gpui_kit::Bounds<gpui_kit::Pixels>>,
     viewport_h: gpui_kit::Pixels,
 ) -> gpui_kit::Point<gpui_kit::Pixels> {
-    match pill.filter(|b| b.size.width > px(0.) && b.size.height > px(0.)) {
-        Some(b) => gpui_kit::point(b.origin.x, b.origin.y - px(6.)),
-        None => gpui_kit::point(px(48.), (viewport_h - px(360.)).max(px(6.))),
+    let valid_pill = pill.filter(|b| {
+        let ox = f32::from(b.origin.x);
+        let oy = f32::from(b.origin.y);
+        let bw = f32::from(b.size.width);
+        let bh = f32::from(b.size.height);
+        ox.is_finite() && oy.is_finite() && bw.is_finite() && bh.is_finite() && bw > 0.0 && bh > 0.0
+    });
+    match valid_pill {
+        Some(b) => gpui_kit::point(b.origin.x.max(px(6.)), (b.origin.y - px(6.)).max(px(6.))),
+        None => {
+            let vh = f32::from(viewport_h);
+            let fallback_y = if vh.is_finite() { (vh - 360.0).max(6.0) } else { 6.0 };
+            gpui_kit::point(px(48.), px(fallback_y))
+        }
     }
 }
 
@@ -883,6 +896,27 @@ mod tests {
         });
         let d = context_card_data_from_stats(&v, "", "", false);
         assert!((d.context_percent.unwrap() - 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn context_card_clamps_overbudget_percent_and_guards_negative_cost_and_anchor() {
+        let v = json!({
+            "contextUsage": { "tokens": 500000, "contextWindow": 400000, "percent": null },
+            "cost": -1.25
+        });
+        let d = context_card_data_from_stats(&v, "", "", false);
+        assert_eq!(d.context_percent, Some(100.0));
+        assert_eq!(format_cost(d.total_cost_usd), "--");
+
+        let offscreen = gpui_kit::Bounds::new(gpui_kit::point(px(-20.), px(2.)), gpui_kit::size(px(40.), px(16.)));
+        let pt = context_card_anchor_point(Some(offscreen), px(800.));
+        assert_eq!(f32::from(pt.x), 6.0);
+        assert_eq!(f32::from(pt.y), 6.0);
+
+        let nan_pill = gpui_kit::Bounds::new(gpui_kit::point(px(f32::NAN), px(100.)), gpui_kit::size(px(40.), px(16.)));
+        let fb = context_card_anchor_point(Some(nan_pill), px(f32::NAN));
+        assert_eq!(f32::from(fb.x), 48.0);
+        assert_eq!(f32::from(fb.y), 6.0);
     }
 }
 

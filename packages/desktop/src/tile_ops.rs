@@ -269,6 +269,9 @@ pub fn set_ratio_at_path(tree: &mut TileNode, path: &[usize], new_ratio: f32) ->
             TileNode::Leaf { .. } => return false,
         }
     }
+    if !new_ratio.is_finite() {
+        return false;
+    }
     if let TileNode::Split { ratio, .. } = cur {
         *ratio = new_ratio.clamp(MIN_RATIO, MAX_RATIO);
         true
@@ -302,7 +305,7 @@ pub fn collect_leaf_rects(
                 h: h.max(0.0),
             }),
             TileNode::Split { horizontal, ratio, first, second } => {
-                let r = ratio.clamp(MIN_RATIO, MAX_RATIO);
+                let r = if ratio.is_finite() { ratio.clamp(MIN_RATIO, MAX_RATIO) } else { 0.5 };
                 if *horizontal {
                     let inner = (w - SPLITTER_GAP).max(0.0);
                     let fw = inner * r;
@@ -882,6 +885,33 @@ impl LayoutHistory {
         match &t {
             TileNode::Split { ratio, .. } => assert!((*ratio - 0.5).abs() < 1e-6),
             _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn set_ratio_and_collect_rects_reject_non_finite_ratio() {
+        let mut t = TileNode::Split {
+            horizontal: true,
+            ratio: 0.4,
+            first: Box::new(leaf("a", 0)),
+            second: Box::new(leaf("b", 1)),
+        };
+        assert!(!set_ratio_at_path(&mut t, &[], f32::NAN));
+        assert!(!set_ratio_at_path(&mut t, &[], f32::INFINITY));
+        if let TileNode::Split { ratio, .. } = &t {
+            assert!((*ratio - 0.4).abs() < 1e-6);
+        }
+        // Even if a deserialized tree already holds NaN, collect_leaf_rects falls back safely.
+        let bad = TileNode::Split {
+            horizontal: true,
+            ratio: f32::NAN,
+            first: Box::new(leaf("a", 0)),
+            second: Box::new(leaf("b", 1)),
+        };
+        let rects = collect_leaf_rects(&bad, 0.0, 0.0, 1000.0, 600.0);
+        assert_eq!(rects.len(), 2);
+        for r in &rects {
+            assert!(r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite());
         }
     }
 }

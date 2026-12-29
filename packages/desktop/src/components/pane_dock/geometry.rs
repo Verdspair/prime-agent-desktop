@@ -78,10 +78,12 @@ impl ComputedLayout {
         self.leaves.iter().find(|l| l.id == id).map(|l| l.bounds)
     }
 
+    #[allow(dead_code)]
     pub fn split_bar(&self, id: SplitId) -> Option<&SplitBarInfo> {
         self.bars.iter().find(|b| b.split_id == id)
     }
 
+    #[allow(dead_code)]
     pub fn find_split_at(&self, p: Point2, grab_slop_px: f32) -> Option<SplitId> {
         // Only hits inside bar_bounds expanded slightly by grab_slop on the cross axis; tie -> innermost (last painted).
         self.bars
@@ -383,11 +385,13 @@ pub fn ratio_from_mouse_delta(
 }
 
 /// Convenience map of leaf bounds for testing and overlay consumers.
+#[allow(dead_code)]
 pub fn leaf_rect_map(layout: &ComputedLayout) -> HashMap<LeafId, Rect> {
     layout.leaves.iter().map(|l| (l.id.clone(), l.bounds)).collect()
 }
 
 /// Compute `Side` from a `DropEdge` (helper for callers constructing `MovePane` commands directly).
+#[allow(dead_code)]
 pub fn edge_side(edge: DropEdge) -> Option<(Direction, Side)> {
     edge.direction().zip(edge.side())
 }

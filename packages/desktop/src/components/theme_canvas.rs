@@ -23,6 +23,7 @@ use crate::theme::{parse_hex_hsla, BgShape, GradientStop, ThemePalette};
 ///   `should_insert_hitbox` returns `false` and never inserts a hitbox for this layer.
 /// - Legacy themes (all art fields `None` / empty) render a single solid quad of `bg_window`
 ///   (or `bg_base` if `bg_window` has alpha < 1) and nothing else.
+#[allow(dead_code)]
 pub fn render_theme_background(p: &ThemePalette, width_px: f32, height_px: f32) -> AnyElement {
     render_theme_background_sized(p, width_px, height_px, false)
 }
@@ -66,6 +67,7 @@ fn render_theme_background_sized(p: &ThemePalette, width_px: f32, height_px: f32
 /// - With `card_accent_style.gradient_colors` (>= 2 colors), paints a blue-pink gradient bar.
 /// - Without `card_accent_style`, falls back to a solid `border_strong` bar for legacy themes.
 /// - Pass `height_px <= 0.0` to use `.self_stretch()` inside a `.flex_row()` card (recommended).
+#[allow(dead_code)]
 pub fn message_bar(p: &ThemePalette, height_px: f32) -> AnyElement {
     let width_px = p.accent_bar_width();
     let bg: Background = match p.accent_bar_gradient() {
@@ -87,6 +89,7 @@ pub fn message_bar(p: &ThemePalette, height_px: f32) -> AnyElement {
 
 /// Header background helper for special cards / title bars with `header_gradient_stops`.
 /// Legacy themes get solid `bg_card` with `card_opacity` applied.
+#[allow(dead_code)]
 pub fn header_background(p: &ThemePalette) -> Background {
     p.header_gradient()
         .unwrap_or_else(|| p.card_bg().into())

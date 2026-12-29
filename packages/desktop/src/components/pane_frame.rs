@@ -33,6 +33,7 @@ const DEFAULTS_JSON: &str = include_str!("../../assets/layouts/pane-defaults.jso
 // External defaults (`assets/layouts/pane-defaults.json`)
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub struct PaneVisualDefaults {
     pub radius_px: f32,
@@ -79,6 +80,7 @@ impl Default for PaneVisualDefaults {
 }
 
 /// Layout soft/hard caps and minimum sizes, also consumed by the host layout engine.
+#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub struct PaneLimits {
     pub max_tiled_panes_soft: usize,
@@ -92,6 +94,7 @@ pub struct PaneLimits {
 }
 
 /// Drag-and-drop initiation, hysteresis and anti-misdrop thresholds.
+#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub struct PaneDragDefaults {
     pub start_threshold_px: f32,
@@ -105,6 +108,7 @@ pub struct PaneDragDefaults {
 }
 
 /// Keyboard shortcut labels associated with Pane header actions.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct PaneKeybindings {
     pub agent_picker: String,
@@ -155,6 +159,7 @@ impl<'de> Deserialize<'de> for PaneKeybindings {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Deserialize)]
 pub struct PaneDefaults {
     pub visual: PaneVisualDefaults,
@@ -218,16 +223,19 @@ pub fn pane_defaults() -> &'static PaneDefaults {
 }
 
 /// Soft/hard pane count caps and minimum sizes for host layout callers.
+#[allow(dead_code)]
 pub fn pane_limits() -> &'static PaneLimits {
     &pane_defaults().limits
 }
 
 /// Drag initiation / drop-zone thresholds for host drag handlers.
+#[allow(dead_code)]
 pub fn pane_drag_defaults() -> &'static PaneDragDefaults {
     &pane_defaults().drag
 }
 
 /// Pane shortcut labels (for tooltips and command palette display).
+#[allow(dead_code)]
 pub fn pane_keybindings() -> &'static PaneKeybindings {
     &pane_defaults().keybindings
 }
@@ -247,6 +255,7 @@ pub struct PaneFrameProps {
     pub pane_type: PaneType,
     pub agent_idx: usize,       // 当前绑定/显示的 Agent index
     pub is_focused: bool,       // 是否当前焦点槽
+    #[allow(dead_code)]
     pub locked: bool,           // 工具槽是否锁定跟踪（不跟随焦点）
     pub tool_tabs: Vec<ToolTabItem>, // 工具槽拥有的 Tab 列表
     pub active_tool_tab: usize, // 工具槽当前 Tab 索引
@@ -555,7 +564,7 @@ fn render_conversation_header(
             v.icon_size_px,
             close_tip,
             cx,
-            move |this, cx| this.close_leaf(&close_leaf_id, cx),
+            move |this, cx| { this.close_leaf(&close_leaf_id, cx); this.prune_orphaned_pane_local_state(); },
         ));
 
     let bar_bg = if props.is_focused {
@@ -878,7 +887,7 @@ fn render_tool_header(
             v.icon_size_px,
             close_tip,
             cx,
-            move |this, cx| this.close_leaf(&close_leaf_id, cx),
+            move |this, cx| { this.close_leaf(&close_leaf_id, cx); this.prune_orphaned_pane_local_state(); },
         ));
 
     // Drag handle area for every tool Pane type (Inspect, Trace, Graph, Widget, etc.):
@@ -1080,6 +1089,7 @@ pub fn pane_radius_px() -> f32 {
 }
 
 /// Header height (px) from external `pane-defaults.json` (default 32.0px).
+#[allow(dead_code)]
 pub fn pane_header_height_px() -> f32 {
     pane_defaults().visual.header_height_px
 }

@@ -8,7 +8,7 @@
 
 use gpui_kit::MouseButton;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -354,6 +354,9 @@ fn lookup_path_in_map<'a>(map: &'a serde_json::Map<String, Value>, key: &str) ->
 }
 
 fn insert_path_in_map(map: &mut serde_json::Map<String, Value>, key: &str, value: Value) {
+    if key.is_empty() {
+        return;
+    }
     let parts: Vec<&str> = key.split('.').collect();
     if parts.len() == 1 {
         map.insert(parts[0].to_string(), value);
@@ -364,18 +367,15 @@ fn insert_path_in_map(map: &mut serde_json::Map<String, Value>, key: &str, value
         if !cur.is_object() {
             *cur = json!({});
         }
-        cur = cur
-            .as_object_mut()
-            .unwrap()
-            .entry(p.to_string())
-            .or_insert_with(|| json!({}));
+        let Some(obj) = cur.as_object_mut() else { return; };
+        cur = obj.entry((*p).to_string()).or_insert_with(|| json!({}));
     }
     if !cur.is_object() {
         *cur = json!({});
     }
-    cur.as_object_mut()
-        .unwrap()
-        .insert(parts[parts.len() - 1].to_string(), value);
+    if let Some(obj) = cur.as_object_mut() {
+        obj.insert(parts[parts.len() - 1].to_string(), value);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -653,7 +653,8 @@ pub fn set_session_filter_scope(scope: &str) {
 }
 
 pub fn set_font_size_pref(size: f32) {
-    let clamped = (size.clamp(12.0, 16.0) * 2.0).round() / 2.0;
+    let finite = if size.is_finite() { size } else { 12.0 };
+    let clamped = (finite.clamp(12.0, 16.0) * 2.0).round() / 2.0;
     set_font_scale_cache(clamped);
     push_pref_set("fontSize", json!(clamped));
     push_effect(SettingsSideEffect::ApplyFontSize(clamped));
@@ -915,8 +916,14 @@ pub fn on_settings_rpc_response(tag: &str, ok: bool, result: &Value, error: Opti
                 });
             }
         });
-        let font = STORE.with(|s| s.borrow().font_size_pref()) as f32;
+        let (font, click_pref) = STORE.with(|s| {
+            let st = s.borrow();
+            (st.font_size_pref() as f32, st.default_click_behavior_pref())
+        });
         set_font_scale_cache(font);
+        if !ok && (key.is_empty() || key == "defaultClickBehavior") {
+            interaction_prefs::set_sidebar_click_action(default_click_to_action(&click_pref));
+        }
     } else if tag == "settings.set" || tag.starts_with("settings.set:") {
         let key = tag.strip_prefix("settings.set:").unwrap_or("").to_string();
         STORE.with(|s| {
@@ -968,9 +975,6 @@ pub fn on_settings_rpc_response(tag: &str, ok: bool, result: &Value, error: Opti
             for idx in 0..st.daemons.len() {
                 let is_target = st.daemons[idx].socket_path == socket;
                 let is_switching = st.daemons[idx].status.is_switching();
-                if !is_target && !is_switching {
-                    continue;
-                }
                 if ok {
                     if is_target {
                         st.daemons[idx].prev_status = st.daemons[idx].status.clone();
@@ -978,17 +982,19 @@ pub fn on_settings_rpc_response(tag: &str, ok: bool, result: &Value, error: Opti
                         st.daemons[idx].error = None;
                         st.active_socket = socket.clone();
                         st.global_error = None;
-                    } else if st.daemons[idx].status == DaemonRowStatus::Connected {
+                    } else if st.daemons[idx].status == DaemonRowStatus::Connected || is_switching {
                         st.daemons[idx].status = DaemonRowStatus::Reachable;
                     }
-                } else if is_target {
+                } else if is_target || is_switching {
                     let restored = st.daemons[idx].prev_status.clone();
                     st.daemons[idx].status = if restored == DaemonRowStatus::Switching {
                         DaemonRowStatus::Reachable
                     } else {
                         restored
                     };
-                    st.daemons[idx].error = Some(err_msg.clone());
+                    if is_target {
+                        st.daemons[idx].error = Some(err_msg.clone());
+                    }
                 }
             }
             if ok {
@@ -3572,5 +3578,35 @@ mod settings_center_e2e_tests {
         );
         let reqs = drain_settings_rpc_requests();
         assert!(reqs.iter().any(|r| r.method == "desktop.prefs.set" && r.params["key"] == json!("daemonLabels")));
+    }
+
+    #[test]
+    fn daemon_switch_demotes_previously_connected_daemon_and_font_size_rejects_nan() {
+        reset_settings_real_state_for_test();
+        on_settings_rpc_response(
+            "daemons.list",
+            true,
+            &json!({
+                "activeSocket": "sock-a",
+                "daemons": [
+                    { "socketPath": "sock-a", "reachable": true, "sessionCount": 1 },
+                    { "socketPath": "sock-b", "reachable": true, "sessionCount": 0 }
+                ]
+            }),
+            None,
+        );
+        assert!(connect_daemon("sock-b", None));
+        on_settings_rpc_response("daemons.connect:sock-b", true, &json!({}), None);
+        let (a_st, b_st) = settings_store_snapshot(|st| {
+            (
+                st.find_daemon("sock-a").map(|d| d.status.clone()),
+                st.find_daemon("sock-b").map(|d| d.status.clone()),
+            )
+        });
+        assert_eq!(a_st, Some(DaemonRowStatus::Reachable));
+        assert_eq!(b_st, Some(DaemonRowStatus::Connected));
+
+        set_font_size_pref(f32::NAN);
+        assert_eq!(effective_font_size(), 12.0);
     }
 }

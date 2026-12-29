@@ -382,8 +382,8 @@ fn unquote_segment(s: &str) -> String {
 
 fn segment_matches_child(seg: &str, child: &VarNode) -> bool {
     if child.name == seg { return true; }
-    if seg.starts_with('[') {
-        let inner = seg[1..seg.len().saturating_sub(1)].trim();
+    if let Some(inner) = seg.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let inner = inner.trim();
         if let Ok(idx) = inner.parse::<usize>() {
             let bracket_name = format!("[{}]", idx);
             if child.name == bracket_name { return true; }
@@ -391,6 +391,12 @@ fn segment_matches_child(seg: &str, child: &VarNode) -> bool {
         }
     }
     unquote_segment(seg) == unquote_segment(&child.name)
+}
+
+/// Extract the top-level variable identifier from a dotted/indexed path such as `arr[0].foo` -> `arr`.
+fn extract_root_var_name(path: &str) -> &str {
+    let end = path.find(['.', '[']).unwrap_or(path.len());
+    &path[..end]
 }
 
 fn resolve_path<'a>(vars: &'a [VarNode], path: &str) -> Option<&'a VarNode> {
@@ -600,7 +606,7 @@ struct InspectInputSlot {
 }
 
 impl gpui_kit::RenderOnce for InspectInputSlot {
-    fn render(self, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) -> AnyElement {
+    fn render(self, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) -> impl gpui_kit::IntoElement {
         let ent = ensure_inspect_input_entity(self.kind, &self.initial, window, cx);
         let kind = self.kind;
         let input = match kind {
@@ -1322,8 +1328,7 @@ fn render_var_tree_nodes(
         let root_name = if depth == 0 {
             v.name.clone()
         } else {
-            let end = parent_path.find('.').or_else(|| parent_path.find('[')).unwrap_or(parent_path.len());
-            parent_path[..end].to_string()
+            extract_root_var_name(parent_path).to_string()
         };
         out.push(render_var_row(
             target_agent_idx, p, v, &cur_path, &root_name, depth, expanded, pinned, selected_var, query,
@@ -1719,9 +1724,12 @@ fn render_real_image_preview(p: &ThemePalette, detail: &serde_json::Value, path_
 //   never hits the 65,536 char stdout cap, and never runs on the UI thread (`call_blocking` runs on a
 //   dedicated worker thread; results are merged on the UI thread via a channel + timer).
 
+#[allow(dead_code)]
 const INSPECT_PAGE_SIZE: usize = 64;
 const INSPECT_MAX_PAGES: usize = 12;
+#[allow(dead_code)]
 const INSPECT_AUTO_IDLE_INTERVAL_SECS: u64 = 3;
+#[allow(dead_code)]
 const INSPECT_AUTO_MISSING_INTERVAL_SECS: u64 = 1;
 
 thread_local! {
@@ -1781,6 +1789,7 @@ fn has_attempted_initial_load(aliases: &[String]) -> bool {
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn inspect_refresh_due(
     last: Option<std::time::Instant>,
     now: std::time::Instant,
@@ -1802,6 +1811,7 @@ pub(crate) fn inspect_refresh_due(
     }
 }
 
+#[allow(dead_code)]
 fn build_compact_inspect_page_code(start: usize, count: usize) -> String {
     format!(
         r#"import json as _j
@@ -1839,6 +1849,7 @@ finally:
     )
 }
 
+#[allow(dead_code)]
 fn parse_inspect_page_stdout(stdout: &str) -> Option<(usize, Vec<VarNode>)> {
     let begin = "__PA_JSON_BEGIN__";
     let end = "__PA_JSON_END__";
@@ -1875,6 +1886,7 @@ const INSPECT_FETCH_TIMEOUT_SECS: u64 = 20;
 
 /// Merge all fetched pages in page order, deduplicating variable names (namespace churn between pages
 /// can otherwise surface the same name twice or shift positions and duplicate/skip entries).
+#[allow(dead_code)]
 fn merge_fetched_pages(pages: Vec<Vec<VarNode>>) -> Vec<VarNode> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut all: Vec<VarNode> = Vec::new();
@@ -1979,15 +1991,18 @@ fn select_applicable_fetch_results(
 /// - preserves expanded children when name/type/preview are unchanged,
 /// - preserves or marks `dirty_kind` consistently with previous behavior.
 pub(crate) fn merge_root_vars(old_vars: &[VarNode], incoming: Vec<VarNode>) -> Vec<VarNode> {
-    let had_old = !old_vars.is_empty();
-    let mut seen: HashSet<String> = HashSet::new();
+    let old_by_name: HashMap<&str, &VarNode> = old_vars
+        .iter()
+        .map(|p| (p.name.as_str(), p))
+        .collect();
+    let mut seen: HashSet<String> = HashSet::with_capacity(incoming.len());
     let mut merged = Vec::with_capacity(incoming.len());
     for mut v in incoming {
         if !seen.insert(v.name.clone()) {
             continue;
         }
         v.dirty_kind = None;
-        if let Some(prev) = old_vars.iter().find(|p| p.name == v.name) {
+        if let Some(prev) = old_by_name.get(v.name.as_str()) {
             // Always preserve loaded child nodes and preview format of the authoritative list,
             // never mark dirty on background refresh differences (prevents blinking blue dots).
             v.children = prev.children.clone();
@@ -2002,6 +2017,7 @@ pub(crate) fn merge_root_vars(old_vars: &[VarNode], incoming: Vec<VarNode>) -> V
     merged
 }
 
+#[allow(dead_code)]
 fn root_vars_visibly_differ(old_vars: &[VarNode], merged: &[VarNode]) -> bool {
     old_vars.len() != merged.len()
         || old_vars.iter().zip(merged.iter()).any(|(a, b)| {
@@ -2013,6 +2029,7 @@ fn root_vars_visibly_differ(old_vars: &[VarNode], merged: &[VarNode]) -> bool {
 
 /// Merge fetched variables into `app.vars_by_session` under all slot aliases and into `app.sessions[slot].vars`,
 /// preserving already-loaded child nodes and marking changed variables with `dirty_kind`.
+#[allow(dead_code)]
 pub(crate) fn apply_inspect_vars_for_slot(app: &mut PrimeAgentApp, idx: usize, vars: Vec<VarNode>) {
     let _ = apply_inspect_vars_for_slot_inner(app, idx, vars, true);
 }
@@ -3212,6 +3229,7 @@ pub fn render_inspect_for_agent(
         .into_any_element()
 }
 
+#[allow(dead_code)]
 pub fn render_inspect(
     app: &PrimeAgentApp,
     state: &InspectState,
@@ -3232,6 +3250,7 @@ pub fn render_inspect_panel(
     render_inspect_for_agent(app, agent_idx, cx)
 }
 /// Build a GPUI Tooltip builder for variable value hints (used by code cell interactive variable spans).
+#[allow(dead_code)]
 pub fn tooltip_for_var(text: String) -> impl Fn(&mut gpui_kit::Window, &mut gpui_kit::App) -> gpui_kit::AnyView + 'static {
     tip(text)
 }
@@ -3258,11 +3277,13 @@ fn join_var_path(parent: &str, child: &str) -> String {
 }
 
 #[cfg(all(test, feature = "test-support"))]
+#[allow(dead_code)]
 pub(crate) fn qa_test_edit_input_entity() -> Option<Entity<InputState>> {
     read_ui(|u| u.edit_input.clone())
 }
 
 #[cfg(all(test, feature = "test-support"))]
+#[allow(dead_code)]
 pub(crate) fn qa_test_filter_input_entity() -> Option<Entity<InputState>> {
     read_ui(|u| u.filter_input.clone())
 }
@@ -3699,6 +3720,32 @@ mod kernel_stress_tests {
         assert!(!ascii_contains_ci("short", "longer_than"));
         assert!(ascii_contains_ci("中文变量Alpha", "alpha"));
         assert!(!ascii_contains_ci("中文变量", "beta"));
+    }
+
+    #[test]
+    fn segment_matches_child_is_utf8_safe_on_unclosed_bracket() {
+        let child = stress_var("[0]", "int", "42");
+        assert!(segment_matches_child("[0]", &child));
+        assert!(!segment_matches_child("[中文", &child));
+        assert!(!segment_matches_child("[é", &child));
+        assert!(!segment_matches_child("[", &child));
+    }
+
+    #[test]
+    fn extract_root_var_name_picks_earliest_delimiter() {
+        assert_eq!(extract_root_var_name("arr[0].foo"), "arr");
+        assert_eq!(extract_root_var_name("cfg.items[2]"), "cfg");
+        assert_eq!(extract_root_var_name("simple"), "simple");
+    }
+
+    #[test]
+    fn merge_root_vars_linear_preserves_children_for_large_namespace() {
+        let mut old: Vec<VarNode> = (0..2000).map(|i| stress_var(&format!("v_{}", i), "list", "[]")).collect();
+        old[1500].children = vec![stress_var("[0]", "int", "7")];
+        let incoming: Vec<VarNode> = (0..2000).map(|i| stress_var(&format!("v_{}", i), "list", "[7]")).collect();
+        let merged = merge_root_vars(&old, incoming);
+        assert_eq!(merged.len(), 2000);
+        assert_eq!(merged[1500].children.len(), 1);
     }
 }
 

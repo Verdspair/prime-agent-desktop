@@ -161,7 +161,9 @@ fn inline_styled_text(
                 }
             }
         }
-        let ch = text[i..].chars().next().unwrap();
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
         clean.push(ch);
         i += ch.len_utf8();
     }
@@ -227,20 +229,35 @@ fn badge_color(color_name: &str, p: &ThemePalette) -> Hsla {
     }
 }
 
+const MAX_DYNAMIC_UI_DEPTH: usize = 32;
+const MAX_DYNAMIC_UI_CHILDREN: usize = 256;
+
+fn clamp_spacer_height(node: &Value) -> f32 {
+    node.get("height")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 240.0) as f32)
+        .unwrap_or(8.0)
+}
+
 fn render_children(
     children: &Value,
     node_key: &str,
+    depth: usize,
     p: &ThemePalette,
     cx: &mut Context<PrimeAgentApp>,
 ) -> Vec<AnyElement> {
+    if depth >= MAX_DYNAMIC_UI_DEPTH {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     if let Some(arr) = children.as_array() {
-        for (i, child) in arr.iter().enumerate() {
+        for (i, child) in arr.iter().take(MAX_DYNAMIC_UI_CHILDREN).enumerate() {
             let child_key = format!("{}-{}", node_key, i);
-            out.push(render_dynamic_node(child, &child_key, p, cx));
+            out.push(render_dynamic_node_depth(child, &child_key, depth + 1, p, cx));
         }
     } else if !children.is_null() {
-        out.push(render_dynamic_node(children, node_key, p, cx));
+        out.push(render_dynamic_node_depth(children, node_key, depth + 1, p, cx));
     }
     out
 }
@@ -248,19 +265,24 @@ fn render_children(
 fn render_text_lines(
     lines: &[Value],
     node_key: &str,
+    depth: usize,
     p: &ThemePalette,
     cx: &mut Context<PrimeAgentApp>,
 ) -> AnyElement {
     let mut col = div().w_full().flex().flex_col().gap(px(3.));
-    for (i, line) in lines.iter().enumerate() {
+    if depth >= MAX_DYNAMIC_UI_DEPTH {
+        return col.into_any_element();
+    }
+    for (i, line) in lines.iter().take(MAX_DYNAMIC_UI_CHILDREN).enumerate() {
         let line_val = if let Some(s) = line.as_str() {
             json!({ "type": "markdown", "text": s })
         } else {
             line.clone()
         };
-        col = col.child(render_dynamic_node(
+        col = col.child(render_dynamic_node_depth(
             &line_val,
             &format!("{}-line{}", node_key, i),
+            depth + 1,
             p,
             cx,
         ));
@@ -274,11 +296,25 @@ pub fn render_dynamic_node(
     p: &ThemePalette,
     cx: &mut Context<PrimeAgentApp>,
 ) -> AnyElement {
+    render_dynamic_node_depth(node, node_key, 0, p, cx)
+}
+
+fn render_dynamic_node_depth(
+    node: &Value,
+    node_key: &str,
+    depth: usize,
+    p: &ThemePalette,
+    cx: &mut Context<PrimeAgentApp>,
+) -> AnyElement {
+    if depth >= MAX_DYNAMIC_UI_DEPTH {
+        return div().into_any_element();
+    }
     // Plain string node -> markdown line (useful for `setWidget` string arrays).
     if let Some(s) = node.as_str() {
-        return render_dynamic_node(
+        return render_dynamic_node_depth(
             &json!({ "type": "markdown", "text": s }),
             node_key,
+            depth + 1,
             p,
             cx,
         )
@@ -286,7 +322,7 @@ pub fn render_dynamic_node(
     }
     // Array node -> vertical list of nodes (direct `widgetLines` pass-through).
     if let Some(arr) = node.as_array() {
-        return render_text_lines(arr, node_key, p, cx);
+        return render_text_lines(arr, node_key, depth, p, cx);
     }
 
     let kind = node_type(node);
@@ -329,7 +365,7 @@ pub fn render_dynamic_node(
             }
 
             if let Some(children) = node.get("children") {
-                for el in render_children(children, node_key, p, cx) {
+                for el in render_children(children, node_key, depth, p, cx) {
                     card = card.child(el);
                 }
             } else if let Some(text) = node.get("text").and_then(|v| v.as_str()) {
@@ -346,7 +382,7 @@ pub fn render_dynamic_node(
                 .items_center()
                 .gap(px(gap));
             if let Some(children) = node.get("children") {
-                for el in render_children(children, node_key, p, cx) {
+                for el in render_children(children, node_key, depth, p, cx) {
                     row = row.child(el);
                 }
             }
@@ -360,7 +396,7 @@ pub fn render_dynamic_node(
                 .flex_col()
                 .gap(px(gap));
             if let Some(children) = node.get("children") {
-                for el in render_children(children, node_key, p, cx) {
+                for el in render_children(children, node_key, depth, p, cx) {
                     col = col.child(el);
                 }
             }
@@ -719,10 +755,10 @@ pub fn render_dynamic_node(
                 t = t.child(hr);
             }
             if let Some(rows) = node.get("rows").and_then(|v| v.as_array()) {
-                for r in rows {
+                for r in rows.iter().take(MAX_DYNAMIC_UI_CHILDREN) {
                     let mut row_el = div().w_full().flex().flex_row().border_t_1().border_color(p.c(&p.border_subtle));
                     if let Some(cells) = r.as_array() {
-                        for cell in cells {
+                        for cell in cells.iter().take(64) {
                             let txt = cell.as_str().map(str::to_string).unwrap_or_else(|| cell.to_string());
                             row_el = row_el.child(div().flex_1().px_2().py_1().text_size(px(11.)).text_color(p.c(&p.text_primary)).child(txt));
                         }
@@ -733,12 +769,7 @@ pub fn render_dynamic_node(
             t.into_any_element()
         }
         "spacer" => {
-            let h = node
-                .get("height")
-                .and_then(|v| v.as_f64())
-                .map(|v| v as f32)
-                .unwrap_or(8.0);
-            div().w_full().h(px(h)).into_any_element()
+            div().w_full().h(px(clamp_spacer_height(node))).into_any_element()
         }
         // Native bridge pass-through for `setWidget` daemon payloads:
         // `{ widgetKey, widgetLines: [...] }` or `{ type: "setWidget", ... }`.
@@ -750,7 +781,7 @@ pub fn render_dynamic_node(
                     if arr.is_empty() {
                         div().into_any_element()
                     } else {
-                        render_text_lines(&arr, node_key, p, cx)
+                        render_text_lines(&arr, node_key, depth, p, cx)
                     }
                 }
                 _ => div().into_any_element(),
@@ -761,7 +792,7 @@ pub fn render_dynamic_node(
                 rich_text_div(text, 12.5, p.c(&p.text_primary), false, p).into_any_element()
             } else if let Some(children) = node.get("children") {
                 let mut col = div().flex().flex_col().gap(px(4.)).w_full();
-                for el in render_children(children, node_key, p, cx) {
+                for el in render_children(children, node_key, depth, p, cx) {
                     col = col.child(el);
                 }
                 col.into_any_element()
@@ -1234,4 +1265,28 @@ pub fn render_extension_ui_request(
     }
 
     card.into_any_element()
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_styled_text_handles_utf8_and_unclosed_markers() {
+        let c = Hsla::default();
+        let (clean, spans) = inline_styled_text("中文 **加粗** 和 `代码` 和 **未闭合", c, c);
+        assert_eq!(clean, "中文 加粗 和 代码 和 **未闭合");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(&clean[spans[0].0.clone()], "加粗");
+        assert_eq!(&clean[spans[1].0.clone()], "代码");
+    }
+
+    #[test]
+    fn spacer_height_clamps_untrusted_values() {
+        assert_eq!(clamp_spacer_height(&json!({ "height": -50.0 })), 0.0);
+        assert_eq!(clamp_spacer_height(&json!({ "height": 99999.0 })), 240.0);
+        assert_eq!(clamp_spacer_height(&json!({ "height": "bad" })), 8.0);
+        assert_eq!(clamp_spacer_height(&json!({ "height": 16 })), 16.0);
+    }
 }

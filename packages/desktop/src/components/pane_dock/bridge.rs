@@ -4,7 +4,7 @@
 use super::geometry::{compute_layout, Point2, Rect};
 use super::tree::RatioBounds;
 use super::tree::{
-    reduce, Direction, DropEdge, LeafData, Node, PaneCommand, SplitId,
+    reduce, Direction, DropEdge, LeafData, Node, PaneCommand,
 };
 use super::{DragState, PaneDockController};
 use crate::agent_gui::{LayoutHistoryEntry, LayoutSnapshot, LAYOUT_HISTORY_DEPTH};
@@ -104,12 +104,17 @@ impl PrimeAgentApp {
         let mut zoom = self.zoomed_leaf.clone();
         let res = reduce(&mut ntree, &mut zoom, cmd, RatioBounds::default());
         if res.changed {
-            if let Some(lid) = closed_leaf {
-                self.locked_leaves.remove(&lid);
-                self.leaf_locked_agents.remove(&lid);
-                self.leaf_tool_tabs.remove(&lid);
+            let removed_lid = closed_leaf;
+            if let Some(ref lid) = removed_lid {
+                self.locked_leaves.remove(lid);
+                self.leaf_locked_agents.remove(lid);
+                self.leaf_tool_tabs.remove(lid);
             }
             self.bundle.trees[self.preset_idx] = to_tile_node(&ntree);
+            if let Some(lid) = removed_lid {
+                crate::components::pane_local_state::clear_pane_local_ui(&lid);
+                self.prune_orphaned_pane_local_state();
+            }
             self.zoomed_leaf = zoom;
             if record_history {
                 push_host_history(self, kind, actor, before);

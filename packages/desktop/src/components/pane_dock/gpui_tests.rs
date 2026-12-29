@@ -6,7 +6,7 @@ use gpui_kit::{
 };
 
 use super::bridge::from_tile_node;
-use super::geometry::{compute_layout, Rect};
+use super::geometry::compute_layout;
 use super::DragState;
 use crate::state::{PaneType, PrimeAgentApp, TileNode};
 
@@ -79,13 +79,6 @@ fn left_first_leaf_width(app: &PrimeAgentApp) -> f32 {
     let rb = app.pane_dock.root_bounds;
     let layout = compute_layout(&from_tile_node(&app.bundle.trees[app.preset_idx]), rb, app.pane_dock.gap_px);
     layout.leaf_bounds("conv-a").expect("conv-a leaf bounds").w
-}
-
-fn extract_first_ratio(t: &TileNode) -> f32 {
-    match t {
-        TileNode::Split { ratio, .. } => *ratio,
-        _ => panic!("expected root split"),
-    }
 }
 
 /// Requirement 1: dragging a splitter by 50px moves the leaf width by exactly 50px (< 2px error),

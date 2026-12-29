@@ -43,12 +43,36 @@ export interface SettingsStoreHooks {
 	refreshCatalog?: () => Promise<void>;
 }
 
+const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const TRANSIENT_RENAME_CODES = new Set(["EPERM", "EBUSY", "EACCES"]);
+
 let writeChain: Promise<unknown> = Promise.resolve();
 
-function withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+export function withSettingsWriteLock<T>(fn: () => Promise<T>): Promise<T> {
 	const run = writeChain.then(fn, fn);
 	writeChain = run.then(() => undefined, () => undefined);
 	return run;
+}
+
+function withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+	return withSettingsWriteLock(fn);
+}
+
+export function setByDotPathSafe(obj: Record<string, unknown>, dotPath: string, value: unknown): void {
+	const parts = dotPath.split(".").filter(Boolean);
+	if (parts.length === 0) return;
+	for (const part of parts) {
+		if (FORBIDDEN_OBJECT_KEYS.has(part)) {
+			throw new BridgeError("invalid_params", `Invalid settings key segment "${part}"`);
+		}
+	}
+	let cur = obj;
+	for (let i = 0; i < parts.length - 1; i++) {
+		const k = parts[i];
+		if (!isRecord(cur[k])) cur[k] = {};
+		cur = cur[k] as Record<string, unknown>;
+	}
+	cur[parts[parts.length - 1]] = value;
 }
 
 export function resolveDesktopSettingsPath(): string {
@@ -59,22 +83,41 @@ export function resolveDesktopModelsPath(): string {
 	return join(resolveDesktopAgentDir(), "models.json");
 }
 
-async function readJsonRecord(filePath: string): Promise<Record<string, unknown>> {
+export async function readJsonRecord(filePath: string): Promise<Record<string, unknown>> {
 	try {
 		const raw = await fsp.readFile(filePath, "utf8");
 		const parsed: unknown = JSON.parse(raw);
 		return isRecord(parsed) ? parsed : {};
 	} catch (err) {
 		if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return {};
+		process.stderr.write(`[gui-host] failed to read JSON ${filePath}: ${err instanceof Error ? err.message : String(err)}\n`);
 		return {};
 	}
 }
 
-async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
+export async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
 	await fsp.mkdir(dirname(filePath), { recursive: true });
 	const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-	await fsp.writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-	await fsp.rename(tmp, filePath);
+	const payload = `${JSON.stringify(value, null, 2)}\n`;
+	try {
+		await fsp.writeFile(tmp, payload, "utf8");
+		for (let attempt = 0; ; attempt++) {
+			try {
+				await fsp.rename(tmp, filePath);
+				return;
+			} catch (err) {
+				const code = (err as NodeJS.ErrnoException)?.code;
+				if (code && TRANSIENT_RENAME_CODES.has(code) && attempt < 3) {
+					await new Promise((res) => setTimeout(res, 25 * (1 << attempt)));
+					continue;
+				}
+				throw err;
+			}
+		}
+	} catch (err) {
+		await fsp.unlink(tmp).catch(() => undefined);
+		throw err;
+	}
 }
 
 function asPositiveInt(value: unknown, fallback: number): number {
@@ -172,6 +215,9 @@ export function validateProviderId(value: unknown): string {
 	if (/[\r\n\0]/.test(id)) {
 		throw new BridgeError("invalid_params", "providerId must not contain newlines");
 	}
+	if (FORBIDDEN_OBJECT_KEYS.has(id)) {
+		throw new BridgeError("invalid_params", `providerId "${id}" is reserved`);
+	}
 	return id;
 }
 
@@ -208,9 +254,6 @@ export function upsertProvider(
 			api,
 			models,
 		};
-		if (baseUrl) {
-			(providersMap[providerId] as Record<string, unknown>).baseUrl = baseUrl;
-		}
 		await writeJsonAtomic(modelsPath, { ...modelsDoc, providers: providersMap });
 
 		const settings = await readSettingsRecord();
@@ -478,9 +521,11 @@ export async function fetchRemoteModels(
 		if (!res.ok) {
 			let detail = text.slice(0, 300);
 			try {
-				const parsed = JSON.parse(text) as Record<string, unknown>;
-				const errObj = isRecord(parsed.error) ? parsed.error : parsed;
-				if (typeof errObj.message === "string") detail = errObj.message;
+				const parsed: unknown = JSON.parse(text);
+				if (isRecord(parsed)) {
+					const errObj = isRecord(parsed.error) ? parsed.error : parsed;
+					if (typeof errObj.message === "string") detail = errObj.message;
+				}
 			} catch { /* non-json body */ }
 			const msg = `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}${detail ? `: ${detail}` : ""}`;
 			return { ok: false, status: res.status, error: msg, models: [] };

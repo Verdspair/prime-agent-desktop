@@ -42,7 +42,6 @@ use gpui_kit::{
     prelude::*,
     AnyElement, Context, Entity, FontWeight, SharedString, Window, div, px, transparent_black,
 };
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::input::{
     Enter, Escape, MoveDown, MoveUp, Textarea, TextareaState,
 };
@@ -377,10 +376,12 @@ pub fn set_rendering_composer_target(leaf_id: &str, agent_idx: usize) {
     RENDERING_COMPOSER_LEAF.with(|l| *l.borrow_mut() = Some((leaf_id.to_string(), agent_idx)));
 }
 
+#[allow(dead_code)]
 pub fn is_model_dropdown_owner(leaf_id: &str) -> bool {
     MODEL_DROPDOWN_LEAF.with(|l| l.borrow().as_deref() == Some(leaf_id))
 }
 
+#[allow(dead_code)]
 pub fn has_model_dropdown_owner() -> bool {
     MODEL_DROPDOWN_LEAF.with(|l| l.borrow().is_some())
 }
@@ -576,22 +577,6 @@ fn reset_slash_menu_for(leaf_id: &str) {
     SLASH_MENU_DISMISSED_FOR.with(|m| { m.borrow_mut().insert(leaf_id.to_string(), None); });
 }
 
-/// Apply a chosen Slash command into the target leaf's input entity and update py_mode.
-fn choose_slash_command(
-    this: &mut crate::state::PrimeAgentApp,
-    window: &mut Window,
-    cx: &mut Context<crate::state::PrimeAgentApp>,
-    command_name: &str,
-) {
-    let leaf_id = RENDERING_COMPOSER_LEAF.with(|l| l.borrow().as_ref().map(|(id, _)| id.clone()))
-        .or_else(|| Some(this.active_conversation_leaf_id()));
-    let input = match leaf_id {
-        Some(id) if !id.is_empty() => input_entity_for_leaf(&id, this.focus_agent_idx, &this.composer, cx),
-        _ => this.composer.input.clone(),
-    };
-    choose_slash_command_on(this, input, window, cx, command_name);
-}
-
 fn choose_slash_command_for(
     this: &mut crate::state::PrimeAgentApp,
     input: &Entity<TextareaState>,
@@ -731,7 +716,7 @@ pub fn is_model_dropdown_open_for(leaf_id: &str) -> bool {
         None => is_focused_or_default_leaf(leaf_id),
     }
 }
-fn is_focused_or_default_leaf(leaf_id: &str) -> bool { true }
+fn is_focused_or_default_leaf(_leaf_id: &str) -> bool { true }
 pub fn render_composer(
     p: &ThemePalette,
     props: &ComposerProps,
@@ -1006,7 +991,7 @@ pub fn render_composer(
                         .rounded(px(4.))
                         .hover(move |s| s.bg(ctx_pill_hover_bg))
                         .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Context details").build(w, cx))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|_this, _, _, cx| {
                             cx.stop_propagation();
                             crate::components::context_card::push_context_card_action(crate::components::context_card::ContextCardAction::ToggleOpen);
                             cx.notify();
@@ -1139,7 +1124,6 @@ pub fn render_composer(
 
     let send_leaf_c = props.leaf_id.clone();
     let send_agent_c = props.agent_idx;
-    let stop_agent_c = props.agent_idx;
     let send_btn = if props.is_running {
         let stop_hover_bg = p.c(&p.bg_hover);
         div()
@@ -1320,6 +1304,8 @@ pub fn render_composer(
             if let Some((_, entries)) = slash_matches(&text) {
                 if menu_is_open_for_leaf(&esc_leaf_id, &text, &entries) {
                     dismiss_slash_menu_for(&esc_leaf_id, &text);
+                    cx.notify();
+                    cx.stop_propagation();
                     handled = true;
                 }
             }
@@ -1348,7 +1334,7 @@ pub fn render_composer(
         }));
 
     let mut card_shell = div().w_full().relative().flex().flex_col().child(card);
-    let mut queue_above_card = true;
+    let queue_above_card = true;
     let _ = queue_above_card;
 
     if is_menu_open {

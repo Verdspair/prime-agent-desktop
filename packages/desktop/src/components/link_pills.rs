@@ -268,11 +268,9 @@ fn host_without_www(url: &str) -> (String, Vec<String>, bool) {
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
-    } else {
-        None
-    }
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
 }
 
 fn strip_dot_git(seg: &str) -> &str {
@@ -672,15 +670,14 @@ pub(crate) fn repair_link_nodes(nodes: &mut Vec<Node>) {
         let mut wrap_em = false;
         if i > 0 {
             if let Some(prev_text) = last_text_mut(&mut nodes[i - 1]) {
-                let trimmed_end = prev_text.value.trim_end_matches(' ').to_string();
+                let trimmed_end_len = prev_text.value.trim_end_matches(' ').len();
+                let trimmed_end = &prev_text.value[..trimmed_end_len];
                 if trimmed_end.ends_with("**") && tail.starts_with("**") {
-                    let cut = prev_text.value.len() - 2;
-                    prev_text.value.truncate(cut);
+                    prev_text.value.truncate(trimmed_end_len - 2);
                     tail = tail[2..].to_string();
                     wrap_strong = true;
                 } else if trimmed_end.ends_with('*') && !trimmed_end.ends_with("***") && tail.starts_with('*') {
-                    let cut = prev_text.value.len() - 1;
-                    prev_text.value.truncate(cut);
+                    prev_text.value.truncate(trimmed_end_len - 1);
                     tail = tail[1..].to_string();
                     wrap_em = true;
                 }

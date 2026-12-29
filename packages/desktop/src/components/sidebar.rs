@@ -165,16 +165,12 @@ fn norm_path_key(path: &str) -> String {
     }
 }
 
-/// Build parent->children index for inactive saved sessions within one project (by normalized path / id).
+/// Build parent->children index for inactive saved sessions within one project (by normalized path).
 fn build_saved_children_map(items: &[SavedSessionItem]) -> Vec<Vec<usize>> {
     let n = items.len();
     let mut by_path: HashMap<String, usize> = HashMap::with_capacity(n);
-    let mut by_id: HashMap<String, usize> = HashMap::with_capacity(n);
     for (i, it) in items.iter().enumerate() {
         by_path.insert(norm_path_key(&it.path), i);
-        if !it.id.is_empty() {
-            by_id.entry(it.id.clone()).or_insert(i);
-        }
     }
     let mut map = vec![Vec::new(); n];
     for i in 0..n {
@@ -189,6 +185,19 @@ fn build_saved_children_map(items: &[SavedSessionItem]) -> Vec<Vec<usize>> {
         }
     }
     map
+}
+
+/// Extend ancestor continuation flags for child rows, capped at `MAX_INDENT_DEPTH`.
+fn extend_ancestor_flags(anc: &[bool], depth: usize, is_last: bool) -> Vec<bool> {
+    let mut child_anc = anc.to_vec();
+    if depth >= 1 {
+        child_anc.push(!is_last);
+    }
+    if child_anc.len() > MAX_INDENT_DEPTH {
+        let excess = child_anc.len() - MAX_INDENT_DEPTH;
+        child_anc.drain(..excess);
+    }
+    child_anc
 }
 
 /// Stable key for subagent expand/collapse persistence across poll refreshes.
@@ -718,13 +727,7 @@ impl TopologyIndex {
                 });
             }
 
-            let mut child_anc = anc.clone();
-            if depth >= 1 {
-                child_anc.push(!is_last);
-            }
-            while child_anc.len() > MAX_INDENT_DEPTH {
-                child_anc.remove(0);
-            }
+            let child_anc = extend_ancestor_flags(&anc, depth, is_last);
 
             for (pos, ch) in children.into_iter().enumerate().rev() {
                 stack.push((
@@ -1194,6 +1197,7 @@ thread_local! {
 
 /// Host pump hook: returns (and clears) the pending loading notice for a saved session that
 /// is not yet present in `app.sessions`. Used to render a loading pane or overlay without blocking.
+#[allow(dead_code)]
 pub fn take_optimistic_saved_open_notice() -> Option<OptimisticSavedOpenNotice> {
     OPTIMISTIC_SAVED_OPEN_NOTICE.with(|n| n.borrow_mut().take())
 }
@@ -1213,6 +1217,7 @@ fn open_saved_session_path(this: &mut PrimeAgentApp, path: &str, cx: &mut Contex
 
 /// Click handler for sessions already in `app.sessions` (active or inactive).
 /// Same-frame optimistic highlight + main-pane switch + loading placeholder, async wake in background.
+#[allow(dead_code)]
 pub fn click_session_optimistic(app: &mut PrimeAgentApp, idx: usize, cx: &mut Context<PrimeAgentApp>) {
     click_session_optimistic_with(app, idx, false, cx);
 }
@@ -1683,13 +1688,7 @@ fn push_saved_subtree(
         if !expanded || child_count == 0 {
             continue;
         }
-        let mut child_anc = anc_flags.clone();
-        if d >= 1 {
-            child_anc.push(!last_sib);
-        }
-        while child_anc.len() > MAX_INDENT_DEPTH {
-            child_anc.remove(0);
-        }
+        let child_anc = extend_ancestor_flags(&anc_flags, d, last_sib);
         let total = child_count;
         for (pos, ch) in children_map[cur].iter().copied().enumerate().rev() {
             stack.push((ch, d + 1, child_anc.clone(), pos + 1 == total, total, true));
@@ -1883,8 +1882,12 @@ fn solve_menu_position(
     window_w: f32,
     window_h: f32,
 ) -> (f32, f32) {
-    let win_w = window_w.max(1.0);
-    let win_h = window_h.max(1.0);
+    let mouse_x = if mouse_x.is_finite() { mouse_x } else { MENU_MARGIN };
+    let mouse_y = if mouse_y.is_finite() { mouse_y } else { MENU_MIN_TOP };
+    let menu_w = if menu_w.is_finite() { menu_w.max(0.0) } else { 0.0 };
+    let menu_h = if menu_h.is_finite() { menu_h.max(0.0) } else { 0.0 };
+    let win_w = if window_w.is_finite() { window_w.max(1.0) } else { 1.0 };
+    let win_h = if window_h.is_finite() { window_h.max(1.0) } else { 1.0 };
     let top_limit = MENU_MIN_TOP.min(win_h);
     let bottom_limit = (win_h - MENU_MARGIN).max(top_limit);
     let right_limit = (win_w - MENU_MARGIN).max(MENU_MARGIN.min(win_w));
@@ -2660,13 +2663,17 @@ fn rich_preview_tip_fn(info: RowPreviewInfo, p: &ThemePalette) -> impl Fn(&mut W
     }
 }
 
+fn format_context_pct_metric(pct: Option<u32>) -> String {
+    match pct {
+        Some(v) => format!("{}%", v),
+        None => "--%".to_string(),
+    }
+}
+
 fn metric_label_for_active(s: &SessionMeta, m: crate::components::sidebar_prefs::SidebarMetric, focused_cost: Option<f64>) -> String {
     use crate::components::sidebar_prefs as prefs;
     match m {
-        prefs::SidebarMetric::Context => match s.ctx_percent {
-            Some(pct) => format!("{}%", pct),
-            None => "--%".to_string(),
-        },
+        prefs::SidebarMetric::Context => format_context_pct_metric(s.ctx_percent),
         prefs::SidebarMetric::Cost => prefs::format_cost_label(s.cost.or(focused_cost)),
         prefs::SidebarMetric::Age => s.age_label.clone(),
         prefs::SidebarMetric::ModelShort => prefs::model_short_label(&s.model),
@@ -2676,10 +2683,7 @@ fn metric_label_for_active(s: &SessionMeta, m: crate::components::sidebar_prefs:
 fn metric_label_for_saved(item: &SavedSessionItem, m: crate::components::sidebar_prefs::SidebarMetric, _context_window_hint: Option<f64>) -> String {
     use crate::components::sidebar_prefs as prefs;
     match m {
-        prefs::SidebarMetric::Context => match item.context_percent {
-            Some(pct) => format!("{}%", pct),
-            None => "--%".to_string(),
-        },
+        prefs::SidebarMetric::Context => format_context_pct_metric(item.context_percent),
         prefs::SidebarMetric::Cost => prefs::format_cost_label(item.cost),
         prefs::SidebarMetric::Age => prefs::age_label_from_timestamps(item.created_ms, item.modified_ms, false, prefs::now_epoch_ms()),
         prefs::SidebarMetric::ModelShort => prefs::model_short_label(&item.model),
@@ -4635,6 +4639,18 @@ mod tests {
         assert_eq!(map[0], vec![1, 2]);
         assert!(map[1].is_empty());
         assert!(map[3].is_empty(), "unknown parent stays top-level (not lost)");
+    }
+
+    #[test]
+    fn solve_menu_position_guards_nan_and_ancestor_flags_cap_depth() {
+        let (x, y) = solve_menu_position(f32::NAN, f32::INFINITY, f32::NAN, 120.0, f32::NAN, 0.0);
+        assert!(x.is_finite() && y.is_finite());
+
+        let mut anc = Vec::new();
+        for d in 1..=(MAX_INDENT_DEPTH + 4) {
+            anc = extend_ancestor_flags(&anc, d, false);
+        }
+        assert_eq!(anc.len(), MAX_INDENT_DEPTH);
     }
 }
 

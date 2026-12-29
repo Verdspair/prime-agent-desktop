@@ -660,6 +660,7 @@ fn render_pill_inner(
 
 /// Legacy standalone pill bound to global `app.verbosity` (used by legacy probes).
 
+#[allow(dead_code)]
 pub fn verbosity_pill(
 
     p: &ThemePalette,

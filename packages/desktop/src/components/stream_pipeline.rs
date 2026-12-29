@@ -13,6 +13,8 @@
 //! - `apply_batch` and `FrameCoalescer` coalesce many token deltas arriving inside one
 //!   16-33 ms frame budget into a single `push_str` and single `revision` bump per target.
 
+#![allow(dead_code)]
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -798,12 +800,11 @@ impl<V> RevisionCache<V> {
             && self.block_id == block_id
             && self.revision == revision;
         if !hit {
-            let v = compute();
             self.block_id = block_id;
             self.revision = revision;
-            self.value = Some(v);
+            self.value = None;
         }
-        self.value.as_ref().expect("revision cache populated")
+        self.value.get_or_insert_with(compute)
     }
 }
 

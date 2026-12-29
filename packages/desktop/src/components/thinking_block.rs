@@ -34,6 +34,7 @@ pub fn thinking_block_is_open(key: &str, default_open: bool) -> bool {
 }
 
 /// Reset all interactive open overrides (e.g. on session switch if desired).
+#[allow(dead_code)]
 pub fn clear_thinking_block_overrides() {
     THINKING_OPEN.with(|m| m.borrow_mut().clear());
 }
@@ -187,14 +188,13 @@ pub fn thinking_block(
 #[cfg(all(test, feature = "test-support"))]
 mod thinking_click_tests {
     use super::*;
-    use gpui_kit::prelude::*;
     use gpui_kit::{px, size, TestAppContext};
 
     struct ThinkProbe {
         app_ent: gpui_kit::Entity<PrimeAgentApp>,
     }
     impl Render for ThinkProbe {
-        fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut Context<Self>) -> AnyElement {
+        fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut Context<Self>) -> impl IntoElement {
             self.app_ent.update(cx, |app, acx| {
                 let p = app.theme().clone();
                 div()
@@ -239,6 +239,7 @@ mod thinking_click_tests {
 
 /// Alias of [`thinking_block`] with identical signature (explicit default-open
 /// state for callers wiring `Verbosity::thinking_default_open()`).
+#[allow(dead_code)]
 pub fn thinking_block_with_state(
     key: &str,
     text: &str,

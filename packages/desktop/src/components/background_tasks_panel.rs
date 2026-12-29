@@ -377,11 +377,11 @@ pub fn job_schedule_label(job: &Value) -> String {
             return expr.to_string();
         }
         if let Some(ms) = sched.get("intervalMs").and_then(Value::as_u64) {
-            return format!("every {}s", (ms + 999) / 1000);
+            return format!("every {}s", ms.saturating_add(999) / 1000);
         }
     }
     if let Some(ms) = job.get("intervalMs").and_then(Value::as_u64) {
-        return format!("every {}s", (ms + 999) / 1000);
+        return format!("every {}s", ms.saturating_add(999) / 1000);
     }
     if let Some(cron) = job
         .get("cron")
@@ -924,45 +924,65 @@ fn bg_window_more_notice(
         .child(label)
 }
 
+#[inline]
+fn hash_u64_mix(h: &mut u64, v: u64) {
+    *h ^= v;
+    *h = h.wrapping_mul(0x100000001b3);
+}
+
+#[inline]
+fn hash_str_mix(h: &mut u64, s: &str) {
+    for &b in s.as_bytes() {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+    hash_u64_mix(h, 0xff);
+}
+
 fn scheduled_rows_signature(app: &PrimeAgentApp) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
-    let mut feed = |v: u64| { h ^= v; h = h.wrapping_mul(0x100000001b3); };
-    feed(app.heartbeat_jobs.len() as u64);
-    feed(app.heartbeat_items.len() as u64);
+    hash_u64_mix(&mut h, app.heartbeat_jobs.len() as u64);
+    hash_u64_mix(&mut h, app.heartbeat_items.len() as u64);
     let mut job_keys: Vec<&String> = app.heartbeat_jobs.keys().collect();
     job_keys.sort();
     for k in job_keys {
         let j = &app.heartbeat_jobs[k];
-        feed(k.len() as u64);
-        feed(j.get("label").and_then(Value::as_str).unwrap_or("").len() as u64);
-        feed(j.get("prompt").and_then(Value::as_str).unwrap_or("").len() as u64);
-        feed(j.get("enabled").and_then(Value::as_bool).unwrap_or(true) as u64);
-        feed(j.get("status").and_then(Value::as_str).unwrap_or("").len() as u64);
-        feed(j.get("nextRunAt").and_then(Value::as_str).unwrap_or("").len() as u64);
+        hash_str_mix(&mut h, k);
+        hash_str_mix(&mut h, j.get("label").and_then(Value::as_str).unwrap_or(""));
+        hash_str_mix(&mut h, j.get("prompt").and_then(Value::as_str).unwrap_or(""));
+        hash_u64_mix(&mut h, j.get("enabled").and_then(Value::as_bool).unwrap_or(true) as u64);
+        hash_u64_mix(&mut h, j.get("paused").and_then(Value::as_bool).unwrap_or(false) as u64);
+        hash_str_mix(&mut h, j.get("status").and_then(Value::as_str).unwrap_or(""));
+        hash_str_mix(&mut h, j.get("source").and_then(Value::as_str).unwrap_or(""));
+        hash_str_mix(&mut h, j.get("nextRunAt").and_then(Value::as_str).unwrap_or(""));
+        hash_str_mix(&mut h, j.get("lastRunAt").and_then(Value::as_str).unwrap_or(""));
+        hash_str_mix(&mut h, j.get("lastStatus").and_then(Value::as_str).unwrap_or(""));
+        hash_str_mix(&mut h, &job_schedule_label(j));
     }
     for it in &app.heartbeat_items {
-        feed(it.id.len() as u64);
-        feed(it.label.len() as u64);
-        feed(it.enabled as u64);
-        feed(it.interval_label.len() as u64);
-        feed(it.next_run_label.len() as u64);
+        hash_str_mix(&mut h, &it.id);
+        hash_str_mix(&mut h, &it.label);
+        hash_u64_mix(&mut h, it.enabled as u64);
+        hash_str_mix(&mut h, &it.interval_label);
+        hash_str_mix(&mut h, &it.next_run_label);
     }
     h
 }
 
 fn running_rows_signature(app: &PrimeAgentApp) -> u64 {
     let mut h: u64 = 0x9e3779b97f4a7c15;
-    let mut feed = |v: u64| { h ^= v; h = h.wrapping_mul(0x100000001b3); };
-    for (idx, s) in app.sessions.iter().enumerate() {
-        let _ = idx;
-        feed(s.blocks.len() as u64);
-        feed(match s.status { AgentStatus::Running => 1, AgentStatus::Idle => 2, AgentStatus::Inactive => 3 });
-        feed(s.name.len() as u64);
-        for b in s.blocks.iter().rev().take(4) {
+    for s in &app.sessions {
+        hash_u64_mix(&mut h, s.blocks.len() as u64);
+        hash_u64_mix(&mut h, match s.status { AgentStatus::Running => 1, AgentStatus::Idle => 2, AgentStatus::Inactive => 3 });
+        hash_str_mix(&mut h, &s.name);
+        for (bi, b) in s.blocks.iter().enumerate() {
             if let Block::CodeCell { status, code, internal_tools, .. } = b {
-                feed(if status == "running" { 10 } else { 20 });
-                feed(code.len() as u64);
-                feed(internal_tools.len() as u64);
+                if status == "running" {
+                    hash_u64_mix(&mut h, bi as u64);
+                    hash_str_mix(&mut h, status);
+                    hash_str_mix(&mut h, code);
+                    hash_u64_mix(&mut h, internal_tools.len() as u64);
+                }
             }
         }
     }
@@ -1989,6 +2009,18 @@ mod bg_perf_tests {
             k
         };
         assert_eq!(keys_sorted.len(), 500);
+    }
+
+    #[test]
+    fn scheduled_signature_distinguishes_same_length_updates_and_overflow_safe_interval() {
+        let mut h1 = 0xcbf29ce484222325u64;
+        hash_str_mix(&mut h1, "2026-12-29T23:05:00Z");
+        let mut h2 = 0xcbf29ce484222325u64;
+        hash_str_mix(&mut h2, "2026-12-29T23:10:00Z");
+        assert_ne!(h1, h2, "same-length timestamp updates must invalidate scheduled cache");
+
+        let huge_job = json!({ "intervalMs": u64::MAX });
+        assert_eq!(job_schedule_label(&huge_job), format!("every {}s", u64::MAX / 1000));
     }
 
     struct BgHost {

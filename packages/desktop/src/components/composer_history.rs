@@ -49,6 +49,7 @@ pub(crate) fn active_history_status(leaf_id: &str) -> Option<(usize, usize)> {
     HISTORY_BROWSE.with(|m| m.borrow().get(leaf_id).map(|st| (st.cursor_idx, st.total_len)))
 }
 
+#[allow(dead_code)]
 pub(crate) fn is_browsing_history(leaf_id: &str) -> bool {
     HISTORY_BROWSE.with(|m| m.borrow().contains_key(leaf_id))
 }
@@ -90,8 +91,11 @@ pub(crate) fn history_step_up(
     match prev_state {
         Some(mut st) => {
             st.total_len = entries.len();
-            // In history browsing mode: Up always moves to an older entry (clamped at oldest).
-            if st.cursor_idx > 0 {
+            // In history browsing mode: Up always moves to an older entry (clamped within bounds
+            // even if `entries` shrank after a session switch or compaction).
+            if st.cursor_idx >= entries.len() {
+                st.cursor_idx = entries.len() - 1;
+            } else if st.cursor_idx > 0 {
                 st.cursor_idx -= 1;
             }
             let chosen = entries[st.cursor_idx].clone();
@@ -133,13 +137,14 @@ pub(crate) fn history_step_down(leaf_id: &str, entries: &[String]) -> Option<(St
         clear_history_browse(leaf_id);
         return Some((prev_state.draft_before, true));
     }
-    if prev_state.cursor_idx + 1 < entries.len() {
-        let next_idx = prev_state.cursor_idx + 1;
+    let next_idx = prev_state.cursor_idx.saturating_add(1);
+    if next_idx < entries.len() {
         let chosen = entries[next_idx].clone();
         HISTORY_BROWSE.with(|m| {
             let mut map = m.borrow_mut();
             if let Some(st) = map.get_mut(leaf_id) {
                 st.cursor_idx = next_idx;
+                st.total_len = entries.len();
                 st.last_applied_text = chosen.clone();
             }
         });
@@ -159,12 +164,13 @@ pub(crate) fn cancel_history_browse(leaf_id: &str) -> Option<String> {
 
 /// Compute whether a text cursor offset (UTF-8 byte index) is on the first line.
 pub(crate) fn cursor_is_on_first_line(text: &str, cursor_byte_offset: usize) -> bool {
-    let clamped = cursor_byte_offset.min(text.len());
-    // Guard char boundary: slice with `.get()` never panics on mid-codepoint offsets.
-    match text.get(..clamped) {
-        Some(prefix) => !prefix.contains('\n'),
-        None => true,
+    let mut clamped = cursor_byte_offset.min(text.len());
+    // Floor to the nearest valid UTF-8 char boundary so mid-codepoint offsets on later lines
+    // still accurately detect preceding newlines without panicking.
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
     }
+    !text[..clamped].contains('\n')
 }
 
 #[cfg(test)]
@@ -250,5 +256,33 @@ mod tests {
         assert!(cursor_is_on_first_line(text, 4)); // mid-codepoint -> safe fallback
         assert!(!cursor_is_on_first_line(text, 16)); // after newline
         assert!(!cursor_is_on_first_line(text, 999)); // past end clamps
+    }
+
+    #[test]
+    fn history_step_up_clamps_when_entries_shrink() {
+        let leaf = "test-leaf-shrink";
+        clear_history_browse(leaf);
+        let big: Vec<String> = (0..6).map(|i| format!("msg-{i}")).collect();
+        let (t1, idx1) = history_step_up(leaf, &big, "draft", true).unwrap();
+        assert_eq!(t1, "msg-5");
+        assert_eq!(idx1, 5);
+        // Simulate session compaction shrinking entries to 2 items.
+        let small = vec!["only-0".to_string(), "only-1".to_string()];
+        let (t2, idx2) = history_step_up(leaf, &small, "", true).unwrap();
+        assert_eq!(idx2, 1);
+        assert_eq!(t2, "only-1");
+        clear_history_browse(leaf);
+    }
+
+    #[test]
+    fn cursor_first_line_handles_mid_utf8_codepoint_offsets() {
+        let text = "第一行\n第二行";
+        let nl = text.find('\n').unwrap();
+        // Mid-codepoint inside '第' on line 1 -> still first line
+        assert!(cursor_is_on_first_line(text, 1));
+        assert!(cursor_is_on_first_line(text, nl));
+        // Mid-codepoint inside '第' on line 2 -> NOT first line!
+        assert!(!cursor_is_on_first_line(text, nl + 2));
+        assert!(!cursor_is_on_first_line(text, text.len() + 50));
     }
 }

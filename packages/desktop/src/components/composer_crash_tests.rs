@@ -1,7 +1,7 @@
 #![cfg(feature = "test-support")]
 
 use super::{
-    cached_leaf_input, input_entity_for_leaf, render_composer, ComposerProps, ComposerState,
+    cached_leaf_input, input_entity_for_leaf, render_composer, ComposerProps,
 };
 use crate::mock::{AgentRole, AgentSessionData, AgentStatus};
 use crate::state::{PaneType, PrimeAgentApp, TileNode};
@@ -150,7 +150,7 @@ fn composer_beside_two_panes_never_share_focus_entity(cx: &mut TestAppContext) {
 
     // Non-primary leaf is in per-window cache and in app.composer_inputs
     cx.run_until_parked();
-    let cached_b = app_entity.update(cx, |a, cx| cached_leaf_input("beside-b").or_else(|| a.composer_inputs.get("beside-b").cloned()));
+    let cached_b = app_entity.update(cx, |a, _cx| cached_leaf_input("beside-b").or_else(|| a.composer_inputs.get("beside-b").cloned()));
     assert!(cached_b.is_some(), "secondary leaf entity should be cached");
 }
 

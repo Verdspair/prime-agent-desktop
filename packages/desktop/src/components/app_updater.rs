@@ -266,6 +266,21 @@ fn normalize_sha256(s: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn validate_https_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") || trimmed.len() <= "https://".len() {
+        return Err(format!("Refusing non-HTTPS update URL `{trimmed}`"));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Refusing update URL containing whitespace or control characters".to_string());
+    }
+    Ok(())
+}
+
 /// Parse a fixed-name `latest.json` manifest.
 pub fn parse_latest_json(text: &str) -> Result<LatestReleaseInfo, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("Invalid latest.json: {e}"))?;
@@ -274,10 +289,11 @@ pub fn parse_latest_json(text: &str) -> Result<LatestReleaseInfo, String> {
         .and_then(|x| x.as_str())
         .or_else(|| v.get("tag").and_then(|x| x.as_str()))
         .ok_or_else(|| "latest.json is missing `version`".to_string())?;
-    let version = raw_ver.trim().trim_start_matches('v').to_string();
-    if parse_desktop_version(&version).is_none() {
-        return Err(format!("latest.json has unparseable version `{version}`"));
+    let trimmed_ver = raw_ver.trim();
+    if parse_desktop_version(trimmed_ver).is_none() {
+        return Err(format!("latest.json has unparseable version `{trimmed_ver}`"));
     }
+    let version = trimmed_ver.strip_prefix('v').unwrap_or(trimmed_ver).to_string();
     let tag = v
         .get("tag")
         .and_then(|x| x.as_str())
@@ -290,11 +306,17 @@ pub fn parse_latest_json(text: &str) -> Result<LatestReleaseInfo, String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "latest.json is missing `url`".to_string())?;
-    let sha256 = v
+    validate_https_url(&url)?;
+    let sha256 = match v
         .get("sha256")
         .and_then(|x| x.as_str())
         .map(normalize_sha256)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+    {
+        Some(h) if is_valid_sha256_hex(&h) => Some(h),
+        Some(bad) => return Err(format!("latest.json has invalid sha256 `{bad}`")),
+        None => None,
+    };
     Ok(LatestReleaseInfo {
         version,
         tag,
@@ -313,7 +335,7 @@ pub fn parse_github_release_latest(text: &str) -> Result<LatestReleaseInfo, Stri
         .and_then(|x| x.as_str())
         .ok_or_else(|| "GitHub release JSON is missing `tag_name`".to_string())?;
     let tag = raw_tag.trim().to_string();
-    let version = tag.trim_start_matches('v').to_string();
+    let version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
     if parse_desktop_version(&version).is_none() {
         return Err(format!("Release tag `{tag}` is not a valid desktop version"));
     }
@@ -357,6 +379,7 @@ pub fn parse_github_release_latest(text: &str) -> Result<LatestReleaseInfo, Stri
             "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{tag}/prime-agent-desktop-{version}-win-x64.zip"
         )
     });
+    validate_https_url(&url)?;
     let notes: String = v
         .get("body")
         .and_then(|x| x.as_str())
@@ -385,7 +408,7 @@ pub fn tag_from_release_redirect_url(effective_url: &str) -> Option<String> {
     if tag.is_empty() {
         return None;
     }
-    let ver = tag.trim_start_matches('v');
+    let ver = tag.strip_prefix('v').unwrap_or(tag);
     if parse_desktop_version(ver).is_none() {
         return None;
     }
@@ -396,7 +419,7 @@ pub fn tag_from_release_redirect_url(effective_url: &str) -> Option<String> {
 /// are unavailable. Asset URLs on github.com are not subject to the REST API rate limit.
 pub fn release_info_for_tag(tag: &str) -> Result<LatestReleaseInfo, String> {
     let tag = tag.trim();
-    let version = tag.trim_start_matches('v').to_string();
+    let version = tag.strip_prefix('v').unwrap_or(tag).to_string();
     if parse_desktop_version(&version).is_none() {
         return Err(format!("Invalid release tag `{tag}`"));
     }
@@ -533,6 +556,7 @@ fn curl_fetch_text(url: &str, max_time_secs: u64) -> Result<String, String> {
         "User-Agent: prime-agent-desktop-updater",
         "-H",
         "Accept: application/json",
+        "--",
         url,
     ])
     .stdin(std::process::Stdio::null())
@@ -547,6 +571,7 @@ fn curl_fetch_text(url: &str, max_time_secs: u64) -> Result<String, String> {
 }
 
 fn curl_download_to(url: &str, dest: &Path, max_time_secs: u64) -> Result<(), String> {
+    validate_https_url(url)?;
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Could not create download folder: {e}"))?;
     }
@@ -567,12 +592,16 @@ fn curl_download_to(url: &str, dest: &Path, max_time_secs: u64) -> Result<(), St
         "-o",
     ])
     .arg(&part)
+    .arg("--")
     .arg(url)
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::null())
     .stderr(std::process::Stdio::piped());
     apply_no_window(&mut cmd);
-    let out = cmd.output().map_err(|e| format!("Could not launch curl.exe download: {e}"))?;
+    let out = cmd.output().map_err(|e| {
+        let _ = fs::remove_file(&part);
+        format!("Could not launch curl.exe download: {e}")
+    })?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let _ = fs::remove_file(&part);
@@ -582,7 +611,14 @@ fn curl_download_to(url: &str, dest: &Path, max_time_secs: u64) -> Result<(), St
             err.trim().chars().take(240).collect::<String>()
         ));
     }
-    fs::rename(&part, dest).map_err(|e| format!("Could not save downloaded zip: {e}"))
+    // Windows fs::rename fails if destination already exists from a prior failed run.
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    fs::rename(&part, dest).map_err(|e| {
+        let _ = fs::remove_file(&part);
+        format!("Could not save downloaded zip: {e}")
+    })
 }
 
 fn compute_sha256(file: &Path) -> Result<String, String> {
@@ -627,7 +663,17 @@ fn verify_sha256(file: &Path, expected: Option<&str>) -> Result<(), String> {
     let Some(exp) = expected.map(normalize_sha256).filter(|s| !s.is_empty()) else {
         return Ok(());
     };
-    let actual = compute_sha256(file)?;
+    if !is_valid_sha256_hex(&exp) {
+        let _ = fs::remove_file(file);
+        return Err(format!("Invalid expected SHA-256 digest `{exp}`"));
+    }
+    let actual = match compute_sha256(file) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = fs::remove_file(file);
+            return Err(e);
+        }
+    };
     if actual != exp {
         let _ = fs::remove_file(file);
         return Err(format!(
@@ -644,7 +690,122 @@ fn ps_quote(s: &str) -> String {
 /// Extract the downloaded zip into `dest` without showing any console window.
 /// Primary: Windows built-in `C:\\Windows\\System32\\tar.exe` (bsdtar; reliable,
 /// supports long paths). Fallback: PowerShell `Expand-Archive`.
+/// Reject archive entry paths that could escape the extraction root (Zip-Slip).
+fn validate_zip_entry_path(entry: &str) -> Result<(), String> {
+    if entry.is_empty() {
+        return Err("Archive contains an empty entry path".to_string());
+    }
+    if entry.contains('\0') || entry.contains('\r') || entry.contains('\n') {
+        return Err("Archive contains an entry path with control characters".to_string());
+    }
+    if entry.starts_with('/') || entry.starts_with('\\') {
+        return Err(format!("Refusing absolute archive entry `{entry}`"));
+    }
+    let bytes = entry.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(format!("Refusing drive-qualified archive entry `{entry}`"));
+    }
+    for part in entry.split(['/', '\\']) {
+        if part == ".." {
+            return Err(format!("Refusing path-traversal archive entry `{entry}`"));
+        }
+        if part.contains(':') {
+            return Err(format!("Refusing archive entry with invalid colon `{entry}`"));
+        }
+    }
+    Ok(())
+}
+
+/// Inspect the ZIP Central Directory before extraction to reject Zip-Slip paths
+/// and Unix symbolic links without loading the archive payload into memory.
+fn validate_zip_archive_entries(zip: &Path) -> Result<usize, String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut f = fs::File::open(zip).map_err(|e| format!("Could not open downloaded zip: {e}"))?;
+    let file_len = f
+        .metadata()
+        .map_err(|e| format!("Could not stat downloaded zip: {e}"))?
+        .len();
+    if file_len < 22 {
+        return Err("Downloaded file is too small to be a valid ZIP archive".to_string());
+    }
+    let tail_len = file_len.min(65_535 + 22) as usize;
+    f.seek(SeekFrom::End(-(tail_len as i64)))
+        .map_err(|e| format!("Could not read ZIP directory: {e}"))?;
+    let mut tail = vec![0u8; tail_len];
+    f.read_exact(&mut tail)
+        .map_err(|e| format!("Could not read ZIP footer: {e}"))?;
+
+    let mut eocd_pos = None;
+    for pos in (0..=tail_len - 22).rev() {
+        if &tail[pos..pos + 4] == b"PK\x05\x06" {
+            let comment_len = u16::from_le_bytes([tail[pos + 20], tail[pos + 21]]) as usize;
+            if pos + 22 + comment_len == tail_len {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+    }
+    let pos = eocd_pos.ok_or_else(|| "Downloaded file is not a valid ZIP archive (missing EOCD)".to_string())?;
+    let total_entries = u16::from_le_bytes([tail[pos + 10], tail[pos + 11]]) as usize;
+    let cd_size = u32::from_le_bytes([tail[pos + 12], tail[pos + 13], tail[pos + 14], tail[pos + 15]]) as u64;
+    let cd_offset = u32::from_le_bytes([tail[pos + 16], tail[pos + 17], tail[pos + 18], tail[pos + 19]]) as u64;
+
+    if total_entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
+        return Err("Refusing unsupported ZIP64 archive".to_string());
+    }
+    const MAX_CD_BYTES: u64 = 32 * 1024 * 1024;
+    if cd_size > MAX_CD_BYTES || cd_offset.saturating_add(cd_size) > file_len {
+        return Err("Invalid ZIP central directory bounds".to_string());
+    }
+
+    f.seek(SeekFrom::Start(cd_offset))
+        .map_err(|e| format!("Could not seek to ZIP central directory: {e}"))?;
+    let mut cd = vec![0u8; cd_size as usize];
+    f.read_exact(&mut cd)
+        .map_err(|e| format!("Could not read ZIP central directory: {e}"))?;
+
+    let mut cursor = 0usize;
+    let mut count = 0usize;
+    while cursor + 46 <= cd.len() {
+        if &cd[cursor..cursor + 4] != b"PK\x01\x02" {
+            return Err("Corrupt ZIP central directory header".to_string());
+        }
+        let version_made_by = u16::from_le_bytes([cd[cursor + 4], cd[cursor + 5]]);
+        let fname_len = u16::from_le_bytes([cd[cursor + 28], cd[cursor + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd[cursor + 30], cd[cursor + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd[cursor + 32], cd[cursor + 33]]) as usize;
+        let ext_attrs = u32::from_le_bytes([
+            cd[cursor + 38],
+            cd[cursor + 39],
+            cd[cursor + 40],
+            cd[cursor + 41],
+        ]);
+        let name_start = cursor + 46;
+        let next_cursor = name_start
+            .saturating_add(fname_len)
+            .saturating_add(extra_len)
+            .saturating_add(comment_len);
+        if next_cursor > cd.len() {
+            return Err("Truncated ZIP central directory entry".to_string());
+        }
+        let name = String::from_utf8_lossy(&cd[name_start..name_start + fname_len]);
+        validate_zip_entry_path(&name)?;
+        // Reject Unix symbolic link entries (mode S_IFLNK = 0o120000).
+        if (version_made_by >> 8) == 3 && ((ext_attrs >> 16) & 0o170000) == 0o120000 {
+            return Err(format!("Refusing symbolic link archive entry `{name}`"));
+        }
+        cursor = next_cursor;
+        count += 1;
+    }
+    if count == 0 {
+        return Err("Downloaded ZIP archive is empty".to_string());
+    }
+    Ok(count)
+}
+
 fn expand_zip(zip: &Path, dest: &Path) -> Result<(), String> {
+    validate_zip_archive_entries(zip)?;
     if dest.exists() {
         let _ = fs::remove_dir_all(dest);
     }
@@ -675,8 +836,12 @@ fn expand_zip(zip: &Path, dest: &Path) -> Result<(), String> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
     apply_no_window(&mut cmd);
-    let out = cmd.output().map_err(|e| format!("Could not run Expand-Archive: {e}"))?;
+    let out = cmd.output().map_err(|e| {
+        let _ = fs::remove_dir_all(dest);
+        format!("Could not run Expand-Archive: {e}")
+    })?;
     if !out.status.success() {
+        let _ = fs::remove_dir_all(dest);
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("Could not unpack zip: {}", err.trim().chars().take(300).collect::<String>()));
     }
@@ -721,8 +886,8 @@ fn sanitize_version_for_path(v: &str) -> String {
 fn normalize_cmd_path(p: &Path) -> String {
     let s = p.to_string_lossy().replace('/', "\\");
     let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
-    // Remove embedded double quotes so paths cannot break out of quoted strings.
-    s.replace('"', "").trim_end_matches('\\').to_string()
+    // Remove embedded double quotes and newlines so paths cannot break out of quoted commands.
+    s.replace(['"', '\r', '\n'], "").trim_end_matches('\\').to_string()
 }
 
 /// Generate the external batch script that performs the swap after GUI exit.
@@ -925,6 +1090,7 @@ fn curl_effective_url(url: &str, max_time_secs: u64) -> Result<String, String> {
         &max_time_secs.to_string(),
         "-H",
         "User-Agent: prime-agent-desktop-updater",
+        "--",
         url,
     ])
     .stdin(std::process::Stdio::null())
@@ -943,15 +1109,20 @@ fn apply_check_result(info: LatestReleaseInfo, auto_download: bool) -> Option<La
     if is_newer_version(&cur, &info.version) {
         let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
         g.current_release = Some(info.clone());
-        // Keep already-downloaded newer staged build ready.
-        if !matches!(g.status, UpdateStatus::DownloadedReady { .. } | UpdateStatus::Downloading { .. }) {
+        // Keep already-downloaded staged build only if it is already >= the new candidate.
+        let keep_existing_staged = match &g.status {
+            UpdateStatus::Downloading { .. } => true,
+            UpdateStatus::DownloadedReady { version: ready_ver } => !is_newer_version(ready_ver, &info.version),
+            _ => false,
+        };
+        if !keep_existing_staged {
             g.status = UpdateStatus::Available {
                 version: info.version.clone(),
                 notes: info.notes.clone(),
             };
         }
         let start_dl = auto_download
-            && !matches!(g.status, UpdateStatus::DownloadedReady { .. } | UpdateStatus::Downloading { .. })
+            && !keep_existing_staged
             && !DOWNLOAD_IN_FLIGHT.load(Ordering::SeqCst);
         if start_dl {
             return Some(info);
@@ -995,7 +1166,7 @@ pub fn check_for_updates_now(manual: bool, _cx: &mut App) {
 
     set_status(UpdateStatus::Checking);
 
-    let _ = std::thread::Builder::new()
+    if let Err(e) = std::thread::Builder::new()
         .name("pa-updater-check".into())
         .spawn(move || {
             let res = fetch_release_metadata();
@@ -1012,7 +1183,11 @@ pub fn check_for_updates_now(manual: bool, _cx: &mut App) {
                     set_status(UpdateStatus::Error(e));
                 }
             }
-        });
+        })
+    {
+        CHECK_IN_FLIGHT.store(false, Ordering::SeqCst);
+        set_status(UpdateStatus::Error(format!("Could not start update check thread: {e}")));
+    }
 }
 
 fn run_download_worker(release: LatestReleaseInfo) {
@@ -1029,11 +1204,25 @@ fn run_download_worker(release: LatestReleaseInfo) {
         fs::create_dir_all(&root).map_err(|e| format!("Cannot create update cache directory: {e}"))?;
         let safe_ver = sanitize_version_for_path(&ver);
         let zip_path = root.join(format!("{safe_ver}.zip"));
-        curl_download_to(&release.url, &zip_path, 600)?;
-        verify_sha256(&zip_path, release.sha256.as_deref())?;
         let extract_dir = root.join(format!("extracted-{safe_ver}"));
-        expand_zip(&zip_path, &extract_dir)?;
-        let bundle_root = locate_extracted_bundle_root(&extract_dir)?;
+        curl_download_to(&release.url, &zip_path, 600)?;
+        if let Err(e) = verify_sha256(&zip_path, release.sha256.as_deref()) {
+            let _ = fs::remove_file(&zip_path);
+            return Err(e);
+        }
+        if let Err(e) = expand_zip(&zip_path, &extract_dir) {
+            let _ = fs::remove_file(&zip_path);
+            let _ = fs::remove_dir_all(&extract_dir);
+            return Err(e);
+        }
+        let bundle_root = match locate_extracted_bundle_root(&extract_dir) {
+            Ok(root_dir) => root_dir,
+            Err(e) => {
+                let _ = fs::remove_file(&zip_path);
+                let _ = fs::remove_dir_all(&extract_dir);
+                return Err(e);
+            }
+        };
         // Keep the zip removed after successful extraction to conserve disk space.
         let _ = fs::remove_file(&zip_path);
         Ok(bundle_root)
@@ -1223,9 +1412,8 @@ pub fn download_available_update_now(cx: &mut App) {
 }
 
 /// Render a slim, non-modal banner below the title bar (learnharness style).
-pub fn render_update_banner(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> Option<AnyElement> {
+pub fn render_update_banner(p: &ThemePalette, _cx: &mut Context<PrimeAgentApp>) -> Option<AnyElement> {
     let (status, _rel) = banner_snapshot()?;
-    let p_ref = p;
     let (msg, btn_label, btn_kind): (String, Option<String>, u8) = match &status {
         UpdateStatus::Available { version, .. } => (
             format!("Version {version} is available. It downloads in the background, or update now."),
@@ -2077,4 +2265,111 @@ mod tests {
         dismiss_banner_for_version("0.0.0-clear");
     }
 
+
+    fn build_test_zip(entries: &[(&str, &[u8], u16, u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data, version_made_by, ext_attrs) in entries {
+            let offset = out.len() as u32;
+            let name_bytes = name.as_bytes();
+            // Local file header
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0u16.to_le_bytes());  // flags
+            out.extend_from_slice(&0u16.to_le_bytes());  // stored
+            out.extend_from_slice(&0u16.to_le_bytes());  // mod time
+            out.extend_from_slice(&0u16.to_le_bytes());  // mod date
+            out.extend_from_slice(&0u32.to_le_bytes());  // crc32 (unused by directory check)
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            // Central directory header
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&version_made_by.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&ext_attrs.to_le_bytes());
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        // EOCD
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn zip_entry_path_validation_blocks_traversal() {
+        assert!(validate_zip_entry_path("prime-agent-desktop.exe").is_ok());
+        assert!(validate_zip_entry_path("bundle/sub/file.dll").is_ok());
+        assert!(validate_zip_entry_path("../evil.dll").is_err());
+        assert!(validate_zip_entry_path("bundle/../../evil.exe").is_err());
+        assert!(validate_zip_entry_path("bundle\\..\\evil.exe").is_err());
+        assert!(validate_zip_entry_path("/etc/passwd").is_err());
+        assert!(validate_zip_entry_path("\\Windows\\evil.dll").is_err());
+        assert!(validate_zip_entry_path("C:\\evil.exe").is_err());
+        assert!(validate_zip_entry_path("").is_err());
+        assert!(validate_zip_entry_path("bad\0name").is_err());
+    }
+
+    #[test]
+    fn zip_archive_validation_accepts_safe_and_rejects_zip_slip_and_symlinks() {
+        let tmp = std::env::temp_dir().join(format!("pa-updater-zip-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let safe_zip = tmp.join("safe.zip");
+        fs::write(&safe_zip, build_test_zip(&[
+            ("prime-agent-desktop.exe", b"MZ", 0x0014, 0),
+            ("assets/icon.png", b"PNG", 0x0014, 0),
+        ])).unwrap();
+        assert_eq!(validate_zip_archive_entries(&safe_zip).unwrap(), 2);
+
+        let slip_zip = tmp.join("slip.zip");
+        fs::write(&slip_zip, build_test_zip(&[
+            ("../pwn.dll", b"bad", 0x0014, 0),
+        ])).unwrap();
+        assert!(validate_zip_archive_entries(&slip_zip).is_err());
+
+        let symlink_zip = tmp.join("symlink.zip");
+        let unix_symlink_attr: u32 = 0o120777u32 << 16;
+        fs::write(&symlink_zip, build_test_zip(&[
+            ("link", b"/etc/passwd", 0x0314, unix_symlink_attr),
+        ])).unwrap();
+        assert!(validate_zip_archive_entries(&symlink_zip).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn latest_json_rejects_non_https_urls_and_bad_sha256() {
+        assert!(parse_latest_json(r#"{"version":"0.9.8-desktop-2","url":"http://evil.com/a.zip"}"#).is_err());
+        assert!(parse_latest_json(r#"{"version":"0.9.8-desktop-2","url":"-o/tmp/pwn"}"#).is_err());
+        assert!(parse_latest_json(r#"{"version":"0.9.8-desktop-2","url":"https://example.com/a.zip","sha256":"not-hex"}"#).is_err());
+        assert!(parse_latest_json(r#"{"version":"vv0.9.8-desktop-2","url":"https://example.com/a.zip"}"#).is_err());
+    }
 }

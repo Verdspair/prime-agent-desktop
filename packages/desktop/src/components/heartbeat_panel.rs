@@ -153,22 +153,16 @@ fn parse_interval_minutes(raw: &str) -> Option<u64> {
     if t.is_empty() {
         return None;
     }
-    // Input is minutes by default; optional s/m/h suffix allows exact seconds too.
-    let (num_str, mult_secs) = if let Some(s) = t.strip_suffix("sec") {
-        (s.trim(), 1.0)
-    } else if let Some(s) = t.strip_suffix('s') {
-        (s.trim(), 1.0)
-    } else if let Some(s) = t.strip_suffix("min") {
-        (s.trim(), 60.0)
-    } else if let Some(s) = t.strip_suffix('m') {
-        (s.trim(), 60.0)
-    } else if let Some(s) = t.strip_suffix("hr") {
-        (s.trim(), 3600.0)
-    } else if let Some(s) = t.strip_suffix('h') {
-        (s.trim(), 3600.0)
-    } else {
-        (t.as_str(), 60.0)
-    };
+    // Input is minutes by default; match multi-character unit suffixes before single-char `s`/`m`/`h`.
+    let (num_str, mult_secs) = [
+        ("seconds", 1.0), ("second", 1.0), ("secs", 1.0), ("sec", 1.0),
+        ("minutes", 60.0), ("minute", 60.0), ("mins", 60.0), ("min", 60.0),
+        ("hours", 3600.0), ("hour", 3600.0), ("hrs", 3600.0), ("hr", 3600.0),
+        ("s", 1.0), ("m", 60.0), ("h", 3600.0),
+    ]
+    .iter()
+    .find_map(|&(suffix, mult)| t.strip_suffix(suffix).map(|s| (s.trim(), mult)))
+    .unwrap_or((t.as_str(), 60.0));
     let val: f64 = num_str.parse().ok()?;
     if !val.is_finite() || val <= 0.0 {
         return None;
@@ -695,4 +689,24 @@ pub fn render_heartbeat_panel(
         .child(toolbar)
         .child(body)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_interval_minutes;
+
+    #[test]
+    fn parse_interval_minutes_accepts_plural_and_singular_units() {
+        assert_eq!(parse_interval_minutes("5"), Some(300));
+        assert_eq!(parse_interval_minutes("5m"), Some(300));
+        assert_eq!(parse_interval_minutes("5 mins"), Some(300));
+        assert_eq!(parse_interval_minutes("5 minutes"), Some(300));
+        assert_eq!(parse_interval_minutes("2 hrs"), Some(7200));
+        assert_eq!(parse_interval_minutes("2 hours"), Some(7200));
+        assert_eq!(parse_interval_minutes("30 secs"), Some(30));
+        assert_eq!(parse_interval_minutes("1s"), Some(10));
+        assert_eq!(parse_interval_minutes("0"), None);
+        assert_eq!(parse_interval_minutes("-5"), None);
+        assert_eq!(parse_interval_minutes("NaN"), None);
+    }
 }

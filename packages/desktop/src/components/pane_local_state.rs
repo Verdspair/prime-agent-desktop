@@ -40,6 +40,7 @@ struct PaneLocalStore {
     verbosity_overrides: HashMap<String, Verbosity>,
     menu_open: HashMap<String, bool>,
     verb_anchors: HashMap<String, (f32, f32)>,
+    #[allow(dead_code)]
     header_more_open: HashMap<String, bool>,
     scroll: HashMap<String, PaneScrollState>,
 }
@@ -51,6 +52,7 @@ thread_local! {
 /// Stable `card_key` for a block inside one specific Pane. Including `leaf_id`
 /// guarantees `app.expanded_blocks` and card open-override maps never collide
 /// across two different Panes (even when they show the same session).
+#[allow(dead_code)]
 pub fn pane_card_key(leaf_id: &str, block_idx: usize) -> String {
     format!("{}:{}", leaf_id, block_idx)
 }
@@ -67,6 +69,7 @@ pub fn effective_verbosity_for(leaf_id: &str, global_default: Verbosity) -> Verb
     })
 }
 
+#[allow(dead_code)]
 pub fn verbosity_override_for(leaf_id: &str) -> Option<Verbosity> {
     PANE_LOCAL.with(|s| s.borrow().verbosity_overrides.get(leaf_id).copied())
 }
@@ -83,6 +86,7 @@ pub fn set_verbosity_for_leaf(leaf_id: &str, verbosity: Verbosity) -> Verbosity 
 }
 
 /// Follow global verbosity again (clears the per-pane override).
+#[allow(dead_code)]
 pub fn clear_verbosity_override(leaf_id: &str) {
     PANE_LOCAL.with(|s| {
         s.borrow_mut().verbosity_overrides.remove(leaf_id);
@@ -93,12 +97,14 @@ pub fn clear_verbosity_override(leaf_id: &str) {
 /// Global `app.verbosity` advances to `new_global`; Panes with an explicit
 /// override keep their independent display choice, while un-overridden Panes
 /// follow `new_global` automatically. Returns `new_global`.
+#[allow(dead_code)]
 pub fn sync_global_verbosity(new_global: Verbosity) -> Verbosity {
     new_global
 }
 
 /// Check whether a global `Ctrl+O` cycle applies to `leaf_id` (true when the Pane
 /// has no explicit per-pane verbosity override).
+#[allow(dead_code)]
 pub fn pane_follows_global_verbosity(leaf_id: &str) -> bool {
     verbosity_override_for(leaf_id).is_none()
 }
@@ -169,6 +175,7 @@ pub fn verb_anchor_for(leaf_id: &str) -> Option<(f32, f32)> {
 }
 
 /// Per-pane header `...` more-menu state (isolated by `leaf_id`).
+#[allow(dead_code)]
 pub fn is_header_more_menu_open_for(leaf_id: &str) -> bool {
     PANE_LOCAL.with(|s| {
         s.borrow()
@@ -179,6 +186,7 @@ pub fn is_header_more_menu_open_for(leaf_id: &str) -> bool {
     })
 }
 
+#[allow(dead_code)]
 pub fn toggle_header_more_menu_for(leaf_id: &str) -> bool {
     let next = !is_header_more_menu_open_for(leaf_id);
     PANE_LOCAL.with(|s| {
@@ -193,6 +201,7 @@ pub fn toggle_header_more_menu_for(leaf_id: &str) -> bool {
     next
 }
 
+#[allow(dead_code)]
 pub fn set_header_more_menu_open_for(leaf_id: &str, open: bool) {
     PANE_LOCAL.with(|s| {
         let mut store = s.borrow_mut();
@@ -298,6 +307,12 @@ pub fn clear_pane_local_ui(leaf_id: &str) {
         store.scroll.remove(leaf_id);
         store.verbosity_overrides.remove(leaf_id);
     });
+    LAST_VIEWPORT_W.with(|m| {
+        m.borrow_mut().remove(leaf_id);
+    });
+    DIVIDER_RESIZE_LAST_AT.with(|m| {
+        m.borrow_mut().remove(leaf_id);
+    });
 }
 
 /// Prune leaf entries that no longer exist in the active tree (prevents stale
@@ -311,6 +326,12 @@ pub fn retain_live_leaves(live_leaf_ids: &HashSet<String>) {
         store.verb_anchors.retain(|k, _| live_leaf_ids.contains(k));
         store.header_more_open.retain(|k, _| live_leaf_ids.contains(k));
         store.scroll.retain(|k, _| live_leaf_ids.contains(k));
+    });
+    LAST_VIEWPORT_W.with(|m| {
+        m.borrow_mut().retain(|k, _| live_leaf_ids.contains(k));
+    });
+    DIVIDER_RESIZE_LAST_AT.with(|m| {
+        m.borrow_mut().retain(|k, _| live_leaf_ids.contains(k));
     });
 }
 
@@ -387,6 +408,27 @@ mod tests {
         set_verb_anchor_for("leaf-b", (500.0, 40.0));
         assert_eq!(verb_anchor_for("leaf-a"), Some((100.0, 40.0)));
         assert_eq!(verb_anchor_for("leaf-b"), Some((500.0, 40.0)));
+    }
+
+    #[test]
+    fn retain_live_leaves_and_clear_prune_orphaned_state() {
+        set_verbosity_for_leaf("keep-leaf", Verbosity::All);
+        set_verbosity_for_leaf("orphan-leaf", Verbosity::Overview);
+        set_verb_anchor_for("orphan-leaf", (10.0, 20.0));
+        mark_divider_resize_activity("orphan-leaf");
+        record_viewport_width_change("orphan-leaf", 420.0);
+
+        let mut live = HashSet::new();
+        live.insert("keep-leaf".to_string());
+        retain_live_leaves(&live);
+
+        assert_eq!(verbosity_override_for("keep-leaf"), Some(Verbosity::All));
+        assert_eq!(verbosity_override_for("orphan-leaf"), None);
+        assert_eq!(verb_anchor_for("orphan-leaf"), None);
+        assert!(!is_divider_resize_active("orphan-leaf"));
+
+        clear_pane_local_ui("keep-leaf");
+        assert_eq!(verbosity_override_for("keep-leaf"), None);
     }
 }
 

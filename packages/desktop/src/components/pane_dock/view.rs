@@ -3,7 +3,7 @@
 //! avoiding `on_drag` thresholds, `active_drag` ownership and `thread_local` state.
 
 use super::bridge::from_tile_node;
-use super::geometry::{compute_layout, Point2, Rect};
+use super::geometry::{Point2, Rect};
 use super::tree::{Direction, Node};
 use super::DragState;
 use crate::state::{PrimeAgentApp, TileNode};

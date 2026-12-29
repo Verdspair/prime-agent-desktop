@@ -17,7 +17,7 @@ use crate::bridge_state::{pump_bridge_events, BridgeConnectionState, BridgeContr
 use crate::components::activity_status::{self, activity_for_agent, ActivityPhase};
 use crate::mock::{AgentRole, AgentSessionData, AgentStatus, Block};
 use crate::state::PrimeAgentApp;
-use gpui_kit::{prelude::*, App, AppContext, Focusable, TestAppContext, VisualTestContext};
+use gpui_kit::{App, AppContext, Focusable, TestAppContext, VisualTestContext};
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -29,13 +29,13 @@ extern "system" {
         nOutBufferSize: u32,
         nInBufferSize: u32,
         nDefaultTimeOut: u32,
-        lpSecurityAttributes: *mut core::ffi::c_void,
+        lpSecurityAttributes: *const core::ffi::c_void,
     ) -> isize;
-    fn ConnectNamedPipe(hNamedPipe: isize, lpOverlapped: *mut core::ffi::c_void) -> i32;
+    fn ConnectNamedPipe(hNamedPipe: isize, lpOverlapped: *const core::ffi::c_void) -> i32;
     fn DisconnectNamedPipe(hNamedPipe: isize) -> i32;
     fn PeekNamedPipe(
         hNamedPipe: isize,
-        lpBuffer: *mut core::ffi::c_void,
+        lpBuffer: *mut u8,
         nBufferSize: u32,
         lpBytesRead: *mut u32,
         lpTotalBytesAvail: *mut u32,
@@ -65,7 +65,7 @@ impl FakePipeServer {
                 65536,
                 65536,
                 0,
-                std::ptr::null_mut(),
+                std::ptr::null(),
             )
         };
         assert!(handle != -1 && handle != 0, "CreateNamedPipeW failed: {:?}", std::io::Error::last_os_error());
@@ -73,7 +73,7 @@ impl FakePipeServer {
         let pipe_name_owned = pipe_name.to_string();
         let client_thread = std::thread::spawn(move || BridgeClient::connect(&pipe_name_owned));
 
-        let ok = unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) };
+        let ok = unsafe { ConnectNamedPipe(handle, std::ptr::null()) };
         assert!(ok != 0 || std::io::Error::last_os_error().raw_os_error() == Some(535), "ConnectNamedPipe failed: {:?}", std::io::Error::last_os_error());
 
         let client = client_thread.join().expect("client thread panicked").expect("BridgeClient connect failed");
@@ -128,6 +128,7 @@ impl FakePipeServer {
     }
 
     /// Find the RPC id of a request matching method and params predicate, then respond.
+    #[allow(dead_code)]
     fn respond_to_matching<F: Fn(&Value) -> bool>(&mut self, pred: F, result: Value) -> Option<String> {
         let reqs = self.drain_client_requests();
         for r in reqs.iter().rev() {

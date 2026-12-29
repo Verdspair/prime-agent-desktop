@@ -9,7 +9,6 @@
 //!
 //! No emoji and no middle-dot characters are used in any user-facing strings.
 
-use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -155,7 +154,8 @@ pub fn redact_text(input: &str) -> String {
 
     for prefix in ["C:\\Users\\", "c:\\users\\", "C:/Users/", "c:/users/", "/Users/", "/home/"] {
         let mut search_from = 0usize;
-        while let Some(pos) = out[search_from..].find(prefix) {
+        while search_from < out.len() {
+            let Some(pos) = out[search_from..].find(prefix) else { break; };
             let start = search_from + pos + prefix.len();
             let tail = &out[start..];
             let end_rel = tail
@@ -165,15 +165,18 @@ pub fn redact_text(input: &str) -> String {
             if !name.is_empty() && name != "<user>" {
                 out.replace_range(start..start + end_rel, "<user>");
                 search_from = start + "<user>".len();
+            } else if let Some(ch) = tail.chars().next() {
+                search_from = start + ch.len_utf8();
             } else {
-                search_from = start + 1;
+                break;
             }
         }
     }
 
     for tok_prefix in ["sk-proj-", "sk-", "ghp_", "gho_", "ghs_", "ghr_", "github_pat_", "xoxb-"] {
         let mut from = 0usize;
-        while let Some(pos) = out[from..].find(tok_prefix) {
+        while from < out.len() {
+            let Some(pos) = out[from..].find(tok_prefix) else { break; };
             let s = from + pos;
             let tail = &out[s..];
             let end = tail
@@ -190,8 +193,10 @@ pub fn redact_text(input: &str) -> String {
 
     for kv in ["api_key=", "api_key =", "token=", "token ="] {
         let mut from = 0usize;
-        let lower = out.to_ascii_lowercase();
-        while let Some(pos) = lower[from..].find(kv) {
+        while from < out.len() {
+            // Recompute ASCII lowercase view against current `out` so prior replacements never desync offsets.
+            let lower = out[from..].to_ascii_lowercase();
+            let Some(pos) = lower.find(kv) else { break; };
             let s = from + pos + kv.len();
             let tail = &out[s..];
             let end = tail
@@ -199,9 +204,11 @@ pub fn redact_text(input: &str) -> String {
                 .unwrap_or(tail.len());
             if end >= 8 {
                 out.replace_range(s..s + end, "<redacted>");
-                from = s + 10;
+                from = s + "<redacted>".len();
+            } else if let Some(ch) = tail.chars().next() {
+                from = s + ch.len_utf8();
             } else {
-                from = s + 1;
+                break;
             }
         }
     }
@@ -360,6 +367,7 @@ fn run_powershell_no_window(script: &str, timeout_secs: u64) -> Result<String, S
             Ok(None) => {
                 if t0.elapsed().as_secs() >= timeout_secs {
                     let _ = child.kill();
+                    let _ = child.wait();
                     return Err("Compress-Archive timed out".into());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(60));
@@ -426,8 +434,7 @@ pub fn export_error_bundle_sync(
         }
     }
     let ev_tail = read_tail(&crash_reports_dir().join("events.log"), LOG_TAIL_BYTES);
-    let _ = std::fs::write(base_dir.join("soft-errors.log"), if ev_tail.is_empty() { "(no soft errors recorded)
-".to_string() } else { ev_tail });
+    let _ = std::fs::write(base_dir.join("soft-errors.log"), if ev_tail.is_empty() { "(no soft errors recorded)\n".to_string() } else { ev_tail });
 
     // Export to Desktop when available, else crash_reports_dir
     let out_dir = std::env::var_os("USERPROFILE")
@@ -710,8 +717,8 @@ where
             let msg = panic_payload_message(payload.as_ref());
             let short_msg = redact_text(&msg.chars().take(200).collect::<String>());
             let summary = format!("{}: {}", key, short_msg);
-            let mut need_fallback = false;
-            { let mut m = lock_unpoison(fault_map());
+            let need_fallback = {
+                let mut m = lock_unpoison(fault_map());
                 let now = Instant::now();
                 let rec = m.entry(key.to_string()).or_insert_with(|| FaultRecord {
                     window_start: now,
@@ -728,17 +735,18 @@ where
                 rec.total_failures += 1;
                 rec.last_at = now;
                 rec.last_summary = summary.clone();
-                need_fallback = rec.failures_in_window >= FAULT_QUARANTINE_THRESHOLD;
+                let quarantine = rec.failures_in_window >= FAULT_QUARANTINE_THRESHOLD;
 
                 // Log first failure and every threshold multiple only (prevent log flooding)
                 let n = rec.failures_in_window;
                 if n == 1 || n % FAULT_QUARANTINE_THRESHOLD == 0 {
                     append_event_log(
-                        if need_fallback { "quarantined" } else { category },
+                        if quarantine { "quarantined" } else { category },
                         &format!("key={} count={} {}", key, n, short_msg),
                     );
                 }
-            }
+                quarantine
+            };
             record_breadcrumb("self-heal", &summary);
             // Push a VISIBLE self-healing notice (throttled per key: only surface user-visible banner
             // when the same issue repeats or affects rendering, so transient one-offs still show once
@@ -1053,5 +1061,18 @@ mod tests {
         assert!(rj.contains("unit-test export check"), "custom note preserved in report.json");
         let _ = std::fs::remove_file(&out.zip_path);
         let _ = std::fs::remove_dir_all(&out.report_dir);
+    }
+
+    #[test]
+    fn redact_text_handles_multiple_kv_secrets_and_utf8_boundaries() {
+        // Two long secrets separated by multibyte UTF-8 text: previously panicked or missed second secret.
+        let sample = "API_KEY=abcdefghijklmnopqrstuvwxyz012345 中文 api_key=second_super_secret_token_9999 token=中文 C:\\Users\\";
+        let r = redact_text(sample);
+        assert!(!r.contains("abcdefghijklmnopqrstuvwxyz012345"));
+        assert!(!r.contains("second_super_secret_token_9999"));
+        assert_eq!(r.matches("<redacted>").count(), 2);
+        // Trailing prefix and multibyte chars after key/path must never panic.
+        assert_eq!(redact_text("token="), "token=");
+        assert_eq!(redact_text("C:\\Users\\中文路径"), "C:\\Users\\<user>");
     }
 }

@@ -137,7 +137,7 @@ pub fn render_session_loading_view_ex(
                     )
                     .child(
                         div().text_size(px(11.)).text_color(secondary).text_center().child(
-                            "The session may still be hydrating on the daemon, queued behind a busy Python kernel, or replaying a large transcript.                              Automatic retries are still running; you can also click the session again to retry."
+                            "The session may still be hydrating on the daemon, queued behind a busy Python kernel, or replaying a large transcript. Automatic retries are still running; you can also click the session again to retry."
                         )
                     )
             );

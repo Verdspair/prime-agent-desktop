@@ -375,6 +375,7 @@ pub fn read_saved_language_pref() -> Option<String> {
     None
 }
 
+#[cfg(not(test))]
 fn candidate_desktop_prefs_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Ok(custom) = std::env::var("PA_DESKTOP_PREFS_PATH") {

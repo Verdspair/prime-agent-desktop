@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Pure Rust view-model primitives for the Inspect variable list.
 //!
 //! Design goals:
@@ -672,7 +673,7 @@ pub fn compute_virtual_window(
     };
 
     let first_visible = ((offset / item_height_px).floor() as usize).min(total_items - 1);
-    let visible_count = (vh / item_height_px).ceil() as usize + 1;
+    let visible_count = ((vh / item_height_px).ceil() as usize).saturating_add(1);
 
     let start_idx = first_visible.saturating_sub(overscan_rows).min(total_items);
     let end_idx = first_visible
@@ -984,8 +985,8 @@ impl DetailRequestGate {
         true
     }
 
-    /// Handle a failed detail response. Always preserves the last good detail and
-    /// never bumps `last_good_revision`. Returns whether an in-flight slot cleared.
+    /// Handle a failed detail response. Clears any matching in-flight slot, preserves
+    /// the last good detail, and returns `false` (revision never advances on error).
     pub fn on_error(&mut self, request_id: u64) -> bool {
         let matches_inflight = self
             .in_flight

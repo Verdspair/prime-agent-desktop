@@ -31,6 +31,7 @@ pub struct VarHoverData {
     pub context_hint: Option<String>,
 }
 impl VarHoverData {
+    #[allow(dead_code)]
     pub fn new(
         name: impl Into<String>,
         type_label: impl Into<String>,
@@ -413,7 +414,7 @@ pub fn structure_hint(type_label: &str, preview: &str) -> Option<String> {
         }
     }
     let tl = type_label.to_ascii_lowercase();
-    if (tl.contains("str") || tl.contains("bytes") || tl.contains("ndarray") || tl.contains("DataFrame")) && t.chars().count() >= 40 {
+    if (tl.contains("str") || tl.contains("bytes") || tl.contains("ndarray") || tl.contains("dataframe")) && t.chars().count() >= 40 {
         Some(format!("{} chars", t.chars().count()))
     } else {
         None
@@ -668,4 +669,16 @@ pub fn default_test_palette(cx: &gpui_kit::App) -> ThemePalette {
         "code_bg": "#1b1b1b", "code_kw": "#b2a4f1", "code_str": "#99cda3", "code_fn": "#7acae9",
         "code_num": "#f1b77e", "code_comment": "#808283"
     })).expect("valid fallback palette")
+}
+
+#[cfg(test)]
+mod structure_hint_regression_tests {
+    use super::structure_hint;
+
+    #[test]
+    fn structure_hint_matches_dataframe_case_insensitively() {
+        let long_df = "col_a  col_b  col_c  col_d  col_e  col_f  col_g  col_h";
+        assert!(structure_hint("DataFrame", long_df).is_some());
+        assert!(structure_hint("pandas.core.frame.DataFrame", long_df).is_some());
+    }
 }

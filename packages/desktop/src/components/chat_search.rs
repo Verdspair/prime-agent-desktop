@@ -185,6 +185,7 @@ pub fn chat_search_is_open(leaf_id: &str) -> bool {
     CS_UI.with(|u| u.try_borrow().ok().map(|b| b.open_for_leaf.as_deref() == Some(leaf_id)).unwrap_or(false))
 }
 
+#[allow(dead_code)]
 pub fn toggle_chat_search_for_leaf(leaf_id: &str, cx: &mut Context<PrimeAgentApp>) {
     if chat_search_is_open(leaf_id) {
         close_chat_search(cx);
@@ -301,9 +302,6 @@ pub fn find_text_match_ranges_with_needle(text: &str, raw_query: &str, needle: &
     if raw_query.trim().is_empty() || needle.is_empty() || text.is_empty() {
         return Vec::new();
     }
-    if needle.is_empty() {
-        return Vec::new();
-    }
     let mut lower = String::new();
     let mut byte_map: Vec<(usize, usize)> = Vec::new();
     for (ci, ch) in text.char_indices() {
@@ -375,7 +373,7 @@ fn ensure_cs_input(cx: &mut Context<PrimeAgentApp>) -> Option<Entity<InputState>
 struct ChatSearchInputHost;
 
 impl gpui_kit::RenderOnce for ChatSearchInputHost {
-    fn render(self, window: &mut Window, cx: &mut App) -> gpui_kit::Div {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         if let Some(ent) = ensure_cs_input_in_app(window, cx) {
             div().w_full().min_w_0().child(Input::new(&ent).appearance(false).bordered(false).small().w_full())
         } else {
@@ -559,6 +557,7 @@ fn segment_belongs_to_block_key(block_key: &str, sel_key: &str, group_key: &str)
 /// Build exact mapping between block index in `s.blocks` and the child index inside `col`
 /// produced by `layout.rs::render_conversation_blocks` (which batches consecutive ImageCards and
 /// conditionally skips Thinking / `[thinking]` / duplicate Spawn blocks).
+#[allow(dead_code)]
 fn block_child_ordinal_map(blocks: &[crate::mock::Block], show_thinking: bool) -> HashMap<usize, usize> {
     use crate::mock::Block;
     let mut map = HashMap::new();
@@ -629,6 +628,7 @@ fn block_child_ordinal_map(blocks: &[crate::mock::Block], show_thinking: bool) -
 /// - Draws a translucent accent background + 1px accent border around the selected block using
 ///   `Window::defer_draw` (clipped to the viewport's `ContentMask`, no hitbox inserted, so mouse
 ///   selection/clicking on the block below is never blocked).
+#[allow(dead_code)]
 pub fn attach_chat_search_to_column(
     col: gpui_kit::Div,
     leaf_id: &str,
@@ -938,7 +938,7 @@ pub fn active_chat_search_leaf() -> Option<String> {
 }
 
 pub fn close_active_chat_search(cx: &mut gpui_kit::Context<crate::state::PrimeAgentApp>) {
-    if let Some(lid) = active_chat_search_leaf() {
+    if active_chat_search_leaf().is_some() {
         close_chat_search(cx);
     }
 }
@@ -947,7 +947,7 @@ pub fn close_active_chat_search(cx: &mut gpui_kit::Context<crate::state::PrimeAg
 #[cfg(all(test, feature = "test-support"))]
 mod chat_search_nav_scroll_tests {
     use super::*;
-    use gpui_kit::{Focusable, Modifiers, TestAppContext, VisualTestContext, size};
+    use gpui_kit::{TestAppContext, VisualTestContext, size};
     use crate::mock::Block;
 
     fn setup_nav(cx: &mut TestAppContext) {
@@ -1053,9 +1053,7 @@ mod chat_search_nav_scroll_tests {
 #[cfg(all(test, feature = "test-support"))]
 mod chat_search_column_runtime_tests {
     use super::*;
-    use gpui_kit::prelude::*;
-    use gpui_kit::component::scroll::ScrollableElement;
-    use gpui_kit::{Render, TestAppContext, VisualTestContext, size};
+    use gpui_kit::{Render, TestAppContext, size};
     use crate::mock::Block;
 
     struct SearchColHost {
@@ -1064,10 +1062,10 @@ mod chat_search_column_runtime_tests {
     }
 
     impl Render for SearchColHost {
-        fn render(&mut self, _w: &mut Window, cx: &mut gpui_kit::Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _w: &mut Window, _cx: &mut gpui_kit::Context<Self>) -> impl IntoElement {
             let handle = crate::components::pane_local_state::scroll_handle_for(&self.leaf);
             let mut col = div().w_full().flex().flex_col().gap(px(8.));
-            for (i, b) in self.blocks.iter().enumerate() {
+            for (_i, b) in self.blocks.iter().enumerate() {
                 let text = block_search_text(b);
                 col = col.child(div().w_full().h(px(40.)).child(text));
             }
@@ -1100,7 +1098,7 @@ mod chat_search_column_runtime_tests {
                 pending_scroll: true,
             });
         });
-        let blocks: Vec<Block> = (0..40).map(|i| {
+        let _blocks: Vec<Block> = (0..40).map(|i| {
             if i % 5 == 0 || i == 0 {
                 Block::UserText { text: format!("needle line {}", i), time: "12:00".into() }
             } else {

@@ -15,6 +15,7 @@ thread_local! {
     static LAST_TOOLTIP_REDRAW_AT: RefCell<Option<Instant>> = const { RefCell::new(None) };
 }
 /// Format tooltip string from a resolved `VarSummary` (never empty).
+#[allow(dead_code)]
 pub fn format_var_tooltip_text(summary: &crate::components::code_vars::VarSummary, context_hint: Option<&str>) -> String {
     let s = summary.tooltip_text(context_hint);
     if s.trim().is_empty() {

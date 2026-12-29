@@ -34,7 +34,9 @@ fn next_quick_split_leaf_id(horizontal: bool) -> String {
 
 /// Pure model update for a local quick split. Returns `true` when the tree changed.
 pub fn split_leaf_local_model(app: &mut PrimeAgentApp, target_leaf_id: &str, horizontal: bool) -> bool {
-    let tree = &mut app.bundle.trees[app.preset_idx];
+    let Some(tree) = app.bundle.trees.get_mut(app.preset_idx) else {
+        return false;
+    };
     if count_leaves(tree) >= MAX_QUICK_SPLIT_LEAVES {
         return false;
     }
@@ -105,30 +107,7 @@ impl PrimeAgentApp {
                 TileNode::Split { first, second, .. } => find_leaf(first, target).or_else(|| find_leaf(second, target)),
             }
         }
-        fn find_inspect_leaf(n: &TileNode, leaf_tool_tabs: &std::collections::HashMap<String, usize>) -> Option<String> {
-            match n {
-                TileNode::Leaf { id, pane_type, .. } => {
-                    let is_insp = matches!(pane_type, PaneType::Inspect)
-                        || (leaf_tool_tabs.get(id).copied().unwrap_or(0) == 0 && !matches!(pane_type, PaneType::Conversation) && {
-                            // Check effective active pane type via leaf_tool_tabs index 0 = Inspect
-                            true
-                        });
-                    if is_insp { Some(id.clone()) } else { None }
-                }
-                TileNode::Split { first, second, .. } => {
-                    find_inspect_leaf(first, leaf_tool_tabs).or_else(|| find_inspect_leaf(second, leaf_tool_tabs))
-                }
-            }
-        }
-
-        if self.sessions.is_empty() { return; }
-        let preset = self.preset_idx.min(self.bundle.trees.len().saturating_sub(1));
-        let Some(tree) = self.bundle.trees.get(preset).cloned() else { return; };
-        // Verify target conversation leaf exists
-        let Some((default_agent, _)) = find_leaf(&tree, leaf_id) else { return; };
-        let target_agent = self.bound_agent(leaf_id, default_agent).min(self.sessions.len() - 1);
-
-        // Simplify find_inspect: strictly look for PaneType::Inspect leaf, or non-conversation leaf whose current tab is 0 (Inspect)
+        // Strictly look for PaneType::Inspect leaf, or non-conversation leaf whose current tab is 0 (Inspect).
         fn find_insp_strict(n: &TileNode, tabs: &std::collections::HashMap<String, usize>) -> Option<String> {
             match n {
                 TileNode::Leaf { id, pane_type, .. } => {
@@ -139,7 +118,13 @@ impl PrimeAgentApp {
                 TileNode::Split { first, second, .. } => find_insp_strict(first, tabs).or_else(|| find_insp_strict(second, tabs)),
             }
         }
-        let _ = find_inspect_leaf;
+
+        if self.sessions.is_empty() { return; }
+        let preset = self.preset_idx.min(self.bundle.trees.len().saturating_sub(1));
+        let Some(tree) = self.bundle.trees.get(preset).cloned() else { return; };
+        // Verify target conversation leaf exists
+        let Some((default_agent, _)) = find_leaf(&tree, leaf_id) else { return; };
+        let target_agent = self.bound_agent(leaf_id, default_agent).min(self.sessions.len() - 1);
 
         let existing_insp = find_insp_strict(&tree, &self.leaf_tool_tabs);
         match existing_insp {
@@ -162,6 +147,7 @@ impl PrimeAgentApp {
                         if let Some(slot) = self.bundle.trees.get_mut(preset) {
                             *slot = tree_mut;
                         }
+                        self.zoomed_leaf = None;
                         self.bindings.insert(new_id.clone(), target_agent);
                         self.leaf_tool_tabs.insert(new_id.clone(), 0);
                         set_link_mode(&new_id, ToolLinkMode::LinkedLeaf { leaf_id: leaf_id.to_string() });

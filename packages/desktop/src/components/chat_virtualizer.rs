@@ -40,7 +40,7 @@ impl HeightModel {
         let mut m = Self {
             len,
             default_h,
-            heights: heights.clone(),
+            heights,
             measured: vec![false; len],
             sigs: vec![0; len],
             tree: vec![0.0; len + 1],
@@ -49,6 +49,7 @@ impl HeightModel {
         m
     }
 
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.len
     }
@@ -121,10 +122,12 @@ impl HeightModel {
         self.measured.get(idx).copied().unwrap_or(false)
     }
 
+    #[allow(dead_code)]
     pub fn height_of(&self, idx: usize) -> f32 {
         self.heights.get(idx).copied().unwrap_or(self.default_h)
     }
 
+    #[allow(dead_code)]
     pub fn measured_count(&self) -> usize {
         self.measured.iter().filter(|&&m| m).count()
     }
@@ -211,6 +214,7 @@ impl HeightModel {
     }
 
     /// Window anchored to the tail of the list (used in follow-bottom mode).
+    #[allow(dead_code)]
     pub fn tail_window(&self, tail_blocks: usize) -> VisibleWindow {
         let first = self.len.saturating_sub(tail_blocks.max(1));
         self.range_window(first, self.len)
@@ -258,6 +262,7 @@ pub struct VisibleWindow {
 }
 
 impl VisibleWindow {
+    #[allow(dead_code)]
     pub fn rendered_blocks(&self) -> usize {
         self.last_exclusive.saturating_sub(self.first)
     }
@@ -287,6 +292,7 @@ pub fn with_leaf_state<R>(leaf_id: &str, f: impl FnOnce(&mut LeafVirtualState) -
     })
 }
 
+#[allow(dead_code)]
 pub fn clear_leaf_state(leaf_id: &str) {
     LEAF_VIRT.with(|m| {
         m.borrow_mut().remove(leaf_id);

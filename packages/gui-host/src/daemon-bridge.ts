@@ -39,6 +39,10 @@ import {
 	deleteModel,
 	fetchRemoteModels,
 	readDesktopSettingsFromDisk,
+	readJsonRecord,
+	setByDotPathSafe,
+	withSettingsWriteLock,
+	writeJsonAtomic,
 } from "./settings-store.js";
 import { SessionManager } from "../../coding-agent/src/core/session-manager.js";
 import { HubRpcManager, readDesktopPrefs } from "./session-daemon-hub.js";
@@ -198,6 +202,53 @@ function unwrapDaemonData(response: { success: boolean; data?: unknown; error?: 
 	return response.data;
 }
 
+interface EventDedupState {
+	seenEventSequences: Set<number>;
+	lastEventSignature?: string;
+	lastEventSignatureAtMs?: number;
+}
+
+function isDuplicateSessionEvent(state: EventDedupState, event: AgentConnectionEvent): boolean {
+	const inner = event.type === "session_event" && event.event ? event.event : undefined;
+	const rawSeq = inner ? (inner as unknown as Record<string, unknown>).sequence : undefined;
+	if (typeof rawSeq === "number" && Number.isFinite(rawSeq) && rawSeq > 0) {
+		if (state.seenEventSequences.has(rawSeq)) return true;
+		state.seenEventSequences.add(rawSeq);
+		if (state.seenEventSequences.size > 4096) {
+			const oldest = state.seenEventSequences.values().next().value;
+			if (oldest !== undefined) state.seenEventSequences.delete(oldest);
+		}
+		return false;
+	}
+	if (inner && inner.type !== "rlm_child_update" && inner.type !== "message_update" && inner.type !== "tool_execution_update") {
+		// Fallback dedup for non-delta lifecycle events without sequence metadata.
+		// Never dedup text_delta/thinking_delta by content: repeated tokens are legitimate.
+		let sig: string;
+		try {
+			sig = JSON.stringify(inner);
+		} catch {
+			return false;
+		}
+		const now = Date.now();
+		if (state.lastEventSignature === sig && now - (state.lastEventSignatureAtMs ?? 0) < 1500) return true;
+		state.lastEventSignature = sig;
+		state.lastEventSignatureAtMs = now;
+	}
+	return false;
+}
+
+function raceWithTimeout<T>(promise: Promise<T>, ms: number, message = "timeout"): Promise<T> {
+	promise.catch(() => undefined);
+	return new Promise<T>((resolveP, rejectP) => {
+		const timer = setTimeout(() => rejectP(new Error(message)), ms);
+		if (typeof timer.unref === "function") timer.unref();
+		promise.then(
+			(val) => { clearTimeout(timer); resolveP(val); },
+			(err) => { clearTimeout(timer); rejectP(err); },
+		);
+	});
+}
+
 export interface RawCodeRun {
 	stdout: string;
 	stderr: string;
@@ -223,7 +274,6 @@ export class DaemonBridge {
 	private connectPromise: Promise<unknown> | undefined;
 	private daemonReady = false;
 	private readonly hub: HubRpcManager;
-	private kernelPreludeReady = new WeakSet<DirectReplKernel>();
 
 	constructor(deps?: Partial<DaemonBridgeDeps>) {
 		this.deps = {
@@ -276,26 +326,38 @@ export class DaemonBridge {
 		void this.hub.startupPreferredDaemon().catch(() => undefined);
 	}
 
-	private closeAllConnectionsForSwitch(): void {
+	private clearRosterSubscription(): void {
 		if (this.rosterClientUnsub) {
 			try { this.rosterClientUnsub(); } catch { /* ignore */ }
 			this.rosterClientUnsub = undefined;
 		}
-		for (const w of this.watchers.values()) {
-			w.unsubscribe();
-			if (w.close) void w.close().catch(() => undefined);
+		this.rosterClient = undefined;
+	}
+
+	private closeWatcherRecord(key: string, watcher: WatchedSession): void {
+		this.watchers.delete(key);
+		try { watcher.unsubscribe(); } catch { /* ignore */ }
+		if (watcher.close) void watcher.close().catch(() => undefined);
+	}
+
+	private closeAllConnectionsForSwitch(): void {
+		this.clearRosterSubscription();
+		for (const [k, w] of [...this.watchers.entries()]) {
+			this.closeWatcherRecord(k, w);
 		}
-		this.watchers.clear();
 		for (const entry of [...new Set(this.sessions.values())]) {
 			entry.active = false;
 			entry.subscriptionId = 0;
 			try { entry.unsubscribe(); } catch { /* ignore */ }
+			if (entry.kernel) void entry.kernel.shutdown().catch(() => undefined);
 			void entry.connection.dispose().catch(() => undefined);
 		}
 		this.sessions.clear();
 		this.sessionAliases.clear();
 		this.primary = undefined;
 		this.daemonReady = false;
+		this.clientSocketPath = undefined;
+		this.ensureClientInFlight = undefined;
 		if (this.client) {
 			const c = this.client;
 			this.client = undefined;
@@ -332,11 +394,17 @@ export class DaemonBridge {
 		if (daemonEnv.PRIME_AGENT_CODING_AGENT_DIR) {
 			try { prepareDesktopAgentHome(daemonEnv); } catch { /* best-effort first-run seed */ }
 		}
-		this.ensureDaemonInFlight = this.deps.ensureDaemon(this.socketPath, spawnCwd, daemonEnv).finally(() => {
+		const restoreArgv = () => {
 			this.ensureDaemonInFlight = undefined;
 			process.argv[1] = prevArgv1 as string;
 			process.execArgv = prevExecArgv;
-		});
+		};
+		try {
+			this.ensureDaemonInFlight = Promise.resolve(this.deps.ensureDaemon(this.socketPath, spawnCwd, daemonEnv)).finally(restoreArgv);
+		} catch (err) {
+			restoreArgv();
+			return Promise.reject(err);
+		}
 		return this.ensureDaemonInFlight;
 	}
 
@@ -483,26 +551,60 @@ export class DaemonBridge {
 	}
 
 	private clientSocketPath: string | undefined;
+	private ensureClientInFlight: { socketPath: string; promise: Promise<BridgeDaemonClient> } | undefined;
 
 	private async ensureClient(): Promise<BridgeDaemonClient> {
-		if (this.client && this.clientSocketPath !== undefined && this.clientSocketPath !== this.socketPath) {
-			try { this.client.close(); } catch { /* ignore */ }
+		const targetSocket = this.socketPath;
+		if (this.client && this.clientSocketPath !== undefined && this.clientSocketPath !== targetSocket) {
+			const oldClient = this.client;
 			this.client = undefined;
+			this.clientSocketPath = undefined;
+			this.clearRosterSubscription();
+			try { oldClient.close(); } catch { /* ignore */ }
 		}
 		if (this.client?.isConnected) return this.client;
-		if (this.client) {
-			try { this.client.close(); } catch { /* ignore */ }
+		if (this.ensureClientInFlight && this.ensureClientInFlight.socketPath === targetSocket) {
+			return this.ensureClientInFlight.promise;
 		}
-		const client = this.deps.createClient(this.socketPath);
-		client.onClose(() => {
-			this.daemonReady = false;
-			this.push("daemon.disconnected", { socketPath: this.socketPath });
-		});
-		await client.connect(15_000);
-		client.enableAutoReconnect?.({ recoverDaemon: () => this.ensureDaemon(), timeoutMs: 30_000 });
-		this.client = client;
-		this.clientSocketPath = this.socketPath;
-		return client;
+		if (this.client) {
+			const oldClient = this.client;
+			this.client = undefined;
+			this.clientSocketPath = undefined;
+			this.clearRosterSubscription();
+			try { oldClient.close(); } catch { /* ignore */ }
+		}
+		const connectPromise = (async (): Promise<BridgeDaemonClient> => {
+			const client = this.deps.createClient(targetSocket);
+			client.onClose(() => {
+				if (this.client !== client) return;
+				this.daemonReady = false;
+				this.push("daemon.disconnected", { socketPath: targetSocket });
+			});
+			try {
+				await client.connect(15_000);
+			} catch (err) {
+				try { client.close(); } catch { /* ignore */ }
+				throw err;
+			}
+			// If socketPath switched while connecting, close the stale client and reconnect to the current socket.
+			if (this.socketPath !== targetSocket) {
+				try { client.close(); } catch { /* ignore */ }
+				return this.ensureClient();
+			}
+			client.enableAutoReconnect?.({ recoverDaemon: () => this.ensureDaemon(), timeoutMs: 30_000 });
+			this.client = client;
+			this.clientSocketPath = targetSocket;
+			return client;
+		})();
+		const flight = { socketPath: targetSocket, promise: connectPromise };
+		this.ensureClientInFlight = flight;
+		try {
+			return await connectPromise;
+		} finally {
+			if (this.ensureClientInFlight === flight) {
+				this.ensureClientInFlight = undefined;
+			}
+		}
 	}
 
 	private async daemonConnect(params: Record<string, unknown>): Promise<unknown> {
@@ -637,13 +739,6 @@ export class DaemonBridge {
 		// Close any pre-existing watcher subscriptions for this session so a watcher
 		// and an attached primary connection never stream the same session twice.
 		this.closeWatchersForSession(activeSessionId);
-		for (const w of this.watchers.values()) {
-			if (w.targetSessionId && w.targetSessionId === activeSessionId) {
-				w.unsubscribe();
-				if (w.close) void w.close().catch(() => undefined);
-				this.watchers.delete(w.connectionId);
-			}
-		}
 		if (existing) {
 			// Strict single-subscription invariant: always unsubscribe the previous
 			// connection's listener before subscribing the replacement connection.
@@ -687,24 +782,7 @@ export class DaemonBridge {
 
 	private onSessionConnectionEvent(entry: SessionEntry, event: AgentConnectionEvent, fallbackSessionId: string): void {
 		if (!entry.active) return;
-		const inner = event.type === "session_event" && event.event ? event.event : undefined;
-		const rawSeq = inner ? (inner as unknown as Record<string, unknown>).sequence : undefined;
-		if (typeof rawSeq === "number" && Number.isFinite(rawSeq) && rawSeq > 0) {
-			if (entry.seenEventSequences.has(rawSeq)) return;
-			entry.seenEventSequences.add(rawSeq);
-			if (entry.seenEventSequences.size > 4096) {
-				const oldest = entry.seenEventSequences.values().next().value;
-				if (oldest !== undefined) entry.seenEventSequences.delete(oldest);
-			}
-		} else if (inner && inner.type !== "rlm_child_update" && inner.type !== "message_update" && inner.type !== "tool_execution_update") {
-			// Fallback dedup for non-delta lifecycle events without sequence metadata.
-			// Never dedup text_delta/thinking_delta by content: repeated tokens are legitimate.
-			const sig = JSON.stringify(inner);
-			const now = Date.now();
-			if (entry.lastEventSignature === sig && now - (entry.lastEventSignatureAtMs ?? 0) < 1500) return;
-			entry.lastEventSignature = sig;
-			entry.lastEventSignatureAtMs = now;
-		}
+		if (isDuplicateSessionEvent(entry, event)) return;
 		const sid = entry.activeSessionId ?? fallbackSessionId;
 		if (event.type === "session_replaced" || event.type === "session_resynced") {
 			// Keep both activeSessionId and persistent sessionId mappings in sync.
@@ -847,11 +925,9 @@ export class DaemonBridge {
 	private closeWatchersForSession(...ids: (string | undefined)[]): void {
 		const targets = new Set(ids.filter((v): v is string => typeof v === "string" && v.length > 0));
 		if (targets.size === 0) return;
-		for (const [k, w] of this.watchers) {
+		for (const [k, w] of [...this.watchers.entries()]) {
 			if (targets.has(w.sessionId) || (w.targetSessionId && targets.has(w.targetSessionId))) {
-				w.unsubscribe();
-				if (w.close) void w.close().catch(() => undefined);
-				this.watchers.delete(k);
+				this.closeWatcherRecord(k, w);
 			}
 		}
 	}
@@ -861,6 +937,10 @@ export class DaemonBridge {
 		entry.subscriptionId = 0;
 		try { entry.unsubscribe(); } catch { /* ignore */ }
 		entry.unsubscribe = () => {};
+		if (entry.kernel) {
+			void entry.kernel.shutdown().catch(() => undefined);
+			entry.kernel = undefined;
+		}
 		void entry.connection.dispose().catch(() => undefined);
 		this.removeSessionEntry(entry);
 	}
@@ -920,6 +1000,7 @@ export class DaemonBridge {
 	}
 
 	private rosterClientUnsub?: () => void;
+	private rosterClient?: BridgeDaemonClient;
 
 	private async daemonRoster(params: Record<string, unknown>): Promise<unknown> {
 		await this.ensureDaemon(this.primaryCwd);
@@ -928,10 +1009,13 @@ export class DaemonBridge {
 		if (action === "subscribe") {
 			const res = await client.request({ type: "roster_subscribe" });
 			unwrapDaemonData(res);
-			if (!this.rosterClientUnsub) {
+			if (!this.rosterClientUnsub || this.rosterClient !== client) {
+				this.clearRosterSubscription();
 				const rawClient = client as unknown as { onMessage?: (listener: (msg: unknown) => void) => () => void };
 				if (rawClient.onMessage) {
+					this.rosterClient = client;
 					this.rosterClientUnsub = rawClient.onMessage((msg: unknown) => {
+						if (this.rosterClient !== client) return;
 						if (isRecord(msg) && (msg.type === "event" || msg.type === "roster_update")) {
 							const inner = isRecord(msg.event) ? msg.event : msg;
 							if (isRecord(inner) && inner.type === "roster_update") {
@@ -945,10 +1029,7 @@ export class DaemonBridge {
 		}
 		const res = await client.request({ type: "roster_unsubscribe" });
 		unwrapDaemonData(res);
-		if (this.rosterClientUnsub) {
-			this.rosterClientUnsub();
-			this.rosterClientUnsub = undefined;
-		}
+		this.clearRosterSubscription();
 		return { subscribed: false, result: res.data };
 	}
 
@@ -1377,50 +1458,43 @@ export class DaemonBridge {
 			const match = summaries.find((s) => s.activeSessionId === sessionId || s.sessionId === sessionId);
 			if (match?.activeSessionId) targetActiveId = match.activeSessionId;
 		} catch { /* keep raw sessionId */ }
-		// Re-check after async lookup in case an entry was attached concurrently.
+		// Re-check after async lookup in case an entry or watcher was attached concurrently.
 		const attachedNow = this.findEntryByAnySessionId(sessionId) ?? this.findEntryByAnySessionId(targetActiveId);
 		if (attachedNow) {
 			return { watching: true, sessionId, reusedPrimary: true };
 		}
-		const watcher = await this.primary.connection.watchSession(targetActiveId);
+		if (this.watchers.has(key) || [...this.watchers.values()].some((w) => w.sessionId === targetActiveId)) {
+			return { watching: true, sessionId, alreadyWatching: true };
+		}
+		const primary = this.primary;
+		if (!primary) throw new BridgeError("not_connected", "Connect to daemon before watching sessions");
+		const watcher = await primary.connection.watchSession(targetActiveId);
 		if (!watcher) throw new BridgeError("session_not_found", `Cannot watch session ${sessionId}`);
 		const canonicalId = targetActiveId;
+		// Re-check after watchSession await so concurrent watch/attach calls never leak a duplicate watcher.
+		if (this.findEntryByAnySessionId(sessionId) ?? this.findEntryByAnySessionId(canonicalId)) {
+			if (watcher.close) void watcher.close().catch(() => undefined);
+			return { watching: true, sessionId, reusedPrimary: true };
+		}
+		if (this.watchers.has(key) || [...this.watchers.values()].some((w) => w.sessionId === canonicalId)) {
+			if (watcher.close) void watcher.close().catch(() => undefined);
+			return { watching: true, sessionId, alreadyWatching: true };
+		}
 		// Give the watcher its own seen-sequence tracker so cross-connection duplicates drop.
-		let lastSig = "";
-		let lastSigAt = 0;
-		const seenSeq = new Set<number>();
+		const dedupState: EventDedupState = { seenEventSequences: new Set<number>() };
 		const unsubscribe = watcher.subscribe((event: AgentConnectionEvent) => {
 			// If any attached entry now covers this session, skip watcher streaming events
 			// and close the watcher so it cannot resume delivering later.
 			const hasPrimarySub = this.findEntryByAnySessionId(sessionId) ?? this.findEntryByAnySessionId(canonicalId) ??
 				Array.from(new Set(this.sessions.values())).some(
-					(e) => e.active && (e.activeSessionId === sessionId || e.sessionId === sessionId || e.key === canonicalId || (e.sessionId && e.sessionId === sessionId)),
+					(e) => e.active && (e.activeSessionId === sessionId || e.sessionId === sessionId || e.key === canonicalId),
 				);
 			if (hasPrimarySub && event.type !== "extension_ui_request") {
 				const rec = this.watchers.get(key);
-				if (rec) {
-					rec.unsubscribe();
-					if (rec.close) void rec.close().catch(() => undefined);
-					this.watchers.delete(key);
-				}
+				if (rec) this.closeWatcherRecord(key, rec);
 				return;
 			}
-			const inner = event.type === "session_event" && event.event ? event.event : undefined;
-			const rawSeq = inner ? (inner as unknown as Record<string, unknown>).sequence : undefined;
-			if (typeof rawSeq === "number" && Number.isFinite(rawSeq) && rawSeq > 0) {
-				if (seenSeq.has(rawSeq)) return;
-				seenSeq.add(rawSeq);
-				if (seenSeq.size > 4096) {
-					const oldest = seenSeq.values().next().value;
-					if (oldest !== undefined) seenSeq.delete(oldest);
-				}
-			} else if (inner && inner.type !== "rlm_child_update" && inner.type !== "message_update" && inner.type !== "tool_execution_update") {
-				const sig = JSON.stringify(inner);
-				const now = Date.now();
-				if (sig === lastSig && now - lastSigAt < 1500) return;
-				lastSig = sig;
-				lastSigAt = now;
-			}
+			if (isDuplicateSessionEvent(dedupState, event)) return;
 			if (event.type === "extension_ui_request") {
 				this.push("extension_ui_request", { ...event.request, sessionId: canonicalId, watched: true }, canonicalId);
 			} else if (event.type !== "session_resynced" && event.type !== "session_replaced") {
@@ -1446,9 +1520,9 @@ export class DaemonBridge {
 		const key = `watch:${sessionId}`;
 		const w = this.watchers.get(key);
 		if (w) {
-			w.unsubscribe();
-			if (w.close) await w.close();
 			this.watchers.delete(key);
+			try { w.unsubscribe(); } catch { /* ignore */ }
+			if (w.close) await w.close();
 		}
 		return { watching: false, sessionId };
 	}
@@ -1622,17 +1696,12 @@ export class DaemonBridge {
 		} catch {
 			settings = {};
 		}
-		try {
-			const raw = JSON.parse(await readFileTextSafe(filePath));
-			if (isRecord(raw)) settings = { ...settings, ...raw };
-		} catch { /* keep defaults */ }
+		const raw = await readJsonRecord(filePath);
+		if (Object.keys(raw).length > 0) settings = { ...settings, ...raw };
 
 		const daemonInfo: Record<string, unknown> = { socket: this.socketPath, agentDir };
 		try {
-			const client = await Promise.race([
-				this.ensureClient(),
-				new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), 4000)),
-			]);
+			const client = await raceWithTimeout(this.ensureClient(), 4000, "timeout");
 			const sid = this.primary?.activeSessionId;
 			if (sid) {
 				const stRes = await client.request({ type: "get_connection_state", activeSessionId: sid } as { type: string }, 4000).catch(() => undefined);
@@ -1654,21 +1723,12 @@ export class DaemonBridge {
 		const cwdParam = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
 		const resolvedCwd = cwdParam ? resolvePath(cwdParam) : this.primaryCwd;
 		const filePath = scope === "project" ? joinPath(resolvedCwd, ".prime", "settings.json") : joinPath(agentDir, "settings.json");
-		let current: Record<string, unknown> = {};
-		try {
-			const raw = JSON.parse(await readFileTextSafe(filePath));
-			if (isRecord(raw)) current = raw;
-		} catch { /* start empty */ }
-
 		const effectiveKey = key === "retryEnabled" ? "retry.enabled" : key;
-		const parts = effectiveKey.split(".");
-		let cur: Record<string, unknown> = current;
-		for (const p of parts.slice(0, -1)) {
-			if (!isRecord(cur[p])) cur[p] = {};
-			cur = cur[p] as Record<string, unknown>;
-		}
-		cur[parts[parts.length - 1]] = value;
-		await writeJsonFileAtomicBridge(filePath, current);
+		await withSettingsWriteLock(async () => {
+			const current = await readJsonRecord(filePath);
+			setByDotPathSafe(current, effectiveKey, value);
+			await writeJsonAtomic(filePath, current);
+		});
 
 		const runtimeApplied: string[] = [];
 		const appliedErrors: string[] = [];
@@ -2660,38 +2720,30 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 	}
 
 	async dispose(): Promise<void> {
-		for (const w of this.watchers.values()) {
-			w.unsubscribe();
+		this.clearRosterSubscription();
+		for (const [k, w] of [...this.watchers.entries()]) {
+			this.watchers.delete(k);
+			try { w.unsubscribe(); } catch { /* ignore */ }
 			if (w.close) await w.close().catch(() => undefined);
 		}
-		this.watchers.clear();
 		const uniqueEntries = new Set(this.sessions.values());
 		for (const entry of uniqueEntries) {
 			entry.active = false;
 			entry.subscriptionId = 0;
-			entry.unsubscribe();
-			if (entry.kernel) await entry.kernel.shutdown();
+			try { entry.unsubscribe(); } catch { /* ignore */ }
+			if (entry.kernel) await entry.kernel.shutdown().catch(() => undefined);
 			await entry.connection.dispose().catch(() => undefined);
 		}
 		this.sessions.clear();
 		this.sessionAliases.clear();
 		this.primary = undefined;
+		this.daemonReady = false;
+		this.clientSocketPath = undefined;
+		this.ensureClientInFlight = undefined;
 		if (this.client) {
-			this.client.close();
+			const c = this.client;
 			this.client = undefined;
+			try { c.close(); } catch { /* ignore */ }
 		}
 	}
-}
-
-async function readFileTextSafe(filePath: string): Promise<string> {
-	const { readFile } = await import("node:fs/promises");
-	return readFile(filePath, "utf8");
-}
-
-async function writeJsonFileAtomicBridge(filePath: string, value: unknown): Promise<void> {
-	const { writeFile, mkdir, rename } = await import("node:fs/promises");
-	await mkdir(dirname(filePath), { recursive: true });
-	const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-	await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-	await rename(tmp, filePath);
 }

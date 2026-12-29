@@ -46,6 +46,7 @@ pub enum SessionManagerView {
 }
 
 impl SessionManagerView {
+    #[allow(dead_code)]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::StatsLoading => "StatsLoading",
@@ -84,6 +85,7 @@ pub struct SessionStatsDetail {
     pub parent_session_path: Option<String>,
     pub is_active: Option<bool>,
     pub is_streaming: Option<bool>,
+    #[allow(dead_code)]
     pub daemon_socket: Option<String>,
     pub daemon_label: Option<String>,
 }
@@ -215,6 +217,7 @@ fn bump_local_revision() {
 }
 
 /// Optional notifier for hosts that mount the modal from root `app.rs` render.
+#[allow(dead_code)]
 pub fn set_session_manager_notifier<F>(f: F)
 where
     F: Fn(&mut gpui_kit::App) + 'static,
@@ -267,6 +270,7 @@ fn reset_input_handles() {
     DELETE_INPUT_ENT.with(|h| *h.borrow_mut() = None);
 }
 
+#[allow(dead_code)]
 pub fn is_session_manager_open() -> bool {
     MODAL_STATE.with(|s| s.borrow().is_some())
 }
@@ -274,6 +278,8 @@ pub fn is_session_manager_open() -> bool {
 pub fn close_session_manager(cx: &mut gpui_kit::App) {
     if MODAL_STATE.with(|s| s.borrow_mut().take()).is_some() {
         PENDING_STATS_REQ.with(|r| *r.borrow_mut() = None);
+        reset_input_handles();
+        RENAME_SYNC_KEY.with(|k| *k.borrow_mut() = None);
         notify_ui(cx);
     }
 }
@@ -290,10 +296,12 @@ pub fn session_manager_view_for_test() -> Option<SessionManagerView> {
     MODAL_STATE.with(|s| s.borrow().as_ref().map(|m| m.view))
 }
 
+#[allow(dead_code)]
 pub fn session_manager_error_for_test() -> Option<String> {
     MODAL_STATE.with(|s| s.borrow().as_ref().and_then(|m| m.error.clone()))
 }
 
+#[allow(dead_code)]
 pub fn session_manager_target_for_test() -> Option<SessionTargetInfo> {
     MODAL_STATE.with(|s| s.borrow().as_ref().map(|m| m.target.clone()))
 }
@@ -369,6 +377,7 @@ pub fn set_optimistic_sidebar_selected(key: Option<String>) {
     OPTIMISTIC_SIDEBAR_SELECTED.with(|s| *s.borrow_mut() = key);
 }
 
+#[allow(dead_code)]
 pub fn consume_optimistic_switch() -> Option<usize> {
     OPTIMISTIC_SWITCH_AGENT.with(|c| c.take())
 }
@@ -491,6 +500,7 @@ fn ensure_inputs_with_window(window: &mut Window, cx: &mut gpui_kit::App) -> (En
     (rename_ent, delete_ent)
 }
 
+#[allow(dead_code)]
 pub fn set_session_manager_palette(p: crate::theme::ThemePalette, bridge: Option<std::sync::Arc<crate::bridge_state::BridgeController>>) {
     LAST_PALETTE_BRIDGE.with(|r| *r.borrow_mut() = Some((p, bridge)));
 }
@@ -967,6 +977,10 @@ fn render_session_manager_impl(
         .size_full()
         .bg(gpui_kit::hsla(0., 0., 0., 0.62))
         .flex().items_center().justify_center()
+        .capture_action(|_: &gpui_kit::component::input::Escape, _w: &mut Window, cx: &mut gpui_kit::App| {
+            close_session_manager(cx);
+            cx.stop_propagation();
+        })
         .capture_key_down(modal_key_handler)
         .on_click(|_ev: &ClickEvent, _w: &mut Window, cx: &mut gpui_kit::App| {
             close_session_manager(cx);

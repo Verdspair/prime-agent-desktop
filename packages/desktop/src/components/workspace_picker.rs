@@ -30,6 +30,7 @@ const MONO_FONT: &str = "Maple Mono NF CN";
 /// Every variant is self-contained so the component never needs to call unwritten
 /// `PrimeAgentApp` methods or spawn processes itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum WorkspaceAction {
     /// Open the native OS folder picker for opening an existing workspace.
     PickFolderDialog,
@@ -55,6 +56,7 @@ pub enum WorkspaceAction {
 
 /// Identifies one of the text fields in the workspace hub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum WorkspaceInputTarget {
     NewFolderParent,
     NewFolderName,
@@ -78,6 +80,7 @@ pub struct WorkspacePickerState {
 /// Matches `SessionInfo` in `core/session-manager.ts` (`id`, `cwd`, `name`, `sessionPath`, `modified`).
 #[derive(Clone, Debug)]
 pub struct WorkspaceSessionSummary {
+    #[allow(dead_code)]
     pub id: String,
     pub name: String,
     pub session_path: String,
@@ -109,6 +112,7 @@ thread_local! {
 
 /// Feed saved-session summaries (from `sessions.saved` RPC or `SessionManager.listAll`) into the
 /// hub so expanding a workspace group also shows its recent saved sessions to resume.
+#[allow(dead_code)]
 pub fn set_workspace_saved_sessions(sessions: Vec<WorkspaceSessionSummary>) {
     SAVED_SESSIONS_BY_CWD.with(|s| *s.borrow_mut() = sessions);
 }
@@ -168,6 +172,7 @@ pub fn drain_pending_workspace_actions() -> Vec<WorkspaceAction> {
 }
 
 /// Non-draining count of queued actions.
+#[allow(dead_code)]
 pub fn pending_workspace_action_count() -> usize {
     PENDING_WORKSPACE_ACTIONS.with(|q| q.borrow().len())
 }
@@ -392,11 +397,12 @@ fn submit_form_for_entity(entity: Option<Entity<InputState>>, cx: &mut App) {
     let parent_id = WS_PARENT_INPUT.with(|s| s.borrow().as_ref().map(|e| e.entity_id()));
     let name_id = WS_NAME_INPUT.with(|s| s.borrow().as_ref().map(|e| e.entity_id()));
     let url_id = WS_CLONE_URL_INPUT.with(|s| s.borrow().as_ref().map(|e| e.entity_id()));
+    let dir_id = WS_CLONE_DIR_INPUT.with(|s| s.borrow().as_ref().map(|e| e.entity_id()));
     let path_id = WS_PATH_INPUT.with(|s| s.borrow().as_ref().map(|e| e.entity_id()));
     let id = Some(ent.entity_id());
     if id == parent_id || id == name_id {
         submit_new_folder_app(cx);
-    } else if id == url_id {
+    } else if id == url_id || id == dir_id {
         submit_clone_repo_app(cx);
     } else if id == path_id {
         let raw = WS_PATH_INPUT.with(|s| s.borrow().as_ref().map(|e| e.read_with(cx, |st, _| st.value().to_string())).unwrap_or_default());
@@ -851,12 +857,11 @@ pub fn render_workspace_picker(
             cx.stop_propagation();
             close_workspace_picker_action(this, cx);
         }))
-        .capture_key_down(cx.listener(|_this, ev: &gpui_kit::KeyDownEvent, _w, cx| {
+        .capture_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _w, cx| {
             let ks = &ev.keystroke;
             if ks.key.as_str() == "escape" {
                 cx.stop_propagation();
-                WORKSPACE_PICKER_OPEN.with(|o| o.set(false));
-                cx.refresh_windows();
+                close_workspace_picker_action(this, cx);
             } else if ks.modifiers.alt {
                 match ks.key.as_str() {
                     "1" => {

@@ -98,7 +98,10 @@ pub fn model_short_label(model: &str) -> String {
         return "--".to_string();
     }
     let bare = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
-    if bare.len() <= 16 {
+    if bare.is_empty() {
+        return "--".to_string();
+    }
+    if bare.chars().count() <= 16 {
         bare.to_string()
     } else {
         bare.chars().take(15).collect::<String>() + "..."
@@ -125,7 +128,12 @@ pub fn parse_iso_timestamp_ms(value: &str) -> Option<i64> {
     let hour: i64 = s.get(11..13)?.parse().ok()?;
     let minute: i64 = s.get(14..16)?.parse().ok()?;
     let second: i64 = s.get(17..19)?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
         return None;
     }
     let y_adj = if month <= 2 { year - 1 } else { year };
@@ -134,10 +142,13 @@ pub fn parse_iso_timestamp_ms(value: &str) -> Option<i64> {
     let mp = month + if month > 2 { -3 } else { 9 };
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days_since_epoch = era * 146_097 + doe - 719_468;
-    let mut epoch_ms = (days_since_epoch * 86_400 + hour * 3600 + minute * 60 + second) * 1000;
+    let days_since_epoch = era.checked_mul(146_097)?.checked_add(doe)?.checked_sub(719_468)?;
+    let total_secs = days_since_epoch
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)?;
+    let mut epoch_ms = total_secs.checked_mul(1000)?;
 
-    let rest = &s[19..];
+    let rest = s.get(19..)?;
     if let Some(frac) = rest.strip_prefix('.') {
         let digits: String = frac.chars().take_while(|c| c.is_ascii_digit()).take(3).collect();
         if !digits.is_empty() {
@@ -145,18 +156,22 @@ pub fn parse_iso_timestamp_ms(value: &str) -> Option<i64> {
             for _ in digits.len()..3 {
                 ms *= 10;
             }
-            epoch_ms += ms;
+            epoch_ms = epoch_ms.checked_add(ms)?;
         }
     }
     // Apply timezone offset if present (+HH:MM or -HH:MM); `Z` is already UTC.
     let tz_idx = rest.find(['+', '-']);
     if let Some(idx) = tz_idx {
-        let sign = if &rest[idx..idx + 1] == "+" { 1 } else { -1 };
-        let tz = &rest[idx + 1..];
-        let tz_clean: String = tz.chars().filter(|c| *c != ':').collect();
-        if tz_clean.len() >= 4 {
-            if let (Ok(th), Ok(tm)) = (tz_clean[0..2].parse::<i64>(), tz_clean[2..4].parse::<i64>()) {
-                epoch_ms -= sign * (th * 60 + tm) * 60_000;
+        let sign = if rest.get(idx..idx + 1) == Some("+") { 1 } else { -1 };
+        let tz = rest.get(idx + 1..).unwrap_or("");
+        let tz_digits: String = tz.chars().filter(|c| c.is_ascii_digit()).take(4).collect();
+        if tz_digits.len() == 4 {
+            if let (Some(h_str), Some(m_str)) = (tz_digits.get(0..2), tz_digits.get(2..4)) {
+                if let (Ok(th), Ok(tm)) = (h_str.parse::<i64>(), m_str.parse::<i64>()) {
+                    if th <= 23 && tm <= 59 {
+                        epoch_ms = epoch_ms.checked_sub(sign * (th * 60 + tm) * 60_000)?;
+                    }
+                }
             }
         }
     }
@@ -172,7 +187,7 @@ pub fn age_label_from_timestamps(created_ms: Option<i64>, modified_ms: Option<i6
     };
     match chosen {
         Some(ts) => {
-            let diff_ms = (now_ms - ts).max(0);
+            let diff_ms = now_ms.saturating_sub(ts).max(0);
             format_age_secs((diff_ms / 1000) as u64)
         }
         None => "--".to_string(),
@@ -212,12 +227,20 @@ pub fn set_metric(m: SidebarMetric) {
 }
 
 pub(crate) fn save_metric_to_path(m: SidebarMetric, path: &Path) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
     let body = serde_json::to_string(&PrefsFile { metric: m })
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension("json.tmp");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("sidebar_prefs.json");
+    let tmp = path.with_file_name(format!(".{}.{}.{}.tmp", fname, std::process::id(), seq));
     if std::fs::write(&tmp, &body).is_ok() && std::fs::rename(&tmp, path).is_ok() {
         return Ok(());
     }
@@ -228,7 +251,7 @@ pub(crate) fn save_metric_to_path(m: SidebarMetric, path: &Path) -> std::io::Res
 pub(crate) fn load_metric_from_path(path: &Path) -> Option<SidebarMetric> {
     std::fs::read_to_string(path)
         .ok()
-        .and_then(|s| serde_json::from_str::<PrefsFile>(&s).ok())
+        .and_then(|s| serde_json::from_str::<PrefsFile>(s.trim_start_matches('\u{feff}')).ok())
         .map(|p| p.metric)
 }
 
@@ -294,5 +317,25 @@ mod tests {
         assert_eq!(age_label_from_timestamps(Some(t0), None, true, t0 + 7_200_000), "2h");
         assert_eq!(age_label_from_timestamps(Some(t0), Some(t0 + 86_400_000), false, t0 + 4 * 86_400_000), "3d");
         assert_eq!(age_label_from_timestamps(None, None, false, t0), "--");
+    }
+
+    #[test]
+    fn utf8_and_corrupt_prefs_edge_cases_never_panic() {
+        assert_eq!(model_short_label("provider/中文模型名称"), "中文模型名称");
+        assert_eq!(model_short_label("provider/"), "--");
+        assert!(parse_iso_timestamp_ms("2026-12-27T14:30:13+中文").is_some());
+        assert_eq!(parse_iso_timestamp_ms("2026-12-27T-1:30:13Z"), None);
+        assert_eq!(age_label_from_timestamps(Some(i64::MIN), None, true, i64::MAX), "106751991167d");
+
+        let dir = std::env::temp_dir().join(format!("pa-sb-corrupt-{}", std::process::id()));
+        let path = dir.join("sidebar_prefs.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "{corrupt json").unwrap();
+        assert_eq!(load_metric_from_path(&path), None);
+        std::fs::write(&path, "\u{feff}{\"metric\":\"cost\"}").unwrap();
+        assert_eq!(load_metric_from_path(&path), Some(SidebarMetric::Cost));
+        save_metric_to_path(SidebarMetric::Age, &path).unwrap();
+        assert_eq!(load_metric_from_path(&path), Some(SidebarMetric::Age));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

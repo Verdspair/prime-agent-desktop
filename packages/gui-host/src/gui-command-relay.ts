@@ -36,8 +36,18 @@ export class GuiCommandRelayError extends Error {
 	readonly code: string;
 	constructor(code: string, message: string) {
 		super(message);
+		this.name = "GuiCommandRelayError";
 		this.code = code;
 	}
+}
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const MAX_IDEMPOTENCY_ENTRIES = 512;
+
+function normalizePositiveTimeout(value: unknown, fallback: number): number {
+	const n = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
+	if (!Number.isFinite(n) || n <= 0) return fallback;
+	return Math.min(Math.floor(n), MAX_TIMEOUT_MS);
 }
 
 interface PendingCall {
@@ -66,7 +76,10 @@ export class GuiCommandRelay {
 
 	constructor(options: GuiCommandRelayOptions = {}) {
 		this.enabled = options.enabled ?? (process.env.PA_ALLOW_AGENT_GUI_COMMANDS !== "0");
-		this.defaultTimeoutMs = options.defaultTimeoutMs ?? Number(process.env.PA_GUI_COMMAND_TIMEOUT_MS || 12_000);
+		this.defaultTimeoutMs = normalizePositiveTimeout(
+			options.defaultTimeoutMs ?? process.env.PA_GUI_COMMAND_TIMEOUT_MS,
+			12_000,
+		);
 		this.allowCommands = options.allowCommands ? new Set(options.allowCommands) : null;
 	}
 
@@ -74,25 +87,43 @@ export class GuiCommandRelay {
 		this.clients.set(client.id, client);
 	}
 
+	private rejectPendingForDesktop(clientId: string, reason: string): void {
+		for (const [reqId, p] of this.pending) {
+			if (p.desktopClientId === clientId) {
+				clearTimeout(p.timer);
+				this.pending.delete(reqId);
+				p.reject(new GuiCommandRelayError("desktop_disconnected", `${reason} during command ${p.command}`));
+			}
+		}
+	}
+
 	unregisterConnection(clientId: string): void {
 		const client = this.clients.get(clientId);
 		if (client && client.isDesktop) {
-			// Fail any calls targeted at a disconnected desktop immediately.
-			for (const [reqId, p] of this.pending) {
-				if (p.desktopClientId === clientId) {
-					clearTimeout(p.timer);
-					p.reject(new GuiCommandRelayError("desktop_disconnected", `Desktop disconnected during command ${p.command}`));
-					this.pending.delete(reqId);
-				}
-			}
+			this.rejectPendingForDesktop(clientId, "Desktop disconnected");
 		}
 		this.clients.delete(clientId);
+	}
+
+	dispose(): void {
+		for (const [reqId, p] of this.pending) {
+			clearTimeout(p.timer);
+			this.pending.delete(reqId);
+			p.reject(new GuiCommandRelayError("desktop_disconnected", `GUI host stopped during command ${p.command}`));
+		}
+		this.idempotencyCache.clear();
+		this.clients.clear();
 	}
 
 	private pruneIdempotency(): void {
 		const now = Date.now();
 		for (const [k, v] of this.idempotencyCache) {
 			if (v.expiresAt <= now) this.idempotencyCache.delete(k);
+		}
+		while (this.idempotencyCache.size > MAX_IDEMPOTENCY_ENTRIES) {
+			const oldest = this.idempotencyCache.keys().next().value;
+			if (oldest === undefined) break;
+			this.idempotencyCache.delete(oldest);
 		}
 	}
 
@@ -110,7 +141,10 @@ export class GuiCommandRelay {
 				return { handled: true, result: { ok: true, registered: Boolean(fromClient) } };
 			}
 			case "gui.unregisterDesktop": {
-				if (fromClient) fromClient.isDesktop = false;
+				if (fromClient) {
+					fromClient.isDesktop = false;
+					this.rejectPendingForDesktop(fromClient.id, "Desktop unregistered");
+				}
 				return { handled: true, result: { ok: true } };
 			}
 			case "gui.getPolicy": {
@@ -177,7 +211,12 @@ export class GuiCommandRelay {
 		if (idempotencyKey) {
 			this.pruneIdempotency();
 			const hit = this.idempotencyCache.get(idempotencyKey);
-			if (hit) return { ...(hit.value as Record<string, unknown>), deduplicated: true };
+			if (hit) {
+				if (hit.value && typeof hit.value === "object" && !Array.isArray(hit.value)) {
+					return { ...(hit.value as Record<string, unknown>), deduplicated: true };
+				}
+				return { value: hit.value, deduplicated: true };
+			}
 		}
 
 		const desktops = [...this.clients.values()].filter((c) => c.isDesktop && !c.closed && !c.socket.destroyed);
@@ -186,7 +225,7 @@ export class GuiCommandRelay {
 		}
 		const desktop = desktops[0];
 		const requestId = `gc-${randomUUID()}`;
-		const timeoutMs = typeof params.timeout_ms === "number" && params.timeout_ms > 0 ? params.timeout_ms : this.defaultTimeoutMs;
+		const timeoutMs = normalizePositiveTimeout(params.timeout_ms, this.defaultTimeoutMs);
 
 		const promise = new Promise<unknown>((resolve, reject) => {
 			const timer = setTimeout(() => {
@@ -221,6 +260,7 @@ export class GuiCommandRelay {
 		const value = await promise;
 		if (idempotencyKey) {
 			this.idempotencyCache.set(idempotencyKey, { value, expiresAt: Date.now() + 60_000 });
+			this.pruneIdempotency();
 		}
 		return value;
 	}

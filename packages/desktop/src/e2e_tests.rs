@@ -1,4 +1,4 @@
-#![cfg(feature = "test-support")]
+#![cfg(all(test, feature = "test-support"))]
 
 use gpui_kit::{Focusable, TestAppContext};
 use serde_json::json;
@@ -96,7 +96,7 @@ fn e2e_functional_logic(cx: &mut TestAppContext) {
     assert_eq!(model_after, "test/model-beta", "focus_agent should sync model_name from agent");
 
     // vars_for_agent returns per-session variables, not shared
-    app_entity.update(cx, |a, cx| {
+    app_entity.update(cx, |a, _cx| {
         a.vars_by_session.insert("sid-1".into(), vec![]);
         a.session_id_to_index.insert("sid-0".into(), 0);
         a.session_id_to_index.insert("sid-1".into(), 1);

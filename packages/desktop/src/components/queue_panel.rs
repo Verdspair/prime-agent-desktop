@@ -12,12 +12,10 @@ use std::collections::HashMap;
 
 use gpui_kit::{
     prelude::*,
-    component::scroll::ScrollableElement,
     div, px, AnyElement, Context, FontWeight, MouseButton, SharedString,
 };
 use serde_json::{json, Value};
 
-use crate::mock::AgentSessionData;
 use crate::theme::ThemePalette;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,8 +52,16 @@ fn now_ms() -> u64 {
 
 pub(crate) fn note_slot_session_id(slot_idx: usize, sid: &str) {
     if sid.trim().is_empty() { return; }
-    SLOT_SID.with(|m| { m.borrow_mut().insert(slot_idx, sid.to_string()); });
-    SID_TO_SLOT.with(|m| { m.borrow_mut().insert(sid.to_string(), slot_idx); });
+    let prev_sid = SLOT_SID.with(|m| m.borrow_mut().insert(slot_idx, sid.to_string()));
+    SID_TO_SLOT.with(|m| {
+        let mut map = m.borrow_mut();
+        if let Some(old) = prev_sid.filter(|old| old != sid) {
+            if map.get(&old).copied() == Some(slot_idx) {
+                map.remove(&old);
+            }
+        }
+        map.insert(sid.to_string(), slot_idx);
+    });
 }
 
 pub fn sid_for_slot(slot_idx: usize) -> Option<String> {
@@ -254,6 +260,7 @@ pub(crate) fn build_mutation_params(sid: &str, item: &QueuedPromptItem, mutation
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn build_lane_switch_mutation(item: &QueuedPromptItem, target_lane: &str) -> Value {
     let lane = if target_lane == "followUp" || target_lane == "queue" { "followUp" } else { "steering" };
     json!({
@@ -271,14 +278,19 @@ pub(crate) fn send_queue_mutation(
     mutation: Value,
 ) -> bool {
     if item.index == usize::MAX {
-        // Optimistic echo item hasn't materialized on daemon yet; flip its lane locally and refresh immediately.
+        // Optimistic echo item hasn't materialized on daemon yet; apply delete or lane-flip locally and refresh.
+        let is_delete = mutation.get("type").and_then(Value::as_str) == Some("delete");
         let new_lane = mutation.get("lane").and_then(Value::as_str).unwrap_or(item.lane);
         LOCAL_ECHO.with(|m| {
             let mut map = m.borrow_mut();
             if let Some(list) = map.get_mut(sid) {
-                for (l, t) in list.iter_mut() {
-                    if t == &item.text && l == item.lane {
-                        *l = new_lane.to_string();
+                if is_delete {
+                    list.retain(|(l, t)| !(t == &item.text && l == item.lane));
+                } else {
+                    for (l, t) in list.iter_mut() {
+                        if t == &item.text && l == item.lane {
+                            *l = new_lane.to_string();
+                        }
                     }
                 }
             }
@@ -296,18 +308,33 @@ pub(crate) fn send_queue_mutation(
 
 /// Build a text preview without panic on UTF-8 boundaries (strip newlines into single-space separators for 1-line chip).
 fn one_line_preview(text: &str, max_chars: usize) -> String {
-    let mut flat = String::with_capacity(text.len().min(max_chars * 2));
+    let mut flat = String::with_capacity(text.len().min(max_chars.saturating_mul(2)));
+    let mut count = 0usize;
     let mut last_space = false;
+    let mut truncated = false;
     for ch in text.chars() {
         if ch.is_whitespace() {
-            if !last_space { flat.push(' '); last_space = true; }
+            if last_space {
+                continue;
+            }
+            if count >= max_chars {
+                truncated = true;
+                break;
+            }
+            flat.push(' ');
+            count += 1;
+            last_space = true;
         } else {
+            if count >= max_chars {
+                truncated = true;
+                break;
+            }
             flat.push(ch);
+            count += 1;
             last_space = false;
         }
-        if flat.chars().count() >= max_chars { break; }
     }
-    if text.chars().count() > max_chars {
+    if truncated {
         flat.push_str("...");
     }
     flat
@@ -527,7 +554,7 @@ pub(crate) fn render_queue_panel(
                 }))
                 .child(crate::icons::icon("x", 11.0, text_muted));
 
-            let mut row = div()
+            let row = div()
                 .w_full()
                 .px_2p5()
                 .py(px(4.))
@@ -814,5 +841,20 @@ mod tests {
         wcx.update(|w, cx| crate::test_redraw(w, cx));
         wcx.run_until_parked();
         assert!(wcx.debug_bounds("queue-panel-refresh").is_none(), "panel disappears when queue is empty");
+    }
+
+    #[test]
+    fn preview_collapsed_whitespace_does_not_falsely_truncate() {
+        assert_eq!(one_line_preview("a      b", 5), "a b");
+        assert_eq!(one_line_preview("你好世界测试", 4), "你好世界...");
+    }
+
+    #[test]
+    fn note_slot_session_id_cleans_stale_reverse_mapping() {
+        note_slot_session_id(77, "sid-old-77");
+        note_slot_session_id(77, "sid-new-77");
+        assert_eq!(sid_for_slot(77).as_deref(), Some("sid-new-77"));
+        let old_slot = SID_TO_SLOT.with(|m| m.borrow().get("sid-old-77").copied());
+        assert_eq!(old_slot, None);
     }
 }

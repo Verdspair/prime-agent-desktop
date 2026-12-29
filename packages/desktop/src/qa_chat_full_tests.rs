@@ -10,56 +10,29 @@
 
 
 
-use std::io::{Read, Write};
-
-use std::sync::{Arc, Mutex};
-
-use std::time::Duration;
-
-
+use std::io::Read;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{
-
-    div, point, px, size, App, AppContext, Bounds, ClipboardItem, Context, Entity, Modifiers,
-
+    div, point, px, size, App, Bounds, ClipboardItem, Context, Entity, Modifiers,
     MouseButton, Pixels, Render, TestAppContext, Window,
-
 };
-
 use gpui_kit::prelude::*;
-
 use serde_json::{json, Value};
 
-
-
 use crate::components::code_vars::{
-
     active_peek, close_variable_peek, render_variable_peek_snapshot, set_active_peek,
-
     VariablePeekState,
-
 };
-
 use crate::components::model_selector::{self, ModelOption};
-
-use crate::components::rich_value::{self, RichValue, RichViewMode, RichViewState};
-
-use crate::components::slash_catalog;
-
+use crate::components::rich_value;
 use crate::components::thinking_block;
-
-use crate::components::types::{CodeCellProps, ComposerProps};
-
 use crate::components::verbosity::Verbosity;
-
 use crate::components::verbosity_pill;
-
-use crate::components::{cards, chat_interaction as ci, composer, markdown};
-
+use crate::components::{chat_interaction as ci, composer, markdown};
 use crate::mock::{AgentRole, AgentSessionData, AgentStatus, Block};
-
 use crate::state::{PaneType, PrimeAgentApp, TileNode};
-
 
 
 fn setup(cx: &mut TestAppContext) {
@@ -149,11 +122,7 @@ fn open_fixture(
     });
 
     crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_entity.downgrade()));
-
-    let window_handle = app_entity.entity_id();
-
     redraw_all(wcx);
-
     wcx.update(|w, cx| {
 
         app_entity.update(cx, |a, cx| {
@@ -181,32 +150,6 @@ fn open_fixture(
     redraw_all(wcx);
 
     (app_entity.clone(), app_entity, wcx)
-
-}
-
-
-
-fn find_conv_leaves(node: &TileNode, out: &mut Vec<(String, usize)>) {
-
-    match node {
-
-        TileNode::Leaf { id, pane_type: PaneType::Conversation, agent_idx } => {
-
-            out.push((id.clone(), *agent_idx));
-
-        }
-
-        TileNode::Leaf { .. } => {}
-
-        TileNode::Split { first, second, .. } => {
-
-            find_conv_leaves(first, out);
-
-            find_conv_leaves(second, out);
-
-        }
-
-    }
 
 }
 
@@ -250,40 +193,6 @@ fn slash_notice_texts(a: &PrimeAgentApp) -> Vec<String> {
 
 
 
-struct CardProbe {
-
-    render_fn: Arc<dyn Fn(&mut PrimeAgentApp, &mut Context<PrimeAgentApp>) -> gpui_kit::AnyElement + Send + Sync>,
-
-}
-
-
-
-impl Render for CardProbe {
-
-    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-
-        let app_ent = crate::MAIN_APP.with(|m| m.borrow().as_ref().and_then(|w| w.upgrade()));
-
-        let body = app_ent
-
-            .map(|e| {
-
-                let f = self.render_fn.clone();
-
-                e.update(cx, |a, cx| f(a, cx))
-
-            })
-
-            .unwrap_or_else(|| div().into_any_element());
-
-        div().size_full().child(body)
-
-    }
-
-}
-
-
-
 // ---------------------------------------------------------------------------
 
 // In-process named pipe fake daemon (PIPE_NOWAIT so server thread never blocks).
@@ -293,183 +202,124 @@ impl Render for CardProbe {
 
 
 struct FakeDaemon {
-
-    pipe_path: String,
-
     server_file: std::fs::File,
-
     raw: isize,
-
-    client_opt: Option<std::sync::Arc<crate::bridge_client::BridgeClient>>,
-
+    client_opt: Option<Arc<crate::bridge_client::BridgeClient>>,
     received: std::cell::RefCell<Vec<Value>>,
-
+    partial: std::cell::RefCell<Vec<u8>>,
 }
-
-
 
 impl FakeDaemon {
-
     fn start() -> Self {
-
         use std::os::windows::io::FromRawHandle;
-
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Pipes::CreateNamedPipeW;
         #[link(name = "kernel32")]
-
         extern "system" {
-
-            fn CreateNamedPipeW(name: *const u16, open_mode: u32, pipe_mode: u32, max_inst: u32, out_buf: u32, in_buf: u32, default_timeout: u32, sa: *const core::ffi::c_void) -> isize;
-
             fn ConnectNamedPipe(h: isize, overlapped: *const core::ffi::c_void) -> i32;
-
-            fn PeekNamedPipe(h: isize, buf: *mut u8, nbuf: u32, bread: *mut u32, avail: *mut u32, bleft: *mut u32) -> i32;
-
-            fn ReadFile(h: isize, buf: *mut u8, nbuf: u32, bread: *mut u32, overlapped: *const core::ffi::c_void) -> i32;
-
         }
-
-        let pipe_path = format!(r"\\.\pipe\pa-qa-sync-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
-
-        let mut wide: Vec<u16> = pipe_path.encode_utf16().chain(std::iter::once(0)).collect();
-
-        let raw = unsafe { CreateNamedPipeW(wide.as_ptr(), 0x00000003, 0, 1, 65536, 65536, 0, std::ptr::null()) };
-
-        assert!(raw != -1 && raw != 0, "CreateNamedPipeW failed");
-
-        let path_c = pipe_path.clone();
-
-        let jt = std::thread::spawn(move || crate::bridge_client::BridgeClient::connect(&path_c));
-
+        static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pipe_path = format!(
+            r"\\.\pipe\pa-qa-sync-{}-{}-{}",
+            std::process::id(),
+            seq,
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        );
+        let wide: Vec<u16> = pipe_path.encode_utf16().chain(std::iter::once(0)).collect();
+        let raw = unsafe {
+            CreateNamedPipeW(wide.as_ptr(), 0x00000003, 0, 1, 65536, 65536, 0, std::ptr::null())
+        };
+        assert!(raw != INVALID_HANDLE_VALUE && raw != 0, "CreateNamedPipeW failed");
+        let jt = std::thread::spawn(move || crate::bridge_client::BridgeClient::connect(&pipe_path));
         let _ = unsafe { ConnectNamedPipe(raw, std::ptr::null()) };
-
         let client = jt.join().ok().and_then(|r| r.ok());
-
-        let f = unsafe { std::fs::File::from_raw_handle(raw as *mut std::ffi::c_void) };
-
-        Self { pipe_path, server_file: f, raw, client_opt: client, received: std::cell::RefCell::new(Vec::new()) }
-
+        let f = unsafe { std::fs::File::from_raw_handle(raw as *mut core::ffi::c_void) };
+        Self {
+            server_file: f,
+            raw,
+            client_opt: client,
+            received: std::cell::RefCell::new(Vec::new()),
+            partial: std::cell::RefCell::new(Vec::new()),
+        }
     }
-
-
 
     fn drain_into_received(&self) {
-
-        #[link(name = "kernel32")]
-
-        extern "system" {
-
-            fn PeekNamedPipe(h: isize, buf: *mut u8, nbuf: u32, bread: *mut u32, avail: *mut u32, bleft: *mut u32) -> i32;
-
-            fn ReadFile(h: isize, buf: *mut u8, nbuf: u32, bread: *mut u32, overlapped: *const core::ffi::c_void) -> i32;
-
-        }
-
-        unsafe {
-
-            loop {
-
-                let mut avail: u32 = 0;
-
-                if PeekNamedPipe(self.raw, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut avail, std::ptr::null_mut()) == 0 || avail == 0 { break; }
-
-                let mut tmp = vec![0u8; avail.min(65536) as usize];
-
-                let mut read_n: u32 = 0;
-
-                if ReadFile(self.raw, tmp.as_mut_ptr(), tmp.len() as u32, &mut read_n, std::ptr::null()) == 0 || read_n == 0 { break; }
-
-                let mut cur = self.received.borrow().clone();
-
-                // Keep partial line bytes in a thread-local scratch per raw handle
-
-                thread_local! { static REST: std::cell::RefCell<std::collections::HashMap<isize, Vec<u8>>> = std::cell::RefCell::new(std::collections::HashMap::new()); }
-
-                REST.with(|r| {
-
-                    let mut m = r.borrow_mut();
-
-                    let entry = m.entry(self.raw).or_default();
-
-                    entry.extend_from_slice(&tmp[..read_n as usize]);
-
-                    while let Some(p) = entry.iter().position(|b| *b == b'\n') {
-
-                        let line: Vec<u8> = entry.drain(..=p).collect();
-
-                        if let Ok(v) = serde_json::from_slice::<Value>(&line) { cur.push(v); }
-
-                    }
-
-                });
-
-                *self.received.borrow_mut() = cur;
-
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        loop {
+            let mut avail: u32 = 0;
+            let peek_ok = unsafe {
+                PeekNamedPipe(
+                    self.raw,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut avail,
+                    std::ptr::null_mut(),
+                )
+            };
+            if peek_ok == 0 || avail == 0 {
+                break;
             }
-
+            let mut tmp = vec![0u8; avail.min(65536) as usize];
+            let read_n = match (&self.server_file).read(&mut tmp) {
+                Ok(n) if n > 0 => n,
+                _ => break,
+            };
+            let mut entry = self.partial.borrow_mut();
+            let mut cur = self.received.borrow_mut();
+            entry.extend_from_slice(&tmp[..read_n]);
+            while let Some(p) = entry.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = entry.drain(..=p).collect();
+                if let Ok(v) = serde_json::from_slice::<Value>(&line) {
+                    cur.push(v);
+                }
+            }
         }
-
     }
-
-
 
     fn attach(&self, app: &mut PrimeAgentApp) -> bool {
-
         let Some(client) = &self.client_opt else { return false; };
-
-        let ctrl = std::sync::Arc::new(crate::bridge_state::BridgeController::new());
-
+        let ctrl = Arc::new(crate::bridge_state::BridgeController::new());
         ctrl.set_state(crate::bridge_state::BridgeConnectionState::Connected);
-
         if let Ok(mut slot) = ctrl.client.lock() { *slot = Some(client.clone()); }
-
         app.bridge = Some(ctrl);
-
         app.bridge_connected = true;
-
         app.bridge_state_label = "connected".into();
-
         true
-
     }
-
-
 
     fn requests_for(&self, method: &str) -> Vec<Value> {
-
         self.drain_into_received();
-
-        self.received.borrow().iter().filter(|v| v.get("method").and_then(Value::as_str) == Some(method)).cloned().collect()
-
+        self.received
+            .borrow()
+            .iter()
+            .filter(|v| v.get("method").and_then(Value::as_str) == Some(method))
+            .cloned()
+            .collect()
     }
 
-
-
-    fn all_requests(&self) -> Vec<Value> {
-
-        self.drain_into_received();
-
-        self.received.borrow().clone()
-
+    fn wait_for_requests(&self, method: &str, min_count: usize, timeout: Duration) -> Vec<Value> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let reqs = self.requests_for(method);
+            if reqs.len() >= min_count || Instant::now() >= deadline {
+                return reqs;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
-
 }
-
-
 
 impl Drop for FakeDaemon {
-
     fn drop(&mut self) {
-
-        #[link(name = "kernel32")]
-
-        extern "system" { fn DisconnectNamedPipe(h: isize) -> i32; }
-
-        unsafe { DisconnectNamedPipe(self.raw); }
-
+        use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
+        unsafe {
+            let _ = DisconnectNamedPipe(self.raw);
+        }
     }
-
 }
-
 
 
 // ---------------------------------------------------------------------------
@@ -910,7 +760,7 @@ fn qa_markdown_rich_constructs_and_streaming_and_internal_notes(cx: &mut TestApp
 
     // Internal harness notes never appear in chat UI even if present in block list:
 
-    let (app2, _w2, cx2) = open_fixture(cx, vec![make_session("root2", vec![
+    let (app2, _w2, _cx2) = open_fixture(cx, vec![make_session("root2", vec![
 
         Block::AssistantText { text: "[harness-digest] secret harness text".into() },
 
@@ -999,12 +849,6 @@ fn qa_slash_layout_theme_agent_context_and_unimplemented(cx: &mut TestAppContext
     cx.update(|w, cx| app_ent.update(cx, |a, cx| a.submit_composer_text("/theme", w, cx)));
 
     assert_ne!(cx.update(|_, app| app_ent.read(app).theme_idx), t0, "/theme with no args cycles theme");
-
-    let target_theme = cx.update(|_, app| app_ent.read(app).themes.last().unwrap().name.clone());
-
-    let target_word: String = target_theme.chars().filter(|c| c.is_alphanumeric()).collect();
-
-    let target_prefix: String = target_word.chars().take(4).collect();
 
     // Use exact theme name prefix matching code `contains`.
 
@@ -1146,10 +990,7 @@ fn qa_slash_py_offline_no_fake_and_connected_routes_correct_session(cx: &mut Tes
 
     cx.update(|w, cx| app_ent.update(cx, |a, cx| a.submit_composer_text_for("/py value_xyz = 77", 1, w, cx)));
 
-    std::thread::sleep(Duration::from_millis(100));
-
-    let py_reqs = daemon.requests_for("python.exec");
-
+    let py_reqs = daemon.wait_for_requests("python.exec", 1, Duration::from_secs(2));
     assert_eq!(py_reqs.len(), 1, "connected /py sends exactly one python.exec: {:?}", py_reqs);
 
     let params = &py_reqs[0]["params"];
@@ -1288,7 +1129,7 @@ fn qa_model_dropdown_render_search_keyboard_and_select(cx: &mut TestAppContext) 
 
     let (app_ent, _wh, cx) = open_fixture(cx, vec![make_session("s0", vec![])]);
 
-    cx.update(|w, cx| app_ent.update(cx, |a, _| {
+    cx.update(|_w, cx| app_ent.update(cx, |a, _| {
 
         a.available_models = catalog.iter().map(|m| m.combined_id()).collect();
 
@@ -1366,10 +1207,7 @@ fn qa_model_dropdown_render_search_keyboard_and_select(cx: &mut TestAppContext) 
 
     });
 
-    std::thread::sleep(Duration::from_millis(80));
-
-    let reqs = daemon.requests_for("model.set");
-
+    let reqs = daemon.wait_for_requests("model.set", 1, Duration::from_secs(2));
     assert!(!reqs.is_empty(), "model selection emits model.set RPC to bridge, got {:?}", reqs);
 
     assert!(reqs[0]["params"]["model"].as_str().unwrap().contains('/'), "model.set uses canonical provider/id");
@@ -1406,7 +1244,7 @@ fn qa_model_popover_in_main_window_open(cx: &mut TestAppContext) {
 
     model_selector::set_model_selector_open(true);
 
-    cx.update(|w, app| app_ent.update(app, |a, cx| {
+    cx.update(|_w, app| app_ent.update(app, |a, cx| {
 
         a.open_dropdown = Some("composer-model".into());
 
@@ -1454,61 +1292,8 @@ fn qa_thinking_levels_multi_pane_target_correct_session(cx: &mut TestAppContext)
 
     });
 
-    std::thread::sleep(Duration::from_millis(80));
-
-    let reqs = daemon.requests_for("thinking.set");
-
+    let reqs = daemon.wait_for_requests("thinking.set", 2, Duration::from_secs(2));
     assert!(reqs.len() >= 2, "thinking.set RPCs emitted for both target agents, got {}", reqs.len());
-
-}
-
-
-
-struct ComposerAloneProbe {
-
-    app: Entity<PrimeAgentApp>,
-
-    leaf_id: String,
-
-    agent_idx: usize,
-
-}
-
-impl Render for ComposerAloneProbe {
-
-    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-
-        self.app.update(cx, |a, cx| {
-
-            composer::set_rendering_composer_target(&self.leaf_id, self.agent_idx);
-
-            let props = ComposerProps {
-
-                leaf_id: self.leaf_id.clone(),
-
-                agent_idx: self.agent_idx,
-
-                model_name: a.sessions.get(self.agent_idx).map(|s| s.model.clone()).unwrap_or_default(),
-
-                thinking_level: a.thinking_level.clone(),
-
-                ctx_percent: None,
-
-                py_mode: false,
-
-                is_running: false,
-
-                attachments: Vec::new(),
-
-                placeholder: "msg".into(),
-
-            };
-
-            div().size_full().child(composer::render_composer(a.theme(), &props, &a.composer, cx))
-
-        })
-
-    }
 
 }
 
@@ -1590,7 +1375,7 @@ fn qa_verbosity_three_states_sync_with_pill_menu_and_thinking_tools(cx: &mut Tes
 
     // Collapsed (Overview): thinking hidden, show_thinking() == false, verb pill shows Collapsed.
 
-    cx.update(|w, app| app_ent.update(app, |a, cx| {
+    cx.update(|_w, app| app_ent.update(app, |a, cx| {
 
         a.verbosity = Verbosity::Overview;
 
@@ -1610,7 +1395,7 @@ fn qa_verbosity_three_states_sync_with_pill_menu_and_thinking_tools(cx: &mut Tes
 
     // Details: thinking shown (default closed unless expanded), tool details not forced expanded.
 
-    cx.update(|w, app| app_ent.update(app, |a, cx| {
+    cx.update(|_w, app| app_ent.update(app, |a, cx| {
 
         a.verbosity = Verbosity::Details;
 
@@ -1636,7 +1421,7 @@ fn qa_verbosity_three_states_sync_with_pill_menu_and_thinking_tools(cx: &mut Tes
 
     // Expanded (All): thinking default open, tool details expanded.
 
-    cx.update(|w, app| app_ent.update(app, |a, cx| {
+    cx.update(|_w, app| app_ent.update(app, |a, cx| {
 
         a.verbosity = Verbosity::All;
 
@@ -1762,34 +1547,6 @@ fn qa_thinking_block_expand_collapse_and_char_count(cx: &mut TestAppContext) {
 
 
 
-struct ThinkAloneProbe { text: String, key: String }
-
-impl Render for ThinkAloneProbe {
-
-    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-
-        crate::MAIN_APP.with(|m| {
-
-            m.borrow().as_ref().and_then(|w| w.upgrade()).map(|ent| {
-
-                ent.update(cx, |a, cx| {
-
-                    let p = a.theme().clone();
-
-                    div().size_full().child(thinking_block::thinking_block(&self.key, &self.text, false, &p, cx)).into_any_element()
-
-                })
-
-            }).unwrap_or_else(|| div().into_any_element())
-
-        })
-
-    }
-
-}
-
-
-
 // ---------------------------------------------------------------------------
 
 // 7. Python RichValue output & variable peek / inspect
@@ -1848,7 +1605,7 @@ fn qa_python_richvalue_structured_raw_and_plain_logs(cx: &mut TestAppContext) {
 
     let card_key = format!("{}:0", leaf);
 
-    cx.update(|w, app| app_ent.update(app, |a, _| {
+    cx.update(|_w, app| app_ent.update(app, |a, _| {
 
         a.expanded_blocks.insert(card_key.clone());
 
@@ -1914,7 +1671,7 @@ fn qa_python_richvalue_structured_raw_and_plain_logs(cx: &mut TestAppContext) {
 
     ])]);
 
-    cx2.update(|w, app| app2.update(app, |a, _| {
+    cx2.update(|_w, app| app2.update(app, |a, _| {
 
         for k in a.expanded_blocks.iter().cloned().collect::<Vec<_>>() { a.expanded_blocks.remove(&k); }
 
@@ -1960,7 +1717,7 @@ fn qa_variable_peek_snapshot_and_inspect_click_no_panic(cx: &mut TestAppContext)
 
     let card_key = format!("{}:0", leaf);
 
-    cx.update(|w, app| app_ent.update(app, |a, cx| {
+    cx.update(|_w, app| app_ent.update(app, |a, cx| {
 
         a.sessions[0].vars = vec![
 
@@ -2006,10 +1763,7 @@ fn qa_variable_peek_snapshot_and_inspect_click_no_panic(cx: &mut TestAppContext)
 
     });
 
-    std::thread::sleep(Duration::from_millis(60));
-
-    let reqs = daemon.requests_for("inspect.detail");
-
+    let reqs = daemon.wait_for_requests("inspect.detail", 1, Duration::from_secs(2));
     assert_eq!(reqs.len(), 1, "request_inspect_detail_for emits inspect.detail RPC");
 
     assert_eq!(reqs[0]["params"]["name"].as_str(), Some("my_var_alpha"));
@@ -2216,10 +1970,7 @@ fn qa_multi_pane_composer_drafts_and_send_buttons_route_independently(cx: &mut T
 
     }));
 
-    std::thread::sleep(Duration::from_millis(80));
-
-    let prompts = daemon.requests_for("prompt.send");
-
+    let prompts = daemon.wait_for_requests("prompt.send", 2, Duration::from_secs(2));
     assert_eq!(prompts.len(), 2, "two prompt.send RPCs emitted, got {:?}", prompts);
 
     let a_prompt = prompts.iter().find(|p| p["params"]["sessionId"].as_str() == Some("sid-A")).expect("session A prompt");

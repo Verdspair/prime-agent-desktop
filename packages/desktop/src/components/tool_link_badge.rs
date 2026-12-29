@@ -7,7 +7,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use gpui_kit::{prelude::*, div, px, FontWeight, SharedString, Context, AnyElement};
+use gpui_kit::{prelude::*, div, px, SharedString, Context, AnyElement};
 use crate::theme::ThemePalette;
 use crate::state::{PrimeAgentApp, TileNode, PaneType};
 use crate::icons::icon;
@@ -38,7 +38,7 @@ pub fn set_link_mode(leaf_id: &str, mode: ToolLinkMode) {
 
 /// Resolve the effective agent_idx for a tool leaf given its link mode and the app state.
 /// For LinkedLeaf: read `app.bound_agent(target_leaf_id, default)` so it always tracks what that conversation pane shows!
-pub fn resolve_tool_agent(app: &PrimeAgentApp, tool_leaf_id: &str, fallback_agent_idx: usize) -> usize {
+pub fn resolve_tool_agent(app: &PrimeAgentApp, tool_leaf_id: &str, _fallback_agent_idx: usize) -> usize {
     let n = app.sessions.len();
     if n == 0 { return 0; }
     match current_link_mode(tool_leaf_id) {
@@ -49,6 +49,7 @@ pub fn resolve_tool_agent(app: &PrimeAgentApp, tool_leaf_id: &str, fallback_agen
 }
 
 /// Return which conversation leaf_id this tool pane is currently linked to (for border highlight visualization).
+#[allow(dead_code)]
 pub fn linked_source_conversation_leaf(leaf_id: &str) -> Option<String> {
     match current_link_mode(leaf_id) {
         ToolLinkMode::LinkedLeaf { leaf_id } => Some(leaf_id),

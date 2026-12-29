@@ -112,8 +112,6 @@ struct PaletteColors {
 
     text_muted: Hsla,
 
-    text_faint: Hsla,
-
     accent: Hsla,
 
     accent_soft: Hsla,
@@ -149,8 +147,6 @@ impl PaletteColors {
             text_secondary: p.c(&p.text_secondary),
 
             text_muted: p.c(&p.text_muted),
-
-            text_faint: p.c(&p.text_faint),
 
             accent: p.c(&p.accent),
 
@@ -283,6 +279,12 @@ const THEME_PREF_PATH: &str = "assets/theme_pref.json";
 
 
 fn persist_theme_choice(theme_name: &str) {
+
+    if let Some(parent) = std::path::Path::new(THEME_PREF_PATH).parent() {
+
+        let _ = std::fs::create_dir_all(parent);
+
+    }
 
     let payload = serde_json::json!({ "theme_name": theme_name }).to_string();
 
@@ -545,7 +547,7 @@ fn render_appearance(
 
 
 
-fn render_code_expand_default_card(c: &PaletteColors, cx: &mut Context<PrimeAgentApp>) -> gpui_kit::Stateful<gpui_kit::Div> {
+fn render_code_expand_default_card(c: &PaletteColors, _cx: &mut Context<PrimeAgentApp>) -> gpui_kit::Stateful<gpui_kit::Div> {
 
     let cur_on = crate::components::code_display_prefs::code_expanded_by_default();
 
@@ -650,326 +652,6 @@ fn render_code_expand_default_card(c: &PaletteColors, cx: &mut Context<PrimeAgen
                 ),
 
         )
-
-}
-
-
-
-// Mini blueprint wireframes for the three tiling presets.
-
-fn preset_blueprint(kind: usize, c: &PaletteColors, active: bool) -> AnyElement {
-
-    let line = if active { c.accent } else { c.border_strong };
-
-    let pane_bg = if active { c.accent_soft } else { c.bg_card };
-
-    let outer_bg = c.bg_base;
-
-
-
-    match kind {
-
-        0 => {
-
-            // Focus: one wide primary column and a slim sidebar column.
-
-            div()
-
-                .w_full()
-
-                .h(px(64.))
-
-                .p_1()
-
-                .rounded(px(4.))
-
-                .bg(outer_bg)
-
-                .border_1()
-
-                .border_color(line)
-
-                .flex()
-
-                .flex_row()
-
-                .gap_1()
-
-                .child(
-
-                    div()
-
-                        .flex_1()
-
-                        .h_full()
-
-                        .rounded(px(2.))
-
-                        .bg(pane_bg)
-
-                        .border_1()
-
-                        .border_color(line),
-
-                )
-
-                .child(
-
-                    div()
-
-                        .w(px(36.))
-
-                        .h_full()
-
-                        .rounded(px(2.))
-
-                        .bg(c.bg_card)
-
-                        .border_1()
-
-                        .border_color(line),
-
-                )
-
-                .into_any_element()
-
-        }
-
-        1 => {
-
-            // Command: lead pane on the left, right column split into two stacked agents.
-
-            div()
-
-                .w_full()
-
-                .h(px(64.))
-
-                .p_1()
-
-                .rounded(px(4.))
-
-                .bg(outer_bg)
-
-                .border_1()
-
-                .border_color(line)
-
-                .flex()
-
-                .flex_row()
-
-                .gap_1()
-
-                .child(
-
-                    div()
-
-                        .flex_1()
-
-                        .h_full()
-
-                        .rounded(px(2.))
-
-                        .bg(pane_bg)
-
-                        .border_1()
-
-                        .border_color(line),
-
-                )
-
-                .child(
-
-                    div()
-
-                        .flex_1()
-
-                        .h_full()
-
-                        .flex()
-
-                        .flex_col()
-
-                        .gap_1()
-
-                        .child(
-
-                            div()
-
-                                .w_full()
-
-                                .flex_1()
-
-                                .rounded(px(2.))
-
-                                .bg(c.bg_card)
-
-                                .border_1()
-
-                                .border_color(line),
-
-                        )
-
-                        .child(
-
-                            div()
-
-                                .w_full()
-
-                                .flex_1()
-
-                                .rounded(px(2.))
-
-                                .bg(c.bg_card)
-
-                                .border_1()
-
-                                .border_color(line),
-
-                        ),
-
-                )
-
-                .into_any_element()
-
-        }
-
-        _ => {
-
-            // Debug: 2x2 grid (code, variables, trace, test).
-
-            div()
-
-                .w_full()
-
-                .h(px(64.))
-
-                .p_1()
-
-                .rounded(px(4.))
-
-                .bg(outer_bg)
-
-                .border_1()
-
-                .border_color(line)
-
-                .flex()
-
-                .flex_col()
-
-                .gap_1()
-
-                .child(
-
-                    div()
-
-                        .w_full()
-
-                        .flex_1()
-
-                        .flex()
-
-                        .flex_row()
-
-                        .gap_1()
-
-                        .child(
-
-                            div()
-
-                                .flex_1()
-
-                                .h_full()
-
-                                .rounded(px(2.))
-
-                                .bg(pane_bg)
-
-                                .border_1()
-
-                                .border_color(line),
-
-                        )
-
-                        .child(
-
-                            div()
-
-                                .flex_1()
-
-                                .h_full()
-
-                                .rounded(px(2.))
-
-                                .bg(c.bg_card)
-
-                                .border_1()
-
-                                .border_color(line),
-
-                        ),
-
-                )
-
-                .child(
-
-                    div()
-
-                        .w_full()
-
-                        .flex_1()
-
-                        .flex()
-
-                        .flex_row()
-
-                        .gap_1()
-
-                        .child(
-
-                            div()
-
-                                .flex_1()
-
-                                .h_full()
-
-                                .rounded(px(2.))
-
-                                .bg(c.bg_card)
-
-                                .border_1()
-
-                                .border_color(line),
-
-                        )
-
-                        .child(
-
-                            div()
-
-                                .flex_1()
-
-                                .h_full()
-
-                                .rounded(px(2.))
-
-                                .bg(c.bg_card)
-
-                                .border_1()
-
-                                .border_color(line),
-
-                        ),
-
-                )
-
-                .into_any_element()
-
-        }
-
-    }
 
 }
 
@@ -2000,7 +1682,9 @@ fn render_sidebar_click_card(c: &PaletteColors, cx: &mut Context<PrimeAgentApp>)
 
                 .on_mouse_down(MouseButton::Left, cx.listener(move |_this, _, _, cx| {
 
-                    interaction_prefs::set_sidebar_click_action(action);
+                    let pref = crate::components::settings_real::action_to_default_click(action);
+
+                    crate::components::settings_real::set_default_click_behavior_pref(pref);
 
                     cx.notify();
 

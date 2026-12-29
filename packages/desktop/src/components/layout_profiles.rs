@@ -170,7 +170,7 @@ impl From<TileNodeMirrorOwned> for TileNode {
             },
             TileNodeMirrorOwned::Split { horizontal, ratio, first, second } => TileNode::Split {
                 horizontal,
-                ratio,
+                ratio: if ratio.is_finite() { ratio.clamp(0.12, 0.88) } else { 0.5 },
                 first: Box::new(TileNode::from(*first)),
                 second: Box::new(TileNode::from(*second)),
             },
@@ -439,6 +439,7 @@ pub fn apply_profile_to_app(
     if let Some(slot) = app.bundle.trees.get_mut(app.preset_idx) {
         *slot = tree;
     }
+    app.prune_orphaned_pane_local_state();
     if app.zoomed_leaf.as_ref().map(|z| !ids.contains(z)).unwrap_or(false) {
         app.zoomed_leaf = None;
     }
@@ -1077,5 +1078,21 @@ mod tests {
     fn bad_json_payloads_are_rejected_cleanly() {
         assert!(tree_from_value(&serde_json::json!({"type": "split"})).is_err());
         assert!(tree_from_value(&serde_json::json!({"type": "mystery"})).is_err());
+    }
+
+    #[test]
+    fn deserialized_split_ratio_is_clamped_to_valid_bounds() {
+        let v = serde_json::json!({
+            "kind": "split",
+            "horizontal": true,
+            "ratio": 9.5,
+            "first": { "kind": "leaf", "id": "a", "pane_type": "conversation", "agent_idx": 0 },
+            "second": { "kind": "leaf", "id": "b", "pane_type": "inspect", "agent_idx": 0 }
+        });
+        let tree = tree_from_value(&v).expect("valid split json");
+        match tree {
+            TileNode::Split { ratio, .. } => assert!((ratio - 0.88).abs() < 1e-6, "got {ratio}"),
+            _ => panic!("expected split"),
+        }
     }
 }

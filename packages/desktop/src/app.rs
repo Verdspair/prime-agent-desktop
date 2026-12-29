@@ -2,6 +2,7 @@ use gpui_kit::{prelude::*, div, px, Context, Window, Render, KeyDownEvent};
 use crate::state::PrimeAgentApp;
 use crate::components::titlebar;
 
+#[allow(dead_code)]
 pub struct ComposerCallbacks {
     pub _private: (),
 }

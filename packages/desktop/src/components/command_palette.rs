@@ -165,6 +165,7 @@ pub fn palette_selected_index() -> usize {
 }
 
 /// Set the keyboard selection index from the host (e.g. external arrow handling).
+#[allow(dead_code)]
 pub fn set_palette_selected_index(idx: usize) {
     SELECTED_IDX.with(|s| s.set(idx));
     LAST_EXTERNAL_IDX.with(|l| l.set(idx));
@@ -1054,7 +1055,7 @@ pub fn render_command_palette(
                 let kf = KIND_FILTER.with(|k| k.get());
                 let n = rank_items_cached(&items, &q, kf).len();
                 if n > 0 {
-                    let cur = SELECTED_IDX.with(|s| s.get());
+                    let cur = SELECTED_IDX.with(|s| s.get()).min(n - 1);
                     let next = (cur + 1) % n;
                     SELECTED_IDX.with(|s| s.set(next));
 
@@ -1086,9 +1087,8 @@ pub fn render_command_palette(
                 let q = LAST_QUERY_SNAPSHOT.with(|q| q.borrow().clone());
                 let kf = KIND_FILTER.with(|k| k.get());
                 let ranked_now = rank_items_cached(&items, &q, kf);
-                let cur = SELECTED_IDX.with(|s| s.get());
-                if let Some((item_idx, _)) = ranked_now.get(cur) {
-                    let chosen = items[*item_idx].clone();
+                let cur = SELECTED_IDX.with(|s| s.get()).min(ranked_now.len().saturating_sub(1));
+                if let Some(chosen) = ranked_now.get(cur).and_then(|(item_idx, _)| items.get(*item_idx)).cloned() {
                     enqueue_choice(chosen, cx);
                 } else {
                     set_command_palette_open(false);
@@ -1121,7 +1121,8 @@ pub fn render_command_palette(
                     let n = rank_items_cached(&items, &q, kf).len();
                     if n > 0 {
                         let step = if is_ctrl_n { 1 } else { 8 };
-                        let next = (SELECTED_IDX.with(|s| s.get()) + step).min(n - 1);
+                        let cur = SELECTED_IDX.with(|s| s.get()).min(n - 1);
+                        let next = cur.saturating_add(step).min(n - 1);
                         SELECTED_IDX.with(|s| s.set(next));
     
                         cx.notify();

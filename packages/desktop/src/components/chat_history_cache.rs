@@ -62,6 +62,7 @@ pub(crate) type FnvBuildHasher = BuildHasherDefault<FnvHasher>;
 type HashMapFnv<K, V> = HashMap<K, V, FnvBuildHasher>;
 
 /// Cache statistics exposed for tests and diagnostics.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CacheStats {
     pub hits: u64,
@@ -70,6 +71,7 @@ pub(crate) struct CacheStats {
 }
 
 impl CacheStats {
+    #[allow(dead_code)]
     pub fn hit_rate(self) -> f64 {
         let total = self.hits + self.misses;
         if total == 0 { 0.0 } else { self.hits as f64 / total as f64 }
@@ -181,6 +183,7 @@ impl<V> StringKeyedCache<V> {
         }
     }
 
+    #[allow(dead_code)]
     pub fn stats(&self) -> CacheStats {
         CacheStats { hits: self.hits, misses: self.misses, entries: self.len }
     }
@@ -258,6 +261,7 @@ impl<V> ContentKeyedCache<V> {
         }
     }
 
+    #[allow(dead_code)]
     pub fn stats(&self) -> CacheStats {
         CacheStats { hits: self.hits, misses: self.misses, entries: self.map.len() }
     }
@@ -279,6 +283,7 @@ impl RichResultCache {
         rv
     }
 
+    #[allow(dead_code)]
     pub fn stats(&self) -> CacheStats { self.inner.stats() }
     pub fn new(max_entries: usize, max_total_weight: usize) -> Self {
         Self { inner: ContentKeyedCache::new(max_entries, max_total_weight) }
@@ -301,6 +306,7 @@ impl StdoutAnalysisCache {
         analysis
     }
 
+    #[allow(dead_code)]
     pub fn stats(&self) -> CacheStats { self.inner.stats() }
     pub fn new(max_entries: usize, max_total_weight: usize) -> Self {
         Self { inner: ContentKeyedCache::new(max_entries, max_total_weight) }
@@ -323,15 +329,18 @@ pub(crate) fn rich_result_cached(result: &str) -> Arc<RichValue> {
     RICH_RESULT_CACHE.with(|c| c.borrow_mut().get_or_parse(result))
 }
 
+#[allow(dead_code)]
 pub(crate) fn stdout_cache_stats() -> CacheStats {
     STDOUT_CACHE.with(|c| c.borrow().stats())
 }
 
+#[allow(dead_code)]
 pub(crate) fn rich_result_cache_stats() -> CacheStats {
     RICH_RESULT_CACHE.with(|c| c.borrow().stats())
 }
 
 /// Clear rich-output caches (used by benchmarks to measure uncached baseline vs cached steady-state).
+#[allow(dead_code)]
 pub(crate) fn clear_rich_caches_for_test() {
     STDOUT_CACHE.with(|c| *c.borrow_mut() = StdoutAnalysisCache::new(256, 32 * 1024 * 1024));
     RICH_RESULT_CACHE.with(|c| *c.borrow_mut() = RichResultCache::new(256, 32 * 1024 * 1024));

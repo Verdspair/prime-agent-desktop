@@ -75,6 +75,7 @@ pub fn set_code_expanded_by_default(v: bool, cx: &mut gpui_kit::App) {
     cx.refresh_windows();
 }
 
+#[allow(dead_code)]
 pub fn toggle_code_expanded_by_default(cx: &mut gpui_kit::App) {
     let next = !code_expanded_by_default();
     set_code_expanded_by_default(next, cx);

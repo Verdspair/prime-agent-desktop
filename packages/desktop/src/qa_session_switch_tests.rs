@@ -652,6 +652,7 @@ struct FakeBridgeServer {
     ctrl: std::sync::Arc<BridgeController>,
     child: std::process::Child,
     stdin: std::process::ChildStdin,
+    #[allow(dead_code)]
     reqs_rx: std::sync::mpsc::Receiver<Value>,
 }
 
@@ -670,7 +671,7 @@ impl Drop for FakeBridgeServer {
 
 impl FakeBridgeServer {
     fn start(sessions: Value, histories: Value) -> Self {
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::{BufRead, BufReader};
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let pipe_name = format!(r"\\.\pipe\pa_qa_ss_{}_{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));

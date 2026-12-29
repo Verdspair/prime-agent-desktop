@@ -49,22 +49,25 @@ pub(crate) fn clamp_scroll_to_content(sh: &ScrollHandle, total_h: f32, viewport_
 }
 
 /// Keep a fixed-height row `index` visible inside `viewport_h` via `ScrollHandle` offset math.
+#[allow(dead_code)]
 pub(crate) fn ensure_row_visible(sh: &ScrollHandle, index: usize, viewport_h: f32, row_h: f32, total: usize) {
-    if total == 0 || row_h <= 0.0 || viewport_h <= 0.0 {
+    if total == 0 || !row_h.is_finite() || row_h <= 0.0 || !viewport_h.is_finite() || viewport_h <= 0.0 {
         return;
     }
     let max_scroll = (total as f32 * row_h - viewport_h).max(0.0);
-    let cur_top = (-f32::from(sh.offset().y)).max(0.0).min(max_scroll);
+    let cur_y = f32::from(sh.offset().y);
+    let cur_x = f32::from(sh.offset().x);
+    let cur_top = if cur_y.is_finite() { (-cur_y).clamp(0.0, max_scroll) } else { 0.0 };
     let row_top = (index.min(total - 1) as f32) * row_h;
     let row_bot = row_top + row_h;
-    let new_top = if row_top < cur_top {
-        row_top
+    let new_top = if row_top < cur_top || row_h >= viewport_h {
+        row_top.min(max_scroll)
     } else if row_bot > cur_top + viewport_h {
-        (row_bot - viewport_h).min(max_scroll)
+        (row_bot - viewport_h).clamp(0.0, max_scroll)
     } else {
         cur_top
     };
-    if (new_top - cur_top).abs() > 0.01 || f32::from(sh.offset().x).abs() > 0.01 {
+    if !cur_y.is_finite() || !cur_x.is_finite() || (new_top - cur_top).abs() > 0.01 || cur_x.abs() > 0.01 {
         sh.set_offset(point(px(0.), px(-new_top)));
     }
 }
@@ -155,7 +158,7 @@ impl TraceRowCache {
         searching: bool,
     ) -> (Arc<Vec<TraceNode>>, Arc<Vec<usize>>, Arc<Vec<(usize, usize, bool)>>) {
         let all_nodes = self.ensure_nodes(blocks);
-        let q_lower = query.trim().to_ascii_lowercase();
+        let q_lower = query.trim().to_lowercase();
         let kept_key = (mode, q_lower.clone());
         if self.kept_key.as_ref() != Some(&kept_key) {
             self.kept_indices = Arc::new(filter_from_haystacks(
@@ -226,20 +229,22 @@ fn filter_from_haystacks(
 }
 
 /// Pure fixed-row-height cached filter over lowercase haystacks (for session lists).
+#[allow(dead_code)]
 #[derive(Default)]
 pub(crate) struct LoweredFilterCache {
-    cache_key: Option<(u64, String)>,
+    cache_key: Option<(u64, usize, String)>,
     pub(crate) indices: Arc<Vec<usize>>,
     pub(crate) compute_count: usize,
 }
 
+#[allow(dead_code)]
 impl LoweredFilterCache {
     pub(crate) fn get(&mut self, haystacks: &[String], signature: u64, query: &str) -> Arc<Vec<usize>> {
-        let key = (signature, query.trim().to_lowercase());
+        let key = (signature, haystacks.len(), query.trim().to_lowercase());
         if self.cache_key.as_ref() == Some(&key) {
             return self.indices.clone();
         }
-        let q = &key.1;
+        let q = &key.2;
         let out: Vec<usize> = if q.is_empty() {
             (0..haystacks.len()).collect()
         } else {
@@ -258,15 +263,19 @@ impl LoweredFilterCache {
 }
 
 /// Wrap-around keyboard navigation for a filtered list of `total` items.
+#[allow(dead_code)]
 pub(crate) fn move_selection(cur: usize, delta: isize, total: usize) -> usize {
     if total == 0 {
         return 0;
     }
     let cur = cur.min(total - 1);
     if delta < 0 {
-        cur.wrapping_sub(delta.unsigned_abs()).wrapping_add(total) % total
+        let step = delta.unsigned_abs() % total;
+        if cur >= step { cur - step } else { total - (step - cur) }
     } else {
-        cur.wrapping_add(delta as usize) % total
+        let step = (delta as usize) % total;
+        let rem = total - cur;
+        if step < rem { cur + step } else { step - rem }
     }
 }
 
@@ -305,6 +314,12 @@ mod tests {
         assert_eq!(move_selection(4, 1, 5), 0);
         assert_eq!(move_selection(2, 1, 5), 3);
         assert_eq!(move_selection(99, 1, 5), 0);
+        // Large negative jumps (e.g. PageUp on a short list) must wrap with exact modulo math.
+        assert_eq!(move_selection(0, -10, 5), 0);
+        assert_eq!(move_selection(0, -6, 5), 4);
+        assert_eq!(move_selection(1, -12, 5), 4);
+        assert_eq!(move_selection(2, 100, 5), 2);
+        assert_eq!(move_selection(0, isize::MIN, 4), 0);
     }
 
     #[test]
@@ -331,5 +346,8 @@ mod tests {
         assert!(Arc::ptr_eq(&all, &all2));
         let _ = cache.get(&hay, 2, "");
         assert_eq!(cache.compute_count, 4, "signature change invalidates cache");
+        let shorter = hay[..10].to_vec();
+        let res = cache.get(&shorter, 2, "");
+        assert_eq!(res.len(), 10, "length change invalidates cache even with same signature");
     }
 }

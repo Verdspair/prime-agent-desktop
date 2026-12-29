@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { createServer, type Server, type Socket } from "node:net";
 import { existsSync, writeFileSync, unlinkSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -25,11 +26,14 @@ interface ClientConnection {
 	socket: Socket;
 	decoder: StringDecoder;
 	buffer: string;
+	discardingOversizedLine: boolean;
 	writeChain: Promise<void>;
 	closed: boolean;
 	isDesktop: boolean;
 	inFlightIds: Set<string>;
 }
+
+const MAX_NDJSON_LINE_CHARS = 256 * 1024 * 1024;
 
 export function resolvePipePath(explicit?: string): string {
 	const argIdx = process.argv.indexOf("--pipe");
@@ -61,7 +65,8 @@ export class GuiHostServer {
 	constructor(options: GuiHostServerOptions = {}) {
 		this.pipePath = resolvePipePath(options.pipePath);
 		this.bridge = options.bridge ?? new DaemonBridge();
-		this.defaultTimeoutMs = options.defaultTimeoutMs ?? Number(process.env.PA_GUI_REQUEST_TIMEOUT_MS || 60_000);
+		const rawTimeout = options.defaultTimeoutMs ?? Number(process.env.PA_GUI_REQUEST_TIMEOUT_MS || 60_000);
+		this.defaultTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 60_000;
 		this.bridge.setEventSink((event) => this.broadcastEvent(event));
 		this.server = createServer((socket) => this.acceptClient(socket));
 		this.server.on("error", (error) => {
@@ -94,10 +99,11 @@ export class GuiHostServer {
 	private acceptClient(socket: Socket): void {
 		socket.setNoDelay(true);
 		const client: ClientConnection = {
-			id: `conn-${Math.random().toString(36).slice(2, 10)}`,
+			id: `conn-${randomUUID()}`,
 			socket,
 			decoder: new StringDecoder("utf8"),
 			buffer: "",
+			discardingOversizedLine: false,
 			writeChain: Promise.resolve(),
 			closed: false,
 			isDesktop: false,
@@ -114,7 +120,11 @@ export class GuiHostServer {
 			if (client.closed) return;
 			client.closed = true;
 			this.relay.unregisterConnection(client.id);
-			if (client.buffer.trim()) this.drainLines(client, true);
+			const trailing = client.decoder.end();
+			if (trailing) client.buffer += trailing;
+			if (client.buffer.includes("\n")) this.drainLines(client);
+			client.buffer = "";
+			client.discardingOversizedLine = false;
 			this.clients.delete(client);
 		};
 		socket.on("end", cleanup);
@@ -125,26 +135,30 @@ export class GuiHostServer {
 		});
 	}
 
-	private drainLines(client: ClientConnection, flushOnly = false): void {
+	private drainLines(client: ClientConnection): void {
 		let idx = client.buffer.indexOf("\n");
 		while (idx !== -1) {
 			const rawLine = client.buffer.slice(0, idx).replace(/\r$/, "");
 			client.buffer = client.buffer.slice(idx + 1);
-			if (rawLine.trim().length > 0) {
+			if (client.discardingOversizedLine) {
+				client.discardingOversizedLine = false;
+			} else if (rawLine.trim().length > 0) {
 				void this.handleLine(client, rawLine);
 			}
 			idx = client.buffer.indexOf("\n");
 		}
 		// Guard against a single unbounded line without newline (keep generous 256 MiB cap).
-		if (client.buffer.length > 256 * 1024 * 1024) {
-			this.sendResponse(client, {
-				id: "",
-				ok: false,
-				error: { code: "frame_too_large", message: "Line exceeded 256 MiB without newline" },
-			});
+		if (client.buffer.length > MAX_NDJSON_LINE_CHARS) {
+			if (!client.discardingOversizedLine) {
+				client.discardingOversizedLine = true;
+				this.sendResponse(client, {
+					id: "",
+					ok: false,
+					error: { code: "frame_too_large", message: "Line exceeded 256 MiB without newline" },
+				});
+			}
 			client.buffer = "";
 		}
-		void flushOnly;
 	}
 
 	private async handleLine(client: ClientConnection, line: string): Promise<void> {
@@ -194,7 +208,10 @@ export class GuiHostServer {
 			// specific codes (unknown_command, desktop_not_connected, permission_denied) survive.
 			let relayResult: { handled: boolean; result?: unknown };
 			try {
-				relayResult = await Promise.race([this.relay.handleMethod(req.method, params, client), timeoutPromise]);
+				const relayWork = this.relay.handleMethod(req.method, params, client);
+				// Prevent late rejections after timeout from becoming unhandled rejections.
+				relayWork.catch(() => undefined);
+				relayResult = await Promise.race([relayWork, timeoutPromise]);
 			} catch (relayErr) {
 				const re = relayErr as { code?: string; message?: string };
 				this.sendResponse(client, {
@@ -236,18 +253,39 @@ export class GuiHostServer {
 	}
 
 	private broadcastEvent(event: RpcEvent): void {
-		const line = `${JSON.stringify(event)}\n`;
+		let line: string;
+		try {
+			line = `${JSON.stringify(event)}\n`;
+		} catch (error) {
+			process.stderr.write(`[gui-host] failed to serialize event "${event.event}": ${error instanceof Error ? error.message : String(error)}\n`);
+			return;
+		}
 		for (const client of this.clients) {
 			this.enqueueWrite(client, line);
 		}
 	}
 
 	private enqueueWrite(client: ClientConnection, text: string): void {
+		if (client.closed || client.socket.destroyed) return;
 		client.writeChain = client.writeChain
 			.then(() => {
 				if (client.closed || client.socket.destroyed) return;
 				return new Promise<void>((res) => {
-					client.socket.write(text, "utf8", () => res());
+					let settled = false;
+					const done = () => {
+						if (settled) return;
+						settled = true;
+						client.socket.off("close", done);
+						client.socket.off("error", done);
+						res();
+					};
+					client.socket.once("close", done);
+					client.socket.once("error", done);
+					try {
+						client.socket.write(text, "utf8", done);
+					} catch {
+						done();
+					}
 				});
 			})
 			.catch(() => undefined);
@@ -262,9 +300,12 @@ export class GuiHostServer {
 			client.socket.destroy();
 		}
 		this.clients.clear();
-		await new Promise<void>((res) => {
-			this.server.close(() => res());
-		});
+		this.relay.dispose();
+		if (this.server.listening) {
+			await new Promise<void>((res) => {
+				this.server.close(() => res());
+			});
+		}
 		await this.bridge.dispose();
 		if (process.platform !== "win32" && this.pipePath.startsWith("/")) {
 			try { unlinkSync(this.pipePath); } catch { /* ignore */ }

@@ -1506,12 +1506,6 @@ fn clear_palette_input_via_window(cx: &mut Context<PrimeAgentApp>) {
 // Context card stats helpers (read-only real backend stats cache)
 // ---------------------------------------------------------------------------
 
-fn u64_field(v: &Value, ptr: &str) -> Option<u64> {
-    v.pointer(ptr).and_then(|x| {
-        x.as_u64().or_else(|| x.as_f64().map(|f| f.max(0.0) as u64))
-    })
-}
-
 fn build_context_card_data(app: &PrimeAgentApp) -> ContextCardData {
     let focus_idx = app.focus_agent_idx.min(app.sessions.len().saturating_sub(1));
     let session = app.sessions.get(focus_idx);

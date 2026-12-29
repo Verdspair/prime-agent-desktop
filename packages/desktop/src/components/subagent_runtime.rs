@@ -34,15 +34,32 @@ const IDLE_SUMMARY_GRACE_SECS: u64 = 4;
 const NO_SUMMARY_SILENCE_SECS: u64 = 45;
 const WAKE_RETRY_SECS: &[u64] = &[2, 6, 11];
 
-/// Normalize a Windows/Unix path for comparison (slashes unified, lowercase drive/path on Windows).
+/// Normalize a Windows/Unix path for comparison (slashes unified, duplicate internal slashes collapsed, lowercase).
 pub fn normalize_session_path_key(path: &str) -> String {
-    let trimmed = path.trim().replace('\\', "/");
-    while trimmed.contains("//") {
-        // Do not collapse UNC `//server` prefix incorrectly; handle after prefix.
-        break;
+    let replaced = path.trim().replace('\\', "/");
+    let (prefix, rest) = if let Some(after) = replaced.strip_prefix("//") {
+        ("//", after)
+    } else {
+        ("", replaced.as_str())
+    };
+    let mut collapsed = String::with_capacity(replaced.len());
+    collapsed.push_str(prefix);
+    let mut prev_slash = false;
+    for ch in rest.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+            }
+            prev_slash = true;
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
     }
-    let lower = trimmed.to_lowercase();
-    // Strip redundant trailing slash (except root).
+    let lower = collapsed.to_lowercase();
+    if lower == "/" {
+        return lower;
+    }
     lower.trim_end_matches('/').to_string()
 }
 
@@ -619,5 +636,18 @@ mod tests {
         let c = event_session_candidates(Some("act-child"), &data);
         assert!(c.iter().any(|s| s == "act-child"));
         assert!(c.iter().any(|s| s == "sess-child"));
+    }
+
+    #[test]
+    fn normalize_session_path_key_collapses_duplicate_slashes_and_preserves_unc() {
+        assert_eq!(
+            normalize_session_path_key(r"C:\Users\\nkanf///.prime\sessions\sub-1.jsonl/"),
+            "c:/users/nkanf/.prime/sessions/sub-1.jsonl"
+        );
+        assert_eq!(
+            normalize_session_path_key(r"\\SERVER\Share\\dir//file.jsonl"),
+            "//server/share/dir/file.jsonl"
+        );
+        assert_eq!(normalize_session_path_key("/"), "/");
     }
 }

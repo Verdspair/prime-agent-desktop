@@ -49,6 +49,7 @@ const BOOKKEEPING_TYPES: &[&str] = &[
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessionTreeAction {
     /// Request fetching `get_session_tree` (`{ "type": "get_session_tree" }`).
+    #[allow(dead_code)]
     OpenTree,
     /// Send `navigate_tree` with `targetId` (non-user target node).
     Navigate { entry_id: String },
@@ -127,6 +128,7 @@ fn reset_tree_scroll_offsets() {
     FORK_SCROLL.with(|s| s.borrow().set_offset(gpui_kit::point(px(0.), px(0.))));
 }
 
+#[allow(dead_code)]
 pub fn session_tree_tools_filter_enabled() -> bool {
     TREE_FILTER_TOOLS.with(|f| f.get())
 }
@@ -135,6 +137,7 @@ pub fn take_session_tree_actions() -> Vec<SessionTreeAction> {
     TREE_ACTIONS.with(|q| q.borrow_mut().drain(..).collect())
 }
 
+#[allow(dead_code)]
 pub fn drain_tree_actions_via_take() -> Vec<SessionTreeAction> {
     take_session_tree_actions()
 }
@@ -510,7 +513,7 @@ fn parse_raw_node(flat: &serde_json::Value, idx: usize, leaf_id: Option<&str>) -
 
 struct TreeIndex {
     raws: Vec<RawNode>,
-    by_id: HashMap<String, usize>,
+    parent_idx: Vec<Option<usize>>,
     dfs_order: Vec<usize>,
 }
 
@@ -534,16 +537,16 @@ impl TreeIndex {
         } else if let Some(arr) = tree_result.get("flatNodes").or_else(|| tree_result.get("flat_nodes")).and_then(|v| v.as_array()) {
             flat_nodes = arr.clone();
         } else if let Some(arr) = tree_result.get("tree").and_then(|v| v.as_array()) {
-            // Support nested tree format `{ tree: [{ entry, label, children: [...] }] }`
-            fn collect_nested(nodes: &[serde_json::Value], out: &mut Vec<serde_json::Value>) {
-                for n in nodes {
-                    out.push(n.clone());
-                    if let Some(ch) = n.get("children").and_then(|c| c.as_array()) {
-                        collect_nested(ch, out);
+            // Support nested tree format `{ tree: [{ entry, label, children: [...] }] }` iteratively (stack-safe on deep trees).
+            let mut stack: Vec<&serde_json::Value> = arr.iter().rev().collect();
+            while let Some(n) = stack.pop() {
+                flat_nodes.push(n.clone());
+                if let Some(ch) = n.get("children").and_then(|c| c.as_array()) {
+                    for child in ch.iter().rev() {
+                        stack.push(child);
                     }
                 }
             }
-            collect_nested(arr, &mut flat_nodes);
         }
 
         let mut raws: Vec<RawNode> = Vec::new();
@@ -587,6 +590,7 @@ impl TreeIndex {
             }
         }
 
+        let mut parent_idx: Vec<Option<usize>> = vec![None; raws.len()];
         for (i, n) in raws.iter().enumerate() {
             let p = n
                 .parent_id
@@ -594,6 +598,7 @@ impl TreeIndex {
                 .and_then(|pid| by_id.get(pid).copied())
                 .filter(|&p| p != i && !cyclic_node[p]);
 
+            parent_idx[i] = p;
             if let Some(p) = p {
                 children_all.entry(p).or_default().push(i);
             } else {
@@ -640,11 +645,12 @@ impl TreeIndex {
             }
         }
 
-        Self { raws, by_id, dfs_order }
+        Self { raws, parent_idx, dfs_order }
     }
 
     fn find_nearest_visible_ancestor(&self, start_idx: usize, visible: &HashSet<usize>) -> Option<usize> {
-        let mut cur = self.raws[start_idx].parent_id.as_ref().and_then(|pid| self.by_id.get(pid).copied());
+        // `parent_idx` is already cycle-free from `TreeIndex::build`, so a single bounded walk suffices.
+        let mut cur = self.parent_idx.get(start_idx).copied().flatten();
         let mut steps = 0;
         while let Some(p) = cur {
             steps += 1;
@@ -652,20 +658,9 @@ impl TreeIndex {
                 return None;
             }
             if visible.contains(&p) {
-                // Guard against attaching into a cycle among visible nodes:
-                // ensure walking p's visible ancestors terminates rather than looping back to start_idx.
-                let mut check = self.raws[p].parent_id.as_ref().and_then(|pid| self.by_id.get(pid).copied());
-                let mut check_steps = 0;
-                while let Some(cp) = check {
-                    check_steps += 1;
-                    if cp == start_idx || check_steps > self.raws.len() {
-                        return None;
-                    }
-                    check = self.raws[cp].parent_id.as_ref().and_then(|pid| self.by_id.get(pid).copied());
-                }
                 return Some(p);
             }
-            cur = self.raws[p].parent_id.as_ref().and_then(|pid| self.by_id.get(pid).copied());
+            cur = self.parent_idx.get(p).copied().flatten();
         }
         None
     }
@@ -728,10 +723,15 @@ pub fn build_filtered_tree_rows(
     let mut result = Vec::new();
     let roots_visible = visible_children.get(&None).cloned().unwrap_or_default();
     let mut stack: Vec<(usize, usize, bool, bool)> = Vec::new();
+    let mut emitted_rows = vec![false; ti.raws.len()];
     for (pos, &r) in roots_visible.iter().enumerate().rev() {
         stack.push((r, 0, pos + 1 == roots_visible.len(), pos > 0));
     }
     while let Some((idx, depth, is_last, has_prior)) = stack.pop() {
+        if idx >= ti.raws.len() || emitted_rows[idx] {
+            continue;
+        }
+        emitted_rows[idx] = true;
         let n = &ti.raws[idx];
         result.push(TreeDisplayRow {
             entry_id: n.entry_id.clone(),
@@ -764,6 +764,7 @@ pub fn build_filtered_tree_rows(
 /// `show_tool_rows = false` implements the TUI `Ctrl+T` `no-tools` filter (hides tool results and
 /// bookkeeping rows, always preserving the active leaf). If a hidden intermediate node has visible
 /// descendants, those descendants re-attach to their nearest visible ancestor.
+#[allow(dead_code)]
 pub fn build_tree_display_rows(tree_result: &serde_json::Value, show_tool_rows: bool) -> Vec<TreeDisplayRow> {
     build_filtered_tree_rows(tree_result, show_tool_rows, 0, "")
 }
@@ -1144,9 +1145,12 @@ fn effective_indent_cols(depth: usize) -> usize {
 fn format_short_time(ts: &str) -> String {
     // ISO8601 "2026-12-29T11:27:13.873Z" -> "11:27"
     if let Some(t_pos) = ts.find('T') {
-        let t = &ts[t_pos + 1..];
-        if t.len() >= 5 {
-            return t[..5].to_string();
+        if let Some(t) = ts.get(t_pos + 1..) {
+            let mut chars = t.chars();
+            let prefix: String = (&mut chars).take(5).collect();
+            if prefix.chars().count() == 5 {
+                return prefix;
+            }
         }
     }
     String::new()
@@ -1906,6 +1910,7 @@ pub fn render_session_tree_view(
                         cx.stop_propagation();
                         TREE_FILTER_USER.with(|f| f.set(!f.get()));
                         TREE_LOCAL_SEL.with(|s| s.set(0));
+                        reset_tree_scroll_offsets();
                         cx.notify();
                     }
                     "l" => {
@@ -2058,6 +2063,7 @@ pub fn render_session_tree_view(
 /// Whether the vertical connector for depth level `level` (1-indexed) continues below row `idx`.
 /// A parent branch line continues past this node iff its next sibling row (or subtree continuation)
 /// exists further down the visible list at that depth level.
+#[allow(dead_code)]
 fn row_ancestor_continues(rows: &[TreeDisplayRow], idx: usize, level: usize) -> bool {
     // Find the row's ancestor at `level` (or itself when `level == rows[idx].depth`).
     let target_depth = level.min(rows[idx].depth);
@@ -2392,6 +2398,37 @@ mod tests {
         assert!(s <= e && e == 419);
         // small list smaller than overscan
         assert_eq!(visible_range(0.0, 300.0, 30.0, 5, 6), (0, 5));
+    }
+
+    #[test]
+    fn format_short_time_utf8_and_empty_or_nested_deep_tree_safe() {
+        assert_eq!(format_short_time("2026-12-29T11:27:13.873Z"), "11:27");
+        // Multibyte UTF-8 right after 'T' must never panic on byte slicing.
+        assert_eq!(format_short_time("2026-12-29T中文时间戳测试"), "中文时间戳");
+        assert_eq!(format_short_time("2026-12-29T短"), "");
+
+        // Empty payload produces zero rows cleanly.
+        assert!(build_tree_display_rows(&serde_json::json!({ "flatNodes": [] }), true).is_empty());
+
+        // Deeply nested `{ tree: [...] }` format builds iteratively without stack overflow.
+        let mut cur = serde_json::json!({
+            "entry": { "id": "leaf", "parentId": "n599", "type": "message", "message": { "role": "user", "content": [{"type": "text", "text": "bottom"}] } },
+            "children": []
+        });
+        for i in (0..600).rev() {
+            cur = serde_json::json!({
+                "entry": {
+                    "id": format!("n{}", i),
+                    "parentId": if i == 0 { serde_json::Value::Null } else { serde_json::Value::String(format!("n{}", i - 1)) },
+                    "type": "message",
+                    "message": { "role": "user", "content": [{"type": "text", "text": format!("msg {}", i)}] }
+                },
+                "children": [cur]
+            });
+        }
+        let rows = build_tree_display_rows(&serde_json::json!({ "leafId": "leaf", "tree": [cur] }), true);
+        assert_eq!(rows.len(), 601);
+        assert_eq!(rows.last().unwrap().entry_id, "leaf");
     }
 
     #[test]

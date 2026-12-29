@@ -33,13 +33,12 @@
 //! - legacy `inspect.detail` payloads (`table`/`dataframe`, `image`/`imagePath`, `children`/`value`, `reprPreview`).
 
 use serde::{Deserialize, Serialize};
-use serde::ser::SerializeSeq;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashSet};
-use std::fmt;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub mod view;
 
+#[allow(unused_imports)]
 pub use view::{
     render_rich_value, render_value_explorer, RichViewMode, RichViewState,
 };
@@ -242,6 +241,7 @@ impl RichValue {
     }
 
     /// Number of immediate children (entries or items) or displayed table rows.
+    #[allow(dead_code)]
     pub fn child_count(&self) -> usize {
         match self.kind {
             RichKind::Dict | RichKind::Object => self.entries.len(),
@@ -267,6 +267,7 @@ impl RichValue {
     }
 
     /// Count total materialized nodes in this tree (iterative, depth-safe).
+    #[allow(dead_code)]
     pub fn node_count(&self) -> usize {
         let mut count = 0usize;
         let mut stack = vec![self];
@@ -278,9 +279,47 @@ impl RichValue {
         count
     }
 
-    /// Returns true when this value can be displayed as a table.
+    /// Returns true when this value can be displayed as a table (zero-allocation check).
     pub fn can_render_table(&self) -> bool {
-        self.as_table(DEFAULT_TABLE_PREVIEW_ROWS).is_some()
+        match self.kind {
+            RichKind::DataFrame | RichKind::Table => !self.columns.is_empty(),
+            RichKind::List => {
+                !self.items.is_empty()
+                    && self.items.iter().all(|it| it.kind == RichKind::Dict)
+                    && self.items.iter().any(|it| !it.entries.is_empty())
+            }
+            RichKind::Dict => {
+                !self.entries.is_empty()
+                    && self.entries.iter().all(|(_, v)| v.kind == RichKind::Dict)
+                    && self.entries.iter().any(|(_, v)| !v.entries.is_empty())
+            }
+            _ => false,
+        }
+    }
+
+    /// Collect up to `max_cols` unique dictionary keys in encounter order.
+    fn collect_dict_columns<'a>(dicts: impl Iterator<Item = &'a RichValue>, max_cols: usize) -> Vec<String> {
+        let mut cols: Vec<String> = Vec::new();
+        let mut seen: HashSet<&'a str> = HashSet::new();
+        for d in dicts {
+            for (k, _) in &d.entries {
+                if seen.insert(k.as_str()) {
+                    cols.push(k.clone());
+                    if cols.len() >= max_cols {
+                        return cols;
+                    }
+                }
+            }
+        }
+        cols
+    }
+
+    /// Materialize a single row's cells for `cols` from a dictionary node using O(1) lookup.
+    fn dict_row_cells(dict: &RichValue, cols: &[String], out: &mut Vec<String>) {
+        let by_key: HashMap<&str, &RichValue> = dict.entries.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        for c in cols {
+            out.push(by_key.get(c.as_str()).map(|v| v.cell_text()).unwrap_or_default());
+        }
     }
 
     /// Materialize a table representation (columns + capped rows) when eligible:
@@ -308,25 +347,16 @@ impl RichValue {
                 if self.items.is_empty() || !self.items.iter().all(|it| it.kind == RichKind::Dict) {
                     return None;
                 }
-                let mut cols: Vec<String> = Vec::new();
-                for it in &self.items {
-                    for (k, _) in &it.entries {
-                        if !cols.contains(k) && cols.len() < 30 {
-                            cols.push(k.clone());
-                        }
-                    }
-                }
+                let cols = Self::collect_dict_columns(self.items.iter(), 30);
                 if cols.is_empty() {
                     return None;
                 }
                 let total_cols = cols.len();
                 let total_rows = self.total_count.unwrap_or(self.items.len());
                 let rows: Vec<Vec<String>> = self.items.iter().take(max_rows).map(|it| {
-                    cols.iter().map(|c| {
-                        it.entries.iter().find(|(k, _)| k == c)
-                            .map(|(_, v)| v.cell_text())
-                            .unwrap_or_default()
-                    }).collect()
+                    let mut row = Vec::with_capacity(cols.len());
+                    Self::dict_row_cells(it, &cols, &mut row);
+                    row
                 }).collect();
                 let truncated = self.truncated || rows.len() < total_rows;
                 Some(RichTableData { columns: cols, rows, total_rows, total_cols, truncated })
@@ -335,28 +365,19 @@ impl RichValue {
                 if self.entries.is_empty() || !self.entries.iter().all(|(_, v)| v.kind == RichKind::Dict) {
                     return None;
                 }
-                let mut cols: Vec<String> = Vec::new();
-                for (_, v) in &self.entries {
-                    for (k, _) in &v.entries {
-                        if !cols.contains(k) && cols.len() < 29 {
-                            cols.push(k.clone());
-                        }
-                    }
-                }
+                let cols = Self::collect_dict_columns(self.entries.iter().map(|(_, v)| v), 29);
                 if cols.is_empty() {
                     return None;
                 }
-                let mut all_cols = vec!["key".to_string()];
+                let mut all_cols = Vec::with_capacity(cols.len() + 1);
+                all_cols.push("key".to_string());
                 all_cols.extend(cols.iter().cloned());
                 let total_cols = all_cols.len();
                 let total_rows = self.total_count.unwrap_or(self.entries.len());
                 let rows: Vec<Vec<String>> = self.entries.iter().take(max_rows).map(|(k, v)| {
-                    let mut row = vec![k.clone()];
-                    for c in &cols {
-                        row.push(v.entries.iter().find(|(ik, _)| ik == c)
-                            .map(|(_, iv)| iv.cell_text())
-                            .unwrap_or_default());
-                    }
+                    let mut row = Vec::with_capacity(cols.len() + 1);
+                    row.push(k.clone());
+                    Self::dict_row_cells(v, &cols, &mut row);
                     row
                 }).collect();
                 let truncated = self.truncated || rows.len() < total_rows;
@@ -427,6 +448,7 @@ impl RichValue {
     }
 
     /// Parse from JSON (`rich_serializer.py` schema, bare JSON, legacy `inspect.detail`, or `richValue` wrapper).
+    #[allow(dead_code)]
     pub fn from_json_value(v: &Value) -> RichValue {
         Self::from_json_at(v, "$", 0)
     }
@@ -1461,14 +1483,17 @@ pub fn find_literal_spans(text: &str, max_spans: usize) -> Vec<(usize, usize)> {
     let n = bytes.len();
     let mut spans = Vec::new();
     let mut i = 0;
+    let mut line_start = 0usize;
     let mut last_matched_end: Option<usize> = None;
+    let mut scan_budget = MAX_LITERAL_SCAN_BYTES;
     while i < n && spans.len() < max_spans {
         let ch = bytes[i];
-        if (ch == b'{' || ch == b'[') {
-            let line_start = match bytes[..i].iter().rposition(|&b| b == b'\n') {
-                Some(pos) => pos + 1,
-                None => 0,
-            };
+        if ch == b'\n' {
+            line_start = i + 1;
+            i += 1;
+            continue;
+        }
+        if ch == b'{' || ch == b'[' {
             // Only compute trimmed prefix on `{`/`[` candidates instead of every character of stdout.
             let prefix = text[line_start..i].trim();
             let prefix_chars_ok = match prefix.strip_suffix(':') {
@@ -1485,8 +1510,11 @@ pub fn find_literal_spans(text: &str, max_spans: usize) -> Vec<(usize, usize)> {
                 || prefix.ends_with('=')
                 || (prefix.ends_with(':') && prefix_chars_ok)
                 || after_literal_only_sep;
-            if allowed_prefix {
-                if let Some(end) = match_balanced(text, i) {
+            if allowed_prefix && scan_budget > 0 {
+                if let Some(end) = match_balanced_budget(text, i, &mut scan_budget) {
+                    if let Some(rel_nl) = bytes[i..end].iter().rposition(|&b| b == b'\n') {
+                        line_start = i + rel_nl + 1;
+                    }
                     last_matched_end = Some(end);
                     spans.push((i, end));
                     i = end;
@@ -1517,7 +1545,7 @@ fn utf8_char_len(lead: u8) -> usize {
     }
 }
 
-fn match_balanced(text: &str, start: usize) -> Option<usize> {
+fn match_balanced_budget(text: &str, start: usize, remaining_budget: &mut usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let n = bytes.len();
     let mut stack: Vec<u8> = Vec::new();
@@ -1526,7 +1554,7 @@ fn match_balanced(text: &str, start: usize) -> Option<usize> {
     let mut triple = false;
     let mut in_str = false;
     let mut escape = false;
-    let scan_limit = MAX_LITERAL_SCAN_BYTES;
+    let scan_limit = (*remaining_budget).min(MAX_LITERAL_SCAN_BYTES);
     while i < n && (i - start) < scan_limit {
         if stack.len() > MAX_PARSE_DEPTH + 2 {
             return None;
@@ -1567,11 +1595,13 @@ fn match_balanced(text: &str, start: usize) -> Option<usize> {
             }
             if stack.is_empty() {
                 let end = i + 1;
+                *remaining_budget = remaining_budget.saturating_sub(end - start);
                 return if text.is_char_boundary(end) { Some(end) } else { None };
             }
         }
         i += 1;
     }
+    *remaining_budget = remaining_budget.saturating_sub(i.saturating_sub(start).max(1));
     None
 }
 
@@ -2061,20 +2091,21 @@ fn token_boundary(rest: &str) -> bool {
     }
 }
 
-/// Extract a JSON string tree of sorted paths for debugging/testing.
+/// Extract a sorted set of node paths iteratively (stack-safe on deep trees).
+#[allow(dead_code)]
 pub fn collect_node_paths(v: &RichValue) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    collect_paths_inner(v, &mut out);
+    let mut stack = vec![v];
+    while let Some(node) = stack.pop() {
+        out.insert(node.path.clone());
+        for (_, c) in &node.entries { stack.push(c); }
+        for c in &node.items { stack.push(c); }
+    }
     out
 }
 
-fn collect_paths_inner(v: &RichValue, out: &mut BTreeSet<String>) {
-    out.insert(v.path.clone());
-    for (_, c) in &v.entries { collect_paths_inner(c, out); }
-    for c in &v.items { collect_paths_inner(c, out); }
-}
-
 /// Convenience helper to build a small JSON value in callers/tests.
+#[allow(dead_code)]
 pub fn rich_json(value: Value) -> RichValue {
     RichValue::from_json_value(&value)
 }
@@ -2379,18 +2410,19 @@ mod tests {
         use super::*;
         use crate::state::PrimeAgentApp;
         use super::super::view::{explorer_mode_for_instance, node_dom_id, with_instance};
-        use gpui_kit::{div, prelude::*, px, size, AnyElement, TestAppContext};
+        use gpui_kit::{div, prelude::*, px, size, TestAppContext};
 
         struct RichProbe {
             app_ent: gpui_kit::Entity<PrimeAgentApp>,
             value: RichValue,
+            #[allow(dead_code)]
             instance_id: String,
             explorer: bool,
             initial: RichViewState,
         }
 
         impl gpui_kit::Render for RichProbe {
-            fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+            fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) -> impl gpui_kit::IntoElement {
                 let app_ent = self.app_ent.clone();
                 let val = self.value.clone();
                 let init = self.initial.clone();
@@ -2685,6 +2717,49 @@ mod tests {
             let a = analyze_stdout(s);
             assert!(!a.segments.iter().any(|seg| matches!(seg, OutputSegment::Text(t) if t.contains('\u{fffd}'))));
         }
+    }
+
+    #[test]
+    fn find_literal_spans_stays_linear_on_adversarial_unclosed_braces() {
+        let multi_line = "{\n".repeat(15_000);
+        let t0 = std::time::Instant::now();
+        assert!(find_literal_spans(&multi_line, 8).is_empty());
+        assert!(t0.elapsed().as_millis() < 500, "multi-line unclosed braces took {:?}", t0.elapsed());
+
+        let single_line = "{".repeat(15_000);
+        let t1 = std::time::Instant::now();
+        assert!(find_literal_spans(&single_line, 8).is_empty());
+        assert!(t1.elapsed().as_millis() < 500, "single-line unclosed braces took {:?}", t1.elapsed());
+    }
+
+    #[test]
+    fn can_render_table_matches_as_table_across_kinds() {
+        let list_of_dicts = RichValue::from_text_repr("[{'a': 1, 'b': 2}, {'a': 3, 'c': 4}]");
+        assert!(list_of_dicts.can_render_table());
+        assert_eq!(list_of_dicts.as_table(10).unwrap().columns, vec!["a", "b", "c"]);
+
+        let empty_dicts = RichValue::from_text_repr("[{}, {}]");
+        assert!(!empty_dicts.can_render_table());
+        assert!(empty_dicts.as_table(10).is_none());
+
+        let dict_of_dicts = RichValue::from_text_repr("{'r1': {'x': 1}, 'r2': {'y': 2}}");
+        assert!(dict_of_dicts.can_render_table());
+        assert_eq!(dict_of_dicts.as_table(10).unwrap().columns, vec!["key", "x", "y"]);
+    }
+
+    #[test]
+    fn collect_node_paths_is_iterative_on_deep_tree() {
+        let mut node = RichValue::str("leaf").with_path("$.d200");
+        for d in (0..200).rev() {
+            let mut parent = RichValue::default();
+            parent.kind = RichKind::Dict;
+            parent.path = format!("$.d{}", d);
+            parent.entries.push(("n".to_string(), node));
+            node = parent;
+        }
+        let paths = collect_node_paths(&node);
+        assert_eq!(paths.len(), 201);
+        assert!(paths.contains("$.d0") && paths.contains("$.d200"));
     }
 
 }

@@ -18,7 +18,7 @@ use gpui_kit::{
 
     anchored, deferred, div, point, px, Anchor, AnchoredPositionMode, AnyElement, App,
 
-    Bounds, ContentMask, Context, CursorStyle, DispatchPhase, Element, GlobalElementId, Hsla,
+    Bounds, Context, CursorStyle, DispatchPhase, Element, GlobalElementId, Hsla,
 
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, LayoutId, MouseButton,
 
@@ -164,6 +164,7 @@ struct ChatMenuState {
 
     selected_text: String,
 
+    #[allow(dead_code)]
     agent_idx: usize,
 
     peer_agent_idx: Option<usize>,
@@ -217,6 +218,7 @@ fn next_paint_seq() -> u64 {
 
 /// Cursor style most recently requested by selectable chat text (used by E2E cursor assertions).
 
+#[allow(dead_code)]
 pub fn last_cursor_style() -> Option<CursorStyle> {
 
     LAST_SET_CURSOR.with(|c| c.get())
@@ -227,6 +229,7 @@ pub fn last_cursor_style() -> Option<CursorStyle> {
 
 /// Returns whether the chat context menu is currently open (used by tests).
 
+#[allow(dead_code)]
 pub fn context_menu_is_open_for_tests() -> bool {
 
     CHAT_MENU.with(|m| m.borrow().is_some())
@@ -407,6 +410,7 @@ pub fn selected_text_for_block(block_key: &str) -> Option<String> {
 
 
 
+#[allow(dead_code)]
 pub fn selected_text_for_leaf(leaf_id: &str) -> Option<String> {
 
     ACTIVE_SELECTION.with(|s| {
@@ -425,6 +429,7 @@ pub fn selected_text_for_leaf(leaf_id: &str) -> Option<String> {
 
 
 
+#[allow(dead_code)]
 pub fn selection_range_for_block(block_key: &str) -> Option<Range<usize>> {
 
     ACTIVE_SELECTION.with(|s| {
@@ -1330,6 +1335,9 @@ impl Element for SelectableText {
             let seq = next_paint_seq();
 
             if let Ok(mut map) = reg.try_borrow_mut() {
+            if map.len() > 2048 {
+                map.retain(|_, e| seq.saturating_sub(e.paint_seq) <= 2048);
+            }
             map.insert(seg_id.clone(), SegmentEntry {
 
                 seg_id: seg_id.clone(),
@@ -2523,6 +2531,7 @@ fn window_refresh_and_stop(cx: &mut App) {
 
 /// and return a selectable line element sharing the given code-block group.
 
+#[allow(dead_code)]
 pub fn python_code_line_selectable(
 
     line: &str,
@@ -2577,15 +2586,26 @@ pub fn python_code_line_selectable(
 
             while i < bytes.len() {
 
-                if bytes[i] as char == '\\' { i += 2; continue; }
+                if bytes[i] == b'\\' {
+                    let next_len = line_text
+                        .get(i + 1..)
+                        .and_then(|rest| rest.chars().next())
+                        .map(|c| c.len_utf8())
+                        .unwrap_or(1);
+                    i = (i + 1 + next_len).min(bytes.len());
+                    continue;
+                }
 
-                if bytes[i] as char == q { i += 1; break; }
+                if bytes[i] == q as u8 && line_text.is_char_boundary(i) { i += 1; break; }
 
                 i += 1;
 
             }
 
-            out.push((s..i.min(bytes.len()), HighlightStyle { color: Some(str_col), ..Default::default() }));
+            let end = snap_char_boundary(&line_text, i.min(bytes.len()));
+            if end > s {
+                out.push((s..end, HighlightStyle { color: Some(str_col), ..Default::default() }));
+            }
 
             continue;
 
@@ -2687,7 +2707,7 @@ mod unit_tests {
 
     use super::*;
 
-    use gpui_kit::Hsla;
+    // Hsla imported via super::*
 
 
 
@@ -2818,7 +2838,7 @@ mod selectable_block_tests {
         key: String,
     }
     impl gpui_kit::Render for Probe {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let bk = self.key.clone();
             let pal = self.pal.clone();
             let body = self.body.clone();
@@ -2855,7 +2875,7 @@ mod selectable_block_tests {
         });
         crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_ent.downgrade()));
 
-        let (_probe_ent, mut pcx) = cx.add_window_view(|_w, cx| Probe {
+        let (_probe_ent, pcx) = cx.add_window_view(|_w, _cx| Probe {
             app: app_ent.clone(), pal: pal.clone(), body: body.clone(), key: bk.clone(),
         });
         pcx.simulate_resize(size(px(900.), px(600.)));
@@ -2934,7 +2954,7 @@ mod selectable_block_tests {
             gpui_kit::init(cx);
             ensure_chat_interaction_hooks(cx);
         });
-        let (app_ent, mut wcx) = cx.add_window_view(|w, cx| {
+        let (app_ent, wcx) = cx.add_window_view(|w, cx| {
             w.activate_window();
             PrimeAgentApp::new(w, cx)
         });
@@ -2943,7 +2963,6 @@ mod selectable_block_tests {
         wcx.update(|_w, cx| {
             app_ent.update(cx, |a, cx| {
                 let mut s = crate::mock::AgentSessionData::new_pending("root", "C:/qa-sel");
-                let mut bkey = String::new();
                 fn first_conv(n: &crate::state::TileNode) -> String {
                     match n {
                         crate::state::TileNode::Leaf { id, pane_type: crate::state::PaneType::Conversation, .. } => id.clone(),
@@ -2954,7 +2973,7 @@ mod selectable_block_tests {
                         }
                     }
                 }
-                bkey = format!("{}:0", first_conv(&a.bundle.trees[0]));
+                let bkey = format!("{}:0", first_conv(&a.bundle.trees[0]));
                 s.blocks = vec![crate::mock::Block::CodeCell {
                     code: "print('hi')".to_string(),
                     status: "error".to_string(),

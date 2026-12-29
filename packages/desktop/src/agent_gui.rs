@@ -25,9 +25,7 @@ use crate::icons::icon;
 use crate::mock::{AgentRole, AgentStatus, Block};
 use crate::state::{PaneType, PrimeAgentApp, TileNode};
 use crate::theme::ThemePalette;
-use crate::tile_ops::{
-    all_leaf_ids, dock_leaf_at, find_leaf, swap_leaf_positions, DockEdge,
-};
+use crate::tile_ops::{all_leaf_ids, find_leaf};
 
 pub const LAYOUT_HISTORY_DEPTH: usize = 50;
 pub const SOFT_PANE_CAP: usize = 4;
@@ -444,11 +442,22 @@ fn resolve_agent_index(app: &PrimeAgentApp, params: &Value) -> Result<usize, Gui
         return Err(GuiCommandError::new("sessions_empty", "No sessions are loaded in the desktop GUI yet"));
     }
     if let Some(i) = idx_opt {
+        if i < 0 {
+            return Err(GuiCommandError::new("invalid_params", format!("Negative agent index {i}")));
+        }
         let ui = i as usize;
         if ui < app.sessions.len() { return Ok(ui); }
-        if i >= 1 && (i as usize) <= app.sessions.len() { return Ok(i as usize - 1); }
+        if i >= 1 && ui <= app.sessions.len() { return Ok(ui - 1); }
+        return Err(GuiCommandError::new(
+            "agent_not_found",
+            format!("Agent index {i} out of range (sessions: {})", app.sessions.len()),
+        ));
     }
-    let target = params.get("target").or_else(|| params.get("agent_id")).or_else(|| params.get("sessionId"));
+    let target = params
+        .get("target")
+        .or_else(|| params.get("agent_id"))
+        .or_else(|| params.get("agent"))
+        .or_else(|| params.get("sessionId"));
     let Some(t) = target else {
         return Ok(app.focus_agent_idx.min(app.sessions.len() - 1));
     };
@@ -658,7 +667,7 @@ fn run_command(app: &mut PrimeAgentApp, cmd: GuiCommand, params: &Value, actor: 
             let placement = params.get("placement").and_then(Value::as_str).unwrap_or("existing");
             if placement == "split_right" || params.get("beside").and_then(Value::as_bool).unwrap_or(false) {
                 let sid = app.session_id_for_agent(idx);
-                return run_command(app, GuiCommand::SplitPane, &json!({ "direction": "right", "agent": sid, "agent_id": sid }), actor, cx);
+                return run_command(app, GuiCommand::SplitPane, &json!({ "direction": "right", "index": idx, "agent": sid, "agent_id": sid }), actor, cx);
             }
             if let Some(lid) = already_leaf {
                 app.bindings.insert(lid, idx);
@@ -709,6 +718,9 @@ fn run_command(app: &mut PrimeAgentApp, cmd: GuiCommand, params: &Value, actor: 
             let name = params.get("name").and_then(Value::as_str).map(str::to_string);
             if let Some(n) = name {
                 let nl = n.trim().to_ascii_lowercase();
+                if nl.is_empty() {
+                    return Err(GuiCommandError::new("theme_not_found", "Theme name cannot be empty"));
+                }
                 let pos = app.themes.iter().position(|t| t.name.to_ascii_lowercase() == nl)
                     .or_else(|| app.themes.iter().position(|t| t.name.to_ascii_lowercase().contains(&nl)));
                 match pos {
@@ -786,33 +798,35 @@ fn run_command(app: &mut PrimeAgentApp, cmd: GuiCommand, params: &Value, actor: 
                 .ok_or_else(|| GuiCommandError::new("pane_not_found", "No anchor pane to split"))?;
 
             // Resolve agent for the new leaf.
-            let agent_idx = if params.get("agent_id").is_some() || params.get("agent").is_some() {
+            let has_explicit_agent = ["index", "target", "agent_id", "agent", "sessionId"]
+                .iter()
+                .any(|k| params.get(*k).is_some_and(|v| !v.is_null()));
+            let agent_idx = if has_explicit_agent {
                 resolve_agent_index(app, params)?
             } else {
                 (0..app.sessions.len()).find(|&i| i != app.focus_agent_idx).unwrap_or(app.focus_agent_idx)
             };
 
+            let prev_tree = app.bundle.trees.get(app.preset_idx).cloned();
             let new_leaf_id = format!("split-{}-{}", if horizontal { "r" } else { "d" }, new_id("l").replace('-', ""));
             let new_leaf = TileNode::Leaf { id: new_leaf_id.clone(), pane_type: PaneType::Conversation, agent_idx };
 
-            // Snapshot for legacy close/split undo stack.
-            if let Some(t) = app.bundle.trees.get(app.preset_idx).cloned() {
-                app.undo_close_tree_stack.push(t);
-            }
-
             let tree_mut = app.bundle.trees.get_mut(app.preset_idx).unwrap();
-            // Support explicit side (left/up vs right/down) via dock_leaf_at on a temporary target then move? Simpler:
-            // use dock_leaf_at when target anchor exists by inserting temp? Use `insert_at_target` semantics via `tile_ops` public API:
             // `split_leaf_with` appends as second child; for left/up, insert into anchor then swap leaf positions to order correctly.
             if !crate::tile_ops::split_leaf_with(tree_mut, &anchor, horizontal, new_leaf) {
                 return Err(GuiCommandError::new("pane_not_found", format!("Anchor pane {anchor:?} not found")));
             }
             if new_first {
-                // Anchor was replaced by Split(anchor, new_leaf); swap positions within that pair.
                 swap_in_parent(tree_mut, &anchor, &new_leaf_id);
+            }
+            // Push undo snapshot only after verifying the anchor existed and the tree changed.
+            if let Some(t) = prev_tree {
+                app.undo_close_tree_stack.push(t);
             }
             app.bindings.insert(new_leaf_id.clone(), agent_idx);
             app.focus_agent_idx = agent_idx;
+            // Clear zoom so both original and newly split panes are immediately visible.
+            app.zoomed_leaf = None;
             Ok(json!({ "pane_id": new_leaf_id, "anchor_pane": anchor, "agent_idx": agent_idx, "created_pane": true }))
         }
 
@@ -829,6 +843,7 @@ fn run_command(app: &mut PrimeAgentApp, cmd: GuiCommand, params: &Value, actor: 
                 return Err(GuiCommandError::new("pane_not_found", format!("Pane {lid:?} not found")));
             }
             app.close_leaf(&lid, cx);
+            app.prune_orphaned_pane_local_state();
             Ok(json!({ "closed_pane": lid, "detach_only": true }))
         }
 

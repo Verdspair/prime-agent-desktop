@@ -1,4 +1,4 @@
-#![cfg(feature = "test-support")]
+#![cfg(all(test, feature = "test-support"))]
 
 use gpui_kit::{point, px, MouseButton, Modifiers, TestAppContext};
 use serde_json::json;

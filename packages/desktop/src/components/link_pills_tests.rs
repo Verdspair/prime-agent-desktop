@@ -3,9 +3,8 @@
 
 use super::*;
 use crate::components::markdown as md;
-use gpui_kit::prelude::*;
 use gpui_kit::{px, size, Modifiers, MouseButton, TestAppContext};
-use markdown::mdast::{self, Node};
+use markdown::mdast::Node;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -203,6 +202,38 @@ fn link_open_planning_throttle_and_cache() {
     assert!(parsed_link_cache_len_for_test() <= 512);
 }
 
+#[test]
+fn strip_prefix_ci_and_host_without_www_handle_multibyte_utf8_safely() {
+    assert_eq!(strip_prefix_ci("中文测试文档", "www."), None);
+    assert_eq!(strip_prefix_ci("🚀🎉🔥✨", "https://"), None);
+    assert_eq!(strip_prefix_ci("HTTPS://example.com/中文", "https://"), Some("example.com/中文"));
+    let (host, segs, _) = host_without_www("中文链接地址");
+    assert_eq!(host, "中文链接地址");
+    assert!(segs.is_empty());
+}
+
+#[test]
+fn repair_bare_links_strips_emphasis_with_trailing_space_before_link() {
+    let mut nodes = vec![
+        Node::Text(markdown::mdast::Text { value: "See ** ".to_string(), position: None }),
+        Node::Link(markdown::mdast::Link {
+            url: "https://example.com/doc**".to_string(),
+            title: None,
+            children: vec![Node::Text(markdown::mdast::Text {
+                value: "https://example.com/doc**".to_string(),
+                position: None,
+            })],
+            position: None,
+        }),
+    ];
+    repair_link_nodes(&mut nodes);
+    match &nodes[0] {
+        Node::Text(t) => assert_eq!(t.value, "See ", "must strip `** ` cleanly without leaving stray `*`"),
+        other => panic!("expected Text node, got {:?}", other),
+    }
+    assert!(matches!(&nodes[1], Node::Strong(_)));
+}
+
 // ---------------------------------------------------------------------------
 // GPUI rendering + interaction tests
 // ---------------------------------------------------------------------------
@@ -221,7 +252,7 @@ struct LinkPillProbe {
 }
 
 impl Render for LinkPillProbe {
-    fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.app_ent.update(cx, |app, acx| {
             let p = app.theme().clone();
             div()

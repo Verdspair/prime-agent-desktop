@@ -17,6 +17,7 @@ fn setup(cx: &mut TestAppContext) {
     super::set_ctx_pill_bounds(None);
 }
 
+#[allow(dead_code)]
 fn sample_data() -> ContextCardData {
     ContextCardData {
         context_tokens: Some(26_700),

@@ -368,6 +368,9 @@ fn insert_exist_entry(key: String, ok: bool, is_dir: bool, now: Instant) {
         let mut map = c.borrow_mut();
         if map.len() >= PATH_CACHE_MAX_ENTRIES && !map.contains_key(&key) {
             map.retain(|_, (_, _, at)| now.duration_since(*at) < Duration::from_secs(EXIST_NEGATIVE_TTL_SECS));
+            if map.len() >= PATH_CACHE_MAX_ENTRIES {
+                map.clear();
+            }
         }
         map.insert(key, (ok, is_dir, now));
     });
@@ -506,11 +509,8 @@ fn compute_display_label(cand: &str, is_dir: bool) -> String {
     if base.len() == 2 && base.ends_with(':') {
         return cand.to_string();
     }
-    if is_dir {
-        base.to_string()
-    } else {
-        base.to_string()
-    }
+    let _ = is_dir;
+    base.to_string()
 }
 
 pub fn split_inline_text_into_path_segments(text: &str) -> Vec<PathTextSegment> {
@@ -589,12 +589,7 @@ fn canonicalize_best(path: &str) -> PathBuf {
     let resolved = if let Ok(c) = p.canonicalize() {
         #[cfg(target_os = "windows")]
         {
-            let s = c.to_string_lossy();
-            if let Some(stripped) = s.strip_prefix(r"\?\") {
-                PathBuf::from(stripped)
-            } else {
-                c
-            }
+            strip_windows_verbatim_prefix(&c)
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -611,6 +606,18 @@ fn canonicalize_best(path: &str) -> PathBuf {
         map.insert(path.to_string(), (resolved.clone(), now));
     });
     resolved
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn strip_windows_verbatim_prefix(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{}", unc))
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        p.to_path_buf()
+    }
 }
 
 /// Pure lexical relative path between `target` and `base` (Windows drive prefix aware).
@@ -1438,6 +1445,32 @@ mod open_path_reentry_tests {
         let t1 = std::time::Instant::now();
         open_path_location(&s, false, false);
         assert!(t1.elapsed().as_millis() < 50);
+    }
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_and_unc() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\C:\Users\测试\doc.md")),
+            PathBuf::from(r"C:\Users\测试\doc.md")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\server\share\file.txt")),
+            PathBuf::from(r"\\server\share\file.txt")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"C:\plain\path.rs")),
+            PathBuf::from(r"C:\plain\path.rs")
+        );
+    }
+
+    #[test]
+    fn exists_cache_respects_max_entries_under_burst() {
+        let now = Instant::now();
+        for i in 0..(PATH_CACHE_MAX_ENTRIES + 32) {
+            insert_exist_entry(format!("burst-path-{}", i), false, false, now);
+        }
+        let len = EXISTS_CACHE.with(|c| c.borrow().len());
+        assert!(len <= PATH_CACHE_MAX_ENTRIES, "EXISTS_CACHE grew unboundedly: {}", len);
     }
 
 }

@@ -669,26 +669,41 @@ impl Quadtree {
     const LEAF_CAP: usize = 24;
 
     pub fn build(positions: &[(f32, f32)], node_w: f32, node_h: f32) -> Self {
-        if positions.is_empty() {
+        if positions.is_empty() || !node_w.is_finite() || !node_h.is_finite() {
             return Self { nodes: Vec::new(), root: 0, node_w, node_h };
         }
         let mut min_x = f32::MAX;
         let mut min_y = f32::MAX;
         let mut max_x = f32::MIN;
         let mut max_y = f32::MIN;
-        for &(x, y) in positions {
+        let mut all = Vec::with_capacity(positions.len());
+        for (idx, &(x, y)) in positions.iter().enumerate() {
+            if !x.is_finite() || !y.is_finite() {
+                continue;
+            }
+            all.push(idx);
             min_x = min_x.min(x);
             min_y = min_y.min(y);
             max_x = max_x.max(x + node_w);
             max_y = max_y.max(y + node_h);
         }
-        let mut side = (max_x - min_x).max(max_y - min_y).max(node_w + node_h).max(64.0);
+        if all.is_empty() {
+            return Self { nodes: Vec::new(), root: 0, node_w, node_h };
+        }
+        let span_x = max_x - min_x;
+        let span_y = max_y - min_y;
+        if !span_x.is_finite() || !span_y.is_finite() {
+            return Self { nodes: Vec::new(), root: 0, node_w, node_h };
+        }
+        let mut side = span_x.max(span_y).max(node_w + node_h).max(64.0);
         side *= 1.04;
+        if !side.is_finite() {
+            return Self { nodes: Vec::new(), root: 0, node_w, node_h };
+        }
         min_x -= side * 0.02;
         min_y -= side * 0.02;
         let bounds = RectF { x: min_x, y: min_y, w: side, h: side };
         let mut nodes = Vec::new();
-        let all: Vec<usize> = (0..positions.len()).collect();
         let root = Self::build_rec(&mut nodes, bounds, &all, 0, positions, node_w, node_h);
         Self { nodes, root, node_w, node_h }
     }
@@ -782,6 +797,13 @@ impl Quadtree {
         node_w: f32,
         node_h: f32,
     ) -> Vec<usize> {
+        if !viewport_world.x.is_finite()
+            || !viewport_world.y.is_finite()
+            || !viewport_world.w.is_finite()
+            || !viewport_world.h.is_finite()
+        {
+            return Vec::new();
+        }
         let mut raw = Vec::with_capacity(256);
         self.query(viewport_world, &mut raw);
         // Deduplicate via generation-stamped mark vector and test exact node rect.
@@ -804,6 +826,9 @@ impl Quadtree {
 
     /// Top-most / closest node containing point `(x, y)` in world coordinates.
     pub fn hit_test(&self, positions: &[(f32, f32)], x: f32, y: f32, node_w: f32, node_h: f32) -> Option<usize> {
+        if !x.is_finite() || !y.is_finite() || !node_w.is_finite() || !node_h.is_finite() {
+            return None;
+        }
         let probe = RectF { x, y, w: 0.01, h: 0.01 };
         let mut candidates = Vec::new();
         self.query(&probe, &mut candidates);
@@ -848,19 +873,25 @@ pub fn compute_clusters(
     node_h: f32,
     cell_px: f32,
 ) -> Vec<Cluster> {
-    if visible.is_empty() {
+    if visible.is_empty() || !node_w.is_finite() || !node_h.is_finite() {
         return Vec::new();
     }
-    let z = zoom.max(1e-4);
-    let cell_px = cell_px.max(8.0);
+    let z = if zoom.is_finite() { zoom.max(1e-4) } else { 1e-4 };
+    let cell_px = if cell_px.is_finite() { cell_px.max(8.0) } else { 8.0 };
 
     let mut buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
     for &idx in visible {
         if let Some(&(x, y)) = positions.get(idx) {
+            if !x.is_finite() || !y.is_finite() {
+                continue;
+            }
             let sx = (x + node_w * 0.5) * z;
             let sy = (y + node_h * 0.5) * z;
-            let gx = (sx / cell_px).floor() as i32;
-            let gy = (sy / cell_px).floor() as i32;
+            if !sx.is_finite() || !sy.is_finite() {
+                continue;
+            }
+            let gx = (sx / cell_px).floor().clamp(i32::MIN as f32 + 16.0, i32::MAX as f32 - 16.0) as i32;
+            let gy = (sy / cell_px).floor().clamp(i32::MIN as f32 + 16.0, i32::MAX as f32 - 16.0) as i32;
             buckets.entry((gx, gy)).or_default().push(idx);
         }
     }
@@ -877,13 +908,15 @@ pub fn compute_clusters(
 
     for (ci, &(gx, gy)) in keys.iter().enumerate() {
         for dy in -reach_y..=reach_y {
+            let Some(ny) = gy.checked_add(dy) else { continue };
             for dx in -reach_x..=reach_x {
                 if dx == 0 && dy == 0 {
                     continue;
                 }
-                if let Some(&other) = key_idx.get(&(gx + dx, gy + dy)) {
+                let Some(nx) = gx.checked_add(dx) else { continue };
+                if let Some(&other) = key_idx.get(&(nx, ny)) {
                     if other > ci
-                        && bucket_rects_overlap(&buckets[&(gx, gy)], &buckets[&(gx + dx, gy + dy)], positions, node_w, node_h, z)
+                        && bucket_rects_overlap(&buckets[&(gx, gy)], &buckets[&(nx, ny)], positions, node_w, node_h, z)
                     {
                         dsu.union(ci, other);
                     }
@@ -903,19 +936,22 @@ pub fn compute_clusters(
     let mut out = Vec::with_capacity(group_list.len());
     for g in group_list {
         let mut members = Vec::new();
-        let mut sum_x = 0.0;
-        let mut sum_y = 0.0;
         for ki in g {
-            for &idx in &buckets[&keys[ki]] {
-                members.push(idx);
-                if let Some(&(x, y)) = positions.get(idx) {
-                    sum_x += x + node_w * 0.5;
-                    sum_y += y + node_h * 0.5;
-                }
-            }
+            members.extend_from_slice(&buckets[&keys[ki]]);
         }
         members.sort_unstable();
         members.dedup();
+        if members.is_empty() {
+            continue;
+        }
+        let mut sum_x = 0.0;
+        let mut sum_y = 0.0;
+        for &idx in &members {
+            if let Some(&(x, y)) = positions.get(idx) {
+                sum_x += x + node_w * 0.5;
+                sum_y += y + node_h * 0.5;
+            }
+        }
         let n = members.len().max(1) as f32;
         let rep = members[0];
         out.push(Cluster {
@@ -982,7 +1018,7 @@ pub const MAX_FULL_CARDS: usize = 96;
 pub const MAX_SIMPLE_CARDS: usize = 240;
 
 pub fn choose_lod(zoom: f32, visible_count: usize) -> RenderLod {
-    if zoom < ZOOM_CLUSTER_MAX || visible_count > 1400 {
+    if !zoom.is_finite() || zoom < ZOOM_CLUSTER_MAX || visible_count > 1400 {
         RenderLod::Clusters
     } else if visible_count <= MAX_FULL_CARDS && zoom >= ZOOM_SIMPLE_MAX {
         RenderLod::FullCards
@@ -1313,5 +1349,27 @@ mod tests {
             .filter(|&i| (l1.positions[i].1 - l2.positions[i].1).abs() < 120.0)
             .count();
         assert!(close >= 60, "incremental layout moved too many old nodes: close={}", close);
+    }
+
+    #[test]
+    fn test_graph_perf_nan_inf_and_duplicate_cluster_safety() {
+        let pos = vec![(0.0, 0.0), (f32::NAN, 10.0), (f32::INFINITY, 20.0), (1e20, -1e20)];
+        let qt = Quadtree::build(&pos, DEFAULT_NODE_W, DEFAULT_NODE_H);
+        assert!(qt.hit_test(&pos, f32::NAN, 0.0, DEFAULT_NODE_W, DEFAULT_NODE_H).is_none());
+        assert!(qt.visible_indices(&pos, &RectF { x: f32::NAN, y: 0.0, w: 100.0, h: 100.0 }, DEFAULT_NODE_W, DEFAULT_NODE_H).is_empty());
+
+        let all_nan = vec![(f32::NAN, f32::NAN)];
+        assert!(Quadtree::build(&all_nan, DEFAULT_NODE_W, DEFAULT_NODE_H).is_empty());
+
+        // Duplicate indices in visible slice must not skew cluster center average.
+        let finite_pos = vec![(100.0, 200.0)];
+        let clusters = compute_clusters(&[0, 0, 0], &finite_pos, 0.1, DEFAULT_NODE_W, DEFAULT_NODE_H, 24.0);
+        assert_eq!(clusters.len(), 1);
+        assert!((clusters[0].center.0 - (100.0 + DEFAULT_NODE_W * 0.5)).abs() < 1e-3);
+        assert!((clusters[0].center.1 - (200.0 + DEFAULT_NODE_H * 0.5)).abs() < 1e-3);
+
+        // Extreme coordinates and NaN zoom/cell_px must not overflow or panic.
+        let _ = compute_clusters(&[0, 1, 2, 3], &pos, f32::NAN, DEFAULT_NODE_W, DEFAULT_NODE_H, f32::NAN);
+        assert_eq!(choose_lod(f32::NAN, 10), RenderLod::Clusters);
     }
 }

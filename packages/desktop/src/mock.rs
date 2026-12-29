@@ -81,6 +81,7 @@ pub struct AgentSessionData {
 }
 
 /// Compatibility alias for UI modules that still import `AgentSessionMock`.
+#[allow(dead_code)]
 pub type AgentSessionMock = AgentSessionData;
 
 /// Returns an empty session list; the GUI never fabricates mock sessions.
@@ -201,5 +202,71 @@ pub fn extract_canonical_model(model: Option<&serde_json::Value>) -> Option<Stri
         Some(format!("{}/{}", provider, label))
     } else {
         Some(label.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extract_canonical_model_formats_provider_and_fallbacks() {
+        assert_eq!(
+            extract_canonical_model(Some(&json!({"provider": "anthropic", "id": "claude-4"}))),
+            Some("anthropic/claude-4".to_string())
+        );
+        assert_eq!(
+            extract_canonical_model(Some(&json!({"providerId": "openai", "modelId": "gpt-5"}))),
+            Some("openai/gpt-5".to_string())
+        );
+        assert_eq!(
+            extract_canonical_model(Some(&json!({"provider": "openai", "id": "openai/gpt-5"}))),
+            Some("openai/gpt-5".to_string())
+        );
+        assert_eq!(
+            extract_canonical_model(Some(&json!({"name": "local-fallback"}))),
+            Some("local-fallback".to_string())
+        );
+        assert_eq!(extract_canonical_model(Some(&json!("  direct/model  "))), Some("direct/model".to_string()));
+        assert_eq!(extract_canonical_model(Some(&json!("   "))), None);
+        assert_eq!(extract_canonical_model(None), None);
+    }
+
+    #[test]
+    fn set_context_percent_clamps_and_handles_non_finite() {
+        let mut s = AgentSessionData::new_pending("s", "/tmp");
+        s.set_context_percent(Some(42.6));
+        assert_eq!(s.ctx_percent, Some(43));
+        assert_eq!(s.ctx_label, "43%");
+        s.set_context_percent(Some(150.0));
+        assert_eq!(s.ctx_percent, Some(100));
+        assert_eq!(s.ctx_label, "100%");
+        s.set_context_percent(Some(-5.0));
+        assert_eq!(s.ctx_percent, Some(0));
+        assert_eq!(s.ctx_label, "0%");
+        s.set_context_percent(Some(f64::NAN));
+        assert_eq!(s.ctx_percent, None);
+        assert_eq!(s.ctx_label, "--%");
+        s.set_context_percent(Some(f64::INFINITY));
+        assert_eq!(s.ctx_percent, None);
+    }
+
+    #[test]
+    fn from_session_summary_maps_role_status_and_fallbacks() {
+        let item = json!({
+            "sessionName": "  ",
+            "cwd": "C:/repo",
+            "isRunningTools": true,
+            "parentActiveSessionId": "parent-1",
+            "model": {"provider": "google", "id": "gemini-3"},
+            "firstMessage": "hello world"
+        });
+        let s = AgentSessionData::from_session_summary(&item, "fallback/m");
+        assert_eq!(s.name, "Unnamed session");
+        assert_eq!(s.role, AgentRole::Child);
+        assert_eq!(s.status, AgentStatus::Running);
+        assert_eq!(s.model, "google/gemini-3");
+        assert_eq!(s.summary, "hello world");
     }
 }

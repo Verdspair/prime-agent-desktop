@@ -54,7 +54,16 @@ fn unquote_line(line: &str) -> Option<&str> {
 /// Extract file paths from clipboard text only when EVERY non-empty line is an
 /// existing absolute local path. This prevents normal prose or code from being
 /// swallowed as file attachments.
+const MAX_TEXT_PATH_SCAN_BYTES: usize = 64 * 1024;
+const MAX_PASTE_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PASTE_IMAGE_DIM: u32 = 16_384;
+const MAX_PASTE_DECODED_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CACHED_PASTE_FILES: usize = 200;
+
 pub fn extract_absolute_file_paths(text: &str) -> Option<Vec<PathBuf>> {
+    if text.len() > MAX_TEXT_PATH_SCAN_BYTES || text.contains('\0') {
+        return None;
+    }
     let mut out = Vec::new();
     for raw_line in text.lines() {
         if raw_line.trim().is_empty() {
@@ -128,14 +137,61 @@ pub fn paste_images_dir() -> PathBuf {
     std::env::temp_dir().join("pa-gui-paste-images")
 }
 
-fn next_paste_sequence() -> u64 {
+fn next_paste_filename() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    nanos.wrapping_add(n)
+    format!("paste-{}-{:012x}-{:06x}.png", std::process::id(), millis, seq)
+}
+
+fn validate_image_dimensions(bytes: &[u8]) -> std::io::Result<(u32, u32)> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    if w == 0 || h == 0 || w > MAX_PASTE_IMAGE_DIM || h > MAX_PASTE_IMAGE_DIM {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("Image dimensions {w}x{h} exceed allowed bounds"),
+        ));
+    }
+    let decoded_bytes = (w as u64).saturating_mul(h as u64).saturating_mul(4);
+    if decoded_bytes > MAX_PASTE_DECODED_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Decoded image size exceeds memory safety limit",
+        ));
+    }
+    Ok((w, h))
+}
+
+fn prune_stale_paste_images(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return; };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let name = path.file_name()?.to_str()?;
+            if !name.starts_with("paste-") || !name.ends_with(".png") {
+                return None;
+            }
+            let mtime = e.metadata().ok()?.modified().unwrap_or(UNIX_EPOCH);
+            Some((mtime, path))
+        })
+        .collect();
+    if files.len() <= MAX_CACHED_PASTE_FILES {
+        return;
+    }
+    files.sort_by_key(|(t, _)| *t);
+    let to_remove = files.len() - MAX_CACHED_PASTE_FILES;
+    for (_, old_path) in files.into_iter().take(to_remove) {
+        let _ = std::fs::remove_file(old_path);
+    }
 }
 
 /// Persist one clipboard image payload to a `.png` file and return its path.
@@ -144,13 +200,31 @@ fn next_paste_sequence() -> u64 {
 /// Any other supported format is decoded with the `image` crate and encoded as PNG,
 /// so the `.png` extension always matches the real file format.
 pub fn save_image_payload_as_png(payload: &ClipboardImagePayload) -> std::io::Result<PathBuf> {
-    save_image_payload_to_dir(payload, &paste_images_dir())
+    let dir = paste_images_dir();
+    let res = save_image_payload_to_dir(payload, &dir);
+    if res.is_ok() {
+        prune_stale_paste_images(&dir);
+    }
+    res
 }
 
 pub fn save_image_payload_to_dir(payload: &ClipboardImagePayload, dir: &Path) -> std::io::Result<PathBuf> {
+    if payload.bytes.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Clipboard image payload is empty",
+        ));
+    }
+    if payload.bytes.len() > MAX_PASTE_IMAGE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Clipboard image exceeds {} MiB limit", MAX_PASTE_IMAGE_BYTES / (1024 * 1024)),
+        ));
+    }
+    validate_image_dimensions(&payload.bytes)?;
+
     std::fs::create_dir_all(dir)?;
-    let filename = format!("paste-{:016x}.png", next_paste_sequence());
-    let target = dir.join(filename);
+    let target = dir.join(next_paste_filename());
 
     if payload.format == ImageFormat::Png
         && payload.bytes.len() > 8
@@ -169,14 +243,16 @@ pub fn save_image_payload_to_dir(payload: &ClipboardImagePayload, dir: &Path) ->
         .or_else(|_| image::load_from_memory(&payload.bytes))
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
 
-    decoded
-        .save_with_format(&target, image::ImageFormat::Png)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    if let Err(e) = decoded.save_with_format(&target, image::ImageFormat::Png) {
+        let _ = std::fs::remove_file(&target);
+        return Err(std::io::Error::new(std::io::ErrorKind::Other, e.to_string()));
+    }
     Ok(target)
 }
 
 /// Apply a paste or file drop directly to `app` for `leaf_id`.
 /// Returns `true` if the input should consume the event rather than insert text.
+#[allow(dead_code)]
 pub fn apply_paste_to_app(
     app: &mut crate::state::PrimeAgentApp,
     leaf_id: &str,
@@ -249,12 +325,12 @@ pub fn handle_textarea_paste(leaf_id: &str, item: &ClipboardItem, cx: &mut App) 
 
 /// Handle an OS file drop (`gpui_kit::ExternalPaths`) onto the composer card.
 pub fn handle_external_drop(leaf_id: &str, paths: &gpui_kit::ExternalPaths, cx: &mut App) {
-    let filtered: Vec<PathBuf> = paths
-        .paths()
-        .iter()
-        .filter(|p| p.exists())
-        .cloned()
-        .collect();
+    let mut filtered: Vec<PathBuf> = Vec::new();
+    for p in paths.paths() {
+        if p.exists() && !filtered.iter().any(|existing| existing == p) {
+            filtered.push(p.clone());
+        }
+    }
     if filtered.is_empty() {
         return;
     }
@@ -377,5 +453,20 @@ mod tests {
         assert_eq!((jreloaded.width(), jreloaded.height()), (4, 3));
         assert_eq!(image::guess_format(&std::fs::read(&jpath).unwrap()).unwrap(), image::ImageFormat::Png);
         let _ = std::fs::remove_file(&jpath);
+    }
+
+    #[test]
+    fn rejects_empty_oversized_and_nul_paste_inputs() {
+        let dir = std::env::temp_dir().join(format!("pa-paste-test-val-{}", std::process::id()));
+        let empty = ClipboardImagePayload { format: ImageFormat::Png, bytes: Vec::new() };
+        assert!(save_image_payload_to_dir(&empty, &dir).is_err());
+
+        let huge = ClipboardImagePayload {
+            format: ImageFormat::Png,
+            bytes: vec![0u8; MAX_PASTE_IMAGE_BYTES + 1],
+        };
+        assert!(save_image_payload_to_dir(&huge, &dir).is_err());
+        assert!(extract_absolute_file_paths("C:\\foo\0bar").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

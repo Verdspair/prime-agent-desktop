@@ -1,5 +1,5 @@
 use gpui_kit::{
-    div, px, AnyTooltip, AnyView, App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, FontStyle, FontWeight,
+    div, px, AnyView, App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, FontStyle, FontWeight,
     GlobalElementId, HighlightStyle, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText, TextLayout, UnderlineStyle, Window,
 };
@@ -50,6 +50,7 @@ fn jump_icon_btn(
 }
 
 /// Human user input: quiet left quote bar, minimal neutral surface.
+#[allow(dead_code)]
 pub fn user_card(p: &ThemePalette, text: &str) -> impl IntoElement {
     div()
         .w_full()
@@ -88,7 +89,7 @@ pub fn user_card_selectable(
     text: &str,
     block_key: &str,
     agent_idx: usize,
-    cx: &mut gpui_kit::Context<PrimeAgentApp>,
+    _cx: &mut gpui_kit::Context<PrimeAgentApp>,
 ) -> gpui_kit::AnyElement {
     use crate::components::chat_interaction::SelectableText;
     let sel_bg = p.c(&p.accent).alpha(0.38);
@@ -393,6 +394,7 @@ pub(crate) fn spawn_task_preview(task: &str, max_chars: usize) -> String {
 
 /// Deduplicate Spawn blocks by child identity (child_name trimmed, fallback child_agent_idx).
 /// Used by tests and mirrors the conversation render guard.
+#[allow(dead_code)]
 pub(crate) fn dedup_spawn_identities<'a>(items: &'a [(String, usize)]) -> Vec<usize> {
     let mut seen = std::collections::HashSet::new();
     let mut keep = Vec::new();
@@ -794,6 +796,7 @@ fn highlight_python_line(
 }
 
 
+#[allow(dead_code)]
 fn code_line_el(
     line: &str,
     vars: &[String],
@@ -877,6 +880,7 @@ pub(crate) fn code_cell_is_expanded(card_key: &str, default_open: bool) -> bool 
 
 /// Tracks whether `card_key` is in `app.expanded_blocks` on the current render pass, recorded
 /// via `note_expanded_block_key` from layout or from `c.expanded` in `code_cell_card`.
+#[allow(dead_code)]
 fn mark_expanded_block_key(card_key: &str, present: bool) {
     EXPANDED_KEYS_THIS_FRAME.with(|s| {
         let mut set = s.borrow_mut();
@@ -884,6 +888,7 @@ fn mark_expanded_block_key(card_key: &str, present: bool) {
     });
 }
 
+#[allow(dead_code)]
 fn is_in_expanded_blocks(card_key: &str) -> bool {
     EXPANDED_KEYS_THIS_FRAME.with(|s| s.borrow().contains(card_key))
 }
@@ -978,14 +983,15 @@ fn extract_bash_from_pos(s: &str, open_paren: usize) -> Option<String> {
     while j < bytes.len() {
         let b = bytes[j];
         if b == b'\\' && j + 1 < bytes.len() {
-            let nb = bytes[j + 1];
-            match nb {
-                b'n' | b't' => out.push(' '),
-                b'r' => {}
-                _ => out.push(nb as char),
+            if let Some(nc) = s.get(j + 1..).and_then(|rest| rest.chars().next()) {
+                match nc {
+                    'n' | 't' => out.push(' '),
+                    'r' => {}
+                    _ => out.push(nc),
+                }
+                j += 1 + nc.len_utf8();
+                continue;
             }
-            j += 2;
-            continue;
         }
         if b == quote {
             if !triple {
@@ -1153,6 +1159,7 @@ pub(crate) struct CodeCellRefProps<'a> {
     pub persistent_vars: &'a [String],
 }
 
+#[allow(dead_code)]
 pub fn code_cell_card(
     p: &ThemePalette,
     c: &CodeCellProps,
@@ -2489,8 +2496,6 @@ mod inline_output_tests {
     }
 
     #[test]
-
-    #[test]
     fn user_full_code_show_all_is_not_reset_by_default_collapse_prop() {
         let key = format!("test-full-code-persist-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
         // Initial default collapsed
@@ -2507,6 +2512,16 @@ mod inline_output_tests {
         assert!(!s_after.full_code && !s_after.code_open);
         super::CODE_CELL_SPLIT_OPEN.with(|m| { m.borrow_mut().remove(&key); });
     }
+
+    #[test]
+    fn bash_command_summary_handles_escaped_multibyte_utf8_without_panic() {
+        let got = bash_command_summary(r#"bash(r"dir C:\中文\文档 🚀")"#);
+        assert!(got.as_deref().unwrap_or("").contains("中文"), "got={:?}", got);
+        let got2 = bash_command_summary("bash(\"echo \\中\\文\\🚀\")");
+        assert!(got2.as_deref().unwrap_or("").contains("中文🚀"), "got2={:?}", got2);
+    }
+
+    #[test]
     fn resolve_code_cell_open_separates_modes_and_forces_explicit_expanded() {
         // Clean keys unique to this test
         let k1 = "test-cell-open-mode-collapsed-default";
@@ -2570,7 +2585,7 @@ mod inline_output_tests {
                 crate::register_test_assets(cx);
                 gpui_kit::init(cx);
             });
-            let (app_ent, mut wcx) = cx.add_window_view(|w, cx| {
+            let (app_ent, wcx) = cx.add_window_view(|w, cx| {
                 w.activate_window();
                 PrimeAgentApp::new(w, cx)
             });
@@ -2583,7 +2598,6 @@ mod inline_output_tests {
                     let mut s = AgentSessionData::new_pending("root", "C:\\test-work");
                     s.role = AgentRole::Root;
                     s.status = AgentStatus::Idle;
-                    let mut bkey = String::new();
                     // Use actual rendered leaf id from bundle so card_key matches.
                     fn first_conv(n: &crate::state::TileNode) -> String {
                         match n {
@@ -2597,7 +2611,7 @@ mod inline_output_tests {
                     }
                     let lid = first_conv(&a.bundle.trees[a.preset_idx]);
                     let real_card_key = format!("{}:0", lid);
-                    bkey = real_card_key.clone();
+                    let bkey = real_card_key.clone();
                     *rcks.borrow_mut() = real_card_key.clone();
                     s.blocks = vec![Block::CodeCell {
                         code: "import pathlib\np = pathlib.Path('.')\nprint('done')".to_string(),
@@ -2667,7 +2681,7 @@ mod inline_output_tests {
 
             // --- Mode 1: code_expanded_by_default() == false ---
             set_test_code_expanded_default(Some(false));
-            let (app_ent, mut wcx) = cx.add_window_view(|w, cx| {
+            let (app_ent, wcx) = cx.add_window_view(|w, cx| {
                 w.activate_window();
                 PrimeAgentApp::new(w, cx)
             });
@@ -2845,7 +2859,7 @@ mod card_perf_stress_tests {
     mod gpui_card_perf {
         use super::*;
         use crate::state::PrimeAgentApp;
-        use gpui_kit::{div, prelude::*, px, size, AnyElement, TestAppContext, VisualTestContext};
+        use gpui_kit::{div, px, size, TestAppContext, VisualTestContext};
 
         struct CardProbe {
             app_ent: gpui_kit::Entity<PrimeAgentApp>,
@@ -2853,7 +2867,7 @@ mod card_perf_stress_tests {
         }
 
         impl gpui_kit::Render for CardProbe {
-            fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) -> AnyElement {
+            fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) -> impl gpui_kit::IntoElement {
                 let app_ent = self.app_ent.clone();
                 let props = self.props.clone();
                 app_ent.update(cx, |_app, acx| {

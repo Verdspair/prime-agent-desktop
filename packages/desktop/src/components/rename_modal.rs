@@ -2,10 +2,9 @@
 //! Standalone modal rendered at root overlay layer; queues confirmed rename action for state layer.
 
 use std::cell::RefCell;
-use gpui_kit::{prelude::*, div, px, FontWeight, SharedString, Context, Entity, AnyElement};
+use gpui_kit::{prelude::*, div, px, FontWeight, Context, Entity, AnyElement};
 use gpui_kit::component::input::{Input, InputState, InputEvent};
 use gpui_kit::component::Sizable;
-use crate::theme::ThemePalette;
 use crate::state::PrimeAgentApp;
 use crate::icons::icon;
 
@@ -20,8 +19,10 @@ thread_local! {
     static RENAME_ACTIONS: RefCell<Vec<RenameModalAction>> = const { RefCell::new(Vec::new()) };
 }
 
+#[allow(dead_code)]
 pub fn open_rename_modal(agent_idx: usize, current_name: &str) {
     RENAME_TARGET.with(|t| *t.borrow_mut() = Some((agent_idx, current_name.to_string())));
+    RENAME_MODAL_INITIALIZED.with(|f| f.set(false));
 }
 
 pub fn close_rename_modal(cx: &mut Context<PrimeAgentApp>) {
@@ -69,7 +70,7 @@ fn ensure_input(cx: &mut Context<PrimeAgentApp>) -> Option<Entity<InputState>> {
     created
 }
 
-fn submit_rename_from_ui(this: &mut PrimeAgentApp, cx: &mut Context<PrimeAgentApp>) {
+fn submit_rename_from_ui(_this: &mut PrimeAgentApp, cx: &mut Context<PrimeAgentApp>) {
     if let Some((idx, _)) = RENAME_TARGET.with(|t| t.borrow().clone()) {
         let val = RENAME_INPUT.with(|i| i.borrow().clone())
             .map(|e| e.read(cx).value().to_string().trim().to_string())
@@ -110,7 +111,11 @@ pub fn render_rename_modal(app: &PrimeAgentApp, cx: &mut Context<PrimeAgentApp>)
         div()
             .id("rename-modal-root")
             .absolute().left(px(0.)).top(px(0.)).size_full()
-            .capture_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _w, cx| {
+            .capture_action(cx.listener(|_this, _: &gpui_kit::component::input::Escape, _w, cx| {
+                close_rename_modal(cx);
+                cx.stop_propagation();
+            }))
+            .capture_key_down(cx.listener(|_this, ev: &gpui_kit::KeyDownEvent, _w, cx| {
                 if ev.keystroke.key.as_str() == "escape" {
                     close_rename_modal(cx);
                     cx.stop_propagation();
@@ -122,7 +127,7 @@ pub fn render_rename_modal(app: &PrimeAgentApp, cx: &mut Context<PrimeAgentApp>)
                     .absolute().left(px(0.)).top(px(0.)).size_full()
                     .bg(gpui_kit::hsla(0., 0., 0.04, 0.62))
                     .flex().items_center().justify_center()
-                    .on_click(cx.listener(|this, _, _, cx| close_rename_modal(cx)))
+                    .on_click(cx.listener(|_this, _, _, cx| close_rename_modal(cx)))
                     .child(
                         div()
                             .id("rename-modal-card")
@@ -142,7 +147,7 @@ pub fn render_rename_modal(app: &PrimeAgentApp, cx: &mut Context<PrimeAgentApp>)
                                     .child(
                                         div().id("rename-modal-close").cursor_pointer().p_1().rounded(px(4.))
                                             .hover(|s| s.bg(p.c(&p.bg_hover)))
-                                            .on_click(cx.listener(|this, _, _, cx| close_rename_modal(cx)))
+                                            .on_click(cx.listener(|_this, _, _, cx| close_rename_modal(cx)))
                                             .child(icon("x", 13., p.c(&p.text_muted)))
                                     )
                             )
@@ -156,7 +161,7 @@ pub fn render_rename_modal(app: &PrimeAgentApp, cx: &mut Context<PrimeAgentApp>)
                                         div().id("rename-modal-cancel").cursor_pointer().px_3().py_1p5().rounded(px(5.))
                                             .bg(p.c(&p.bg_card)).border_1().border_color(p.c(&p.border_subtle))
                                             .hover(|s| s.bg(p.c(&p.bg_hover)))
-                                            .on_click(cx.listener(|this, _, _, cx| close_rename_modal(cx)))
+                                            .on_click(cx.listener(|_this, _, _, cx| close_rename_modal(cx)))
                                             .child(div().text_size(px(11.5)).text_color(p.c(&p.text_secondary)).child("Cancel"))
                                     )
                                     .child(

@@ -10,6 +10,7 @@ pub enum SidebarClickAction {
     NewPane,
 }
 
+#[allow(dead_code)]
 impl SidebarClickAction {
     pub fn label(&self) -> &'static str {
         match self {

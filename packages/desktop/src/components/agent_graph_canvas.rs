@@ -142,30 +142,86 @@ fn tooltip_for(
 }
 
 
+fn sanitize_zoom(zoom: f32) -> f32 {
+    if zoom.is_finite() && zoom > 0.0 {
+        zoom.clamp(MIN_ZOOM, MAX_ZOOM)
+    } else {
+        1.0
+    }
+}
+
+fn screen_to_world_point(
+    sx: f32,
+    sy: f32,
+    ox: f32,
+    oy: f32,
+    pan_x: f32,
+    pan_y: f32,
+    zoom: f32,
+) -> Option<(f32, f32)> {
+    if !sx.is_finite() || !sy.is_finite() || !ox.is_finite() || !oy.is_finite() || !pan_x.is_finite() || !pan_y.is_finite() {
+        return None;
+    }
+    let z = if zoom.is_finite() && zoom > 0.0 { zoom } else { return None };
+    let wx = (sx - ox - pan_x) / z;
+    let wy = (sy - oy - pan_y) / z;
+    (wx.is_finite() && wy.is_finite()).then_some((wx, wy))
+}
+
+fn world_viewport_rect(pan_x: f32, pan_y: f32, vp_w: f32, vp_h: f32, zoom: f32) -> RectF {
+    let z = sanitize_zoom(zoom);
+    let px = if pan_x.is_finite() { pan_x } else { 0.0 };
+    let py = if pan_y.is_finite() { pan_y } else { 0.0 };
+    let w = if vp_w.is_finite() && vp_w > 0.0 { vp_w } else { 1.0 };
+    let h = if vp_h.is_finite() && vp_h > 0.0 { vp_h } else { 1.0 };
+    let margin_world = (NODE_W + NODE_H) / z;
+    RectF {
+        x: -px / z - margin_world,
+        y: -py / z - margin_world,
+        w: w / z + margin_world * 2.0,
+        h: h / z + margin_world * 2.0,
+    }
+}
+
 fn compute_fit(positions: &[(f32, f32)], vw: f32, vh: f32) -> (f32, f32, f32) {
-    if positions.is_empty() || vw <= 1.0 || vh <= 1.0 {
+    if positions.is_empty() || !vw.is_finite() || !vh.is_finite() || vw <= 1.0 || vh <= 1.0 {
         return (0.0, 0.0, 1.0);
     }
     let mut min_x = f32::MAX;
     let mut min_y = f32::MAX;
     let mut max_x = f32::MIN;
     let mut max_y = f32::MIN;
+    let mut any_finite = false;
     for &(x, y) in positions {
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        any_finite = true;
         min_x = min_x.min(x);
         min_y = min_y.min(y);
         max_x = max_x.max(x + NODE_W);
         max_y = max_y.max(y + NODE_H);
     }
+    if !any_finite {
+        return (0.0, 0.0, 1.0);
+    }
     let gw = (max_x - min_x).max(NODE_W);
     let gh = (max_y - min_y).max(NODE_H);
+    if !gw.is_finite() || !gh.is_finite() {
+        return (0.0, 0.0, 1.0);
+    }
     let pad_x = 48.0;
     let pad_top = 64.0;
     let pad_bottom = 64.0;
     let aw = (vw - pad_x * 2.0).max(120.0);
     let ah = (vh - pad_top - pad_bottom).max(120.0);
-    let zoom = (aw / gw).min(ah / gh).clamp(MIN_ZOOM, 1.2);
+    let raw_zoom = (aw / gw).min(ah / gh);
+    let zoom = if raw_zoom.is_finite() { raw_zoom.clamp(MIN_ZOOM, 1.2) } else { 1.0 };
     let pan_x = (vw - gw * zoom) * 0.5 - min_x * zoom;
     let pan_y = (vh - gh * zoom) * 0.5 - min_y * zoom + (pad_top - pad_bottom) * 0.25;
+    if !pan_x.is_finite() || !pan_y.is_finite() {
+        return (0.0, 0.0, 1.0);
+    }
     (pan_x, pan_y, zoom)
 }
 
@@ -200,16 +256,30 @@ fn apply_fit(vs: &mut CanvasViewState) {
 
 /// Zoom keeping `(anchor_x, anchor_y)` (viewport-local pixel coordinates) stationary.
 fn zoom_around(vs: &mut CanvasViewState, new_zoom: f32, anchor_x: f32, anchor_y: f32) {
+    if !new_zoom.is_finite() || !anchor_x.is_finite() || !anchor_y.is_finite() {
+        return;
+    }
+    let z0 = sanitize_zoom(vs.zoom);
+    if !vs.pan_x.is_finite() {
+        vs.pan_x = 0.0;
+    }
+    if !vs.pan_y.is_finite() {
+        vs.pan_y = 0.0;
+    }
     let z1 = new_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
-    if (z1 - vs.zoom).abs() < 1e-6 {
+    if (z1 - z0).abs() < 1e-6 {
         vs.zoom = z1;
         return;
     }
-    let cx = (anchor_x - vs.pan_x) / vs.zoom;
-    let cy = (anchor_y - vs.pan_y) / vs.zoom;
-    vs.zoom = z1;
-    vs.pan_x = anchor_x - cx * z1;
-    vs.pan_y = anchor_y - cy * z1;
+    let cx = (anchor_x - vs.pan_x) / z0;
+    let cy = (anchor_y - vs.pan_y) / z0;
+    let next_pan_x = anchor_x - cx * z1;
+    let next_pan_y = anchor_y - cy * z1;
+    if next_pan_x.is_finite() && next_pan_y.is_finite() {
+        vs.zoom = z1;
+        vs.pan_x = next_pan_x;
+        vs.pan_y = next_pan_y;
+    }
 }
 
 fn short_model_name(model: &str) -> String {
@@ -735,14 +805,7 @@ fn default_graph_scope() -> GraphScope {
 /// Normalize a directory path for workspace comparison: backslashes unified,
 /// Windows verbatim prefix stripped, trailing slashes removed, lowercase on Windows.
 fn normalize_workspace_key(path: &str) -> String {
-    let trimmed = path.trim().replace('\\', "/");
-    let stripped = trimmed.strip_prefix("//?/").unwrap_or(&trimmed);
-    let clean = stripped.trim_end_matches('/');
-    if cfg!(windows) {
-        clean.to_lowercase()
-    } else {
-        clean.to_string()
-    }
+    path_key_of(path).trim_end_matches('/').to_string()
 }
 
 fn path_key_of(path: &str) -> String {
@@ -1964,6 +2027,38 @@ fn open_session_path_in(app: &mut PrimeAgentApp, path: &str, split: bool, cx: &m
     cx.notify();
 }
 
+fn zoom_toolbar_icon_btn(
+    id: &'static str,
+    icon_name: &'static str,
+    tip: &'static str,
+    text_muted: Hsla,
+    hover_bg: Hsla,
+    on_press: impl Fn(&mut CanvasViewState) + 'static,
+    cx: &mut Context<PrimeAgentApp>,
+) -> AnyElement {
+    div()
+        .id(id)
+        .w(px(26.0))
+        .h(px(24.0))
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |st| st.bg(hover_bg))
+        .tooltip(tooltip_for(tip))
+        .on_click(cx.listener(move |_this, _ev, _w, cx| {
+            cx.stop_propagation();
+            VIEW_STATE.with(|cell| {
+                let mut st = cell.borrow_mut();
+                on_press(&mut st);
+            });
+            cx.notify();
+        }))
+        .child(icon(icon_name, 12.0, text_muted))
+        .into_any_element()
+}
+
 fn scope_segment_btn(scope: GraphScope, active: bool, p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> AnyElement {
     let sel_id = format!(
         "graph-scope-{}",
@@ -2174,15 +2269,10 @@ pub fn render_agent_graph_canvas(
     });
 
     // Quadtree viewport culling in world coordinates (margin covers one full card so panning is smooth).
+    let zoom = sanitize_zoom(zoom);
     let vp_w = VIEW_STATE.with(|c| c.borrow().viewport_w);
     let vp_h = VIEW_STATE.with(|c| c.borrow().viewport_h);
-    let margin_world = (NODE_W + NODE_H) / zoom.max(MIN_ZOOM);
-    let world_rect = RectF {
-        x: -pan_x / zoom - margin_world,
-        y: -pan_y / zoom - margin_world,
-        w: vp_w / zoom + margin_world * 2.0,
-        h: vp_h / zoom + margin_world * 2.0,
-    };
+    let world_rect = world_viewport_rect(pan_x, pan_y, vp_w, vp_h, zoom);
     let visible_indices: Vec<usize> = if layout_arc.quadtree.is_empty() {
         (0..node_count).collect()
     } else {
@@ -2200,7 +2290,9 @@ pub fn render_agent_graph_canvas(
     let visible_flag: Vec<bool> = {
         let mut flags = vec![false; node_count];
         for &vi in &visible_indices {
-            flags[vi] = true;
+            if let Some(slot) = flags.get_mut(vi) {
+                *slot = true;
+            }
         }
         flags
     };
@@ -2350,12 +2442,16 @@ pub fn render_agent_graph_canvas(
                 (st.origin_x, st.origin_y, st.zoom)
             });
             let dy = f32::from(ev.delta.pixel_delta(px(48.0)).y);
-            let factor = (dy * 0.0018).exp().clamp(0.7, 1.4);
+            if !dy.is_finite() {
+                return;
+            }
+            let raw_factor = (dy * 0.0018).exp();
+            let factor = if raw_factor.is_finite() { raw_factor.clamp(0.7, 1.4) } else { 1.0 };
             let ax = f32::from(ev.position.x) - origin_x;
             let ay = f32::from(ev.position.y) - origin_y;
             VIEW_STATE.with(|cell| {
                 let mut st = cell.borrow_mut();
-                zoom_around(&mut st, old_zoom * factor, ax, ay);
+                zoom_around(&mut st, sanitize_zoom(old_zoom) * factor, ax, ay);
             });
             cx.stop_propagation();
             cx.notify();
@@ -2387,13 +2483,15 @@ pub fn render_agent_graph_canvas(
             VIEW_STATE.with(|cell| {
                 let mut st = cell.borrow_mut();
                 if st.dragging {
-                    let dx = f32::from(ev.position.x) - st.last_mx;
-                    let dy = f32::from(ev.position.y) - st.last_my;
-                    if dx.abs() > 0.5 || dy.abs() > 0.5 {
+                    let mx = f32::from(ev.position.x);
+                    let my = f32::from(ev.position.y);
+                    let dx = mx - st.last_mx;
+                    let dy = my - st.last_my;
+                    if dx.is_finite() && dy.is_finite() && (dx.abs() > 0.5 || dy.abs() > 0.5) {
                         st.pan_x += dx;
                         st.pan_y += dy;
-                        st.last_mx = f32::from(ev.position.x);
-                        st.last_my = f32::from(ev.position.y);
+                        st.last_mx = mx;
+                        st.last_my = my;
                         st.drag_moved = true;
                         changed = true;
                     }
@@ -2434,12 +2532,12 @@ pub fn render_agent_graph_canvas(
                     let st = cell.borrow();
                     (st.pan_x, st.pan_y, st.zoom)
                 });
-                let wx = (f32::from(ev.position.x) - ox - px) / z;
-                let wy = (f32::from(ev.position.y) - oy - py) / z;
-                if let Some(ni) = lay.quadtree.hit_test(&lay.positions, wx, wy, NODE_W, NODE_H) {
-                    if let Some(k) = lay.keys.get(ni) {
-                        write_selected(Some(k.clone()));
-                        hit_selected = true;
+                if let Some((wx, wy)) = screen_to_world_point(f32::from(ev.position.x), f32::from(ev.position.y), ox, oy, px, py, z) {
+                    if let Some(ni) = lay.quadtree.hit_test(&lay.positions, wx, wy, NODE_W, NODE_H) {
+                        if let Some(k) = lay.keys.get(ni) {
+                            write_selected(Some(k.clone()));
+                            hit_selected = true;
+                        }
                     }
                 }
             }
@@ -2618,21 +2716,20 @@ pub fn render_agent_graph_canvas(
                                     }
                                     return;
                                 }
-                                // Expand cluster: zoom around its screen position into single-node LOD.
-                                VIEW_STATE.with(|cell| {
-                                    let mut st = cell.borrow_mut();
-                                    let target_z = (st.zoom * 2.4).max(0.55).min(1.4);
-                                    let screen_ax = st.viewport_w * 0.5;
-                                    let screen_ay = st.viewport_h * 0.5;
-                                    let _ = (screen_ax, screen_ay);
-                                    let ax_new = st.pan_x + center_x * st.zoom;
-                                    let ay_new = st.pan_y + center_y * st.zoom;
-                                    // Keep world point (center_x, center_y) at viewport center.
-                                    st.zoom = target_z;
-                                    st.pan_x = st.viewport_w * 0.5 - center_x * target_z;
-                                    st.pan_y = st.viewport_h * 0.5 - center_y * target_z;
-                                    let _ = (ax_new, ay_new);
-                                });
+                                // Expand cluster: center on world point at single-node LOD.
+                                if center_x.is_finite() && center_y.is_finite() {
+                                    VIEW_STATE.with(|cell| {
+                                        let mut st = cell.borrow_mut();
+                                        let target_z = (sanitize_zoom(st.zoom) * 2.4).clamp(0.55, 1.4);
+                                        let next_px = st.viewport_w * 0.5 - center_x * target_z;
+                                        let next_py = st.viewport_h * 0.5 - center_y * target_z;
+                                        if next_px.is_finite() && next_py.is_finite() {
+                                            st.zoom = target_z;
+                                            st.pan_x = next_px;
+                                            st.pan_y = next_py;
+                                        }
+                                    });
+                                }
                                 cx.notify();
                             }))
                             .child(if count > 1 { count.to_string() } else { String::new() }),
@@ -2783,30 +2880,18 @@ pub fn render_agent_graph_canvas(
             .on_click(|_ev, _w, cx: &mut gpui_kit::App| {
                 cx.stop_propagation();
             })
-            .child(
-                div()
-                    .id("agent-graph-zoom-out")
-                    .w(px(26.0))
-                    .h(px(24.0))
-                    .rounded(px(5.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |st| st.bg(hover_bg_p))
-                    .tooltip(tooltip_for("Zoom out"))
-                    .on_click(cx.listener(move |_this, _ev, _w, cx| {
-                        cx.stop_propagation();
-                        VIEW_STATE.with(|cell| {
-                            let mut st = cell.borrow_mut();
-                            let (ax, ay) = (st.viewport_w * 0.5, st.viewport_h * 0.5);
-                            let z = st.zoom;
-                            zoom_around(&mut st, z * (1.0 / 1.2), ax, ay);
-                        });
-                        cx.notify();
-                    }))
-                    .child(icon("minus", 12.0, text_muted)),
-            )
+            .child(zoom_toolbar_icon_btn(
+                "agent-graph-zoom-out",
+                "minus",
+                "Zoom out",
+                text_muted,
+                hover_bg_p,
+                |st| {
+                    let (ax, ay, z) = (st.viewport_w * 0.5, st.viewport_h * 0.5, sanitize_zoom(st.zoom));
+                    zoom_around(st, z * (1.0 / 1.2), ax, ay);
+                },
+                cx,
+            ))
             .child(
                 div()
                     .id("agent-graph-zoom-reset")
@@ -2834,54 +2919,31 @@ pub fn render_agent_graph_canvas(
                     }))
                     .child(zoom_pct),
             )
-            .child(
-                div()
-                    .id("agent-graph-zoom-in")
-                    .w(px(26.0))
-                    .h(px(24.0))
-                    .rounded(px(5.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |st| st.bg(hover_bg_p))
-                    .tooltip(tooltip_for("Zoom in"))
-                    .on_click(cx.listener(move |_this, _ev, _w, cx| {
-                        cx.stop_propagation();
-                        VIEW_STATE.with(|cell| {
-                            let mut st = cell.borrow_mut();
-                            let (ax, ay) = (st.viewport_w * 0.5, st.viewport_h * 0.5);
-                            let z = st.zoom;
-                            zoom_around(&mut st, z * 1.2, ax, ay);
-                        });
-                        cx.notify();
-                    }))
-                    .child(icon("plus", 12.0, text_muted)),
-            )
-            .child(
-                div()
-                    .id("agent-graph-zoom-fit")
-                    .w(px(26.0))
-                    .h(px(24.0))
-                    .rounded(px(5.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |st| st.bg(hover_bg_p2))
-                    .tooltip(tooltip_for("Fit to screen"))
-                    .on_click(cx.listener(|_this, _ev, _w, cx| {
-                        cx.stop_propagation();
-                        VIEW_STATE.with(|cell| {
-                            let mut st = cell.borrow_mut();
-                            st.fit_pending = true;
-                            apply_fit(&mut st);
-                            st.fit_pending = false;
-                        });
-                        cx.notify();
-                    }))
-                    .child(icon("maximize", 12.0, text_muted)),
-            ),
+            .child(zoom_toolbar_icon_btn(
+                "agent-graph-zoom-in",
+                "plus",
+                "Zoom in",
+                text_muted,
+                hover_bg_p,
+                |st| {
+                    let (ax, ay, z) = (st.viewport_w * 0.5, st.viewport_h * 0.5, sanitize_zoom(st.zoom));
+                    zoom_around(st, z * 1.2, ax, ay);
+                },
+                cx,
+            ))
+            .child(zoom_toolbar_icon_btn(
+                "agent-graph-zoom-fit",
+                "maximize",
+                "Fit to screen",
+                text_muted,
+                hover_bg_p2,
+                |st| {
+                    st.fit_pending = true;
+                    apply_fit(st);
+                    st.fit_pending = false;
+                },
+                cx,
+            )),
     );
 
     // 4. Detail popover for the selected node (single click). O(1) lookup via layout keys.
@@ -3142,5 +3204,27 @@ mod tests {
             pool.push_dedup(n);
         }
         assert_eq!(pool.nodes.len(), 1500, "O(1) token dedup must merge duplicates by path/id");
+    }
+
+    #[test]
+    fn test_canvas_pan_zoom_fit_and_hit_math_guard_nan_inf_and_zero_zoom() {
+        assert_eq!(compute_fit(&[(0.0, 0.0)], f32::NAN, 600.0), (0.0, 0.0, 1.0));
+        assert_eq!(compute_fit(&[(f32::NAN, f32::INFINITY)], 800.0, 600.0), (0.0, 0.0, 1.0));
+        let (px, py, z) = compute_fit(&[(f32::NAN, 0.0), (10.0, 20.0)], 800.0, 600.0);
+        assert!(px.is_finite() && py.is_finite() && z.is_finite() && z >= MIN_ZOOM);
+
+        let mut vs = CanvasViewState::default();
+        vs.zoom = 0.0;
+        zoom_around(&mut vs, 1.5, 400.0, 300.0);
+        assert!(vs.zoom.is_finite() && vs.pan_x.is_finite() && vs.pan_y.is_finite());
+
+        let snap = (vs.zoom, vs.pan_x, vs.pan_y);
+        zoom_around(&mut vs, f32::NAN, 400.0, 300.0);
+        assert_eq!((vs.zoom, vs.pan_x, vs.pan_y), snap);
+
+        assert!(screen_to_world_point(100.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0).is_none());
+        assert!(screen_to_world_point(f32::NAN, 100.0, 0.0, 0.0, 0.0, 0.0, 1.0).is_none());
+        let rect = world_viewport_rect(f32::NAN, 0.0, 800.0, 600.0, 0.0);
+        assert!(rect.x.is_finite() && rect.y.is_finite() && rect.w.is_finite() && rect.h.is_finite());
     }
 }

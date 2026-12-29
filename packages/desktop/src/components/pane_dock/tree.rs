@@ -86,6 +86,7 @@ pub enum Node<T> {
     },
 }
 
+#[allow(dead_code)]
 pub type Tree<T> = Node<T>;
 
 pub fn leftmost_leaf_id<T>(node: &Node<T>) -> &str {
@@ -117,8 +118,9 @@ impl Default for RatioBounds {
 
 impl RatioBounds {
     pub fn clamp_for_span(&self, ratio: f32, inner_span_px: f32) -> f32 {
+        let ratio = if ratio.is_finite() { ratio } else { 0.5 };
         if inner_span_px <= 1.0 || !inner_span_px.is_finite() {
-            return ratio.clamp(self.min, self.max);
+            return self.clamp_default(ratio);
         }
         let min_px_ratio = (self.min_leaf_px / inner_span_px).clamp(0.0, 0.45);
         let lo = self.min.max(min_px_ratio).min(0.5);
@@ -127,7 +129,8 @@ impl RatioBounds {
     }
 
     pub fn clamp_default(&self, ratio: f32) -> f32 {
-        if ratio.is_finite() { ratio.clamp(self.min, self.max) } else { 0.5 }
+        let (lo, hi) = if self.min <= self.max { (self.min, self.max) } else { (self.max, self.min) };
+        if ratio.is_finite() { ratio.clamp(lo, hi) } else { 0.5 }
     }
 }
 
@@ -197,6 +200,7 @@ impl TreeMutationResult {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct HistoryEntry<T> {
     pub label: String,
@@ -205,6 +209,7 @@ pub struct HistoryEntry<T> {
     pub zoomed_leaf: Option<LeafId>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayoutHistory<T> {
     undo: Vec<HistoryEntry<T>>,
@@ -218,6 +223,7 @@ impl<T: Clone> Default for LayoutHistory<T> {
     }
 }
 
+#[allow(dead_code)]
 impl<T: Clone> LayoutHistory<T> {
     pub fn with_capacity(capacity: usize) -> Self {
         Self { undo: Vec::new(), redo: Vec::new(), capacity: capacity.max(1) }
@@ -323,6 +329,7 @@ pub fn collect_split_ids<T>(node: &Node<T>) -> Vec<SplitId> {
     out
 }
 
+#[allow(dead_code)]
 pub fn find_resize_split_id<T>(node: &Node<T>, before_id: &str, after_id: &str, direction: Direction) -> Option<SplitId> {
     match node {
         Node::Leaf(_) => None,
@@ -654,6 +661,7 @@ fn find_split_wrapping_anchor<T>(node: &Node<T>, anchor_id: &str) -> Option<Spli
     }
 }
 
+#[allow(dead_code)]
 pub fn reduce_with_history<T: Clone>(
     tree: &mut Node<T>,
     zoomed_leaf: &mut Option<LeafId>,

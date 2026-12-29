@@ -167,19 +167,23 @@ pub fn set_model_selector_open(open: bool) {
     }
 }
 
+#[allow(dead_code)]
 pub fn selected_model_index() -> usize {
     SELECTED_IDX.with(|s| s.get())
 }
 
+#[allow(dead_code)]
 pub fn set_selected_model_index(idx: usize) {
     SELECTED_IDX.with(|s| s.set(idx));
 }
 
 /// Thread-local debug/inspection helpers for host integration and E2E tests.
+#[allow(dead_code)]
 pub fn model_selector_selected_provider() -> Option<String> {
     SELECTED_PROVIDER.with(|p| p.borrow().clone())
 }
 
+#[allow(dead_code)]
 pub fn model_selector_visible_ids() -> Vec<String> {
     LAST_VISIBLE_MODEL_IDS.with(|v| v.borrow().clone())
 }
@@ -192,10 +196,12 @@ pub fn model_selector_search_focus_handle() -> Option<FocusHandle> {
     SEARCH_FH.with(|f| f.borrow().clone())
 }
 
+#[allow(dead_code)]
 pub fn last_model_select_combined() -> Option<String> {
     LAST_SELECT_COMBINED.with(|c| c.borrow().clone())
 }
 
+#[allow(dead_code)]
 pub fn model_select_sequence() -> u64 {
     SELECT_SEQ.with(|s| s.get())
 }
@@ -998,18 +1004,7 @@ fn scroll_selected_into_view(sh: &ScrollHandle, idx: usize, total: usize, list_h
 }
 
 fn scroll_provider_into_view(sh: &ScrollHandle, idx: usize, total: usize) {
-    if total == 0 {
-        return;
-    }
-    let cur_off_y = sh.offset().y.to_f64() as f32;
-    let top_row = (-cur_off_y / PROVIDER_ROW_H).floor().max(0.0) as usize;
-    let vis = ((LIST_H / PROVIDER_ROW_H).floor() as usize).max(1);
-    if idx < top_row {
-        sh.set_offset(point(px(0.), px(-(idx as f32) * PROVIDER_ROW_H)));
-    } else if idx >= top_row + vis {
-        let new_top = idx + 1 - vis;
-        sh.set_offset(point(px(0.), px(-(new_top as f32) * PROVIDER_ROW_H)));
-    }
+    scroll_selected_into_view(sh, idx, total, LIST_H, PROVIDER_ROW_H);
 }
 
 fn move_provider_selection(delta: isize, catalog: &[ModelOption]) {
@@ -1019,7 +1014,7 @@ fn move_provider_selection(delta: isize, catalog: &[ModelOption]) {
     let next = if delta < 0 {
         cur.saturating_sub(delta.unsigned_abs())
     } else {
-        (cur + delta as usize).min(count - 1)
+        cur.saturating_add(delta as usize).min(count - 1)
     };
     PROVIDER_IDX.with(|i| i.set(next));
     SELECTED_IDX.with(|s| s.set(0));
@@ -1051,8 +1046,14 @@ fn handle_selector_key(key: &str, this: &mut PrimeAgentApp, cx: &mut Context<Pri
     match key {
         "up" | "down" | "pageup" | "pagedown" => {
             let zone = FOCUS_ZONE.with(|z| z.get());
-            if zone == SelectorFocusZone::Providers && (key == "up" || key == "down") {
-                move_provider_selection(if key == "up" { -1 } else { 1 }, &catalog);
+            if zone == SelectorFocusZone::Providers {
+                let delta = match key {
+                    "up" => -1,
+                    "down" => 1,
+                    "pageup" => -8,
+                    _ => 8,
+                };
+                move_provider_selection(delta, &catalog);
                 cx.notify();
                 return true;
             }

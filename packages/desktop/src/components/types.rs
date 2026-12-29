@@ -1,7 +1,5 @@
-use crate::theme::ThemePalette;
-use crate::mock::Block;
-
 /// Actions emitted by components upward to the root application.
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiAction {
     MinimizeWindow,
@@ -37,12 +35,14 @@ pub struct ComposerProps {
     pub py_mode: bool,
     pub is_running: bool,
     pub attachments: Vec<String>,      // file/image names
+    #[allow(dead_code)]
     pub placeholder: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct AgentMessageProps {
     pub card_key: String,
+    #[allow(dead_code)]
     pub session_idx: usize, // Agent index this card belongs to in mock
     pub expanded: bool,
     pub body: String,
@@ -54,6 +54,7 @@ pub struct AgentMessageProps {
     pub time: String,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct CodeCellProps {
     pub card_key: String,

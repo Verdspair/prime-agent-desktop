@@ -106,15 +106,9 @@ fn extract_text(content: &Value) -> String {
 }
 
 fn format_iso_hhmm(ts: &Value) -> Option<String> {
-    if let Some(s) = ts.as_str() {
-        if let Some(tpos) = s.find('T') {
-            let rest = &s[tpos + 1..];
-            if rest.len() >= 5 {
-                return Some(rest[..5].to_string());
-            }
-        }
-    }
-    None
+    let s = ts.as_str()?;
+    let (_, rest) = s.split_once('T')?;
+    rest.get(..5).map(|hhmm| hhmm.to_string())
 }
 
 pub fn refinement_card_is_open(key: &str) -> bool {
@@ -135,6 +129,7 @@ fn action_prefix(action: &str) -> (&'static str, &'static str) {
     }
 }
 
+#[allow(dead_code)]
 fn action_badge_label(action: &str, kind: &str) -> String {
     let (_, verb) = action_prefix(action);
     if kind.is_empty() {
@@ -166,7 +161,7 @@ pub fn refinement_card_any(
     summary: &str,
     scope: &str,
     items: &[(String, String, String)],
-    time: &str,
+    _time: &str,
     cx: &mut Context<PrimeAgentApp>,
 ) -> AnyElement {
     let is_open = refinement_card_is_open(key);
@@ -200,7 +195,7 @@ pub fn refinement_card_any(
     let toggle_key = key.to_string();
 
     let scope_clean = if scope.trim().is_empty() { "local" } else { scope.trim() };
-    let mut scope_badge = div()
+    let scope_badge = div()
         .flex_shrink_0()
         .px(px(6.))
         .py(px(1.))
@@ -514,7 +509,7 @@ mod tests {
         items: Vec<(String, String, String)>,
     }
     impl Render for RefProbe {
-        fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut Context<Self>) -> AnyElement {
+        fn render(&mut self, _: &mut gpui_kit::Window, cx: &mut Context<Self>) -> impl IntoElement {
             self.app_ent.update(cx, |app, acx| {
                 let p = app.theme().clone();
                 div()
@@ -606,7 +601,7 @@ mod tests {
             a.sessions = vec![s];
             acx.notify();
         });
-        let (view, mut wcx) = cx.add_window_view(|_w, _cx| WrapConvRef { app: app_ent.clone() });
+        let (view, wcx) = cx.add_window_view(|_w, _cx| WrapConvRef { app: app_ent.clone() });
         let _ = view;
         wcx.simulate_resize(size(px(900.), px(700.)));
         for _ in 0..3 {
@@ -623,5 +618,19 @@ mod tests {
         wcx.simulate_click(hb.center(), gpui_kit::Modifiers::default());
         wcx.run_until_parked();
         assert!(!refinement_card_is_open(&format!("{}:0", leaf)));
+    }
+}
+
+#[cfg(test)]
+mod format_hhmm_utf8_tests {
+    use super::format_iso_hhmm;
+    use serde_json::json;
+
+    #[test]
+    fn format_iso_hhmm_handles_valid_and_multibyte_utf8_without_panic() {
+        assert_eq!(format_iso_hhmm(&json!("2026-12-29T23:05:12Z")), Some("23:05".to_string()));
+        assert_eq!(format_iso_hhmm(&json!("2026T中文测试")), None);
+        assert_eq!(format_iso_hhmm(&json!("2026T🚀🎉")), None);
+        assert_eq!(format_iso_hhmm(&json!("2026T12:3")), None);
     }
 }

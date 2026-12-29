@@ -12,17 +12,12 @@ mod win32_zoom {
     #[link(name = "user32")]
     extern "system" {
         pub fn IsZoomed(hwnd: *mut c_void) -> i32;
-        pub fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
         pub fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
     }
     const WM_SYSCOMMAND: u32 = 0x0112;
     const SC_MAXIMIZE: usize = 0xF030;
     const SC_RESTORE: usize = 0xF120;
-    const SC_MINIMIZE: usize = 0xF020;
 
-    pub fn is_maximized(hwnd: *mut c_void) -> bool {
-        unsafe { IsZoomed(hwnd) != 0 }
-    }
     pub fn toggle(hwnd: *mut c_void) {
         // Use SendMessageW WM_SYSCOMMAND so DefWindowProc updates WINDOWPLACEMENT & sends WM_SIZE synchronously to GPUI
         unsafe {
@@ -34,20 +29,6 @@ mod win32_zoom {
         }
     }
 }
-
-#[cfg(target_os = "windows")]
-fn window_is_zoomed(window: &gpui_kit::Window) -> bool {
-    use raw_window_handle::HasWindowHandle;
-    if let Ok(wh) = HasWindowHandle::window_handle(window) {
-        if let raw_window_handle::RawWindowHandle::Win32(h) = wh.as_raw() {
-            return win32_zoom::is_maximized(h.hwnd.get() as *mut std::ffi::c_void);
-        }
-    }
-    false
-}
-
-#[cfg(not(target_os = "windows"))]
-fn window_is_zoomed(_window: &gpui_kit::Window) -> bool { false }
 
 fn toggle_zoom_real(window: &mut gpui_kit::Window) {
     #[cfg(target_os = "windows")]
@@ -85,7 +66,6 @@ pub fn render_titlebar(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> Any
     let border = p.c(&p.border_subtle);
     let text_secondary = p.c(&p.text_secondary);
     let icon_color = p.c(&p.text_secondary);
-    let close_icon_hover = p.c(&"#ffffff");
     let hover_bg = p.c(&p.bg_hover);
     let close_hover_bg = p.c(&p.error);
 

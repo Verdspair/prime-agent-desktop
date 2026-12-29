@@ -754,11 +754,23 @@ fn as_u64(v: &Value, key: &str) -> Option<u64> {
     v.get(key).and_then(Value::as_u64)
 }
 
+fn first_nonempty_str<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| v.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()))
+}
+
 fn format_time_from_ms(ms: Option<u64>) -> String {
     let Some(ms) = ms else { return String::new() };
     // Format HH:MM in UTC without external chrono dependency.
     let total_mins = (ms / 60_000) % (24 * 60);
     format!("{:02}:{:02}", total_mins / 60, total_mins % 60)
+}
+
+fn extract_iso_hhmm(s: &str) -> Option<String> {
+    let tpos = s.find('T')?;
+    let rest = &s[tpos + 1..];
+    let hhmm: String = rest.chars().take(5).collect();
+    if hhmm.chars().count() == 5 { Some(hhmm) } else { None }
 }
 
 fn content_text_and_images(content: &Value) -> (String, Vec<ImageAttachment>) {
@@ -1012,10 +1024,8 @@ fn diff_lines_from_display(diffs: &Value) -> Vec<(String, u32, u32, Vec<String>)
                 .to_string();
             let old_str = d.get("oldStr").and_then(Value::as_str).unwrap_or("");
             let new_str = d.get("newStr").and_then(Value::as_str).unwrap_or("");
-            if d.get("lines").and_then(Value::as_array).is_some() {
-                let lines: Vec<String> = d["lines"]
-                    .as_array()
-                    .unwrap()
+            if let Some(lines_arr) = d.get("lines").and_then(Value::as_array) {
+                let lines: Vec<String> = lines_arr
                     .iter()
                     .filter_map(|l| l.as_str().map(str::to_string))
                     .collect();
@@ -1377,11 +1387,7 @@ fn refinement_message_to_block(msg: &Value) -> Option<MessageBlock> {
     let time = ts
         .and_then(Value::as_u64)
         .map(|ms| format_time_from_ms(Some(ms)))
-        .or_else(|| ts.and_then(Value::as_str).and_then(|s| {
-            let tpos = s.find('T')?;
-            let rest = &s[tpos + 1..];
-            if rest.len() >= 5 { Some(rest[..5].to_string()) } else { None }
-        }))
+        .or_else(|| ts.and_then(Value::as_str).and_then(extract_iso_hhmm))
         .unwrap_or_default();
     Some(MessageBlock::Refinement { summary, scope, edits, time })
 }
@@ -1592,17 +1598,11 @@ thread_local! {
 }
 
 fn event_session_key(ev: &Value) -> String {
-    for key in ["activeSessionId", "sessionId"] {
-        if let Some(s) = ev.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            return s.to_string();
-        }
-    }
-    if let Some(inner) = ev.get("event") {
-        for key in ["activeSessionId", "sessionId"] {
-            if let Some(s) = inner.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                return s.to_string();
-            }
-        }
+    const SESSION_KEYS: &[&str] = &["activeSessionId", "sessionId"];
+    if let Some(s) = first_nonempty_str(ev, SESSION_KEYS)
+        .or_else(|| ev.get("event").and_then(|inner| first_nonempty_str(inner, SESSION_KEYS)))
+    {
+        return s.to_string();
     }
     LAST_DELTA_SESSION_KEY.with(|k| {
         let cur = k.borrow();
@@ -1615,19 +1615,34 @@ fn remember_session_key(key: &str) {
 }
 
 fn delta_flag_set(key: &str, value: bool) {
-    ASSISTANT_DELTA_SEEN.with(|c| { c.borrow_mut().insert(key.to_string(), value); });
+    ASSISTANT_DELTA_SEEN.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() > 1024 && !map.contains_key(key) {
+            map.clear();
+        }
+        map.insert(key.to_string(), value);
+    });
 }
 
 fn delta_flag_get(key: &str) -> bool {
     ASSISTANT_DELTA_SEEN.with(|c| c.borrow().get(key).copied().unwrap_or(false))
 }
 
+const MAX_EVENT_WRAP_DEPTH: usize = 8;
+
 fn convert_inner(ev: &Value, session_key: &str) -> Vec<ProtocolUpdate> {
+    convert_inner_depth(ev, session_key, 0)
+}
+
+fn convert_inner_depth(ev: &Value, session_key: &str, depth: usize) -> Vec<ProtocolUpdate> {
+    if depth > MAX_EVENT_WRAP_DEPTH {
+        return Vec::new();
+    }
     let ev_type = as_str(ev, "type").unwrap_or("");
     match ev_type {
         "session_event" | "observed_session_event" => {
             let inner = ev.get("event").unwrap_or(&Value::Null);
-            convert_inner(inner, session_key)
+            convert_inner_depth(inner, session_key, depth + 1)
         }
         "agent_start" => {
             delta_flag_set(session_key, false);
@@ -2866,6 +2881,34 @@ mod tests {
             MessageBlock::CodeCell { images, .. } => assert_eq!(images.len(), 1),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn refinement_timestamp_utf8_does_not_panic() {
+        let ev = json!({
+            "type": "message_start",
+            "message": {
+                "role": "custom",
+                "customType": "refinement_outcome",
+                "timestamp": "2026T中文时间测试",
+                "details": { "summary": "ok", "scope": "local", "edits": [] }
+            }
+        });
+        let updates = convert_session_event(&ev);
+        assert!(!updates.is_empty());
+        assert_eq!(extract_iso_hhmm("2026-12-29T23:05:00Z").as_deref(), Some("23:05"));
+        assert_eq!(extract_iso_hhmm("2026T中文时间测试").as_deref(), Some("中文时间测"));
+        assert_eq!(extract_iso_hhmm("2026T短"), None);
+    }
+
+    #[test]
+    fn deeply_nested_session_event_does_not_overflow_stack() {
+        let mut ev = json!({ "type": "agent_end" });
+        for _ in 0..64 {
+            ev = json!({ "type": "session_event", "event": ev });
+        }
+        let updates = convert_session_event(&ev);
+        assert!(updates.is_empty(), "nesting deeper than MAX_EVENT_WRAP_DEPTH must stop safely");
     }
 }
 

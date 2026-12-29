@@ -21,13 +21,14 @@ thread_local! {
 pub fn active_peek() -> Option<VariablePeekState> {
     ACTIVE_PEEK.with(|s| s.borrow().clone())
 }
+#[allow(dead_code)]
 pub fn set_active_peek(peek: Option<VariablePeekState>) {
     ACTIVE_PEEK.with(|s| *s.borrow_mut() = peek);
 }
 thread_local! {
     static PEEK_VARS_SNAPSHOT: std::cell::RefCell<(usize, Vec<crate::mock::VarNode>, Option<serde_json::Value>)> = const { std::cell::RefCell::new((0, Vec::new(), None)) };
 }
-/// Called from the non-render bridge timer pump (outside entity render borrow) to refresh live variable snapshots for peek cards.
+// Called from the non-render bridge timer pump (outside entity render borrow) to refresh live variable snapshots for peek cards.
 thread_local! {
     static HOVER_SESSION_IDX: std::cell::RefCell<Option<usize>> = const { std::cell::RefCell::new(None) };
 }
@@ -50,6 +51,7 @@ pub fn close_variable_peek() {
 }
 /// Tokenize a Python source line preserving character order.
 /// Returns (text, is_ident) segments; keywords and strings stay non-variable segments.
+#[allow(dead_code)]
 pub fn split_line_segments(line: &str) -> Vec<(String, bool)> {
     let mut out: Vec<(String, bool)> = Vec::new();
     let mut cur = String::new();
@@ -67,7 +69,12 @@ pub fn split_line_segments(line: &str) -> Vec<(String, bool)> {
             continue;
         }
         if ch == '#' {
-            // rest of line is comment
+            // flush any pending identifier before comment starts
+            if !cur.is_empty() {
+                let is_id = cur_ident && is_identifier_str(&cur);
+                out.push((std::mem::take(&mut cur), is_id));
+            }
+            cur_ident = false;
             cur.push(ch);
             for rest in chars.by_ref() { cur.push(rest); }
             break;
@@ -85,27 +92,34 @@ pub fn split_line_segments(line: &str) -> Vec<(String, bool)> {
         if cur.is_empty() {
             cur.push(ch);
             cur_ident = this_ident;
-        } else if is_id_char && (cur_ident == this_ident) {
+        } else if cur_ident && is_id_char {
+            cur.push(ch);
+        } else if !cur_ident && !this_ident {
             cur.push(ch);
         } else {
-            out.push((std::mem::take(&mut cur), cur_ident && is_identifier_str(&cur)));
+            let is_id = cur_ident && is_identifier_str(&cur);
+            out.push((std::mem::take(&mut cur), is_id));
             cur.push(ch);
             cur_ident = this_ident;
         }
     }
     if !cur.is_empty() {
-        out.push((cur, cur_ident));
+        let is_id = cur_ident && is_identifier_str(&cur);
+        out.push((cur, is_id));
     }
     // Merge adjacent non-ident chunks for fewer elements
     let mut merged: Vec<(String, bool)> = Vec::new();
     for (s, id) in out {
-        if let Some(last) = merged.last_mut() {
-            if last.1 == id { last.0.push_str(&s); continue; }
+        if !id {
+            if let Some(last) = merged.last_mut() {
+                if !last.1 { last.0.push_str(&s); continue; }
+            }
         }
         merged.push((s, id));
     }
     merged
 }
+#[allow(dead_code)]
 fn is_identifier_str(s: &str) -> bool {
     let mut chars = s.chars();
     let Some(first) = chars.next() else { return false; };
@@ -119,8 +133,6 @@ fn is_python_keyword(word: &str) -> bool {
         "from" | "global" | "if" | "import" | "in" | "is" | "lambda" | "nonlocal" | "not" | "or" |
         "pass" | "raise" | "return" | "try" | "while" | "with" | "yield" | "self")
 }
-/// O(n) single-pass identifier tokenizer returning `(byte_range, &str)` on UTF-8 char boundaries.
-/// Skips string literals (including prefixes, escapes and triple quotes) and `#` comments.
 /// O(n) single-pass identifier tokenizer returning `(byte_range, &str)` on UTF-8 char boundaries.
 /// Skips string literals (including prefixes, escapes and triple quotes) and `#` comments.
 pub fn tokenize_python_identifiers(line: &str) -> Vec<(std::ops::Range<usize>, &str)> {
@@ -216,16 +228,19 @@ fn skip_string_at(line: &str, mut i: usize, qch: char) -> usize {
     len
 }
 
+#[allow(dead_code)]
 fn lookup_var(app: &PrimeAgentApp, agent_idx: usize, name: &str) -> Option<crate::mock::VarNode> {
     let root = name.split('.').next().unwrap_or(name);
     app.vars_for_agent(agent_idx).iter().find(|v| v.name == root || v.name == name).cloned()
 }
+#[allow(dead_code)]
 fn request_var_detail(this: &mut PrimeAgentApp, agent_idx: usize, var_name: &str, cx: &mut Context<PrimeAgentApp>) {
     this.inspect_state.selected_var = Some(var_name.to_string());
     this.request_inspect_detail_for(agent_idx, var_name.to_string(), cx);
 }
 /// Interactive variable token span inside a code line. Renders underline accent text,
 /// hover highlight + tooltip with live type and value preview; click toggles inline value peek.
+#[allow(dead_code)]
 pub fn interactive_var_span(
     id_key: &str,
     var_name: &str,
@@ -265,7 +280,6 @@ pub fn interactive_var_span(
         .hover(move |s| s.bg(hover_bg))
         .tooltip(crate::components::inspect::tooltip_for_var(tip_str))
         .on_click(cx.listener(move |this, ev, _window, cx| {
-            use gpui_kit::InteractiveElement;
             if let gpui_kit::ClickEvent::Mouse(_) = &ev { cx.stop_propagation(); }
             let cur = active_peek();
             let already = cur.as_ref().map(|s| s.card_key == card_key_c && s.var_name == var_name_c).unwrap_or(false);
@@ -357,7 +371,7 @@ pub fn render_variable_peek_from_data(
                             this.inspect_state.selected_var = Some(var_name_c.clone());
                             this.request_inspect_detail_for(target_idx, var_name_c.clone(), cx);
                             // Switch active tool tab of focused tool leaf to Inspect (0) and focus it if desired without rebinding conv
-                            for (leaf_id, tab_idx) in this.leaf_tool_tabs.iter_mut() {
+                            for (_leaf_id, tab_idx) in this.leaf_tool_tabs.iter_mut() {
                                 *tab_idx = 0;
                             }
                             this.leaf_tool_tabs.insert(format!("inspect-{}", target_idx), 0);
@@ -369,7 +383,7 @@ pub fn render_variable_peek_from_data(
                     div().id(SharedString::from(format!("peek-close-{}", close_key_c))).cursor_pointer()
                         .px_1p5().py(px(2.)).rounded(px(4.)).bg(p.c(&p.bg_hover))
                         .hover(|s| s.bg(p.c(&p.bg_active)))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|_this, _, _, cx| {
                             close_variable_peek();
                             cx.notify();
                         }))
@@ -396,6 +410,7 @@ pub fn render_variable_peek_from_data(
 /// Render a syntax-highlighted line where known persistent variable identifiers become
 /// interactive spans with hover highlight and click-to-peek.
 /// Non-variable segments keep full Python syntax coloring from `cards::python_highlight_spans`.
+#[allow(dead_code)]
 pub fn interactive_code_line(
     line_idx: usize,
     line: &str,
@@ -460,10 +475,12 @@ pub fn interactive_code_line(
     }
     row.into_any_element()
 }
+#[allow(dead_code)]
 pub fn peek_snapshot_value_text(var_name: &str) -> String {
     peek_snapshot_value_text_for_agent(0, var_name)
 }
 
+#[allow(dead_code)]
 pub fn peek_snapshot_value_text_for_agent(agent_idx: usize, var_name: &str) -> String {
     if let Some(sum) = lookup_summary_cached_by_agent(agent_idx, var_name) {
         return sum.tooltip_text(None);
@@ -709,6 +726,7 @@ pub fn take_pending_inspect_refresh() -> Vec<(usize, String)> {
 }
 
 /// Build tooltip text from full `PrimeAgentApp` (never returns an empty string).
+#[allow(dead_code)]
 pub fn variable_tooltip_text_for(app: &PrimeAgentApp, agent_idx: usize, var_name: &str) -> String {
     sync_var_summary_cache(app);
     let hint = code_context_hint_for(app, agent_idx, var_name);
@@ -725,6 +743,7 @@ pub fn variable_tooltip_text_for(app: &PrimeAgentApp, agent_idx: usize, var_name
     s
 }
 
+#[allow(dead_code)]
 fn code_context_hint_for(app: &PrimeAgentApp, agent_idx: usize, var_name: &str) -> Option<String> {
     let session = app.sessions.get(agent_idx)?;
     for block in session.blocks.iter().rev() {
@@ -746,14 +765,15 @@ fn code_context_hint_for(app: &PrimeAgentApp, agent_idx: usize, var_name: &str) 
     None
 }
 
-/// Merge all known variable names for this session: namespace VarNodes, vars_by_session cache,
-/// all CodeCell persistent_vars in this session's blocks, and caller-provided `extra`.
+// Merge all known variable names for this session: namespace VarNodes, vars_by_session cache,
+// all CodeCell persistent_vars in this session's blocks, and caller-provided `extra`.
 thread_local! {
     static SESSION_NAME_LIST_CACHE: RefCell<HashMap<usize, (u64, std::rc::Rc<(Vec<String>, HashSet<String>)>)>> = RefCell::new(HashMap::new());
 }
 
 /// Compute a cheap content fingerprint of the sources feeding session variable names.
 /// Used to invalidate `SESSION_NAME_LIST_CACHE` only when namespace/vars change.
+#[allow(dead_code)]
 pub fn session_var_names_fingerprint(app: &PrimeAgentApp, agent_idx: usize) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let vars = app.vars_for_agent(agent_idx);
@@ -788,6 +808,7 @@ pub fn session_var_names_fingerprint(app: &PrimeAgentApp, agent_idx: usize) -> u
     h.finish()
 }
 
+#[allow(dead_code)]
 fn base_session_var_names(app: &PrimeAgentApp, agent_idx: usize) -> std::rc::Rc<(Vec<String>, HashSet<String>)> {
     let fp = session_var_names_fingerprint(app, agent_idx);
     let hit = SESSION_NAME_LIST_CACHE.with(|c| {
@@ -798,7 +819,7 @@ fn base_session_var_names(app: &PrimeAgentApp, agent_idx: usize) -> std::rc::Rc<
     }
     let mut out: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut push = |name: &str, out: &mut Vec<String>, seen: &mut HashSet<String>| {
+    let push = |name: &str, out: &mut Vec<String>, seen: &mut HashSet<String>| {
         let n = name.trim();
         if is_valid_var_identifier(n) && seen.insert(n.to_string()) {
             out.push(n.to_string());
@@ -841,6 +862,7 @@ fn base_session_var_names(app: &PrimeAgentApp, agent_idx: usize) -> std::rc::Rc<
     pair
 }
 
+#[allow(dead_code)]
 pub fn variable_names_for_session(app: &PrimeAgentApp, agent_idx: usize, extra: &[String]) -> Vec<String> {
     let base = base_session_var_names(app, agent_idx);
     if extra.is_empty() {
@@ -859,6 +881,7 @@ pub fn variable_names_for_session(app: &PrimeAgentApp, agent_idx: usize, extra: 
 
 /// O(1)-membership `HashSet` of all variable names for a session (cached by content fingerprint),
 /// intended for hot loops scanning code tokens. Never do `Vec::contains` per token on 2000+ vars.
+#[allow(dead_code)]
 pub fn variable_name_set_for_session(app: &PrimeAgentApp, agent_idx: usize, extra: &[String]) -> std::rc::Rc<HashSet<String>> {
     let base = base_session_var_names(app, agent_idx);
     if extra.is_empty() {
@@ -928,6 +951,7 @@ fn lookup_summary_cached_by_agent(agent_idx: usize, var_name: &str) -> Option<Va
 
 /// Render a Python code line with ORIGINAL syntax highlighting (full StyledText) and native
 /// per-range click + hover tooltip on variable identifiers using GPUI `InteractiveText`.
+#[allow(dead_code)]
 pub fn interactive_styled_code_line(
     line_idx: usize,
     line: &str,
@@ -935,7 +959,7 @@ pub fn interactive_styled_code_line(
     session_idx: usize,
     card_key: &str,
     p: &ThemePalette,
-    cx: &mut Context<PrimeAgentApp>,
+    _cx: &mut Context<PrimeAgentApp>,
 ) -> gpui_kit::AnyElement {
     use gpui_kit::InteractiveText;
     let line_text = if line.is_empty() { " ".to_string() } else { line.to_string() };
@@ -950,7 +974,7 @@ pub fn interactive_styled_code_line(
     let ranges: Vec<(std::ops::Range<usize>, String)> = session_variable_ranges_for_line(line, persistent_vars, session_idx, card_key, line_idx);
     // Build highlights using original highlight mapping logic (keyword/string/number/comment plus persistent var underline)
     let mut hl = highlight_py_simple(&line_text, &ranges, kw_col, str_col, num_col, comment_col, var_col, fn_col);
-    let mut clickable: Vec<std::ops::Range<usize>> = ranges.iter().map(|(r, _)| r.clone()).collect();
+    let clickable: Vec<std::ops::Range<usize>> = ranges.iter().map(|(r, _)| r.clone()).collect();
     for r in &ranges {
         hl.push((r.0.clone(), gpui_kit::HighlightStyle {
             color: Some(var_col),
@@ -1016,6 +1040,7 @@ pub fn interactive_styled_code_line(
         .child(it)
         .into_any_element()
 }
+#[allow(dead_code)]
 fn highlight_py_simple(
     line: &str,
     _var_ranges: &[(std::ops::Range<usize>, String)],
@@ -1037,7 +1062,15 @@ fn highlight_py_simple(
         if ch == '"' || ch == '\'' {
             let q = ch; let s = i; i += 1;
             while i < bytes.len() {
-                if bytes[i] == b'\\' { i += 2; continue; }
+                if bytes[i] == b'\\' {
+                    let next_len = line
+                        .get(i + 1..)
+                        .and_then(|rest| rest.chars().next())
+                        .map(|c| c.len_utf8())
+                        .unwrap_or(1);
+                    i = (i + 1 + next_len).min(bytes.len());
+                    continue;
+                }
                 if bytes[i] == q as u8 && line.is_char_boundary(i) { i += 1; break; }
                 i += 1;
             }
@@ -1068,6 +1101,7 @@ fn highlight_py_simple(
     out
 }
 /// Render a code line with full syntax highlights AND drag-select + Ctrl+C copy via `SelectableText`.
+#[allow(dead_code)]
 pub fn selectable_code_line(
     line_idx: usize,
     line: &str,
@@ -1264,6 +1298,7 @@ thread_local! {
 /// Cached variable token matching for a code line against a full kernel namespace.
 /// Keyed by `card_key + line_idx + code_hash + session_names_hash`, so unchanged code lines
 /// never re-tokenize or re-lookup variables on streaming repaints.
+#[allow(dead_code)]
 fn session_variable_ranges_rc(
     line: &str,
     persistent_vars: &[String],
@@ -1300,6 +1335,7 @@ fn session_variable_ranges_rc(
     rc
 }
 
+#[allow(dead_code)]
 pub fn session_variable_ranges_for_line(
     line: &str,
     persistent_vars: &[String],
@@ -1519,6 +1555,7 @@ mod kernel_stress_tests {
     use super::*;
     use std::time::Instant;
 
+    #[allow(dead_code)]
     fn make_node(name: &str) -> crate::mock::VarNode {
         crate::mock::VarNode {
             name: name.to_string(),
@@ -1551,6 +1588,7 @@ mod kernel_stress_tests {
                 }
             }
         }
+        assert!(old_matches > 0);
         let old_20_lines = t_old.elapsed();
 
         // Cold run: includes HashSet build + 500 lines tokenize & match (uncached first pass)
@@ -1592,6 +1630,7 @@ mod kernel_stress_tests {
         assert!(hit_dur.as_millis() < 2, "cache-hit matching took {:?} (target < 2ms)", hit_dur);
     }
 
+    #[allow(dead_code)]
     fn find_variable_ranges_cached_for_test(line: &str, names: &[String], ns_id: &str) -> Vec<(std::ops::Range<usize>, String)> {
         let nh = hash_str_slice(names);
         let set = cached_var_name_set(ns_id, nh, names);
@@ -1612,6 +1651,8 @@ mod kernel_stress_tests {
             "变量 = alpha + beta",
             "🚀🎉🌟 alpha 🚀 beta 🎉",
             "a😀b = alpha😀beta",
+            r#"p = r"C:\中文\文档\🚀" + alpha"#,
+            "q = \"\\中\\文\\🚀",
         ];
         for s in samples {
             let r = find_variable_ranges(s, &vars);

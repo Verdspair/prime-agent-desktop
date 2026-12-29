@@ -9,6 +9,7 @@ import { desktopAgentDirForSocket, desktopDaemonEnv, filterSessionsForDesktopAge
 import { loadEntriesFromFileAsync } from "../../coding-agent/src/core/session-manager.js";
 import { exportFromFile } from "../../coding-agent/src/core/export-html/index.js";
 import { BridgeError, isRecord, requireString } from "./protocol.js";
+import { readJsonRecord, setByDotPathSafe, withSettingsWriteLock, writeJsonAtomic } from "./settings-store.js";
 import type { BridgeDaemonClient } from "./daemon-bridge.js";
 
 export const DESKTOP_DAEMON_SOCKET = process.platform === "win32"
@@ -51,33 +52,16 @@ export function resolveDesktopPrefsPath(): string {
 	return join(homedir(), ".local", "share", "prime-agent-desktop", "gui-desktop-prefs.json");
 }
 
-async function readJsonFileSafe(filePath: string): Promise<Record<string, unknown>> {
-	try {
-		const raw = await fsp.readFile(filePath, "utf8");
-		const parsed: unknown = JSON.parse(raw);
-		return isRecord(parsed) ? parsed : {};
-	} catch {
-		return {};
-	}
-}
-
-async function atomicWriteJson(filePath: string, value: unknown): Promise<void> {
-	await fsp.mkdir(dirname(filePath), { recursive: true });
-	const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-	await fsp.writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-	await fsp.rename(tmp, filePath);
-}
-
 let prefsWriteQueue: Promise<unknown> = Promise.resolve();
 
 export async function readDesktopPrefs(): Promise<DesktopPrefs> {
-	return readJsonFileSafe(resolveDesktopPrefsPath()) as Promise<DesktopPrefs>;
+	return readJsonRecord(resolveDesktopPrefsPath()) as Promise<DesktopPrefs>;
 }
 
 export async function mergeDesktopPrefs(patch: Record<string, unknown>): Promise<DesktopPrefs> {
 	const run = async (): Promise<DesktopPrefs> => {
 		const filePath = resolveDesktopPrefsPath();
-		const current = await readJsonFileSafe(filePath);
+		const current = await readJsonRecord(filePath);
 		const next: Record<string, unknown> = { ...current, ...patch };
 		if (isRecord(current.daemonLabels) || isRecord(patch.daemonLabels)) {
 			next.daemonLabels = {
@@ -85,7 +69,7 @@ export async function mergeDesktopPrefs(patch: Record<string, unknown>): Promise
 				...(isRecord(patch.daemonLabels) ? patch.daemonLabels : {}),
 			};
 		}
-		await atomicWriteJson(filePath, next);
+		await writeJsonAtomic(filePath, next);
 		return next;
 	};
 	const result = prefsWriteQueue.then(run, run);
@@ -124,20 +108,8 @@ function shortTimeout<T>(promise: Promise<T>, ms: number, label: string): Promis
 }
 
 function canonicalFile(p: string): string {
-	const r = resolve(p).replace(/\//g, "\\");
-	return process.platform === "win32" ? r.toLowerCase() : r;
-}
-
-function setByDotPath(obj: Record<string, unknown>, dotPath: string, value: unknown): void {
-	const parts = dotPath.split(".").filter(Boolean);
-	if (parts.length === 0) return;
-	let cur = obj;
-	for (let i = 0; i < parts.length - 1; i++) {
-		const k = parts[i];
-		if (!isRecord(cur[k])) cur[k] = {};
-		cur = cur[k] as Record<string, unknown>;
-	}
-	cur[parts[parts.length - 1]] = value;
+	const r = resolve(p);
+	return process.platform === "win32" ? r.replace(/\//g, "\\").toLowerCase() : r;
 }
 
 export class HubRpcManager {
@@ -420,14 +392,18 @@ export class HubRpcManager {
 			return { client, owned: false, socketPath: currentSocket };
 		}
 		const client = new DaemonClient(daemonSocketParam);
-		await client.connect(3000);
+		try {
+			await client.connect(3000);
+		} catch (err) {
+			try { client.close(); } catch { /* ignore */ }
+			throw err;
+		}
 		return { client: client as unknown as BridgeDaemonClient, owned: true, socketPath: daemonSocketParam };
 	}
 
 	async sessionsListAnnotated(params: Record<string, unknown>): Promise<unknown> {
 		const spParam = typeof params.daemonSocket === "string" && params.daemonSocket.trim() ? params.daemonSocket.trim() : undefined;
 		const prefs = await readDesktopPrefs().catch(() => ({}) as DesktopPrefs);
-		const label = this.clientLabel(spParam || this.deps.getSocketPath(), prefs);
 		const { client, owned, socketPath } = await this.clientForTargetSocket(spParam);
 		try {
 			const activeRaw = await this.deps.listActiveSummaries(client);
@@ -478,8 +454,8 @@ export class HubRpcManager {
 		const spParam = typeof params.daemonSocket === "string" && params.daemonSocket.trim() ? params.daemonSocket.trim() : undefined;
 		const prefs = await readDesktopPrefs().catch(() => ({}) as DesktopPrefs);
 		const { client, owned, socketPath } = await this.clientForTargetSocket(spParam);
-		const label = this.clientLabel(socketPath, prefs);
 		try {
+			const label = this.clientLabel(socketPath, prefs);
 			const primarySid = this.deps.getPrimaryActiveSessionId();
 			const cmd: Record<string, unknown> = {
 				type: "list_saved_sessions",
@@ -536,8 +512,8 @@ export class HubRpcManager {
 		const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
 		const daemonSocketParam = typeof params.daemonSocket === "string" && params.daemonSocket.trim() ? params.daemonSocket.trim() : undefined;
 		const { client, owned, socketPath } = await this.clientForTargetSocket(daemonSocketParam);
-		const label = this.clientLabel(socketPath, await readDesktopPrefs().catch(() => ({}) as DesktopPrefs));
 		try {
+			const label = this.clientLabel(socketPath, await readDesktopPrefs().catch(() => ({}) as DesktopPrefs));
 			let activeSummary: Record<string, unknown> | undefined;
 			try {
 				const active = await this.deps.listActiveSummaries(client);
@@ -862,9 +838,9 @@ export class HubRpcManager {
 			const sm = SettingsManager.create(resolvedCwd, agentDir);
 			settings = structuredClone(scope === "project" ? sm.getProjectSettings() : sm.getGlobalSettings()) as unknown as Record<string, unknown>;
 		} catch {
-			settings = await readJsonFileSafe(filePath);
+			settings = await readJsonRecord(filePath);
 		}
-		const rawFile = await readJsonFileSafe(filePath);
+		const rawFile = await readJsonRecord(filePath);
 		const merged = { ...settings, ...rawFile };
 
 		const daemonInfo: Record<string, unknown> = { socket: this.deps.getSocketPath() };
@@ -898,17 +874,18 @@ export class HubRpcManager {
 		const resolvedCwd = cwdParam ? resolve(cwdParam) : this.deps.getPrimaryCwd();
 		const filePath = scope === "project" ? join(resolvedCwd, ".prime", "settings.json") : join(getAgentDir(), "settings.json");
 
-		const current = await readJsonFileSafe(filePath);
-		if (existsSync(filePath)) {
-			const bakPath = `${filePath}.bak-gui`;
-			if (!existsSync(bakPath)) {
-				try { await fsp.copyFile(filePath, bakPath); } catch { /* ignore backup failure */ }
-			}
-		}
-
 		const effectiveKey = key === "retryEnabled" ? "retry.enabled" : key;
-		setByDotPath(current, effectiveKey, value);
-		await atomicWriteJson(filePath, current);
+		await withSettingsWriteLock(async () => {
+			const current = await readJsonRecord(filePath);
+			if (existsSync(filePath)) {
+				const bakPath = `${filePath}.bak-gui`;
+				if (!existsSync(bakPath)) {
+					try { await fsp.copyFile(filePath, bakPath); } catch { /* ignore backup failure */ }
+				}
+			}
+			setByDotPathSafe(current, effectiveKey, value);
+			await writeJsonAtomic(filePath, current);
+		});
 
 		const runtimeApplied: string[] = [];
 		const appliedErrors: string[] = [];

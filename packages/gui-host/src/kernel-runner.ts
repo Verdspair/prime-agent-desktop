@@ -1,10 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join as joinPath, resolve as resolvePath } from "node:path";
-import { fileURLToPath } from "node:url";
-import { ensureKernelPython, kernelVenvPython } from "../../coding-agent/src/core/kernel/bootstrap.js";
+import { StringDecoder } from "node:string_decoder";
+import { ensureKernelPython } from "../../coding-agent/src/core/kernel/bootstrap.js";
 import type { OutputImage } from "./protocol.js";
 import { isRecord } from "./protocol.js";
 
@@ -41,13 +39,22 @@ interface PendingCell {
  * Used only for GUI Python cell execution and namespace inspection when the
  * target daemon has no native python.exec / inspect RPC command.
  */
+interface PendingRestore {
+	id: string;
+	resolve: (value: { restored: string[] }) => void;
+	reject: (error: Error) => void;
+}
+
 export class DirectReplKernel {
 	private child: ChildProcessWithoutNullStreams | undefined;
+	private stdoutDecoder = new StringDecoder("utf8");
+	private stderrDecoder = new StringDecoder("utf8");
 	private buffer = "";
 	private readyPromise: Promise<void> | undefined;
 	private readyResolve: (() => void) | undefined;
 	private readyReject: ((error: Error) => void) | undefined;
 	private readonly pending = new Map<string, PendingCell>();
+	private readonly pendingRestores = new Map<string, PendingRestore>();
 	private startPromise: Promise<void> | undefined;
 	private closed = false;
 	private tail: Promise<unknown> = Promise.resolve();
@@ -90,27 +97,64 @@ export class DirectReplKernel {
 			stdio: ["pipe", "pipe", "pipe"],
 		});
 		this.child = child;
+		this.stdoutDecoder = new StringDecoder("utf8");
+		this.stderrDecoder = new StringDecoder("utf8");
+		this.buffer = "";
 		this.closed = false;
 		this.readyPromise = new Promise<void>((res, rej) => {
 			this.readyResolve = res;
 			this.readyReject = rej;
 		});
 
-		child.stdout.on("data", (chunk: Buffer) => this.onData(chunk));
-		child.stderr.on("data", (chunk: Buffer) => {
-			const text = chunk.toString("utf8");
-			for (const cell of this.pending.values()) cell.stderr.push(text);
+		child.stdin.on("error", () => undefined);
+		child.stdout.on("data", (chunk: Buffer) => {
+			if (this.child !== child) return;
+			this.onData(chunk);
 		});
-		child.on("error", (error) => this.failAll(error));
+		child.stderr.on("data", (chunk: Buffer) => {
+			if (this.child !== child) return;
+			const text = this.stderrDecoder.write(chunk);
+			if (text) {
+				for (const cell of this.pending.values()) cell.stderr.push(text);
+			}
+		});
+		child.on("error", (error) => {
+			if (this.child !== child) return;
+			this.child = undefined;
+			this.readyPromise = undefined;
+			this.failAll(error);
+		});
 		child.on("exit", (code, signal) => {
+			if (this.child !== child) return;
+			const trailingErr = this.stderrDecoder.end();
+			if (trailingErr) {
+				for (const cell of this.pending.values()) cell.stderr.push(trailingErr);
+			}
+			const trailingOut = this.stdoutDecoder.end();
+			if (trailingOut) {
+				this.buffer += trailingOut;
+				this.drainStdoutBuffer();
+			}
+			this.child = undefined;
+			this.readyPromise = undefined;
 			this.failAll(new Error(`Python kernel exited (code=${String(code)}, signal=${String(signal)})`));
 		});
 
 		const timer = setTimeout(() => {
 			this.readyReject?.(new Error("Timed out waiting for rlm.repl ready event"));
 		}, 30_000);
+		if (typeof timer.unref === "function") timer.unref();
 		try {
 			await this.readyPromise;
+		} catch (err) {
+			if (this.child === child) {
+				this.child = undefined;
+				this.readyPromise = undefined;
+				this.readyResolve = undefined;
+				this.readyReject = undefined;
+				try { child.kill(); } catch { /* ignore */ }
+			}
+			throw err;
 		} finally {
 			clearTimeout(timer);
 		}
@@ -124,20 +168,12 @@ export class DirectReplKernel {
 		return { python };
 	}
 
-	private findRuntimeSrc(): string | undefined {
-		const here = dirname(fileURLToPath(import.meta.url));
-		const candidates = [
-			resolvePath(here, "../../../prime-agent-runtime/src"),
-			resolvePath(here, "../../../../prime-agent-runtime/src"),
-		];
-		for (const c of candidates) {
-			if (existsSync(joinPath(c, "rlm", "repl.py"))) return c;
-		}
-		return undefined;
+	private onData(chunk: Buffer): void {
+		this.buffer += this.stdoutDecoder.write(chunk);
+		this.drainStdoutBuffer();
 	}
 
-	private onData(chunk: Buffer): void {
-		this.buffer += chunk.toString("utf8");
+	private drainStdoutBuffer(): void {
 		let idx = this.buffer.indexOf("\n");
 		while (idx !== -1) {
 			const line = this.buffer.slice(0, idx).replace(/\r$/, "");
@@ -156,7 +192,15 @@ export class DirectReplKernel {
 
 	private handleFrame(frame: KernelFrame): void {
 		if (frame.event === "done" && frame.id != null) {
-			for (const fn of [...this.restoreListeners]) fn(frame);
+			const restore = this.pendingRestores.get(String(frame.id));
+			if (restore) {
+				this.pendingRestores.delete(String(frame.id));
+				restore.resolve({
+					restored: Array.isArray(frame.restored)
+						? frame.restored.filter((x): x is string => typeof x === "string")
+						: [],
+				});
+			}
 		}
 		if (frame.event === "ready") {
 			this.readyResolve?.();
@@ -215,9 +259,14 @@ export class DirectReplKernel {
 	}
 
 	private failAll(error: Error): void {
-		this.readyReject?.(error);
+		const rej = this.readyReject;
+		this.readyResolve = undefined;
+		this.readyReject = undefined;
+		rej?.(error);
 		for (const cell of this.pending.values()) cell.reject(error);
 		this.pending.clear();
+		for (const restore of this.pendingRestores.values()) restore.reject(error);
+		this.pendingRestores.clear();
 	}
 
 	execute(code: string, timeoutMs = 60_000): Promise<RawCellOutput> {
@@ -248,6 +297,7 @@ export class DirectReplKernel {
 					reject(new Error(`Python execution timed out after ${timeoutMs} ms`));
 				}
 			}, timeoutMs);
+			if (typeof timer.unref === "function") timer.unref();
 			this.pending.set(id, {
 				...cell,
 				resolve: (val) => {
@@ -259,32 +309,60 @@ export class DirectReplKernel {
 					reject(err);
 				},
 			});
-			child.stdin.write(`${JSON.stringify({ type: "execute", id, code })}\n`, "utf8", (err) => {
-				if (err) {
+			try {
+				child.stdin.write(`${JSON.stringify({ type: "execute", id, code })}\n`, "utf8", (err) => {
+					if (err && this.pending.delete(id)) {
+						clearTimeout(timer);
+						reject(err);
+					}
+				});
+			} catch (err) {
+				if (this.pending.delete(id)) {
 					clearTimeout(timer);
-					this.pending.delete(id);
-					reject(err);
+					reject(err instanceof Error ? err : new Error(String(err)));
 				}
-			});
+			}
 		});
 	}
 
 	restore(path: string, timeoutMs = 30_000): Promise<{ restored: string[] }> {
 		const run = async () => {
+			if (this.closed) throw new Error("Kernel bridge is closed");
 			await this.start();
 			const child = this.child;
 			if (!child) throw new Error("Python kernel is not running");
 			const id = randomUUID();
 			return new Promise<{ restored: string[] }>((resolve, reject) => {
-				const timer = setTimeout(() => reject(new Error("Restore timed out")), timeoutMs);
-				const handler = (frame: KernelFrame) => {
-					if (frame.event !== "done" || String(frame.id) !== id) return;
-					clearTimeout(timer);
-					this.restoreListeners = this.restoreListeners.filter((fn) => fn !== handler);
-					resolve({ restored: Array.isArray(frame.restored) ? frame.restored.filter((x): x is string => typeof x === "string") : [] });
-				};
-				this.restoreListeners.push(handler);
-				child.stdin.write(`${JSON.stringify({ type: "restore", id, path })}\n`);
+				const timer = setTimeout(() => {
+					if (this.pendingRestores.delete(id)) {
+						reject(new Error("Restore timed out"));
+					}
+				}, timeoutMs);
+				if (typeof timer.unref === "function") timer.unref();
+				this.pendingRestores.set(id, {
+					id,
+					resolve: (val) => {
+						clearTimeout(timer);
+						resolve(val);
+					},
+					reject: (err) => {
+						clearTimeout(timer);
+						reject(err);
+					},
+				});
+				try {
+					child.stdin.write(`${JSON.stringify({ type: "restore", id, path })}\n`, "utf8", (err) => {
+						if (err && this.pendingRestores.delete(id)) {
+							clearTimeout(timer);
+							reject(err);
+						}
+					});
+				} catch (err) {
+					if (this.pendingRestores.delete(id)) {
+						clearTimeout(timer);
+						reject(err instanceof Error ? err : new Error(String(err)));
+					}
+				}
 			});
 		};
 		const next = this.tail.then(run, run);
@@ -292,20 +370,27 @@ export class DirectReplKernel {
 		return next;
 	}
 
-	private restoreListeners: ((frame: KernelFrame) => void)[] = [];
-
 	async shutdown(): Promise<void> {
 		this.closed = true;
 		const child = this.child;
 		this.child = undefined;
-		if (!child) return;
+		this.readyPromise = undefined;
+		this.buffer = "";
+		if (!child) {
+			this.failAll(new Error("Kernel bridge closed"));
+			return;
+		}
 		this.failAll(new Error("Kernel bridge closed"));
 		try {
 			child.stdin.write(`${JSON.stringify({ type: "shutdown", id: randomUUID() })}\n`);
 		} catch {
 			// Ignore shutdown write failures.
 		}
-		child.kill();
+		try {
+			child.kill();
+		} catch {
+			// Ignore already-exited child.
+		}
 	}
 }
 

@@ -11,20 +11,15 @@ fn conv_scroll_handle_for(leaf_id: &str) -> ScrollHandle {
 
 /// Compute whether the viewport is currently at (or very near) the bottom of the content.
 
+#[allow(dead_code)]
 pub fn debug_scroll_metrics(leaf_id: &str) -> (f32, f32, bool) {
     let h = conv_scroll_handle_for(leaf_id);
     let fy = pls::scroll_follow_bottom(leaf_id);
     (f32::from(h.offset().y), f32::from(h.max_offset().y), fy)
 }
 
-
-fn is_scroll_near_bottom(h: &ScrollHandle) -> bool {
-    let off_y = f32::from(h.offset().y);
-    let max_y = f32::from(h.max_offset().y);
-    max_y <= 1.0 || (off_y + max_y).abs() <= 32.0
-}
 use std::collections::HashSet;
-use gpui_kit::{ScrollHandle, relative};
+use gpui_kit::ScrollHandle;
 
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::{prelude::*, div, px, Context, AnyElement, IntoElement, SharedString, FontWeight};
@@ -33,6 +28,7 @@ use crate::components::cards;
 use crate::components::types::ComposerProps;
 use crate::mock::{AgentRole, AgentStatus, Block};
 
+#[allow(dead_code)]
 pub fn render_node(app: &PrimeAgentApp, node: &TileNode, cx: &mut Context<PrimeAgentApp>) -> AnyElement {
     let p = app.theme().clone();
     let gap_px = app.pane_dock.gap_px;
@@ -51,6 +47,7 @@ pub fn render_node(app: &PrimeAgentApp, node: &TileNode, cx: &mut Context<PrimeA
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn render_node_at_path(app: &PrimeAgentApp, node: &TileNode, _current_path: &[usize], cx: &mut Context<PrimeAgentApp>) -> AnyElement {
     render_node(app, node, cx)
 }
@@ -235,6 +232,7 @@ thread_local! {
 }
 
 /// Number of blocks instantiated during the most recent `render_conversation_blocks` call.
+#[allow(dead_code)]
 pub fn debug_last_built_block_count() -> usize {
     LAST_BUILT_BLOCKS.with(|c| c.get())
 }
@@ -243,6 +241,7 @@ thread_local! {
     static LEGACY_WINDOW_OVERRIDE_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 #[cfg(feature = "test-support")]
+#[allow(dead_code)]
 pub fn set_legacy_window_override_for_test(n: usize) {
     LEGACY_WINDOW_OVERRIDE_FOR_TEST.with(|c| c.set(n));
 }
@@ -915,6 +914,7 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
         .into_any_element()
 }
 
+#[allow(dead_code)]
 struct TraceEventRow {
     icon: &'static str,
     #[allow(dead_code)]
@@ -925,6 +925,7 @@ struct TraceEventRow {
 }
 
 /// Real trace stream derived from the session's CodeCell, AgentMessage, Spawn and DiffCard blocks.
+#[allow(dead_code)]
 pub fn render_trace_panel(app: &PrimeAgentApp, agent_idx: usize, cx: &mut Context<PrimeAgentApp>) -> AnyElement {
     let _ = cx;
     let p = app.theme().clone();
@@ -1067,6 +1068,7 @@ pub fn render_trace_panel(app: &PrimeAgentApp, agent_idx: usize, cx: &mut Contex
         .into_any_element()
 }
 
+#[allow(dead_code)]
 fn graph_status_label(status: &AgentStatus) -> &'static str {
     match status {
         AgentStatus::Running => "running",
@@ -1075,6 +1077,7 @@ fn graph_status_label(status: &AgentStatus) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 fn graph_role_label(role: &AgentRole) -> &'static str {
     match role {
         AgentRole::Root => "root",
@@ -1083,6 +1086,7 @@ fn graph_role_label(role: &AgentRole) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 fn render_graph_node_card(
     app: &PrimeAgentApp,
     idx: usize,
@@ -1205,6 +1209,7 @@ fn render_graph_node_card(
         .into_any_element()
 }
 
+#[allow(dead_code)]
 fn collect_graph_children(
     parent_indices: &[Option<usize>],
     parent: usize,
@@ -1222,6 +1227,7 @@ fn collect_graph_children(
     kids.into_iter().enumerate().map(|(i, idx)| (idx, i == last)).collect()
 }
 
+#[allow(dead_code)]
 fn append_graph_subtree(
     app: &PrimeAgentApp,
     idx: usize,
@@ -1243,6 +1249,7 @@ fn append_graph_subtree(
 }
 
 /// Real Agent Spawn topology derived from live `app.sessions` parent/child relationships.
+#[allow(dead_code)]
 pub fn render_graph_panel(app: &PrimeAgentApp, agent_idx: usize, cx: &mut Context<PrimeAgentApp>) -> AnyElement {
     let p = app.theme().clone();
     let mut cards: Vec<AnyElement> = Vec::new();
@@ -1445,9 +1452,22 @@ impl PrimeAgentApp {
             let next_leaf_id = format!("split-{}-{}", if horizontal { "r" } else { "d" }, next_split_serial());
             if split_leaf_with_node(&mut self.bundle.trees[self.preset_idx], &target, next_leaf_id.clone(), other_idx, horizontal) {
                 self.bindings.insert(next_leaf_id, other_idx);
+                self.zoomed_leaf = None;
                 cx.notify();
             }
         }
+    }
+
+    /// Prune orphaned per-leaf UI state (`pane_local_state`) for leaves that no longer exist
+    /// in any layout tree in `self.bundle.trees` (prevents unbounded growth and stale state).
+    pub(crate) fn prune_orphaned_pane_local_state(&self) {
+        let mut live: HashSet<String> = HashSet::new();
+        for t in &self.bundle.trees {
+            for id in crate::tile_ops::all_leaf_ids(t) {
+                live.insert(id);
+            }
+        }
+        pls::retain_live_leaves(&live);
     }
 
     pub fn close_focus_pane_real(&mut self, cx: &mut Context<Self>) {
@@ -1455,6 +1475,7 @@ impl PrimeAgentApp {
         let tree = &self.bundle.trees[self.preset_idx];
         if count_leaves(tree) > 1 {
             self.close_leaf(&target, cx);
+            self.prune_orphaned_pane_local_state();
         }
     }
 
@@ -1465,6 +1486,7 @@ impl PrimeAgentApp {
             self.bundle.trees[self.preset_idx] = t.clone();
         }
         self.zoomed_leaf = None;
+        self.prune_orphaned_pane_local_state();
         cx.notify();
     }
 
@@ -1529,8 +1551,10 @@ fn next_split_serial() -> usize {
     })
 }
 
+#[allow(dead_code)]
 static INITIAL_PRESET_TREES: std::sync::OnceLock<Vec<TileNode>> = std::sync::OnceLock::new();
 
+#[allow(dead_code)]
 pub fn preset_tree_is_modified(app: &PrimeAgentApp) -> bool {
     let init = INITIAL_PRESET_TREES.get_or_init(|| {
         crate::state::load_preset_bundle(crate::bundled_assets_vec()).trees

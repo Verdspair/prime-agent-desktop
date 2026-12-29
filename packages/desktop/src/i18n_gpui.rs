@@ -23,7 +23,7 @@ use crate::i18n;
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyView, App, Context, Entity, IntoElement, SharedString, Window};
+use gpui_kit::{AnyView, App, Context, Entity, SharedString, Window};
 
 /// GPUI global notified whenever the language changes.
 /// Views that read `cx.global::<LocaleGeneration>()` (or `observe_global`) re-render on locale change.

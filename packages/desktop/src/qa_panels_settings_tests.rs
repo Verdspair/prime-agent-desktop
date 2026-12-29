@@ -5,22 +5,17 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui_kit::Focusable;
 use gpui_kit::{
-    div, point, px, size, App, AppContext, Context, Entity, Modifiers, MouseButton,
-    Render, TestAppContext, Window,
+    point, px, size, App, Entity, Modifiers, MouseButton, TestAppContext,
 };
-use gpui_kit::prelude::*;
 use serde_json::{json, Value};
 
 use crate::components::command_palette;
 use crate::components::session_manager_modal::{
     self, SessionManagerOpenMode, SessionMgmtAction, SessionTargetInfo,
 };
-use crate::components::settings_real::{
-    self, DaemonRowStatus, SettingsSideEffect,
-};
-use crate::components::workspace_picker::{self, WorkspaceAction};
+use crate::components::settings_real;
+use crate::components::workspace_picker;
 use crate::mock::{AgentRole, AgentSessionData, AgentStatus, VarNode};
 use crate::state::{PaneType, PrimeAgentApp, TileNode};
 
@@ -88,21 +83,6 @@ fn click_dbg(wcx: &mut gpui_kit::VisualTestContext, sel: &str) -> bool {
     }
 }
 
-fn click_text(wcx: &mut gpui_kit::VisualTestContext, label: &str) -> bool {
-    let bounds: Option<gpui_kit::Bounds<gpui_kit::Pixels>> = wcx.update(|w, _| {
-        gpui_kit::base::test_support::texts(w)
-            .into_iter()
-            .find(|t| t.visible() && t.text() == label)
-            .map(|t| t.bounds())
-    });
-    if let Some(b) = bounds {
-        wcx.simulate_click(b.center(), Modifiers::default());
-        true
-    } else {
-        false
-    }
-}
-
 /// Mount a real `PrimeAgentApp` as window root with fixture sessions and a custom pane tree.
 fn mount_app<'a>(
     cx: &'a mut TestAppContext,
@@ -155,18 +135,21 @@ struct FakePipeDaemon {
 
 impl FakePipeDaemon {
     fn start() -> Self {
+        use std::io::{Read, Write};
+        use std::os::windows::io::{FromRawHandle, IntoRawHandle};
+        use std::sync::atomic::{AtomicU64, Ordering};
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, DisconnectNamedPipe};
         #[link(name = "kernel32")]
         extern "system" {
-            fn CreateNamedPipeW(name: *const u16, open_mode: u32, pipe_mode: u32, max_inst: u32, out_buf: u32, in_buf: u32, default_timeout: u32, sa: *const core::ffi::c_void) -> *mut core::ffi::c_void;
-            fn ConnectNamedPipe(h: *mut core::ffi::c_void, overlapped: *mut core::ffi::c_void) -> i32;
-            fn DisconnectNamedPipe(h: *mut core::ffi::c_void) -> i32;
-            fn ReadFile(h: *mut core::ffi::c_void, buf: *mut u8, n: u32, read: *mut u32, overlapped: *mut core::ffi::c_void) -> i32;
-            fn WriteFile(h: *mut core::ffi::c_void, buf: *const u8, n: u32, written: *mut u32, overlapped: *mut core::ffi::c_void) -> i32;
+            fn ConnectNamedPipe(h: isize, overlapped: *const core::ffi::c_void) -> i32;
         }
+        static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
         let pipe_path = format!(
-            r"\\.\pipe\pa-qa-panels-{}-{}",
+            r"\\.\pipe\pa-qa-panels-{}-{}-{}",
             std::process::id(),
+            seq,
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         );
         let received = Arc::new(Mutex::new(Vec::new()));
@@ -178,10 +161,9 @@ impl FakePipeDaemon {
         let path_t = pipe_path.clone();
 
         let join = std::thread::spawn(move || {
-            let mut wide: Vec<u16> = path_t.encode_utf16().collect();
-            wide.push(0);
-            unsafe {
-                let handle = CreateNamedPipeW(
+            let wide: Vec<u16> = path_t.encode_utf16().chain(std::iter::once(0)).collect();
+            let handle = unsafe {
+                CreateNamedPipeW(
                     wide.as_ptr(),
                     0x00000003, // PIPE_ACCESS_DUPLEX
                     0x00000001, // PIPE_NOWAIT (byte mode = 0)
@@ -190,28 +172,29 @@ impl FakePipeDaemon {
                     65536,
                     1000,
                     std::ptr::null(),
-                );
-                if (handle as isize) == (INVALID_HANDLE_VALUE as isize) { return; }
-                let mut connected = false;
-                let mut pending = Vec::<u8>::new();
-                let mut buf = [0u8; 16384];
-                while !stop_t.load(std::sync::atomic::Ordering::Relaxed) {
-                    if !connected {
-                        let ok = ConnectNamedPipe(handle, std::ptr::null_mut());
-                        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                        if ok != 0 || err == 535 {
-                            connected = true;
-                        } else if err == 536 {
-                            std::thread::sleep(Duration::from_millis(2));
-                            continue;
-                        } else {
-                            break;
-                        }
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE { return; }
+            let mut file = unsafe { std::fs::File::from_raw_handle(handle as *mut core::ffi::c_void) };
+            let mut connected = false;
+            let mut pending = Vec::<u8>::new();
+            let mut buf = [0u8; 16384];
+            'serve: while !stop_t.load(Ordering::Acquire) {
+                if !connected {
+                    let ok = unsafe { ConnectNamedPipe(handle, std::ptr::null()) };
+                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    if ok != 0 || err == 535 {
+                        connected = true;
+                    } else if err == 536 {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    } else {
+                        break;
                     }
-                    let mut n: u32 = 0;
-                    let ok = ReadFile(handle, buf.as_mut_ptr(), buf.len() as u32, &mut n, std::ptr::null_mut());
-                    if ok != 0 && n > 0 {
-                        pending.extend_from_slice(&buf[..n as usize]);
+                }
+                if let Ok(n) = file.read(&mut buf) {
+                    if n > 0 {
+                        pending.extend_from_slice(&buf[..n]);
                         while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
                             let line: Vec<u8> = pending.drain(..=pos).collect();
                             if line.iter().all(|b| b.is_ascii_whitespace()) { continue; }
@@ -220,29 +203,36 @@ impl FakePipeDaemon {
                             }
                         }
                     }
-                    // Flush pending responses queued by the test.
-                    let batch: Vec<String> = {
-                        let mut ob = outbox_t.lock().unwrap();
-                        if ob.is_empty() { Vec::new() } else { std::mem::take(&mut *ob) }
-                    };
-                    for line in batch {
-                        let mut bytes = line.into_bytes();
-                        bytes.push(b'\n');
-                        let mut written_total = 0usize;
-                        while written_total < bytes.len() {
-                            let mut w: u32 = 0;
-                            let ok = WriteFile(handle, bytes.as_ptr().add(written_total), (bytes.len() - written_total) as u32, &mut w, std::ptr::null_mut());
-                            if ok != 0 && w > 0 {
-                                written_total += w as usize;
-                            } else {
+                }
+                // Flush pending responses queued by the test.
+                let batch: Vec<String> = {
+                    let mut ob = outbox_t.lock().unwrap();
+                    if ob.is_empty() { Vec::new() } else { std::mem::take(&mut *ob) }
+                };
+                for line in batch {
+                    let mut bytes = line.into_bytes();
+                    bytes.push(b'\n');
+                    let mut written_total = 0usize;
+                    while written_total < bytes.len() {
+                        if stop_t.load(Ordering::Acquire) { break 'serve; }
+                        match file.write(&bytes[written_total..]) {
+                            Ok(w) if w > 0 => written_total += w,
+                            Ok(_) => std::thread::sleep(Duration::from_millis(2)),
+                            Err(e) => {
+                                if matches!(e.raw_os_error(), Some(109) | Some(233)) {
+                                    break 'serve;
+                                }
                                 std::thread::sleep(Duration::from_millis(2));
                             }
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(2));
                 }
-                let _ = DisconnectNamedPipe(handle);
-                let _ = CloseHandle(handle as isize);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let raw = file.into_raw_handle() as isize;
+            unsafe {
+                let _ = DisconnectNamedPipe(raw);
+                let _ = CloseHandle(raw);
             }
         });
         Self { received, outbox, stop, join: Some(join), pipe_path }
@@ -255,10 +245,6 @@ impl FakePipeDaemon {
         if let Ok(mut slot) = ctrl.client.lock() { *slot = Some(client); }
         app.bridge = Some(ctrl);
         app.bridge_connected = true;
-    }
-
-    fn all(&self) -> Vec<Value> {
-        self.received.lock().unwrap().clone()
     }
 
     fn by_method(&self, method: &str) -> Vec<Value> {
@@ -299,7 +285,7 @@ impl FakePipeDaemon {
 
 impl Drop for FakePipeDaemon {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
         if let Some(h) = self.join.take() { let _ = h.join(); }
     }
 }
@@ -407,26 +393,6 @@ fn qa_inspect_detail_rich_value_tree_table_switch_no_panic(cx: &mut TestAppConte
 // ---------------------------------------------------------------------------
 // 2. Settings (7 tabs, language switch, model optimistic/rollback, daemons, appearance, cursor/esc)
 // ---------------------------------------------------------------------------
-
-fn click_leftmost_text(wcx: &mut gpui_kit::VisualTestContext, label: &str) -> bool {
-    let bounds: Option<gpui_kit::Bounds<gpui_kit::Pixels>> = wcx.update(|w, _| {
-        gpui_kit::base::test_support::texts(w)
-            .into_iter()
-            .filter(|t| t.visible() && t.text() == label)
-            .map(|t| t.bounds())
-            .min_by(|a, b| f32::from(a.origin.x).partial_cmp(&f32::from(b.origin.x)).unwrap_or(std::cmp::Ordering::Equal))
-    });
-    if let Some(b) = bounds {
-        wcx.simulate_click(b.center(), Modifiers::default());
-        true
-    } else {
-        false
-    }
-}
-
-fn text_present(wcx: &mut gpui_kit::VisualTestContext, label: &str) -> bool {
-    wcx.update(|w, _| gpui_kit::base::test_support::texts(w).into_iter().any(|t| t.text() == label))
-}
 
 fn open_settings_on(app: &Entity<PrimeAgentApp>, wcx: &mut gpui_kit::VisualTestContext, tab: usize) {
     crate::components::verbosity_pill::set_verbosity_menu_open(false);
@@ -619,22 +585,12 @@ fn qa_settings_cursor_arrow_backdrop_click_and_esc_preserves_pane_zoom(cx: &mut 
 
 #[gpui_kit::test]
 fn qa_command_palette_open_filter_navigate_enter_and_esc(cx: &mut TestAppContext) {
-    let (app, wcx) = mount_app(cx, vec![fixture_session("palette-agent-a", "C:/qa")], None);
+    let (_app, wcx) = mount_app(cx, vec![fixture_session("palette-agent-a", "C:/qa")], None);
     command_palette::set_command_palette_open(true);
     assert!(command_palette::command_palette_is_open(), "palette opens");
     redraw(wcx);
     command_palette::set_command_palette_open(false);
     assert!(!command_palette::command_palette_is_open(), "palette closes");
-}
-
-
-fn palette_footer_txt(wcx: &mut gpui_kit::VisualTestContext) -> String {
-    wcx.update(|w, _| {
-        gpui_kit::base::test_support::texts(w).into_iter()
-            .map(|t| t.text().to_string())
-            .find(|t| t.contains('/') && t.split('/').next().map(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit())).unwrap_or(false) && t.len() < 16)
-            .unwrap_or_default()
-    })
 }
 
 #[gpui_kit::test]
