@@ -1,6 +1,16 @@
 import { randomUUID } from "node:crypto";
+import {
+	chmodSync,
+	lstatSync,
+	mkdirSync,
+	readFileSync,
+	realpathSync,
+	renameSync,
+	statSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
-import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,19 +24,272 @@ import {
 	validateUnixSocketPathLength,
 } from "./desktop-paths.js";
 import { GuiCommandRelay, GuiCommandRelayError } from "./gui-command-relay.js";
-import {
-	BridgeError,
-	isRecord,
-	toErrorBody,
-	type RpcEvent,
-	type RpcRequest,
-	type RpcResponse,
-} from "./protocol.js";
+import { BridgeError, isRecord, type RpcEvent, type RpcRequest, type RpcResponse, toErrorBody } from "./protocol.js";
 
 export interface GuiHostServerOptions {
 	pipePath?: string;
 	bridge?: DaemonBridge;
 	defaultTimeoutMs?: number;
+	maxStreamFrames?: number;
+	maxStreamBytes?: number;
+}
+
+export const DEFAULT_MAX_STREAM_FRAMES = 128;
+export const DEFAULT_MAX_STREAM_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_STREAM_BATCH_LIMIT = 8;
+
+export interface ClientWriteQueueOptions {
+	maxStreamFrames?: number;
+	maxStreamBytes?: number;
+	streamBatchLimit?: number;
+}
+
+export interface WriteQueueSocket {
+	readonly destroyed: boolean;
+	write(chunk: string, encoding: BufferEncoding, cb?: (err?: Error | null) => void): boolean;
+	once(event: string, listener: (...args: any[]) => void): unknown;
+	off(event: string, listener: (...args: any[]) => void): unknown;
+}
+
+export type OutboundEventClassification =
+	| { priority: "priority" }
+	| { priority: "stream"; streamKind: string; coalesceKey?: string };
+
+interface QueuedStreamFrame {
+	text: string;
+	bytes: number;
+	streamKind?: string;
+	coalesceKey?: string;
+}
+
+export function classifyOutboundEvent(event: RpcEvent): OutboundEventClassification {
+	if (event.event === "tool_execution_update") {
+		const data = isRecord(event.data) ? event.data : undefined;
+		const sid = event.sessionId ?? (typeof data?.activeSessionId === "string" ? data.activeSessionId : "");
+		const tcId = typeof data?.toolCallId === "string" ? data.toolCallId : "";
+		return {
+			priority: "stream",
+			streamKind: "tool_execution_update",
+			coalesceKey: tcId ? `${sid}:${tcId}` : sid || undefined,
+		};
+	}
+	if (event.event === "user_python_output") {
+		return { priority: "stream", streamKind: "user_python_output" };
+	}
+	if (event.event === "session.event") {
+		const data = isRecord(event.data) ? event.data : undefined;
+		const inner = data && data.type === "session_event" && isRecord(data.event) ? data.event : data;
+		const innerType = inner && typeof inner.type === "string" ? inner.type : undefined;
+		if (innerType === "tool_execution_update") {
+			const sid = event.sessionId ?? (typeof data?.activeSessionId === "string" ? data.activeSessionId : "");
+			const tcId = typeof inner?.toolCallId === "string" ? inner.toolCallId : "";
+			return {
+				priority: "stream",
+				streamKind: "tool_execution_update",
+				coalesceKey: tcId ? `${sid}:${tcId}` : sid || undefined,
+			};
+		}
+		if (innerType === "user_python_output") {
+			return { priority: "stream", streamKind: "user_python_output" };
+		}
+		if (innerType === "message_update") {
+			const ame = isRecord(inner?.assistantMessageEvent) ? inner.assistantMessageEvent : undefined;
+			const ameType = typeof ame?.type === "string" ? ame.type : undefined;
+			if ((ameType && ameType.endsWith("_delta")) || (!ameType && typeof inner?.delta === "string")) {
+				return { priority: "stream", streamKind: "message_update" };
+			}
+		}
+	}
+	return { priority: "priority" };
+}
+
+/**
+ * Bounded per-client outbound frame writer with two priority tiers:
+ * - Priority queue: RPC responses, relay commands, and critical lifecycle events.
+ *   Always drains ahead of streaming frames so control operations (e.g. agent.abort)
+ *   are never starved behind high-volume tool output.
+ * - Streaming queue: ephemeral delta frames (`tool_execution_update`, `user_python_output`,
+ *   message delta chunks). Capped by frame count and total queued bytes; when full, older
+ *   ephemeral `tool_execution_update` frames are dropped first.
+ */
+export class ClientWriteQueue {
+	private readonly socket: WriteQueueSocket;
+	private readonly maxStreamFrames: number;
+	private readonly maxStreamBytes: number;
+	private readonly streamBatchLimit: number;
+	private readonly priorityQueue: string[] = [];
+	private readonly streamQueue: QueuedStreamFrame[] = [];
+	private streamBytes = 0;
+	private droppedStreamFrames = 0;
+	private closed = false;
+	private draining = false;
+	private waitingForDrain = false;
+	private yieldTimer: NodeJS.Immediate | undefined;
+
+	private readonly onDrain = (): void => {
+		this.waitingForDrain = false;
+		this.pump();
+	};
+
+	private readonly onSocketClosed = (): void => {
+		this.close();
+	};
+
+	constructor(socket: WriteQueueSocket, options: ClientWriteQueueOptions = {}) {
+		this.socket = socket;
+		this.maxStreamFrames = Math.max(1, options.maxStreamFrames ?? DEFAULT_MAX_STREAM_FRAMES);
+		this.maxStreamBytes = Math.max(1, options.maxStreamBytes ?? DEFAULT_MAX_STREAM_BYTES);
+		this.streamBatchLimit = Math.max(1, options.streamBatchLimit ?? DEFAULT_STREAM_BATCH_LIMIT);
+		this.socket.once("close", this.onSocketClosed);
+		this.socket.once("error", this.onSocketClosed);
+	}
+
+	enqueuePriority(text: string): void {
+		if (this.closed || this.socket.destroyed) return;
+		this.priorityQueue.push(text);
+		if (this.yieldTimer !== undefined) {
+			clearImmediate(this.yieldTimer);
+			this.yieldTimer = undefined;
+		}
+		this.pump();
+	}
+
+	enqueueStream(text: string, meta?: { streamKind?: string; coalesceKey?: string }): void {
+		if (this.closed || this.socket.destroyed) return;
+		const bytes = Buffer.byteLength(text, "utf8");
+		if (bytes > this.maxStreamBytes) {
+			this.droppedStreamFrames++;
+			return;
+		}
+		while (
+			this.streamQueue.length > 0 &&
+			(this.streamQueue.length >= this.maxStreamFrames || this.streamBytes + bytes > this.maxStreamBytes)
+		) {
+			this.evictOneStreamFrame(meta?.coalesceKey);
+		}
+		if (this.streamQueue.length >= this.maxStreamFrames || this.streamBytes + bytes > this.maxStreamBytes) {
+			this.droppedStreamFrames++;
+			return;
+		}
+		this.streamQueue.push({
+			text,
+			bytes,
+			streamKind: meta?.streamKind,
+			coalesceKey: meta?.coalesceKey,
+		});
+		this.streamBytes += bytes;
+		this.pump();
+	}
+
+	getStats(): {
+		priorityFrames: number;
+		streamFrames: number;
+		streamBytes: number;
+		droppedStreamFrames: number;
+		waitingForDrain: boolean;
+	} {
+		return {
+			priorityFrames: this.priorityQueue.length,
+			streamFrames: this.streamQueue.length,
+			streamBytes: this.streamBytes,
+			droppedStreamFrames: this.droppedStreamFrames,
+			waitingForDrain: this.waitingForDrain,
+		};
+	}
+
+	close(): void {
+		if (this.closed) return;
+		this.closed = true;
+		if (this.yieldTimer !== undefined) {
+			clearImmediate(this.yieldTimer);
+			this.yieldTimer = undefined;
+		}
+		if (this.waitingForDrain) {
+			this.waitingForDrain = false;
+			this.socket.off("drain", this.onDrain);
+		}
+		this.socket.off("close", this.onSocketClosed);
+		this.socket.off("error", this.onSocketClosed);
+		this.priorityQueue.length = 0;
+		this.streamQueue.length = 0;
+		this.streamBytes = 0;
+	}
+
+	private evictOneStreamFrame(preferredCoalesceKey?: string): void {
+		let evictIdx = -1;
+		if (preferredCoalesceKey) {
+			evictIdx = this.streamQueue.findIndex(
+				(f) => f.streamKind === "tool_execution_update" && f.coalesceKey === preferredCoalesceKey,
+			);
+		}
+		if (evictIdx === -1) {
+			evictIdx = this.streamQueue.findIndex((f) => f.streamKind === "tool_execution_update");
+		}
+		if (evictIdx === -1) {
+			evictIdx = 0;
+		}
+		const [removed] = this.streamQueue.splice(evictIdx, 1);
+		if (removed) {
+			this.streamBytes = Math.max(0, this.streamBytes - removed.bytes);
+			this.droppedStreamFrames++;
+		}
+	}
+
+	private writeChunk(text: string): boolean {
+		try {
+			return this.socket.write(text, "utf8");
+		} catch {
+			this.close();
+			return false;
+		}
+	}
+
+	private pump(): void {
+		if (this.draining || this.waitingForDrain || this.closed || this.socket.destroyed) return;
+		if (this.yieldTimer !== undefined) {
+			clearImmediate(this.yieldTimer);
+			this.yieldTimer = undefined;
+		}
+		this.draining = true;
+		try {
+			let streamWritten = 0;
+			while (!this.closed && !this.socket.destroyed) {
+				if (this.priorityQueue.length > 0) {
+					const text = this.priorityQueue.shift()!;
+					const ok = this.writeChunk(text);
+					if (this.closed) break;
+					if (!ok) {
+						this.waitingForDrain = true;
+						this.socket.once("drain", this.onDrain);
+						break;
+					}
+					continue;
+				}
+				if (this.streamQueue.length === 0) {
+					break;
+				}
+				if (streamWritten >= this.streamBatchLimit) {
+					this.yieldTimer = setImmediate(() => {
+						this.yieldTimer = undefined;
+						this.pump();
+					});
+					break;
+				}
+				const frame = this.streamQueue.shift()!;
+				this.streamBytes = Math.max(0, this.streamBytes - frame.bytes);
+				streamWritten++;
+				const ok = this.writeChunk(frame.text);
+				if (this.closed) break;
+				if (!ok) {
+					this.waitingForDrain = true;
+					this.socket.once("drain", this.onDrain);
+					break;
+				}
+			}
+		} finally {
+			this.draining = false;
+		}
+	}
 }
 
 interface ClientConnection {
@@ -35,7 +298,7 @@ interface ClientConnection {
 	decoder: StringDecoder;
 	buffer: string;
 	discardingOversizedLine: boolean;
-	writeChain: Promise<void>;
+	writer: ClientWriteQueue;
 	closed: boolean;
 	isDesktop: boolean;
 	inFlightIds: Set<string>;
@@ -102,12 +365,19 @@ function writePipeFileAtomic(pipeFile: string, endpoint: string): void {
 		}
 		renameSync(tmp, pipeFile);
 	} catch (err) {
-		try { unlinkSync(tmp); } catch { /* ignore */ }
+		try {
+			unlinkSync(tmp);
+		} catch {
+			/* ignore */
+		}
 		throw err;
 	}
 }
 
-async function probeUnixSocket(socketPath: string, timeoutMs = SOCKET_PROBE_TIMEOUT_MS): Promise<"missing" | "stale" | "alive"> {
+async function probeUnixSocket(
+	socketPath: string,
+	timeoutMs = SOCKET_PROBE_TIMEOUT_MS,
+): Promise<"missing" | "stale" | "alive"> {
 	let st: ReturnType<typeof lstatSync>;
 	try {
 		st = lstatSync(socketPath);
@@ -152,6 +422,7 @@ export class GuiHostServer {
 	private readonly server: Server;
 	private readonly clients = new Set<ClientConnection>();
 	private readonly defaultTimeoutMs: number;
+	private readonly writeQueueOptions: ClientWriteQueueOptions;
 	readonly relay = new GuiCommandRelay();
 	private listeningPromise: Promise<void> | undefined;
 	private boundSocketIdentity: { dev: number; ino: number } | undefined;
@@ -163,6 +434,10 @@ export class GuiHostServer {
 		this.bridge = options.bridge ?? new DaemonBridge();
 		const rawTimeout = options.defaultTimeoutMs ?? Number(process.env.PA_GUI_REQUEST_TIMEOUT_MS || 60_000);
 		this.defaultTimeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 60_000;
+		this.writeQueueOptions = {
+			...(options.maxStreamFrames !== undefined ? { maxStreamFrames: options.maxStreamFrames } : {}),
+			...(options.maxStreamBytes !== undefined ? { maxStreamBytes: options.maxStreamBytes } : {}),
+		};
 		this.bridge.setEventSink((event) => this.broadcastEvent(event));
 		this.server = createServer((socket) => this.acceptClient(socket));
 		this.server.on("error", (error) => {
@@ -186,7 +461,9 @@ export class GuiHostServer {
 			ensurePrivateSocketDir(this.pipePath, process.platform);
 			const state = await probeUnixSocket(this.pipePath, SOCKET_PROBE_TIMEOUT_MS);
 			if (state === "alive") {
-				const err = new Error(`Another gui-host instance is already listening at ${this.pipePath}`) as NodeJS.ErrnoException;
+				const err = new Error(
+					`Another gui-host instance is already listening at ${this.pipePath}`,
+				) as NodeJS.ErrnoException;
 				err.code = "EADDRINUSE";
 				throw err;
 			}
@@ -237,17 +514,20 @@ export class GuiHostServer {
 
 	private acceptClient(socket: Socket): void {
 		socket.setNoDelay(true);
+		const writer = new ClientWriteQueue(socket, this.writeQueueOptions);
 		const client: ClientConnection = {
 			id: `conn-${randomUUID()}`,
 			socket,
 			decoder: new StringDecoder("utf8"),
 			buffer: "",
 			discardingOversizedLine: false,
-			writeChain: Promise.resolve(),
+			writer,
 			closed: false,
 			isDesktop: false,
 			inFlightIds: new Set<string>(),
-			writeLine: (text: string) => this.enqueueWrite(client, text),
+			writeLine: (text: string) => {
+				if (!client.closed) client.writer.enqueuePriority(text);
+			},
 		};
 		this.clients.add(client);
 		this.relay.registerConnection(client);
@@ -259,6 +539,7 @@ export class GuiHostServer {
 		const cleanup = () => {
 			if (client.closed) return;
 			client.closed = true;
+			client.writer.close();
 			this.relay.unregisterConnection(client.id);
 			const trailing = client.decoder.end();
 			if (trailing) client.buffer += trailing;
@@ -309,7 +590,10 @@ export class GuiHostServer {
 			this.sendResponse(client, {
 				id: "",
 				ok: false,
-				error: { code: "parse_error", message: `Invalid JSON line: ${error instanceof Error ? error.message : String(error)}` },
+				error: {
+					code: "parse_error",
+					message: `Invalid JSON line: ${error instanceof Error ? error.message : String(error)}`,
+				},
 			});
 			return;
 		}
@@ -376,9 +660,16 @@ export class GuiHostServer {
 			this.sendResponse(client, { id: req.id, ok: true, result: result ?? null });
 		} catch (error) {
 			// Preserve GuiCommandRelayError codes (e.g. desktop_not_connected, permission_denied).
-			if (error instanceof GuiCommandRelayError || (error instanceof Error && error.name === "GuiCommandRelayError")) {
+			if (
+				error instanceof GuiCommandRelayError ||
+				(error instanceof Error && error.name === "GuiCommandRelayError")
+			) {
 				const e = error as { code?: string; message?: string };
-				this.sendResponse(client, { id: req.id, ok: false, error: { code: e.code || "gui_relay_error", message: e.message || String(error) } });
+				this.sendResponse(client, {
+					id: req.id,
+					ok: false,
+					error: { code: e.code || "gui_relay_error", message: e.message || String(error) },
+				});
 			} else {
 				this.sendResponse(client, { id: req.id, ok: false, error: toErrorBody(error) });
 			}
@@ -389,7 +680,8 @@ export class GuiHostServer {
 	}
 
 	private sendResponse(client: ClientConnection, response: RpcResponse): void {
-		this.enqueueWrite(client, `${JSON.stringify(response)}\n`);
+		if (client.closed || client.socket.destroyed) return;
+		client.writer.enqueuePriority(`${JSON.stringify(response)}\n`);
 	}
 
 	private broadcastEvent(event: RpcEvent): void {
@@ -397,38 +689,23 @@ export class GuiHostServer {
 		try {
 			line = `${JSON.stringify(event)}\n`;
 		} catch (error) {
-			process.stderr.write(`[gui-host] failed to serialize event "${event.event}": ${error instanceof Error ? error.message : String(error)}\n`);
+			process.stderr.write(
+				`[gui-host] failed to serialize event "${event.event}": ${error instanceof Error ? error.message : String(error)}\n`,
+			);
 			return;
 		}
+		const classification = classifyOutboundEvent(event);
 		for (const client of this.clients) {
-			this.enqueueWrite(client, line);
-		}
-	}
-
-	private enqueueWrite(client: ClientConnection, text: string): void {
-		if (client.closed || client.socket.destroyed) return;
-		client.writeChain = client.writeChain
-			.then(() => {
-				if (client.closed || client.socket.destroyed) return;
-				return new Promise<void>((res) => {
-					let settled = false;
-					const done = () => {
-						if (settled) return;
-						settled = true;
-						client.socket.off("close", done);
-						client.socket.off("error", done);
-						res();
-					};
-					client.socket.once("close", done);
-					client.socket.once("error", done);
-					try {
-						client.socket.write(text, "utf8", done);
-					} catch {
-						done();
-					}
+			if (client.closed || client.socket.destroyed) continue;
+			if (classification.priority === "priority") {
+				client.writer.enqueuePriority(line);
+			} else {
+				client.writer.enqueueStream(line, {
+					streamKind: classification.streamKind,
+					coalesceKey: classification.coalesceKey,
 				});
-			})
-			.catch(() => undefined);
+			}
+		}
 	}
 
 	/**
@@ -469,6 +746,7 @@ export class GuiHostServer {
 		for (const client of this.clients) {
 			this.relay.unregisterConnection(client.id);
 			client.closed = true;
+			client.writer.close();
 			client.socket.destroy();
 		}
 		this.clients.clear();
@@ -593,7 +871,11 @@ export function installParentExitWatchdog(options: ParentExitWatchdogOptions): (
 				stdin.off("end", onEndOrClose);
 				stdin.off("close", onEndOrClose);
 				stdin.off("error", onError);
-				try { stdin.pause(); } catch { /* ignore */ }
+				try {
+					stdin.pause();
+				} catch {
+					/* ignore */
+				}
 			};
 		}
 	}
@@ -632,7 +914,9 @@ export async function main(): Promise<void> {
 		onParentExit: () => shutdown(),
 	});
 	process.on("unhandledRejection", (reason) => {
-		process.stderr.write(`[gui-host] unhandled rejection: ${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}\n`);
+		process.stderr.write(
+			`[gui-host] unhandled rejection: ${reason instanceof Error ? (reason.stack ?? reason.message) : String(reason)}\n`,
+		);
 	});
 }
 
@@ -649,7 +933,9 @@ export function isDirectEntryModule(metaUrl: string, argv1: string | undefined):
 
 if (isDirectEntryModule(import.meta.url, process.argv[1])) {
 	void main().catch((error) => {
-		process.stderr.write(`[gui-host] fatal: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+		process.stderr.write(
+			`[gui-host] fatal: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`,
+		);
 		process.exit(1);
 	});
 }

@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
@@ -119,7 +119,7 @@ function waitForChildExit(child: ChildProcessWithoutNullStreams, timeoutMs: numb
 interface KernelFrame {
 	event: string;
 	id?: string | null;
-	[ key: string ]: unknown;
+	[key: string]: unknown;
 }
 
 export interface RawCellOutput {
@@ -290,11 +290,7 @@ export class DirectReplKernel {
 		return { python };
 	}
 
-	private async terminateChild(
-		child: ChildProcessWithoutNullStreams,
-		graceMs: number,
-		killMs: number,
-	): Promise<void> {
+	private async terminateChild(child: ChildProcessWithoutNullStreams, graceMs: number, killMs: number): Promise<void> {
 		try {
 			child.stdin.end();
 		} catch {
@@ -302,7 +298,11 @@ export class DirectReplKernel {
 		}
 		if (await waitForChildExit(child, graceMs)) return;
 		if (process.platform === "win32") {
-			try { child.kill(); } catch { /* ignore */ }
+			try {
+				child.kill();
+			} catch {
+				/* ignore */
+			}
 			await waitForChildExit(child, killMs);
 			return;
 		}
@@ -368,7 +368,9 @@ export class DirectReplKernel {
 			case "error": {
 				const ename = typeof frame.ename === "string" ? frame.ename : "Error";
 				const evalue = typeof frame.evalue === "string" ? frame.evalue : "";
-				const tb = Array.isArray(frame.traceback) ? frame.traceback.filter((x): x is string => typeof x === "string").join("\n") : "";
+				const tb = Array.isArray(frame.traceback)
+					? frame.traceback.filter((x): x is string => typeof x === "string").join("\n")
+					: "";
 				cell.error = tb || `${ename}: ${evalue}`;
 				break;
 			}
@@ -529,11 +531,7 @@ export class DirectReplKernel {
 		} catch {
 			// Ignore shutdown write failures.
 		}
-		await this.terminateChild(
-			child,
-			this.options.shutdownGraceMs ?? 300,
-			this.options.shutdownKillMs ?? 1500,
-		);
+		await this.terminateChild(child, this.options.shutdownGraceMs ?? 300, this.options.shutdownKillMs ?? 1500);
 	}
 }
 
@@ -542,8 +540,255 @@ export class DirectReplKernel {
  * All snippets avoid mutating user variables and keep `_ih` untouched by using
  * exec() on a clean dict with a reserved helper name.
  */
+const BOUNDED_PREVIEW_PY = `
+    import itertools, math, reprlib
+    _pa_repr = reprlib.Repr()
+    _pa_repr.maxlevel = 2
+    _pa_repr.maxtuple = 4
+    _pa_repr.maxlist = 4
+    _pa_repr.maxarray = 4
+    _pa_repr.maxdict = 4
+    _pa_repr.maxset = 4
+    _pa_repr.maxfrozenset = 4
+    _pa_repr.maxdeque = 4
+    _pa_repr.maxstring = 120
+    _pa_repr.maxlong = 40
+    _pa_repr.maxother = 120
+    def _clamp_text(s, limit):
+        return s[:limit] + "..." if len(s) > limit else s
+    def _preview(v, limit=400, depth=0):
+        try:
+            if isinstance(v, str):
+                n = len(v)
+                if n > limit:
+                    s = repr(v[:limit])
+                    if len(s) > limit:
+                        s = s[:limit]
+                    return f"{s}... ({n} chars)"
+                return _clamp_text(repr(v), limit)
+            if isinstance(v, (bytes, bytearray, memoryview)):
+                n = len(v)
+                head = bytes(v[:64])
+                s = repr(head)
+                if n > 64:
+                    s = f"{s}... ({n} bytes)"
+                return _clamp_text(s, limit)
+            if v is None or isinstance(v, (bool, float)):
+                return repr(v)
+            if isinstance(v, int):
+                if v.bit_length() > 1000:
+                    return f"<int ~{v.bit_length()} bits>"
+                return repr(v)
+            if isinstance(v, (list, tuple)):
+                n = len(v)
+                if depth >= 2:
+                    return f"<{type(v).__name__} len={n}>"
+                max_items = 5 if depth == 0 else 3
+                item_lim = 80 if depth == 0 else 40
+                tail = f"... ({n} items)"
+                reserve = len(tail) + 6
+                parts = []
+                used = 2
+                for x in v[:max_items]:
+                    p = _preview(x, item_lim, depth + 1)
+                    if parts and used + len(p) + 2 + reserve > limit:
+                        break
+                    parts.append(p)
+                    used += len(p) + 2
+                if n > len(parts):
+                    parts.append(tail)
+                if isinstance(v, list):
+                    s = "[" + ", ".join(parts) + "]"
+                else:
+                    s = "(" + ", ".join(parts) + ("," if n == 1 else "") + ")"
+                return _clamp_text(s, limit)
+            if isinstance(v, (set, frozenset)):
+                n = len(v)
+                if depth >= 2:
+                    return f"<{type(v).__name__} len={n}>"
+                max_items = 5 if depth == 0 else 3
+                item_lim = 80 if depth == 0 else 40
+                tail = f"... ({n} items)"
+                reserve = len(tail) + 16
+                parts = []
+                used = 2
+                for x in itertools.islice(v, max_items):
+                    p = _preview(x, item_lim, depth + 1)
+                    if parts and used + len(p) + 2 + reserve > limit:
+                        break
+                    parts.append(p)
+                    used += len(p) + 2
+                if n > len(parts):
+                    parts.append(tail)
+                if n == 0:
+                    s = f"{type(v).__name__}()"
+                elif isinstance(v, set):
+                    s = "{" + ", ".join(parts) + "}"
+                else:
+                    s = "frozenset({" + ", ".join(parts) + "})"
+                return _clamp_text(s, limit)
+            if isinstance(v, dict):
+                n = len(v)
+                if depth >= 2:
+                    return f"<dict len={n}>"
+                max_items = 5 if depth == 0 else 3
+                item_lim = 60 if depth == 0 else 30
+                tail = f"... ({n} keys)"
+                reserve = len(tail) + 6
+                parts = []
+                used = 2
+                for k, val in itertools.islice(v.items(), max_items):
+                    p = f"{_preview(k, 40, depth + 1)}: {_preview(val, item_lim, depth + 1)}"
+                    if parts and used + len(p) + 2 + reserve > limit:
+                        break
+                    parts.append(p)
+                    used += len(p) + 2
+                if n > len(parts):
+                    parts.append(tail)
+                return _clamp_text("{" + ", ".join(parts) + "}", limit)
+            mod = getattr(type(v), "__module__", "") or ""
+            typ = type(v).__name__
+            if "PIL" in mod and "Image" in typ:
+                return _clamp_text(f"<{typ} size={getattr(v, 'size', None)} mode={getattr(v, 'mode', None)}>", limit)
+            if "matplotlib" in mod and "Figure" in typ:
+                return _clamp_text(f"<{typ}>", limit)
+            if (typ == "DataFrame" and ("pandas" in mod or hasattr(v, "iloc"))) or (
+                hasattr(v, "columns") and hasattr(v, "iloc") and hasattr(v, "shape")
+            ):
+                sh = getattr(v, "shape", None)
+                cols_obj = getattr(v, "columns", None)
+                col_names = []
+                total_cols = None
+                if cols_obj is not None:
+                    try:
+                        total_cols = len(cols_obj)
+                        col_names = [str(c)[:40] for c in list(cols_obj[:6])]
+                    except Exception:
+                        pass
+                extra = f", ... +{total_cols - len(col_names)} cols" if total_cols and total_cols > len(col_names) else ""
+                return _clamp_text(f"DataFrame(shape={sh}, columns={col_names}{extra})", limit)
+            if "pandas" in mod or "pyarrow" in mod:
+                sh = getattr(v, "shape", None)
+                dt = getattr(v, "dtype", None) or getattr(v, "type", None)
+                n = None
+                try:
+                    n = len(v)
+                except Exception:
+                    pass
+                head_parts = []
+                try:
+                    if hasattr(v, "iloc"):
+                        head_slice = list(v.iloc[:4])
+                    elif n is not None:
+                        head_slice = list(v[:4])
+                    else:
+                        head_slice = []
+                    head_parts = [_preview(x, 50, depth + 1) for x in head_slice]
+                except Exception:
+                    pass
+                info = [f"len={n}" if n is not None else f"shape={sh}"]
+                if dt is not None:
+                    info.append(f"dtype={dt}")
+                if head_parts:
+                    suffix = ", ..." if n is not None and n > len(head_parts) else ""
+                    info.append("head=[" + ", ".join(head_parts) + suffix + "]")
+                return _clamp_text(f"{typ}(" + ", ".join(info) + ")", limit)
+            sh = getattr(v, "shape", None)
+            dt = getattr(v, "dtype", None)
+            if sh is not None and dt is not None:
+                try:
+                    sh_t = tuple(int(x) for x in sh)
+                except Exception:
+                    sh_t = sh
+                return _clamp_text(f"{typ}(shape={sh_t}, dtype={dt})", limit)
+            if not isinstance(v, type) and hasattr(v, "__len__"):
+                try:
+                    n = len(v)
+                    if n > 100:
+                        tname = f"{mod}.{typ}" if mod and mod != "builtins" else typ
+                        return _clamp_text(f"<{tname} len={n}>", limit)
+                except Exception:
+                    pass
+            return _clamp_text(_pa_repr.repr(v), limit)
+        except Exception as e:
+            return _clamp_text(f"<repr error: {e}>", limit)
+    def _bounded_json_value(v, max_depth=4, max_items=200, max_str=4096, budget=None, depth=0):
+        if budget is None:
+            budget = [65536]
+        if budget[0] <= 0:
+            return "... [truncated]"
+        if v is None or isinstance(v, bool):
+            budget[0] -= 8
+            return v
+        if isinstance(v, int):
+            if v.bit_length() > 1000:
+                s = f"<int ~{v.bit_length()} bits>"
+                budget[0] -= len(s)
+                return s
+            budget[0] -= 16
+            return v
+        if isinstance(v, float):
+            if math.isnan(v) or math.isinf(v):
+                s = str(v)
+                budget[0] -= len(s)
+                return s
+            budget[0] -= 16
+            return v
+        if isinstance(v, str):
+            s = v[:max_str] + f"... ({len(v)} chars)" if len(v) > max_str else v
+            if len(s) > budget[0]:
+                take = max(64, budget[0])
+                s = s[:take] + "... [truncated]"
+            budget[0] -= len(s)
+            return s
+        if isinstance(v, (list, tuple)):
+            if depth >= max_depth:
+                s = _preview(v, 200)
+                budget[0] -= len(s)
+                return s
+            n = len(v)
+            limit_n = min(n, max_items)
+            out = []
+            for item in itertools.islice(v, limit_n):
+                if budget[0] <= 0:
+                    out.append(f"... [{n - len(out)} more items truncated]")
+                    break
+                out.append(_bounded_json_value(item, max_depth, max_items, max_str, budget, depth + 1))
+            if n > limit_n and budget[0] > 0:
+                out.append(f"... [{n - limit_n} more items]")
+                budget[0] -= 32
+            return out
+        if isinstance(v, dict):
+            if depth >= max_depth:
+                s = _preview(v, 200)
+                budget[0] -= len(s)
+                return s
+            n = len(v)
+            limit_n = min(n, max_items)
+            out = {}
+            taken = 0
+            for k, val in itertools.islice(v.items(), limit_n):
+                if budget[0] <= 0:
+                    out["..."] = f"[{n - taken} more keys truncated]"
+                    break
+                ks = k if isinstance(k, str) else _preview(k, 120)
+                if len(ks) > 200:
+                    ks = ks[:200] + "..."
+                budget[0] -= len(ks) + 4
+                out[ks] = _bounded_json_value(val, max_depth, max_items, max_str, budget, depth + 1)
+                taken += 1
+            if n > limit_n and budget[0] > 0:
+                out["..."] = f"[{n - limit_n} more keys]"
+                budget[0] -= 32
+            return out
+        s = _preview(v, 400)
+        budget[0] -= len(s)
+        return s
+`;
+
 const INSPECT_HELPERS_PY = `
     import base64, io, json
+${BOUNDED_PREVIEW_PY}
     def _shape(v):
         s = getattr(v, "shape", None)
         if s is not None:
@@ -565,14 +810,6 @@ const INSPECT_HELPERS_PY = `
         if isinstance(v, (int, float, bool, str, type(None))):
             return "scalar"
         return "other"
-    def _preview(v):
-        try:
-            s = repr(v)
-        except Exception as e:
-            s = f"<repr error: {e}>"
-        if len(s) > 400:
-            s = s[:400] + "..."
-        return s
 `;
 
 /**
@@ -718,18 +955,30 @@ ${INSPECT_HELPERS_PY}
                 _row = []
                 for _c in _r:
                     try:
-                        json.dumps(_c)
-                        _row.append(_c)
+                        if isinstance(_c, str) and len(_c) > 500:
+                            _row.append(_c[:500] + "...")
+                        elif _c is None or isinstance(_c, (bool, int, str)):
+                            _row.append(_c)
+                        elif isinstance(_c, float) and not (math.isnan(_c) or math.isinf(_c)):
+                            _row.append(_c)
+                        else:
+                            _row.append(_preview(_c, 200))
                     except Exception:
-                        _row.append(str(_c))
+                        _row.append("<unprintable>")
                 _rows.append(_row)
             _res["dataframe"] = {"columns": _cols, "rows": _rows, "rowCount": len(_rows), "colCount": len(_cols), "totalRows": _total_rows, "totalCols": _total_cols, "truncated": _total_rows > _max_rows or _total_cols > _max_cols}
         except Exception as _e:
             _res["dataframeError"] = str(_e)
     else:
         try:
-            json.dumps(_v)
-            _res["value"] = _v
+            if _v is None or isinstance(_v, (bool, int, float, str, list, tuple, dict)):
+                _bval = _bounded_json_value(_v)
+                if len(json.dumps(_bval, ensure_ascii=False)) <= 131072:
+                    _res["value"] = _bval
+                else:
+                    _res["value"] = _preview(_v, 2000)
+            else:
+                _res["value"] = _preview(_v)
         except Exception:
             _res["value"] = _preview(_v)
     return json.dumps(_res, ensure_ascii=False)
@@ -743,6 +992,7 @@ finally:
 
 const INSPECT_DETAIL_HELPERS_PY = `
     import base64, io, json
+${BOUNDED_PREVIEW_PY}
     def _size_label(v, kind):
         try:
             if kind == "dataframe":
@@ -764,10 +1014,109 @@ const INSPECT_DETAIL_HELPERS_PY = `
             if isinstance(v, (bytes, bytearray, memoryview)):
                 n = len(v)
                 return f"{n} B" if n < 1024 else (f"{n/1024:.1f} KB" if n < 1048576 else f"{n/1048576:.1f} MB")
-            s = repr(v)
+            if isinstance(v, str):
+                return f"{len(v)} chars"
+            s = _preview(v, 400)
             return f"{len(s)} chars"
         except Exception:
             return ""
+
+    def _detail_repr(v, max_chars=20000):
+        try:
+            if isinstance(v, str):
+                if len(v) > max_chars:
+                    s = repr(v[:max_chars])
+                    if len(s) > max_chars:
+                        s = s[:max_chars]
+                    return s + f"\\n... [truncated, {len(v)} chars total]"
+                s = repr(v)
+                return s[:max_chars] + "\\n... [truncated]" if len(s) > max_chars else s
+            if isinstance(v, (bytes, bytearray, memoryview)):
+                n = len(v)
+                if n > 4096:
+                    s = repr(bytes(v[:4096]))
+                    if len(s) > max_chars:
+                        s = s[:max_chars]
+                    return s + f"\\n... [truncated, {n} bytes total]"
+                s = repr(bytes(v))
+                return s[:max_chars] + "\\n... [truncated]" if len(s) > max_chars else s
+            if isinstance(v, (list, tuple)):
+                n = len(v)
+                parts = []
+                used = 2
+                for item in itertools.islice(v, 200):
+                    p = _preview(item, 400)
+                    parts.append(p)
+                    used += len(p) + 2
+                    if used >= max_chars:
+                        break
+                if n > len(parts):
+                    parts.append(f"... ({n - len(parts)} more items)")
+                if isinstance(v, list):
+                    s = "[" + ", ".join(parts) + "]"
+                else:
+                    s = "(" + ", ".join(parts) + ("," if n == 1 else "") + ")"
+                return s[:max_chars] + "\\n... [truncated]" if len(s) > max_chars else s
+            if isinstance(v, (set, frozenset)):
+                n = len(v)
+                parts = []
+                used = 2
+                for item in itertools.islice(v, 200):
+                    p = _preview(item, 400)
+                    parts.append(p)
+                    used += len(p) + 2
+                    if used >= max_chars:
+                        break
+                if n > len(parts):
+                    parts.append(f"... ({n - len(parts)} more items)")
+                if n == 0:
+                    s = f"{type(v).__name__}()"
+                elif isinstance(v, set):
+                    s = "{" + ", ".join(parts) + "}"
+                else:
+                    s = "frozenset({" + ", ".join(parts) + "})"
+                return s[:max_chars] + "\\n... [truncated]" if len(s) > max_chars else s
+            if isinstance(v, dict):
+                n = len(v)
+                parts = []
+                used = 2
+                for k, val in itertools.islice(v.items(), 200):
+                    p = f"{_preview(k, 120)}: {_preview(val, 400)}"
+                    parts.append(p)
+                    used += len(p) + 2
+                    if used >= max_chars:
+                        break
+                if n > len(parts):
+                    parts.append(f"... ({n - len(parts)} more keys)")
+                s = "{" + ", ".join(parts) + "}"
+                return s[:max_chars] + "\\n... [truncated]" if len(s) > max_chars else s
+            mod = getattr(type(v), "__module__", "") or ""
+            typ = type(v).__name__
+            if (typ == "DataFrame" and ("pandas" in mod or hasattr(v, "iloc"))) or (
+                hasattr(v, "columns") and hasattr(v, "iloc") and hasattr(v, "shape")
+            ):
+                head = v.iloc[:50, :30] if hasattr(v, "iloc") else v.head(50)
+                s = repr(head)
+                return s[:max_chars] + "\\n... [truncated]" if len(s) > max_chars else s
+            if "pandas" in mod or "pyarrow" in mod:
+                if hasattr(v, "iloc"):
+                    s = repr(v.iloc[:50])
+                    return s[:max_chars] + "\\n... [truncated]" if len(s) > max_chars else s
+                return _preview(v, min(max_chars, 2000))
+            sh = getattr(v, "shape", None)
+            dt = getattr(v, "dtype", None)
+            if sh is not None and dt is not None:
+                return _preview(v, min(max_chars, 2000))
+            if not isinstance(v, type) and hasattr(v, "__len__"):
+                try:
+                    if len(v) > 200:
+                        return _preview(v, min(max_chars, 2000))
+                except Exception:
+                    pass
+            s = repr(v)
+            return s[:max_chars] + "\\n... [truncated]" if len(s) > max_chars else s
+        except Exception as e:
+            return f"<repr error: {e}>"
 
     def _is_df(v):
         try:
@@ -827,9 +1176,11 @@ const INSPECT_DETAIL_HELPERS_PY = `
         try:
             if c is None:
                 return ""
-            if isinstance(c, (str, int, float, bool)):
+            if isinstance(c, str):
+                return c[:500] + "..." if len(c) > 500 else c
+            if isinstance(c, (int, float, bool)):
                 return str(c)
-            s = str(c)
+            s = _preview(c, 500)
             return s if s else ""
         except Exception:
             return "<unprintable>"
@@ -838,12 +1189,7 @@ const INSPECT_DETAIL_HELPERS_PY = `
         mod = getattr(type(v), "__module__", "") or ""
         typ = type(v).__name__
         type_name = f"{mod}.{typ}" if mod and mod != "builtins" else typ
-        try:
-            full_repr = repr(v)
-        except Exception as e:
-            full_repr = f"<repr error: {e}>"
-        if len(full_repr) > 20000:
-            full_repr = full_repr[:20000] + "\\n... [truncated]"
+        full_repr = _detail_repr(v, 20000)
         is_img = _is_image(v, mod, typ)
         is_df = (not is_img) and _is_df(v)
         shape = None
@@ -911,13 +1257,19 @@ const INSPECT_DETAIL_HELPERS_PY = `
                 res["dataframe"] = res["table"]
                 html_str = v.to_html(max_rows=50, max_cols=30) if hasattr(v, "to_html") else None
                 if html_str:
-                    res["html"] = html_str
+                    res["html"] = html_str[:50000]
             except Exception as e:
                 res["tableError"] = str(e)
         else:
             try:
-                json.dumps(v)
-                res["value"] = v
+                if v is None or isinstance(v, (bool, int, float, str, list, tuple, dict)):
+                    _bval = _bounded_json_value(v)
+                    if len(json.dumps(_bval, ensure_ascii=False)) <= 131072:
+                        res["value"] = _bval
+                    else:
+                        res["value"] = full_repr[:2000]
+                else:
+                    res["value"] = full_repr[:2000]
             except Exception:
                 res["value"] = full_repr[:2000]
             if hasattr(v, "_repr_html_"):
@@ -929,6 +1281,23 @@ const INSPECT_DETAIL_HELPERS_PY = `
                     pass
         return res
 `;
+
+export function buildInspectPagedListCode(start: number, end: number): string {
+	return `import json as __pa_j
+def __pa_pg__():
+${BOUNDED_PREVIEW_PY}
+    _ns = dict(globals())
+    _keys = [k for k in sorted(_ns) if not k.startswith("_") and k not in ("In","Out","get_ipython","exit","quit","open","rlm","mcp","bash","asyncio")]
+    _items = []
+    for _k in _keys[${start}:${end}]:
+        _v = _ns[_k]
+        _mod = getattr(type(_v), "__module__", "") or ""
+        _typ = type(_v).__name__
+        _r = _preview(_v, 200)
+        _items.append({"name": _k, "type": f"{_mod}.{_typ}" if _mod and _mod != "builtins" else _typ, "reprPreview": _r})
+    return __pa_j.dumps({"total": len(_keys), "variables": _items}, ensure_ascii=False)
+print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
+}
 
 export function buildInspectVarDetailCode(name: string): string {
 	const nameLiteral = JSON.stringify(name);

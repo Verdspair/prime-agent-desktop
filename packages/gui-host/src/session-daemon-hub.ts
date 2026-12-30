@@ -1,11 +1,14 @@
 import { execFile } from "node:child_process";
-import { promises as fsp, existsSync } from "node:fs";
-import { dirname, basename, join, resolve } from "node:path";
+import { existsSync, promises as fsp } from "node:fs";
 import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { ensureInteractiveDaemonRunning } from "../../coding-agent/src/cli/daemon-launch.js";
+import { exportFromFile } from "../../coding-agent/src/core/export-html/index.js";
+import { loadEntriesFromFileAsync } from "../../coding-agent/src/core/session-manager.js";
 import { DaemonClient } from "../../coding-agent/src/modes/daemon/daemon-client.js";
 import { defaultDaemonSocketDir, defaultDaemonSocketPath } from "../../coding-agent/src/modes/daemon/daemon-socket.js";
-import { ensureInteractiveDaemonRunning } from "../../coding-agent/src/cli/daemon-launch.js";
+import type { BridgeDaemonClient } from "./daemon-bridge.js";
 import {
 	daemonEnvForSocket,
 	desktopAgentDirForSocket,
@@ -27,11 +30,8 @@ import {
 	resolveDesktopRuntimeDir,
 	validateUnixSocketPathLength,
 } from "./desktop-paths.js";
-import { loadEntriesFromFileAsync } from "../../coding-agent/src/core/session-manager.js";
-import { exportFromFile } from "../../coding-agent/src/core/export-html/index.js";
 import { BridgeError, isRecord, requireString } from "./protocol.js";
 import { readJsonRecord, setByDotPathSafe, withSettingsWriteLock, writeJsonAtomic } from "./settings-store.js";
-import type { BridgeDaemonClient } from "./daemon-bridge.js";
 
 export { normalizeSocketKey, resolveDesktopPrefsPath };
 export const DESKTOP_DAEMON_SOCKET = resolveDesktopDaemonSocket();
@@ -115,8 +115,14 @@ function shortTimeout<T>(promise: Promise<T>, ms: number, label: string): Promis
 		const timer = setTimeout(() => rejectP(new BridgeError("timeout", `${label} timed out after ${ms}ms`)), ms);
 		if (typeof timer.unref === "function") timer.unref();
 		promise.then(
-			(v) => { clearTimeout(timer); resolveP(v); },
-			(e) => { clearTimeout(timer); rejectP(e); },
+			(v) => {
+				clearTimeout(timer);
+				resolveP(v);
+			},
+			(e) => {
+				clearTimeout(timer);
+				rejectP(e);
+			},
 		);
 	});
 }
@@ -138,16 +144,18 @@ async function scanPosixSocketDirectory(dir: string): Promise<string[]> {
 	const found: string[] = [];
 	try {
 		const entries = await fsp.readdir(dir);
-		await Promise.all(entries.map(async (entry) => {
-			const full = join(dir, entry);
-			if (isBridgeEndpointSocket(full)) return;
-			try {
-				const st = await fsp.lstat(full);
-				if (st.isSocket()) found.push(full);
-			} catch {
-				// ignore disappearing/unreadable entry
-			}
-		}));
+		await Promise.all(
+			entries.map(async (entry) => {
+				const full = join(dir, entry);
+				if (isBridgeEndpointSocket(full)) return;
+				try {
+					const st = await fsp.lstat(full);
+					if (st.isSocket()) found.push(full);
+				} catch {
+					// ignore disappearing/unreadable entry
+				}
+			}),
+		);
 	} catch {
 		// directory does not exist or is unreadable
 	}
@@ -238,12 +246,18 @@ export class HubRpcManager {
 		return new DaemonClient(socketPath);
 	}
 
-	private async probeSocketReadOnly(socketPath: string, timeoutMs = 1200): Promise<Record<string, unknown> | undefined> {
+	private async probeSocketReadOnly(
+		socketPath: string,
+		timeoutMs = 1200,
+	): Promise<Record<string, unknown> | undefined> {
 		const client = this.createAdHocClient(socketPath);
 		try {
 			await client.connect(timeoutMs);
 			const listRes = await client.request({ type: "list" }, timeoutMs).catch(() => undefined);
-			const sessions = listRes?.success && isRecord(listRes.data) && Array.isArray(listRes.data.sessions) ? listRes.data.sessions : [];
+			const sessions =
+				listRes?.success && isRecord(listRes.data) && Array.isArray(listRes.data.sessions)
+					? listRes.data.sessions
+					: [];
 			const hello = client.hello as unknown as Record<string, unknown> | undefined;
 			const version = hello && (typeof hello.appVersion === "string" ? hello.appVersion : undefined);
 			const supervisorPid = hello && typeof hello.supervisorPid === "number" ? hello.supervisorPid : undefined;
@@ -256,7 +270,11 @@ export class HubRpcManager {
 		} catch {
 			return undefined;
 		} finally {
-			try { client.close(); } catch { /* ignore */ }
+			try {
+				client.close();
+			} catch {
+				/* ignore */
+			}
 		}
 	}
 
@@ -275,7 +293,11 @@ export class HubRpcManager {
 		}
 		// Discover POSIX Unix domain sockets asynchronously (never calling blocking spawnSync lsof/ss).
 		if (process.platform !== "win32") {
-			const extraSockets = await shortTimeout(discoverPosixCandidateSockets(), 2500, "discoverPosixCandidateSockets").catch(() => []);
+			const extraSockets = await shortTimeout(
+				discoverPosixCandidateSockets(),
+				2500,
+				"discoverPosixCandidateSockets",
+			).catch(() => []);
 			for (const sock of extraSockets) {
 				candidates.add(sock);
 			}
@@ -286,7 +308,10 @@ export class HubRpcManager {
 			if (!item) continue;
 			const sp = String(item.socketPath);
 			const k = normalizeSocketKey(sp);
-			byNorm.set(k, { ...item, source: normalizeSocketKey(sp) === normalizeSocketKey(activeSocket) ? "active" : "discovered" });
+			byNorm.set(k, {
+				...item,
+				source: normalizeSocketKey(sp) === normalizeSocketKey(activeSocket) ? "active" : "discovered",
+			});
 		}
 
 		const activeKey = normalizeSocketKey(activeSocket);
@@ -324,9 +349,10 @@ export class HubRpcManager {
 		// Verify target reachable before touching current primary connection.
 		let probe = await this.probeSocketReadOnly(socketPath, 2500);
 		if (!probe) {
-			const isPipeLike = process.platform === "win32"
-				? socketPath.toLowerCase().startsWith("\\\\.\\pipe\\")
-				: socketPath.startsWith("/");
+			const isPipeLike =
+				process.platform === "win32"
+					? socketPath.toLowerCase().startsWith("\\\\.\\pipe\\")
+					: socketPath.startsWith("/");
 			if (!isPipeLike) {
 				throw new BridgeError("daemon_unreachable", `Daemon is not running or unreachable at ${socketPath}`);
 			}
@@ -339,7 +365,8 @@ export class HubRpcManager {
 			const prevExecArgv = process.execArgv;
 			if (!process.env.PA_DAEMON_USE_CURRENT_ENTRY) {
 				const here = dirname(fileURLToPath(import.meta.url));
-				const cliEntry = process.env.PA_DAEMON_CLI_ENTRY || process.env.PA_CLI_ENTRY || resolveBundledCliEntry(here, process.env);
+				const cliEntry =
+					process.env.PA_DAEMON_CLI_ENTRY || process.env.PA_CLI_ENTRY || resolveBundledCliEntry(here, process.env);
 				if (cliEntry) {
 					process.argv[1] = cliEntry;
 					process.execArgv = [];
@@ -354,9 +381,16 @@ export class HubRpcManager {
 					validateUnixSocketPathLength(socketPath, process.platform);
 					ensurePrivateSocketDir(socketPath, process.platform);
 				}
-				await shortTimeout(ensureInteractiveDaemonRunning(socketPath, this.deps.getPrimaryCwd(), launchEnv), 25_000, `ensure daemon ${socketPath}`);
+				await shortTimeout(
+					ensureInteractiveDaemonRunning(socketPath, this.deps.getPrimaryCwd(), launchEnv),
+					25_000,
+					`ensure daemon ${socketPath}`,
+				);
 			} catch (err) {
-				throw new BridgeError("daemon_unreachable", `Daemon at ${socketPath} is not running and could not be started: ${err instanceof Error ? err.message : String(err)}`);
+				throw new BridgeError(
+					"daemon_unreachable",
+					`Daemon at ${socketPath} is not running and could not be started: ${err instanceof Error ? err.message : String(err)}`,
+				);
 			} finally {
 				process.argv[1] = prevArgv1 as string;
 				process.execArgv = prevExecArgv;
@@ -381,11 +415,13 @@ export class HubRpcManager {
 		let cwd: string | undefined;
 		try {
 			const listRes = await client.request({ type: "list" }, 10_000);
-			const active = listRes.success && isRecord(listRes.data) && Array.isArray(listRes.data.sessions)
-				? (listRes.data.sessions.filter(isRecord) as Record<string, unknown>[])
-				: [];
-			const preferredSummary = active.find((s) => s.runtimeKind !== "subagent" && typeof s.activeSessionId === "string")
-				?? active.find((s) => typeof s.activeSessionId === "string");
+			const active =
+				listRes.success && isRecord(listRes.data) && Array.isArray(listRes.data.sessions)
+					? (listRes.data.sessions.filter(isRecord) as Record<string, unknown>[])
+					: [];
+			const preferredSummary =
+				active.find((s) => s.runtimeKind !== "subagent" && typeof s.activeSessionId === "string") ??
+				active.find((s) => typeof s.activeSessionId === "string");
 			if (preferredSummary) {
 				if (typeof preferredSummary.cwd === "string" && preferredSummary.cwd) {
 					cwd = preferredSummary.cwd;
@@ -410,10 +446,19 @@ export class HubRpcManager {
 			}
 		}
 
-		this.deps.push("daemon.switched", { socketPath, previousSocket: prevSocket, activeSessionId, label: label || undefined });
+		this.deps.push("daemon.switched", {
+			socketPath,
+			previousSocket: prevSocket,
+			activeSessionId,
+			label: label || undefined,
+		});
 		this.deps.push("roster.update", { changed: [] });
 		if (activeSessionId) {
-			this.deps.push("daemon.ready", { activeSessionId, cwd: cwd ?? this.deps.getPrimaryCwd(), socketPath }, activeSessionId);
+			this.deps.push(
+				"daemon.ready",
+				{ activeSessionId, cwd: cwd ?? this.deps.getPrimaryCwd(), socketPath },
+				activeSessionId,
+			);
 		}
 		return { connected: true, socketPath, activeSessionId };
 	}
@@ -457,78 +502,107 @@ export class HubRpcManager {
 		const scope = typeof params.scope === "string" && params.scope.trim() ? params.scope.trim() : "all";
 		const explicitCwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : undefined;
 		const errors: Array<{ socketPath: string; error: string }> = [];
-		const perDaemon = await Promise.all(list.daemons.map(async (d) => {
-			const sp = String(d.socketPath);
-			const label = this.clientLabel(sp, prefs);
-			const isActiveDaemon = normalizeSocketKey(sp) === activeKey;
-			if (isActiveDaemon) {
+		const perDaemon = await Promise.all(
+			list.daemons.map(async (d) => {
+				const sp = String(d.socketPath);
+				const label = this.clientLabel(sp, prefs);
+				const isActiveDaemon = normalizeSocketKey(sp) === activeKey;
+				if (isActiveDaemon) {
+					const savedOut: Record<string, unknown>[] = [];
+					const activeOut: Record<string, unknown>[] = [];
+					try {
+						const saved = await this.sessionsSavedForSocket(
+							sp,
+							{ scope, ...(explicitCwd ? { cwd: explicitCwd } : {}) },
+							prefs,
+							{
+								forceDesktopFilter: false,
+								includeDaemons: false,
+							},
+						);
+						savedOut.push(...saved.sessions);
+						const active = (await this.sessionsListAnnotated({ daemonSocket: sp })) as {
+							sessions: Record<string, unknown>[];
+						};
+						activeOut.push(...active.sessions);
+					} catch (err) {
+						errors.push({ socketPath: sp, error: err instanceof Error ? err.message : String(err) });
+					}
+					return { isActiveDaemon, saved: savedOut, active: activeOut };
+				}
 				const savedOut: Record<string, unknown>[] = [];
 				const activeOut: Record<string, unknown>[] = [];
+				const client = this.createAdHocClient(sp);
 				try {
-					const saved = await this.sessionsSavedForSocket(sp, { scope, ...(explicitCwd ? { cwd: explicitCwd } : {}) }, prefs, {
-						forceDesktopFilter: false,
-						includeDaemons: false,
-					});
-					savedOut.push(...saved.sessions);
-					const active = (await this.sessionsListAnnotated({ daemonSocket: sp })) as { sessions: Record<string, unknown>[] };
-					activeOut.push(...active.sessions);
+					await client.connect(1500);
+					const otherIsoDir = desktopAgentDirForSocket(sp, process.env);
+					const otherIsoSessionDir = otherIsoDir ? desktopSessionDirForSocket(sp, process.env) : "";
+					const savedCmd: Record<string, unknown> = {
+						type: "list_saved_sessions",
+						scope,
+						cwd: explicitCwd || this.deps.getPrimaryCwd() || process.cwd(),
+						...(otherIsoSessionDir ? { sessionDir: otherIsoSessionDir } : {}),
+					};
+					const [lRes, sRes] = await Promise.all([
+						client.request({ type: "list" }, 3000).catch(() => undefined),
+						client.request(savedCmd as never, 3000).catch(() => undefined),
+					]);
+					const activeRaw =
+						lRes?.success && isRecord(lRes.data) && Array.isArray(lRes.data.sessions)
+							? lRes.data.sessions.filter(isRecord)
+							: [];
+					const activeArr = otherIsoDir
+						? filterSessionsForDesktopAgentDir(activeRaw, otherIsoDir, undefined, otherIsoSessionDir)
+						: activeRaw;
+					for (const s of activeArr) {
+						activeOut.push({
+							...s,
+							id: s.id ?? s.sessionId,
+							daemonSocket: sp,
+							daemonLabel: label,
+							isActive: true,
+							canDelete: true,
+						});
+					}
+					const savedRaw =
+						sRes?.success && isRecord(sRes.data) && Array.isArray(sRes.data.sessions)
+							? sRes.data.sessions.filter(isRecord)
+							: [];
+					const savedArr = otherIsoDir
+						? filterSessionsForDesktopAgentDir(savedRaw, otherIsoDir, undefined, otherIsoSessionDir)
+						: savedRaw;
+					for (const s of savedArr) {
+						const file =
+							typeof s.path === "string" ? s.path : typeof s.sessionFile === "string" ? s.sessionFile : "";
+						const { matched, entry } = this.activeMatchForFile(activeArr, file);
+						const sid = typeof s.id === "string" ? s.id : undefined;
+						const activeSid =
+							entry && typeof entry.activeSessionId === "string" ? entry.activeSessionId : undefined;
+						savedOut.push({
+							...s,
+							sessionFile: file,
+							sessionPath: file,
+							name: s.name ?? s.sessionName,
+							daemonSocket: sp,
+							daemonLabel: label,
+							isActive:
+								matched || (sid !== undefined && activeArr.some((a) => a.sessionId === sid || a.id === sid)),
+							...(activeSid ? { activeSessionId: activeSid } : {}),
+							canDelete: true,
+						});
+					}
 				} catch (err) {
 					errors.push({ socketPath: sp, error: err instanceof Error ? err.message : String(err) });
+				} finally {
+					try {
+						client.close();
+					} catch {
+						/* ignore */
+					}
 				}
 				return { isActiveDaemon, saved: savedOut, active: activeOut };
-			}
-			const savedOut: Record<string, unknown>[] = [];
-			const activeOut: Record<string, unknown>[] = [];
-			const client = this.createAdHocClient(sp);
-			try {
-				await client.connect(1500);
-				const otherIsoDir = desktopAgentDirForSocket(sp, process.env);
-				const otherIsoSessionDir = otherIsoDir ? desktopSessionDirForSocket(sp, process.env) : "";
-				const savedCmd: Record<string, unknown> = {
-					type: "list_saved_sessions",
-					scope,
-					cwd: explicitCwd || this.deps.getPrimaryCwd() || process.cwd(),
-					...(otherIsoSessionDir ? { sessionDir: otherIsoSessionDir } : {}),
-				};
-				const [lRes, sRes] = await Promise.all([
-					client.request({ type: "list" }, 3000).catch(() => undefined),
-					client.request(savedCmd as never, 3000).catch(() => undefined),
-				]);
-				const activeRaw = lRes?.success && isRecord(lRes.data) && Array.isArray(lRes.data.sessions) ? lRes.data.sessions.filter(isRecord) : [];
-				const activeArr = otherIsoDir
-					? filterSessionsForDesktopAgentDir(activeRaw, otherIsoDir, undefined, otherIsoSessionDir)
-					: activeRaw;
-				for (const s of activeArr) {
-					activeOut.push({ ...s, id: s.id ?? s.sessionId, daemonSocket: sp, daemonLabel: label, isActive: true, canDelete: true });
-				}
-				const savedRaw = sRes?.success && isRecord(sRes.data) && Array.isArray(sRes.data.sessions) ? sRes.data.sessions.filter(isRecord) : [];
-				const savedArr = otherIsoDir
-					? filterSessionsForDesktopAgentDir(savedRaw, otherIsoDir, undefined, otherIsoSessionDir)
-					: savedRaw;
-				for (const s of savedArr) {
-					const file = typeof s.path === "string" ? s.path : typeof s.sessionFile === "string" ? s.sessionFile : "";
-					const { matched, entry } = this.activeMatchForFile(activeArr, file);
-					const sid = typeof s.id === "string" ? s.id : undefined;
-					const activeSid = entry && typeof entry.activeSessionId === "string" ? entry.activeSessionId : undefined;
-					savedOut.push({
-						...s,
-						sessionFile: file,
-						sessionPath: file,
-						name: s.name ?? s.sessionName,
-						daemonSocket: sp,
-						daemonLabel: label,
-						isActive: matched || (sid !== undefined && activeArr.some((a) => a.sessionId === sid || a.id === sid)),
-						...(activeSid ? { activeSessionId: activeSid } : {}),
-						canDelete: true,
-					});
-				}
-			} catch (err) {
-				errors.push({ socketPath: sp, error: err instanceof Error ? err.message : String(err) });
-			} finally {
-				try { client.close(); } catch { /* ignore */ }
-			}
-			return { isActiveDaemon, saved: savedOut, active: activeOut };
-		}));
+			}),
+		);
 		// Place active-daemon entries first so downstream deduplication prefers the active daemon.
 		perDaemon.sort((a, b) => (a.isActiveDaemon === b.isActiveDaemon ? 0 : a.isActiveDaemon ? -1 : 1));
 		const allSaved: Record<string, unknown>[] = [];
@@ -540,7 +614,9 @@ export class HubRpcManager {
 		return { sessions: allSaved, activeSessions: allActive, daemons: list.daemons, errors };
 	}
 
-	private async clientForTargetSocket(daemonSocketParam?: string): Promise<{ client: BridgeDaemonClient; owned: boolean; socketPath: string }> {
+	private async clientForTargetSocket(
+		daemonSocketParam?: string,
+	): Promise<{ client: BridgeDaemonClient; owned: boolean; socketPath: string }> {
 		const currentSocket = this.deps.getSocketPath();
 		if (!daemonSocketParam || normalizeSocketKey(daemonSocketParam) === normalizeSocketKey(currentSocket)) {
 			await this.deps.ensureDaemon();
@@ -551,14 +627,19 @@ export class HubRpcManager {
 		try {
 			await client.connect(3000);
 		} catch (err) {
-			try { client.close(); } catch { /* ignore */ }
+			try {
+				client.close();
+			} catch {
+				/* ignore */
+			}
 			throw err;
 		}
 		return { client: client as unknown as BridgeDaemonClient, owned: true, socketPath: daemonSocketParam };
 	}
 
 	async sessionsListAnnotated(params: Record<string, unknown>): Promise<unknown> {
-		const spParam = typeof params.daemonSocket === "string" && params.daemonSocket.trim() ? params.daemonSocket.trim() : undefined;
+		const spParam =
+			typeof params.daemonSocket === "string" && params.daemonSocket.trim() ? params.daemonSocket.trim() : undefined;
 		const prefs = await readDesktopPrefs().catch(() => ({}) as DesktopPrefs);
 		const scopePref = this.resolveSessionFilterScope(params, prefs);
 		const { client, owned, socketPath } = await this.clientForTargetSocket(spParam);
@@ -572,7 +653,7 @@ export class HubRpcManager {
 			} else if (scopePref === "desktop_only") {
 				isoDir = desktopAgentDirForSocket(socketPath, process.env) || resolveDesktopAgentDir(process.env);
 				isoSessionDir = isoDir
-					? (desktopSessionDirForSocket(socketPath, process.env) || resolveIsolatedDesktopSessionDir(process.env))
+					? desktopSessionDirForSocket(socketPath, process.env) || resolveIsolatedDesktopSessionDir(process.env)
 					: "";
 			} else if (scopePref === "active_daemon") {
 				isoDir = desktopAgentDirForSocket(socketPath, process.env);
@@ -585,16 +666,39 @@ export class HubRpcManager {
 			const labelTarget = this.clientLabel(targetSocket, prefs);
 			return {
 				...(currentPrimarySid ? { activeSessionId: currentPrimarySid } : {}),
-				sessions: active.map((s) => ({
-					...s,
-					id: s.id ?? s.sessionId ?? s.activeSessionId,
-					sessionName: s.sessionName ?? s.name,
-					name: s.sessionName ?? s.name,
-					isActive: true,
-					canDelete: true,
-					daemonSocket: targetSocket,
-					daemonLabel: labelTarget,
-				})),
+				sessions: active.map((s) => {
+					const isRecovering =
+						s.workerState === "recovering" ||
+						s.statusLabel === "recovering" ||
+						s.status === "recovering" ||
+						s.lifecycle === "recovering";
+					const resolvedId = s.id ?? s.sessionId ?? s.activeSessionId;
+					return {
+						...s,
+						id: resolvedId,
+						...(s.activeSessionId !== undefined
+							? {}
+							: typeof resolvedId === "string" && resolvedId
+								? { activeSessionId: resolvedId }
+								: {}),
+						sessionName: s.sessionName ?? s.name,
+						name: s.sessionName ?? s.name,
+						...(isRecovering
+							? {
+									status: typeof s.status === "string" && s.status ? s.status : "recovering",
+									workerState:
+										typeof s.workerState === "string" && s.workerState ? s.workerState : "recovering",
+									statusLabel:
+										typeof s.statusLabel === "string" && s.statusLabel ? s.statusLabel : "recovering",
+									recovering: true,
+								}
+							: {}),
+						isActive: true,
+						canDelete: true,
+						daemonSocket: targetSocket,
+						daemonLabel: labelTarget,
+					};
+				}),
 			};
 		} finally {
 			if (owned) client.close();
@@ -629,10 +733,10 @@ export class HubRpcManager {
 			const explicitSessionDir =
 				typeof params.sessionDir === "string" && params.sessionDir.trim() ? params.sessionDir.trim() : undefined;
 			const isoDir = options.forceDesktopFilter
-				? (desktopAgentDirForSocket(socketPath, process.env) || resolveDesktopAgentDir(process.env))
+				? desktopAgentDirForSocket(socketPath, process.env) || resolveDesktopAgentDir(process.env)
 				: desktopAgentDirForSocket(socketPath, process.env);
 			const isoSessionDir = isoDir
-				? (desktopSessionDirForSocket(socketPath, process.env) || resolveIsolatedDesktopSessionDir(process.env))
+				? desktopSessionDirForSocket(socketPath, process.env) || resolveIsolatedDesktopSessionDir(process.env)
 				: "";
 			const targetSessionDir = explicitSessionDir || isoSessionDir || undefined;
 			const cmd: Record<string, unknown> = {
@@ -656,10 +760,22 @@ export class HubRpcManager {
 				? filterSessionsForDesktopAgentDir(list.filter(isRecord), isoDir, keep, isoSessionDir)
 				: list.filter(isRecord);
 			const annotated = keptList.map((item) => {
-				const file = typeof item.path === "string" ? item.path : typeof item.sessionFile === "string" ? item.sessionFile : "";
+				const file =
+					typeof item.path === "string" ? item.path : typeof item.sessionFile === "string" ? item.sessionFile : "";
 				const { matched, entry } = this.activeMatchForFile(active, file);
 				const sid = typeof item.id === "string" ? item.id : undefined;
-				const activeSid = entry && typeof entry.activeSessionId === "string" ? entry.activeSessionId : undefined;
+				const fallbackEntry =
+					!entry && sid !== undefined ? active.find((s) => s.sessionId === sid || s.id === sid) : undefined;
+				const activeEntry = entry ?? fallbackEntry;
+				const activeSid =
+					activeEntry && typeof activeEntry.activeSessionId === "string" ? activeEntry.activeSessionId : undefined;
+				const isRecovering = Boolean(
+					activeEntry &&
+						(activeEntry.workerState === "recovering" ||
+							activeEntry.statusLabel === "recovering" ||
+							activeEntry.status === "recovering" ||
+							activeEntry.lifecycle === "recovering"),
+				);
 				return {
 					...item,
 					sessionFile: file,
@@ -667,8 +783,19 @@ export class HubRpcManager {
 					name: item.name ?? item.sessionName,
 					daemonSocket: socketPath,
 					daemonLabel: label,
-					isActive: matched || (sid !== undefined && active.some((s) => s.sessionId === sid || s.id === sid)),
+					isActive: matched || Boolean(fallbackEntry),
 					...(activeSid ? { activeSessionId: activeSid } : {}),
+					...(activeEntry?.workerState ? { workerState: activeEntry.workerState } : {}),
+					...(activeEntry?.statusLabel ? { statusLabel: activeEntry.statusLabel } : {}),
+					...(isRecovering
+						? {
+								status:
+									typeof activeEntry?.status === "string" && activeEntry.status
+										? activeEntry.status
+										: "recovering",
+								recovering: true,
+							}
+						: {}),
 					canDelete: true,
 				};
 			});
@@ -683,7 +810,8 @@ export class HubRpcManager {
 	}
 
 	async sessionsSavedAnnotated(params: Record<string, unknown>): Promise<unknown> {
-		const spParam = typeof params.daemonSocket === "string" && params.daemonSocket.trim() ? params.daemonSocket.trim() : undefined;
+		const spParam =
+			typeof params.daemonSocket === "string" && params.daemonSocket.trim() ? params.daemonSocket.trim() : undefined;
 		const prefs = await readDesktopPrefs().catch(() => ({}) as DesktopPrefs);
 		const scopePref = this.resolveSessionFilterScope(params, prefs);
 		if (!spParam && scopePref === "all_daemons") {
@@ -691,7 +819,8 @@ export class HubRpcManager {
 			const deduped: Record<string, unknown>[] = [];
 			const seen = new Set<string>();
 			for (const item of conn.sessions) {
-				const file = typeof item.sessionFile === "string" ? item.sessionFile : typeof item.path === "string" ? item.path : "";
+				const file =
+					typeof item.sessionFile === "string" ? item.sessionFile : typeof item.path === "string" ? item.path : "";
 				const dedupKey = file
 					? `file:${canonicalFile(file)}`
 					: `id:${String(item.daemonSocket ?? "")}:${String(item.id ?? item.sessionId ?? "")}`;
@@ -713,7 +842,8 @@ export class HubRpcManager {
 			throw new BridgeError("session_not_found", `Session file does not exist: ${sessionPath}`);
 		}
 		const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
-		const daemonSocketParam = typeof params.daemonSocket === "string" && params.daemonSocket.trim() ? params.daemonSocket.trim() : undefined;
+		const daemonSocketParam =
+			typeof params.daemonSocket === "string" && params.daemonSocket.trim() ? params.daemonSocket.trim() : undefined;
 		const { client, owned, socketPath } = await this.clientForTargetSocket(daemonSocketParam);
 		try {
 			const label = this.clientLabel(socketPath, await readDesktopPrefs().catch(() => ({}) as DesktopPrefs));
@@ -728,10 +858,18 @@ export class HubRpcManager {
 			// Detach bridge-side views for this session first (never killing daemon).
 			const targetCanon = canonicalFile(sessionPath);
 			const idsToClose: Array<string | undefined> = [sessionId];
-			const toDetach: Array<{ key: string; sessionFile?: string; activeSessionId?: string; sessionId?: string; connection: { dispose(): Promise<void> } }> = [];
+			const toDetach: Array<{
+				key: string;
+				sessionFile?: string;
+				activeSessionId?: string;
+				sessionId?: string;
+				connection: { dispose(): Promise<void> };
+			}> = [];
 			for (const e of this.deps.entriesSnapshot()) {
-				if ((e.sessionFile && canonicalFile(e.sessionFile) === targetCanon) ||
-					(sessionId && (e.activeSessionId === sessionId || e.sessionId === sessionId || e.key === sessionId))) {
+				if (
+					(e.sessionFile && canonicalFile(e.sessionFile) === targetCanon) ||
+					(sessionId && (e.activeSessionId === sessionId || e.sessionId === sessionId || e.key === sessionId))
+				) {
 					toDetach.push(e);
 					idsToClose.push(e.activeSessionId, e.sessionId, e.key);
 				}
@@ -743,14 +881,18 @@ export class HubRpcManager {
 			this.deps.clearPrimaryIf(idsToClose);
 
 			// If session is active in daemon, close only that session worker (daemon process stays alive).
-			const targetActiveId = activeSummary && typeof activeSummary.activeSessionId === "string"
-				? activeSummary.activeSessionId
-				: undefined;
+			const targetActiveId =
+				activeSummary && typeof activeSummary.activeSessionId === "string"
+					? activeSummary.activeSessionId
+					: undefined;
 			if (targetActiveId) {
 				try {
 					await client.request({ type: "kill", activeSessionId: targetActiveId } as { type: string }, 15_000);
 				} catch (err) {
-					throw new BridgeError("session_active_delete_failed", `Could not stop active session before deletion: ${err instanceof Error ? err.message : String(err)}`);
+					throw new BridgeError(
+						"session_active_delete_failed",
+						`Could not stop active session before deletion: ${err instanceof Error ? err.message : String(err)}`,
+					);
 				}
 			}
 
@@ -760,10 +902,18 @@ export class HubRpcManager {
 			}
 			const data = isRecord(res.data) ? res.data : {};
 			if (data.ok === false) {
-				throw new BridgeError("delete_failed", typeof data.error === "string" ? data.error : "delete_saved_session failed");
+				throw new BridgeError(
+					"delete_failed",
+					typeof data.error === "string" ? data.error : "delete_saved_session failed",
+				);
 			}
 
-			this.deps.push("sessions.changed", { reason: "delete_saved", sessionPath, daemonSocket: socketPath, daemonLabel: label });
+			this.deps.push("sessions.changed", {
+				reason: "delete_saved",
+				sessionPath,
+				daemonSocket: socketPath,
+				daemonLabel: label,
+			});
 			this.deps.push("roster.update", { changed: [] });
 			return { deleted: true, sessionPath, daemonSocket: socketPath, daemonLabel: label, result: data };
 		} finally {
@@ -778,30 +928,42 @@ export class HubRpcManager {
 		if (!existsSync(sessionPath)) {
 			throw new BridgeError("session_not_found", `Session file does not exist: ${sessionPath}`);
 		}
-		let outputPath = typeof params.outputPath === "string" && params.outputPath.trim()
-			? resolve(params.outputPath.trim())
-			: "";
+		let outputPath =
+			typeof params.outputPath === "string" && params.outputPath.trim() ? resolve(params.outputPath.trim()) : "";
 		if (!outputPath) {
 			const base = basename(sessionPath).replace(/\.jsonl$/i, "");
-			outputPath = join(process.env.TEMP || process.env.TMPDIR || tmpdir() || dirname(sessionPath), `${base}-export-${Date.now()}.${format}`);
+			outputPath = join(
+				process.env.TEMP || process.env.TMPDIR || tmpdir() || dirname(sessionPath),
+				`${base}-export-${Date.now()}.${format}`,
+			);
 		}
 		await fsp.mkdir(dirname(outputPath), { recursive: true });
 
-		const daemonSocketParam = typeof params.daemonSocket === "string" && params.daemonSocket.trim() ? params.daemonSocket.trim() : undefined;
+		const daemonSocketParam =
+			typeof params.daemonSocket === "string" && params.daemonSocket.trim() ? params.daemonSocket.trim() : undefined;
 		let exportedViaDaemon = false;
 		try {
 			const { client, owned } = await this.clientForTargetSocket(daemonSocketParam);
 			try {
 				const active = await this.deps.listActiveSummaries(client);
 				const { matched, entry } = this.activeMatchForFile(active, sessionPath);
-				const activeSessionId = matched && entry && typeof entry.activeSessionId === "string" ? entry.activeSessionId : undefined;
+				const activeSessionId =
+					matched && entry && typeof entry.activeSessionId === "string" ? entry.activeSessionId : undefined;
 				if (activeSessionId) {
-					const res = await client.request({
-						type: format === "html" ? "export_html" : "export_jsonl",
-						activeSessionId,
-						outputPath,
-					} as { type: string }, 60_000);
-					if (res.success && isRecord(res.data) && typeof res.data.path === "string" && existsSync(res.data.path)) {
+					const res = await client.request(
+						{
+							type: format === "html" ? "export_html" : "export_jsonl",
+							activeSessionId,
+							outputPath,
+						} as { type: string },
+						60_000,
+					);
+					if (
+						res.success &&
+						isRecord(res.data) &&
+						typeof res.data.path === "string" &&
+						existsSync(res.data.path)
+					) {
 						outputPath = resolve(res.data.path);
 						exportedViaDaemon = true;
 					}
@@ -819,7 +981,9 @@ export class HubRpcManager {
 				outputPath = resolve(out);
 			} else {
 				const fileEntries = await loadEntriesFromFileAsync(sessionPath);
-				const header = fileEntries.find((e) => e.type === "session") as unknown as Record<string, unknown> | undefined;
+				const header = fileEntries.find((e) => e.type === "session") as unknown as
+					| Record<string, unknown>
+					| undefined;
 				if (!header) throw new BridgeError("invalid_session", `No session header found in ${sessionPath}`);
 				const byId = new Map<string, Record<string, unknown>>();
 				let leaf: Record<string, unknown> | undefined;
@@ -869,7 +1033,8 @@ export class HubRpcManager {
 	async sessionStatsDetail(params: Record<string, unknown>): Promise<Record<string, unknown>> {
 		const sessionPath = resolve(requireString(params.sessionPath, "sessionPath"));
 		const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
-		const daemonSocketParam = typeof params.daemonSocket === "string" && params.daemonSocket.trim() ? params.daemonSocket.trim() : undefined;
+		const daemonSocketParam =
+			typeof params.daemonSocket === "string" && params.daemonSocket.trim() ? params.daemonSocket.trim() : undefined;
 		const prefs = await readDesktopPrefs().catch(() => ({}) as DesktopPrefs);
 		const daemonSocket = daemonSocketParam || this.deps.getSocketPath();
 		const daemonLabel = this.clientLabel(daemonSocket, prefs);
@@ -950,7 +1115,9 @@ export class HubRpcManager {
 					activeSessionId = typeof entry.activeSessionId === "string" ? entry.activeSessionId : activeSessionId;
 					isStreaming = Boolean(entry.isStreaming ?? entry.activity === "streaming");
 					if (activeSessionId) {
-						const gsRes = await client.request({ type: "get_connection_state", activeSessionId } as { type: string }, 4000).catch(() => undefined);
+						const gsRes = await client
+							.request({ type: "get_connection_state", activeSessionId } as { type: string }, 4000)
+							.catch(() => undefined);
 						if (gsRes?.success && isRecord(gsRes.data)) {
 							const ds = gsRes.data;
 							isStreaming = Boolean(ds.isStreaming ?? isStreaming);
@@ -963,18 +1130,27 @@ export class HubRpcManager {
 								model = ds.model;
 							}
 						}
-						const statsRes = await client.request({ type: "get_session_stats", activeSessionId } as { type: string }, 4000).catch(() => undefined);
+						const statsRes = await client
+							.request({ type: "get_session_stats", activeSessionId } as { type: string }, 4000)
+							.catch(() => undefined);
 						if (statsRes?.success && isRecord(statsRes.data)) {
 							daemonStats = statsRes.data;
 							if (isRecord(daemonStats.tokens)) {
-								inputTokens = typeof daemonStats.tokens.input === "number" ? daemonStats.tokens.input : inputTokens;
-								outputTokens = typeof daemonStats.tokens.output === "number" ? daemonStats.tokens.output : outputTokens;
-								cacheRead = typeof daemonStats.tokens.cacheRead === "number" ? daemonStats.tokens.cacheRead : cacheRead;
-								cacheWrite = typeof daemonStats.tokens.cacheWrite === "number" ? daemonStats.tokens.cacheWrite : cacheWrite;
+								inputTokens =
+									typeof daemonStats.tokens.input === "number" ? daemonStats.tokens.input : inputTokens;
+								outputTokens =
+									typeof daemonStats.tokens.output === "number" ? daemonStats.tokens.output : outputTokens;
+								cacheRead =
+									typeof daemonStats.tokens.cacheRead === "number" ? daemonStats.tokens.cacheRead : cacheRead;
+								cacheWrite =
+									typeof daemonStats.tokens.cacheWrite === "number"
+										? daemonStats.tokens.cacheWrite
+										: cacheWrite;
 							}
 							if (typeof daemonStats.cost === "number") cost = daemonStats.cost;
 							if (typeof daemonStats.userMessages === "number") userMessages = daemonStats.userMessages;
-							if (typeof daemonStats.assistantMessages === "number") assistantMessages = daemonStats.assistantMessages;
+							if (typeof daemonStats.assistantMessages === "number")
+								assistantMessages = daemonStats.assistantMessages;
 							if (typeof daemonStats.toolCalls === "number") toolCalls = daemonStats.toolCalls;
 							if (typeof daemonStats.totalMessages === "number") messageCount = daemonStats.totalMessages;
 						}
@@ -987,16 +1163,20 @@ export class HubRpcManager {
 			// Offline-only stats fallback.
 		}
 
-		const parentSessionPath = header && typeof header.parentSession === "string"
-			? header.parentSession
-			: header && typeof header.parentSessionPath === "string" ? header.parentSessionPath : null;
+		const parentSessionPath =
+			header && typeof header.parentSession === "string"
+				? header.parentSession
+				: header && typeof header.parentSessionPath === "string"
+					? header.parentSessionPath
+					: null;
 		const statCreated = st.birthtimeMs > 0 ? st.birthtime.toISOString() : st.mtime.toISOString();
 		const created = firstTimestamp ?? statCreated;
 		const modified = st.mtime.toISOString();
 		const headerCwd = header && typeof header.cwd === "string" ? header.cwd : "";
-		const daemonTokenTotal = daemonStats && isRecord(daemonStats.tokens) && typeof daemonStats.tokens.total === "number"
-			? daemonStats.tokens.total
-			: inputTokens + outputTokens + cacheRead + cacheWrite;
+		const daemonTokenTotal =
+			daemonStats && isRecord(daemonStats.tokens) && typeof daemonStats.tokens.total === "number"
+				? daemonStats.tokens.total
+				: inputTokens + outputTokens + cacheRead + cacheWrite;
 
 		return {
 			sessionFile: sessionPath,
@@ -1034,13 +1214,16 @@ export class HubRpcManager {
 		const cwdParam = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
 		const resolvedCwd = cwdParam ? resolve(cwdParam) : this.deps.getPrimaryCwd();
 		const agentDir = resolveDesktopAgentDir();
-		const filePath = scope === "project" ? join(resolvedCwd, ".prime", "settings.json") : join(agentDir, "settings.json");
+		const filePath =
+			scope === "project" ? join(resolvedCwd, ".prime", "settings.json") : join(agentDir, "settings.json");
 
 		const { SettingsManager } = await import("../../coding-agent/src/core/settings-manager.js");
 		let settings: Record<string, unknown> = {};
 		try {
 			const sm = SettingsManager.create(resolvedCwd, agentDir);
-			settings = structuredClone(scope === "project" ? sm.getProjectSettings() : sm.getGlobalSettings()) as unknown as Record<string, unknown>;
+			settings = structuredClone(
+				scope === "project" ? sm.getProjectSettings() : sm.getGlobalSettings(),
+			) as unknown as Record<string, unknown>;
 		} catch {
 			settings = await readJsonRecord(filePath);
 		}
@@ -1052,7 +1235,9 @@ export class HubRpcManager {
 			const client = await shortTimeout(this.deps.ensureClient(), 5000, "ensureClient");
 			const sid = this.deps.getPrimaryActiveSessionId();
 			if (sid) {
-				const stRes = await client.request({ type: "get_connection_state", activeSessionId: sid } as { type: string }, 4000).catch(() => undefined);
+				const stRes = await client
+					.request({ type: "get_connection_state", activeSessionId: sid } as { type: string }, 4000)
+					.catch(() => undefined);
 				if (stRes?.success && isRecord(stRes.data)) {
 					daemonInfo.thinkingLevel = stRes.data.thinkingLevel;
 					daemonInfo.steeringMode = stRes.data.steeringMode;
@@ -1076,7 +1261,10 @@ export class HubRpcManager {
 		const scope = params.scope === "project" ? "project" : "global";
 		const cwdParam = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
 		const resolvedCwd = cwdParam ? resolve(cwdParam) : this.deps.getPrimaryCwd();
-		const filePath = scope === "project" ? join(resolvedCwd, ".prime", "settings.json") : join(resolveDesktopAgentDir(), "settings.json");
+		const filePath =
+			scope === "project"
+				? join(resolvedCwd, ".prime", "settings.json")
+				: join(resolveDesktopAgentDir(), "settings.json");
 
 		const effectiveKey = key === "retryEnabled" ? "retry.enabled" : key;
 		await withSettingsWriteLock(async () => {
@@ -1084,7 +1272,11 @@ export class HubRpcManager {
 			if (existsSync(filePath)) {
 				const bakPath = `${filePath}.bak-gui`;
 				if (!existsSync(bakPath)) {
-					try { await fsp.copyFile(filePath, bakPath); } catch { /* ignore backup failure */ }
+					try {
+						await fsp.copyFile(filePath, bakPath);
+					} catch {
+						/* ignore backup failure */
+					}
 				}
 			}
 			setByDotPathSafe(current, effectiveKey, value);
@@ -1108,7 +1300,10 @@ export class HubRpcManager {
 							await sendCmd("set_steering_mode", { mode: v });
 						} else if (k === "followUpMode" && (v === "all" || v === "one-at-a-time")) {
 							await sendCmd("set_follow_up_mode", { mode: v });
-						} else if ((k === "compaction.enabled" || k === "compactionEnabled" || k === "autoCompactionEnabled") && typeof v === "boolean") {
+						} else if (
+							(k === "compaction.enabled" || k === "compactionEnabled" || k === "autoCompactionEnabled") &&
+							typeof v === "boolean"
+						) {
 							await sendCmd("set_auto_compaction", { enabled: v });
 						} else if (k === "defaultThinkingLevel" && typeof v === "string") {
 							await sendCmd("set_thinking_level", { level: v });

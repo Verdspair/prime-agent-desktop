@@ -1,26 +1,35 @@
-import { inflateSync } from "node:zlib";
 import { closeSync, existsSync, openSync, readSync } from "node:fs";
-import { join as joinPath } from "node:path";
-import { dirname, resolve as resolvePath } from "node:path";
+import { dirname, join as joinPath, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
+import { inflateSync } from "node:zlib";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ImageContent } from "@earendil-works/pi-ai";
-import {
-	collectDaemonClientEnv,
-	collectDaemonLaunchEnv,
-} from "../../coding-agent/src/modes/daemon/daemon-protocol.js";
-import type { SessionSummary } from "../../coding-agent/src/modes/daemon/daemon-session-list.js";
-import { DaemonClient } from "../../coding-agent/src/modes/daemon/daemon-client.js";
-import { defaultDaemonSocketPath } from "../../coding-agent/src/modes/daemon/daemon-socket.js";
 import { ensureInteractiveDaemonRunning } from "../../coding-agent/src/cli/daemon-launch.js";
+import { findExactModelReferenceMatch } from "../../coding-agent/src/core/model-resolver.js";
+import { SessionManager } from "../../coding-agent/src/core/session-manager.js";
+import {
+	parseRefineCommandOptions,
+	resolveBuiltinSlashCommandName,
+} from "../../coding-agent/src/core/slash-commands.js";
 import { DaemonAgentConnection } from "../../coding-agent/src/modes/agent-connection/daemon-agent-connection.js";
 import type {
 	AgentConnectionEvent,
 	AgentConnectionExtensionUiResponse,
+	AgentConnectionModel,
 	AgentConnectionSnapshot,
 	AgentConnectionState,
-	AgentConnectionModel,
 } from "../../coding-agent/src/modes/agent-connection/types.js";
+import { DaemonClient } from "../../coding-agent/src/modes/daemon/daemon-client.js";
+import { collectDaemonClientEnv, collectDaemonLaunchEnv } from "../../coding-agent/src/modes/daemon/daemon-protocol.js";
+import type { SessionSummary } from "../../coding-agent/src/modes/daemon/daemon-session-list.js";
+import { defaultDaemonSocketPath } from "../../coding-agent/src/modes/daemon/daemon-socket.js";
+import {
+	daemonEnvForSocket,
+	desktopAgentDirForSocket,
+	prepareDesktopAgentHome,
+	resolveDesktopSessionDir as resolveIsolatedDesktopSessionDir,
+	resolveRealPathWithFallback,
+} from "./daemon-isolation.js";
 import {
 	ensurePrivateSocketDir,
 	isDesktopDaemonMode,
@@ -31,60 +40,48 @@ import {
 	validateUnixSocketPathLength,
 } from "./desktop-paths.js";
 import {
-	daemonEnvForSocket,
-	desktopAgentDirForSocket,
-	prepareDesktopAgentHome,
-	resolveDesktopSessionDir as resolveIsolatedDesktopSessionDir,
-	resolveRealPathWithFallback,
-} from "./daemon-isolation.js";
+	buildInspectDetailCode,
+	buildInspectListCode,
+	buildInspectPagedListCode,
+	buildInspectVarDetailCode,
+	DirectReplKernel,
+	INSPECT_TRANSPORT_MIME,
+} from "./kernel-runner.js";
 import {
-	listProviders,
-	upsertProvider,
-	deleteProvider,
-	upsertModels,
-	deleteModel,
-	fetchRemoteModels,
-	readDesktopSettingsFromDisk,
-	readJsonRecord,
-	setByDotPathSafe,
-	withSettingsWriteLock,
-	writeJsonAtomic,
-} from "./settings-store.js";
-import { SessionManager } from "../../coding-agent/src/core/session-manager.js";
-import { HubRpcManager } from "./session-daemon-hub.js";
-import { findExactModelReferenceMatch } from "../../coding-agent/src/core/model-resolver.js";
-import {
-	BUILTIN_SLASH_COMMANDS,
-	parseRefineCommandOptions,
-	resolveBuiltinSlashCommandName,
-} from "../../coding-agent/src/core/slash-commands.js";
-import {
+	asString,
 	BridgeError,
-	type ExtensionUiResponseParams,
 	type InspectAssignParams,
 	type InspectDeleteParams,
 	type InspectEvalParams,
-	type InspectListParams,
 	isRecord,
-	type PythonExecParams,
 	type PythonExecResult,
-	requireString,
-	type RpcEvent,
 	type RpcEventSink,
+	requireString,
 } from "./protocol.js";
+import { HubRpcManager } from "./session-daemon-hub.js";
 import {
-	buildInspectDetailCode,
-	INSPECT_TRANSPORT_MIME, buildInspectListCode,
-	buildInspectVarDetailCode,
-	DirectReplKernel,
-} from "./kernel-runner.js";
+	deleteModel,
+	deleteProvider,
+	fetchRemoteModels,
+	listProviders,
+	readDesktopSettingsFromDisk,
+	readJsonRecord,
+	setByDotPathSafe,
+	upsertModels,
+	upsertProvider,
+	withSettingsWriteLock,
+	writeJsonAtomic,
+} from "./settings-store.js";
 
 /** Structural subset of DaemonClient used by the bridge (allows mock injection). */
 export interface BridgeDaemonClient {
 	readonly isConnected: boolean;
 	connect(timeoutMs?: number): Promise<void>;
 	close(): void;
-	request(command: Record<string, unknown> & { type: string }, timeoutMs?: number): Promise<{ success: boolean; data?: unknown; error?: string }>;
+	request(
+		command: Record<string, unknown> & { type: string },
+		timeoutMs?: number,
+	): Promise<{ success: boolean; data?: unknown; error?: string }>;
 	waitForHello(timeoutMs?: number): Promise<unknown>;
 	supportsWorkerToken?(): boolean;
 	onClose(listener: (error: Error) => void): () => void;
@@ -111,17 +108,26 @@ export interface BridgeSessionConnection {
 	getSessionTree?(): Promise<unknown>;
 	getModelCatalog?(): Promise<{ models: AgentConnectionModel[]; configuredProviders: string[] }>;
 	getAvailableModels?(): Promise<AgentConnectionModel[]>;
-	prompt(message: string, options?: { images?: ImageContent[]; streamingBehavior?: "steer" | "followUp"; queueIfBusy?: boolean }): Promise<void>;
+	prompt(
+		message: string,
+		options?: { images?: ImageContent[]; streamingBehavior?: "steer" | "followUp"; queueIfBusy?: boolean },
+	): Promise<void>;
 	abort(): Promise<void>;
 	abortCompaction?(): Promise<void>;
 	abortBash?(): Promise<void>;
-	watchSession(activeSessionId: string): Promise<{
-		subscribe(listener: (event: AgentConnectionEvent) => void | Promise<void>): () => void;
-		close(): Promise<void>;
-	} | undefined>;
+	watchSession(activeSessionId: string): Promise<
+		| {
+				subscribe(listener: (event: AgentConnectionEvent) => void | Promise<void>): () => void;
+				close(): Promise<void>;
+		  }
+		| undefined
+	>;
 	newSession(options?: { parentSession?: string }): Promise<{ cancelled: boolean }>;
 	switchSession(sessionPath: string, options?: { cwdOverride?: string }): Promise<{ cancelled: boolean }>;
-	fork(entryId: string, options?: { position?: "before" | "at" }): Promise<{ cancelled: boolean; selectedText?: string }>;
+	fork(
+		entryId: string,
+		options?: { position?: "before" | "at" },
+	): Promise<{ cancelled: boolean; selectedText?: string }>;
 	compact(customInstructions?: string): Promise<unknown>;
 	setModel(provider: string, modelId: string): Promise<AgentConnectionModel>;
 	setThinkingLevel(level: ThinkingLevel): Promise<void>;
@@ -146,6 +152,39 @@ export interface DaemonBridgeDeps {
 	ensureDaemon: (socketPath: string, spawnCwd?: string, env?: NodeJS.ProcessEnv) => Promise<void>;
 	attach: (client: BridgeDaemonClient, activeSessionId: string) => Promise<BridgeSessionConnection>;
 	createKernel: (options: { pythonPath?: string; cwd?: string; pythonPathEnv?: string }) => DirectReplKernel;
+	toolUpdateCoalesceMs?: number;
+	toolUpdateMaxFlushChars?: number;
+}
+
+const DEFAULT_TOOL_UPDATE_COALESCE_MS = 60;
+const DEFAULT_TOOL_UPDATE_MAX_FLUSH_CHARS = 64 * 1024;
+
+interface PendingToolUpdate {
+	key: string;
+	sid: string;
+	toolCallId: string;
+	toolName: string;
+	watched: boolean;
+	baseEvent: Record<string, unknown>;
+	innerEvent: Record<string, unknown>;
+	partialResult: Record<string, unknown>;
+	mode: "delta" | "snapshot_content" | "snapshot_stdout";
+	text: string;
+	omittedChars: number;
+	timer: NodeJS.Timeout;
+}
+
+interface PendingUserPythonOutput {
+	key: string;
+	sid: string;
+	runId: string;
+	name: string;
+	watched: boolean;
+	baseEvent: Record<string, unknown>;
+	innerEvent: Record<string, unknown>;
+	chunk: string;
+	omittedChars: number;
+	timer: NodeJS.Timeout;
 }
 
 interface WatchedSession {
@@ -159,6 +198,7 @@ interface WatchedSession {
 interface SessionEntry {
 	key: string;
 	connection: BridgeSessionConnection;
+	client?: BridgeDaemonClient;
 	unsubscribe: () => void;
 	active: boolean;
 	/** Monotonic id of the currently active subscription; stale callbacks bail out. */
@@ -176,6 +216,10 @@ interface SessionEntry {
 	kernel?: DirectReplKernel;
 	lastNamespaceSnapshot?: Record<string, { type: string; reprPreview: string }>;
 	daemonPythonSupported?: boolean;
+	agentBusy?: boolean;
+	pythonBusy?: boolean;
+	activeToolCalls?: Set<string>;
+	busyStateVersion?: number;
 }
 
 const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -227,7 +271,12 @@ function isDuplicateSessionEvent(state: EventDedupState, event: AgentConnectionE
 		}
 		return false;
 	}
-	if (inner && inner.type !== "rlm_child_update" && inner.type !== "message_update" && inner.type !== "tool_execution_update") {
+	if (
+		inner &&
+		inner.type !== "rlm_child_update" &&
+		inner.type !== "message_update" &&
+		inner.type !== "tool_execution_update"
+	) {
 		// Fallback dedup for non-delta lifecycle events without sequence metadata.
 		// Never dedup text_delta/thinking_delta by content: repeated tokens are legitimate.
 		let sig: string;
@@ -250,8 +299,14 @@ function raceWithTimeout<T>(promise: Promise<T>, ms: number, message = "timeout"
 		const timer = setTimeout(() => rejectP(new Error(message)), ms);
 		if (typeof timer.unref === "function") timer.unref();
 		promise.then(
-			(val) => { clearTimeout(timer); resolveP(val); },
-			(err) => { clearTimeout(timer); rejectP(err); },
+			(val) => {
+				clearTimeout(timer);
+				resolveP(val);
+			},
+			(err) => {
+				clearTimeout(timer);
+				rejectP(err);
+			},
 		);
 	});
 }
@@ -279,19 +334,48 @@ export class DaemonBridge {
 	private nextSubscriptionId = 1;
 	private primaryCwd = process.cwd();
 	private connectPromise: Promise<unknown> | undefined;
+	// biome-ignore lint/correctness/noUnusedPrivateClassMembers: read by gui-host unit tests
 	private daemonReady = false;
 	private readonly hub: HubRpcManager;
+	private readonly pendingToolUpdates = new Map<string, PendingToolUpdate>();
+	private readonly pendingUserPythonOutputs = new Map<string, PendingUserPythonOutput>();
+	private readonly inspectListInFlight = new Map<string, Promise<unknown>>();
+	private readonly inspectDetailInFlight = new Map<string, Promise<unknown>>();
+	private lastPrimarySessionPath: string | undefined;
+	private lastPrimaryActiveSessionId: string | undefined;
+	private lastPrimarySocketKey: string | undefined;
+	private readonly toolUpdateCoalesceMs: number;
+	private readonly toolUpdateMaxFlushChars: number;
 
 	constructor(deps?: Partial<DaemonBridgeDeps>) {
+		this.toolUpdateCoalesceMs =
+			typeof deps?.toolUpdateCoalesceMs === "number" &&
+			Number.isFinite(deps.toolUpdateCoalesceMs) &&
+			deps.toolUpdateCoalesceMs >= 0
+				? deps.toolUpdateCoalesceMs
+				: DEFAULT_TOOL_UPDATE_COALESCE_MS;
+		this.toolUpdateMaxFlushChars =
+			typeof deps?.toolUpdateMaxFlushChars === "number" &&
+			Number.isFinite(deps.toolUpdateMaxFlushChars) &&
+			deps.toolUpdateMaxFlushChars > 0
+				? deps.toolUpdateMaxFlushChars
+				: DEFAULT_TOOL_UPDATE_MAX_FLUSH_CHARS;
 		this.deps = {
-			createClient: deps?.createClient ?? ((socketPath) => new DaemonClient(socketPath) as unknown as BridgeDaemonClient),
-			ensureDaemon: deps?.ensureDaemon ?? ((socketPath, spawnCwd, env) => {
-				if (process.platform !== "win32") {
-					validateUnixSocketPathLength(socketPath, process.platform);
-					ensurePrivateSocketDir(socketPath, process.platform);
-				}
-				return ensureInteractiveDaemonRunning(socketPath, spawnCwd, env ?? daemonEnvForSocket(socketPath, process.env));
-			}),
+			createClient:
+				deps?.createClient ?? ((socketPath) => new DaemonClient(socketPath) as unknown as BridgeDaemonClient),
+			ensureDaemon:
+				deps?.ensureDaemon ??
+				((socketPath, spawnCwd, env) => {
+					if (process.platform !== "win32") {
+						validateUnixSocketPathLength(socketPath, process.platform);
+						ensurePrivateSocketDir(socketPath, process.platform);
+					}
+					return ensureInteractiveDaemonRunning(
+						socketPath,
+						spawnCwd,
+						env ?? daemonEnvForSocket(socketPath, process.env),
+					);
+				}),
 			attach:
 				deps?.attach ??
 				((client, activeSessionId) =>
@@ -300,21 +384,29 @@ export class DaemonBridge {
 						deferSessionEvents: true,
 						sendClientEnv: true,
 						supportsExtensionUi: true,
-							recoverDaemon: () => this.ensureDaemon(),
+						recoverDaemon: () => this.ensureDaemon(),
 					}) as Promise<unknown> as Promise<BridgeSessionConnection>),
 			createKernel: deps?.createKernel ?? ((options) => new DirectReplKernel(options)),
 		};
 		this.hub = new HubRpcManager({
 			getSocketPath: () => this.socketPath,
-			setSocketPath: (sp) => { this.socketPath = sp; },
+			setSocketPath: (sp) => {
+				this.socketPath = sp;
+			},
 			getPrimaryCwd: () => this.primaryCwd,
-			setPrimaryCwd: (cwd) => { this.primaryCwd = cwd; },
+			setPrimaryCwd: (cwd) => {
+				this.primaryCwd = cwd;
+			},
 			getPrimaryActiveSessionId: () => this.primary?.activeSessionId,
 			clearPrimaryIf: (ids) => {
 				if (!this.primary) return;
 				const keys = new Set(ids.filter((v): v is string => typeof v === "string" && v.length > 0));
 				if (!keys.size) return;
-				if ((this.primary.activeSessionId && keys.has(this.primary.activeSessionId)) || (this.primary.sessionId && keys.has(this.primary.sessionId)) || keys.has(this.primary.key)) {
+				if (
+					(this.primary.activeSessionId && keys.has(this.primary.activeSessionId)) ||
+					(this.primary.sessionId && keys.has(this.primary.sessionId)) ||
+					keys.has(this.primary.key)
+				) {
 					const old = this.primary;
 					this.primary = undefined;
 					this.retirePrimaryBinding(old);
@@ -334,7 +426,8 @@ export class DaemonBridge {
 			},
 			entriesSnapshot: () => [...new Set(this.sessions.values())],
 			watchersCloseForSession: (...ids) => this.closeWatchersForSession(...ids),
-			listActiveSummaries: async (client) => (await this.listActiveSummaries(client)) as unknown as Record<string, unknown>[],
+			listActiveSummaries: async (client) =>
+				(await this.listActiveSummaries(client)) as unknown as Record<string, unknown>[],
 			push: (event, data, sessionId) => this.push(event, data, sessionId),
 		});
 		void this.hub.startupPreferredDaemon().catch(() => undefined);
@@ -342,7 +435,11 @@ export class DaemonBridge {
 
 	private clearRosterSubscription(): void {
 		if (this.rosterClientUnsub) {
-			try { this.rosterClientUnsub(); } catch { /* ignore */ }
+			try {
+				this.rosterClientUnsub();
+			} catch {
+				/* ignore */
+			}
 			this.rosterClientUnsub = undefined;
 		}
 		this.rosterClient = undefined;
@@ -352,32 +449,51 @@ export class DaemonBridge {
 
 	private closeWatcherRecord(key: string, watcher: WatchedSession): void {
 		this.watchers.delete(key);
-		try { watcher.unsubscribe(); } catch { /* ignore */ }
+		this.clearCoalescedUpdatesForSession(watcher.sessionId);
+		try {
+			watcher.unsubscribe();
+		} catch {
+			/* ignore */
+		}
 		if (watcher.close) void watcher.close().catch(() => undefined);
 	}
 
 	private closeAllConnectionsForSwitch(): void {
 		this.clearRosterSubscription();
+		this.clearAllCoalescedUpdates();
+		this.inspectListInFlight.clear();
+		this.inspectDetailInFlight.clear();
 		for (const [k, w] of [...this.watchers.entries()]) {
 			this.closeWatcherRecord(k, w);
 		}
 		for (const entry of [...new Set(this.sessions.values())]) {
 			entry.active = false;
 			entry.subscriptionId = 0;
-			try { entry.unsubscribe(); } catch { /* ignore */ }
+			try {
+				entry.unsubscribe();
+			} catch {
+				/* ignore */
+			}
 			if (entry.kernel) void entry.kernel.shutdown().catch(() => undefined);
 			void entry.connection.dispose().catch(() => undefined);
 		}
 		this.sessions.clear();
 		this.sessionAliases.clear();
 		this.primary = undefined;
+		this.lastPrimarySessionPath = undefined;
+		this.lastPrimaryActiveSessionId = undefined;
+		this.lastPrimarySocketKey = undefined;
 		this.daemonReady = false;
 		this.clientSocketPath = undefined;
 		this.ensureClientInFlight = undefined;
 		if (this.client) {
 			const c = this.client;
 			this.client = undefined;
-			try { c.close(); } catch { /* ignore */ }
+			try {
+				c.close();
+			} catch {
+				/* ignore */
+			}
 		}
 	}
 
@@ -408,7 +524,11 @@ export class DaemonBridge {
 		}
 		const daemonEnv = daemonEnvForSocket(this.socketPath, process.env);
 		if (desktopAgentDirForSocket(this.socketPath, process.env)) {
-			try { prepareDesktopAgentHome(daemonEnv); } catch { /* best-effort first-run seed */ }
+			try {
+				prepareDesktopAgentHome(daemonEnv);
+			} catch {
+				/* best-effort first-run seed */
+			}
 		}
 		const restoreArgv = () => {
 			this.ensureDaemonInFlight = undefined;
@@ -416,7 +536,9 @@ export class DaemonBridge {
 			process.execArgv = prevExecArgv;
 		};
 		try {
-			this.ensureDaemonInFlight = Promise.resolve(this.deps.ensureDaemon(this.socketPath, spawnCwd, daemonEnv)).finally(restoreArgv);
+			this.ensureDaemonInFlight = Promise.resolve(
+				this.deps.ensureDaemon(this.socketPath, spawnCwd, daemonEnv),
+			).finally(restoreArgv);
 		} catch (err) {
 			restoreArgv();
 			return Promise.reject(err);
@@ -431,10 +553,16 @@ export class DaemonBridge {
 
 	async handleRequest(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
 		if (
-			method === "daemons.list" || method === "daemons.connect" || method === "daemons.connections" ||
-			method === "session.delete_saved" || method === "session.export" || method === "session.stats_detail" ||
-			method === "sessions.list" || method === "sessions.saved" ||
-			method === "desktop.prefs.get" || method === "desktop.prefs.set"
+			method === "daemons.list" ||
+			method === "daemons.connect" ||
+			method === "daemons.connections" ||
+			method === "session.delete_saved" ||
+			method === "session.export" ||
+			method === "session.stats_detail" ||
+			method === "sessions.list" ||
+			method === "sessions.saved" ||
+			method === "desktop.prefs.get" ||
+			method === "desktop.prefs.set"
 		) {
 			return this.hub.handle(method, params);
 		}
@@ -471,7 +599,9 @@ export class DaemonBridge {
 				return this.sessionFork(params);
 			case "session.compact": {
 				const entry = this.requireEntry(params.sessionId);
-				return entry.connection.compact(params.instructions === undefined ? undefined : String(params.instructions));
+				return entry.connection.compact(
+					params.instructions === undefined ? undefined : String(params.instructions),
+				);
 			}
 			case "session.rename": {
 				const name = requireString(params.name ?? params.sessionName, "name");
@@ -499,11 +629,8 @@ export class DaemonBridge {
 			case "session.prompt":
 			case "prompt":
 				return this.promptSend(params);
-			case "agent.abort": {
-				const entry = this.requireEntry(params.sessionId);
-				await entry.connection.abort();
-				return { aborted: true };
-			}
+			case "agent.abort":
+				return this.agentAbort(params);
 			case "model.set":
 				return this.modelSet(params);
 			case "thinking.set":
@@ -558,12 +685,22 @@ export class DaemonBridge {
 	private async ensureClient(): Promise<BridgeDaemonClient> {
 		const targetSocket = this.socketPath;
 		const targetKey = normalizeSocketKey(targetSocket);
-		if (this.client && this.clientSocketPath !== undefined && normalizeSocketKey(this.clientSocketPath) !== targetKey) {
+		if (
+			this.client &&
+			this.clientSocketPath !== undefined &&
+			normalizeSocketKey(this.clientSocketPath) !== targetKey
+		) {
 			const oldClient = this.client;
 			this.client = undefined;
 			this.clientSocketPath = undefined;
 			this.clearRosterSubscription();
-			try { oldClient.close(); } catch { /* ignore */ }
+			this.clearAllCoalescedUpdates();
+			this.retireEntriesForClient(oldClient);
+			try {
+				oldClient.close();
+			} catch {
+				/* ignore */
+			}
 		}
 		if (this.client?.isConnected) return this.client;
 		if (this.ensureClientInFlight && normalizeSocketKey(this.ensureClientInFlight.socketPath) === targetKey) {
@@ -574,7 +711,13 @@ export class DaemonBridge {
 			this.client = undefined;
 			this.clientSocketPath = undefined;
 			this.clearRosterSubscription();
-			try { oldClient.close(); } catch { /* ignore */ }
+			this.clearAllCoalescedUpdates();
+			this.retireEntriesForClient(oldClient);
+			try {
+				oldClient.close();
+			} catch {
+				/* ignore */
+			}
 		}
 		const connectPromise = (async (): Promise<BridgeDaemonClient> => {
 			const client = this.deps.createClient(targetSocket);
@@ -584,17 +727,37 @@ export class DaemonBridge {
 				}
 				if (this.client !== client) return;
 				this.daemonReady = false;
+				this.clearAllCoalescedUpdates();
+				for (const [k, w] of [...this.watchers.entries()]) {
+					this.closeWatcherRecord(k, w);
+				}
+				// Retire all non-primary (and inactive) entries immediately so orphaned
+				// DaemonAgentConnection reconnect loops do not spam get_connection_state forever.
+				this.retireStaleEntries({ keepPrimary: true });
+				if (this.primary) {
+					this.primary.agentBusy = false;
+					this.primary.pythonBusy = false;
+					this.primary.activeToolCalls?.clear();
+				}
 				this.push("daemon.disconnected", { socketPath: targetSocket });
 			});
 			try {
 				await client.connect(15_000);
 			} catch (err) {
-				try { client.close(); } catch { /* ignore */ }
+				try {
+					client.close();
+				} catch {
+					/* ignore */
+				}
 				throw err;
 			}
 			// If socketPath switched while connecting, close the stale client and reconnect to the current socket.
 			if (normalizeSocketKey(this.socketPath) !== targetKey) {
-				try { client.close(); } catch { /* ignore */ }
+				try {
+					client.close();
+				} catch {
+					/* ignore */
+				}
 				return this.ensureClient();
 			}
 			client.enableAutoReconnect?.({
@@ -636,63 +799,133 @@ export class DaemonBridge {
 	}
 
 	private async doDaemonConnect(params: Record<string, unknown>): Promise<unknown> {
-		const cwd = typeof params.cwd === "string" ? params.cwd : process.cwd();
-		const sessionPath = typeof params.sessionPath === "string" ? params.sessionPath : undefined;
-		const activeSessionId = typeof params.activeSessionId === "string" ? params.activeSessionId : undefined;
+		const cwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : process.cwd();
+		const sessionPath = asString(params.sessionPath ?? params.sessionFile)?.trim() || undefined;
+		const activeSessionId = asString(params.activeSessionId ?? params.sessionId)?.trim() || undefined;
 		this.primaryCwd = cwd;
 		if (typeof params.socketPath === "string" && params.socketPath) {
+			const prevKey = normalizeSocketKey(this.socketPath);
+			const nextKey = normalizeSocketKey(params.socketPath);
 			this.socketPath = params.socketPath;
+			if (prevKey !== nextKey) {
+				this.lastPrimarySessionPath = undefined;
+				this.lastPrimaryActiveSessionId = undefined;
+				this.lastPrimarySocketKey = undefined;
+			}
 		}
 		await this.ensureDaemon(cwd);
 		const client = await this.ensureClient();
+		// Clean up stale non-primary entries and any primary bound to a dead/replaced client.
+		this.retireStaleEntries({ keepPrimary: true, keepActiveSessionId: activeSessionId, matchingClient: client });
+
+		const currentSocketKey = normalizeSocketKey(this.socketPath);
+		const reopenSessionPath = async (targetPath: string): Promise<SessionSummary> => {
+			const resolvedSessionPath = resolveRealPathWithFallback(targetPath);
+			const originalCwd = this.readSessionOriginalCwd(resolvedSessionPath) ?? cwd;
+			const createAgentDir = this.resolveSessionCreateAgentDir();
+			return unwrapDaemonData(
+				await client.request(
+					{
+						type: "create",
+						sessionPath: resolvedSessionPath,
+						config: {
+							cwd: originalCwd,
+							...(createAgentDir ? { agentDir: createAgentDir } : {}),
+							executionMode: "interactive",
+						},
+						env: collectDaemonClientEnv(),
+						launchEnv: this.collectLaunchEnvForCurrentSocket(),
+						lifecycle: "resident",
+					},
+					60_000,
+				),
+			) as SessionSummary;
+		};
 
 		let summary: SessionSummary | undefined;
 		let targetActiveSessionId = activeSessionId;
 		if (sessionPath) {
 			const active = await this.listActiveSummaries(client);
-			const resolvedSessionPath = resolveRealPathWithFallback(sessionPath);
 			const canon = canonicalPath(sessionPath);
-			summary = active.find((s) => s.sessionFile && canonicalPath(s.sessionFile) === canon && s.activeSessionId);
-			if (summary) {
+			summary =
+				(activeSessionId
+					? active.find(
+							(s) =>
+								s.activeSessionId === activeSessionId &&
+								s.sessionFile &&
+								canonicalPath(s.sessionFile) === canon,
+						)
+					: undefined) ??
+				active.find((s) => s.sessionFile && canonicalPath(s.sessionFile) === canon && s.activeSessionId);
+			if (summary?.activeSessionId) {
 				targetActiveSessionId = summary.activeSessionId;
 			} else {
-				const createAgentDir = this.resolveSessionCreateAgentDir();
-				const created = unwrapDaemonData(
-					await client.request({
-						type: "create",
-						sessionPath: resolvedSessionPath,
-						config: {
-							cwd,
-							...(createAgentDir ? { agentDir: createAgentDir } : {}),
-							executionMode: "interactive",
-						},
-						env: collectDaemonClientEnv(),
-						launchEnv: this.collectLaunchEnvForCurrentSocket(),
-						lifecycle: "resident",
-					}, 60_000),
-				) as SessionSummary;
+				const created = await reopenSessionPath(sessionPath);
 				summary = created;
 				targetActiveSessionId = created.activeSessionId;
 			}
-		} else if (!targetActiveSessionId) {
+		} else if (targetActiveSessionId) {
+			const active = await this.listActiveSummaries(client).catch(() => [] as SessionSummary[]);
+			summary = active.find(
+				(s) =>
+					s.activeSessionId === targetActiveSessionId ||
+					s.sessionId === targetActiveSessionId ||
+					s.id === targetActiveSessionId,
+			);
+			if (summary?.activeSessionId) {
+				targetActiveSessionId = summary.activeSessionId;
+			} else if (
+				this.lastPrimarySessionPath &&
+				this.lastPrimarySocketKey === currentSocketKey &&
+				this.lastPrimaryActiveSessionId === targetActiveSessionId
+			) {
+				const created = await reopenSessionPath(this.lastPrimarySessionPath);
+				summary = created;
+				targetActiveSessionId = created.activeSessionId;
+			}
+		} else {
 			const active = await this.listActiveSummaries(client);
-			summary = active.find((s) => s.cwd === cwd && s.runtimeKind !== "subagent") ?? active.find((s) => s.runtimeKind !== "subagent");
+			const isReady = (s: SessionSummary): boolean =>
+				s.workerState !== "recovering" && s.statusLabel !== "recovering";
+			const canonCwd = canonicalPath(cwd);
+			const sameCwd = (s: SessionSummary): boolean =>
+				Boolean(s.cwd && (s.cwd === cwd || canonicalPath(s.cwd) === canonCwd));
+			const rememberedPath =
+				this.lastPrimarySocketKey === currentSocketKey ? this.lastPrimarySessionPath : undefined;
+			const rememberedCanon = rememberedPath ? canonicalPath(rememberedPath) : undefined;
+			summary =
+				(rememberedCanon
+					? active.find(
+							(s) =>
+								s.runtimeKind !== "subagent" &&
+								s.sessionFile &&
+								canonicalPath(s.sessionFile) === rememberedCanon &&
+								s.activeSessionId,
+						)
+					: undefined) ??
+				active.find((s) => sameCwd(s) && s.runtimeKind !== "subagent" && isReady(s)) ??
+				active.find((s) => sameCwd(s) && s.runtimeKind !== "subagent") ??
+				active.find((s) => s.runtimeKind !== "subagent" && isReady(s)) ??
+				active.find((s) => s.runtimeKind !== "subagent");
 			if (summary?.activeSessionId) {
 				targetActiveSessionId = summary.activeSessionId;
 			} else {
 				const createAgentDir = this.resolveSessionCreateAgentDir();
 				const created = unwrapDaemonData(
-					await client.request({
-						type: "create",
-						config: {
-							cwd,
-							...(createAgentDir ? { agentDir: createAgentDir } : {}),
-							executionMode: "interactive",
+					await client.request(
+						{
+							type: "create",
+							config: {
+								cwd,
+								...(createAgentDir ? { agentDir: createAgentDir } : {}),
+								executionMode: "interactive",
+							},
+							env: collectDaemonClientEnv(),
+							launchEnv: this.collectLaunchEnvForCurrentSocket(),
+							lifecycle: "resident",
 						},
-						env: collectDaemonClientEnv(),
-						launchEnv: this.collectLaunchEnvForCurrentSocket(),
-						lifecycle: "resident",
-					}, 60_000),
+						60_000,
+					),
 				) as SessionSummary;
 				summary = created;
 				targetActiveSessionId = created.activeSessionId;
@@ -704,7 +937,16 @@ export class DaemonBridge {
 		}
 
 		const { state, reused } = await this.attachPrimarySession(client, targetActiveSessionId);
-		this.push("daemon.ready", { activeSessionId: state.activeSessionId, cwd: state.cwd, socketPath: this.socketPath }, state.activeSessionId);
+		this.retireStaleEntries({ keepPrimary: true, matchingClient: client });
+		this.lastPrimarySessionPath =
+			state.sessionFile ?? summary?.sessionFile ?? sessionPath ?? this.lastPrimarySessionPath;
+		this.lastPrimaryActiveSessionId = state.activeSessionId ?? targetActiveSessionId;
+		this.lastPrimarySocketKey = currentSocketKey;
+		this.push(
+			"daemon.ready",
+			{ activeSessionId: state.activeSessionId, cwd: state.cwd, socketPath: this.socketPath },
+			state.activeSessionId,
+		);
 		return { state, reused };
 	}
 
@@ -712,8 +954,13 @@ export class DaemonBridge {
 		client: BridgeDaemonClient,
 		targetActiveSessionId: string,
 	): Promise<{ state: AgentConnectionState; reused: boolean }> {
-		// Reuse an existing primary connection when attaching to the same activeSessionId.
-		if (this.primary && (this.primary.activeSessionId === targetActiveSessionId || this.primary.key === targetActiveSessionId)) {
+		// Reuse an existing primary connection when attaching to the same activeSessionId on the same client.
+		if (
+			this.primary &&
+			this.primary.active &&
+			(!this.primary.client || this.primary.client === client) &&
+			(this.primary.activeSessionId === targetActiveSessionId || this.primary.key === targetActiveSessionId)
+		) {
 			this.closeWatchersForSession(targetActiveSessionId, this.primary.sessionId);
 			await this.initialSync(this.primary);
 			this.daemonReady = true;
@@ -721,10 +968,15 @@ export class DaemonBridge {
 			this.updateEntryMetadata(this.primary, state);
 			return { state, reused: true };
 		}
-		// If a non-primary attached entry already streams this session, promote it instead
-		// of attaching a second connection and duplicating every delta.
+		// If a non-primary attached entry already streams this session on the same client, promote it
+		// instead of attaching a second connection and duplicating every delta.
 		const alreadyAttached = this.findEntryByAnySessionId(targetActiveSessionId);
-		if (alreadyAttached && alreadyAttached !== this.primary) {
+		if (
+			alreadyAttached &&
+			alreadyAttached !== this.primary &&
+			alreadyAttached.active &&
+			(!alreadyAttached.client || alreadyAttached.client === client)
+		) {
 			const oldPrimary = this.primary;
 			this.primary = alreadyAttached;
 			if (oldPrimary) this.retirePrimaryBinding(oldPrimary);
@@ -742,7 +994,7 @@ export class DaemonBridge {
 		}
 
 		const connection = await this.deps.attach(client, targetActiveSessionId);
-		const entry = this.registerSessionEntry(connection, targetActiveSessionId);
+		const entry = this.registerSessionEntry(connection, targetActiveSessionId, client);
 		this.primary = entry;
 		await this.initialSync(entry);
 		this.daemonReady = true;
@@ -787,17 +1039,38 @@ export class DaemonBridge {
 		this.closeWatchersForSession(entry.activeSessionId, entry.sessionId, entry.key);
 	}
 
-	private updateEntryMetadata(entry: SessionEntry, state: AgentConnectionState): void {
+	private updateEntryMetadata(
+		entry: SessionEntry,
+		state: AgentConnectionState,
+		options?: { expectedBusyVersion?: number },
+	): void {
 		if (state.activeSessionId) entry.activeSessionId = state.activeSessionId;
 		if (state.sessionId) entry.sessionId = state.sessionId;
 		if (state.cwd) entry.cwd = state.cwd;
 		if (state.sessionFile) entry.sessionFile = state.sessionFile;
 		if (state.model) entry.model = state.model;
+		const busyVersionMatches =
+			options?.expectedBusyVersion === undefined || (entry.busyStateVersion ?? 0) === options.expectedBusyVersion;
+		if (typeof state.isStreaming === "boolean" && busyVersionMatches) {
+			entry.agentBusy = state.isStreaming;
+			if (!state.isStreaming) {
+				entry.activeToolCalls?.clear();
+			}
+		}
+		if (entry === this.primary) {
+			if (state.sessionFile) this.lastPrimarySessionPath = state.sessionFile;
+			if (state.activeSessionId) this.lastPrimaryActiveSessionId = state.activeSessionId;
+			this.lastPrimarySocketKey = normalizeSocketKey(this.socketPath);
+		}
 		this.indexSessionEntryAliases(entry);
 		this.closeWatchersForSession(entry.activeSessionId, entry.sessionId, entry.key);
 	}
 
-	private registerSessionEntry(connection: BridgeSessionConnection, activeSessionId: string): SessionEntry {
+	private registerSessionEntry(
+		connection: BridgeSessionConnection,
+		activeSessionId: string,
+		client?: BridgeDaemonClient,
+	): SessionEntry {
 		const key = activeSessionId;
 		const existing = this.sessions.get(key) ?? this.findAttachedEntryByActiveId(activeSessionId);
 		// Close any pre-existing watcher subscriptions for this session so a watcher
@@ -807,7 +1080,11 @@ export class DaemonBridge {
 			// Strict single-subscription invariant: always unsubscribe the previous
 			// connection's listener before subscribing the replacement connection.
 			existing.active = false;
-			try { existing.unsubscribe(); } catch { /* ignore */ }
+			try {
+				existing.unsubscribe();
+			} catch {
+				/* ignore */
+			}
 			existing.unsubscribe = () => {};
 			if (existing.connection !== connection) {
 				void existing.connection.dispose().catch(() => undefined);
@@ -816,15 +1093,19 @@ export class DaemonBridge {
 		const entry: SessionEntry = existing ?? {
 			key,
 			connection,
+			client: client ?? this.client,
 			unsubscribe: () => {},
 			active: true,
 			subscriptionId: 0,
 			seenEventSequences: new Set<number>(),
+			activeToolCalls: new Set<string>(),
 		};
 		entry.key = key;
 		entry.connection = connection;
+		entry.client = client ?? this.client;
 		entry.active = true;
 		entry.activeSessionId = activeSessionId;
+		if (!entry.activeToolCalls) entry.activeToolCalls = new Set<string>();
 		const subscriptionId = ++this.nextSubscriptionId;
 		entry.subscriptionId = subscriptionId;
 		const unsubscribe = connection.subscribe((event) => {
@@ -832,16 +1113,323 @@ export class DaemonBridge {
 			this.onSessionConnectionEvent(entry, event, activeSessionId);
 		});
 		entry.unsubscribe = () => {
-			try { unsubscribe(); } catch { /* ignore */ }
+			try {
+				unsubscribe();
+			} catch {
+				/* ignore */
+			}
 		};
 		this.indexSessionEntryAliases(entry);
 		// Register by persisted sessionId too once known.
-		void connection.getState().then((st) => {
-			if (entry.active && entry.subscriptionId === subscriptionId) {
-				this.updateEntryMetadata(entry, st);
-			}
-		}).catch(() => undefined);
+		const busyVersionBeforeGetState = entry.busyStateVersion ?? 0;
+		void connection
+			.getState()
+			.then((st) => {
+				if (entry.active && entry.subscriptionId === subscriptionId) {
+					this.updateEntryMetadata(entry, st, { expectedBusyVersion: busyVersionBeforeGetState });
+				}
+			})
+			.catch(() => undefined);
 		return entry;
+	}
+
+	private static extractTextOnlyContent(content: unknown): string | undefined {
+		if (content === undefined || content === null) return "";
+		if (!Array.isArray(content)) return undefined;
+		let out = "";
+		for (const item of content) {
+			if (!isRecord(item) || item.type !== "text" || typeof item.text !== "string") {
+				return undefined;
+			}
+			out += item.text;
+		}
+		return out;
+	}
+
+	private static mergeBoundedFlushText(
+		existing: string,
+		incoming: string,
+		existingOmitted: number,
+		maxChars: number,
+		isSnapshot: boolean,
+	): { text: string; omittedChars: number } {
+		const combined = isSnapshot ? incoming : existing + incoming;
+		const omitted = isSnapshot ? 0 : existingOmitted;
+		if (combined.length <= maxChars) {
+			return { text: combined, omittedChars: omitted };
+		}
+		const keep = Math.max(0, maxChars - 64);
+		const dropped = combined.length - keep;
+		return {
+			text: keep > 0 ? combined.slice(combined.length - keep) : "",
+			omittedChars: omitted + dropped,
+		};
+	}
+
+	private static finalizeBoundedFlushText(text: string, omittedChars: number, maxChars: number): string {
+		if (omittedChars <= 0) {
+			return text.length > maxChars ? text.slice(text.length - maxChars) : text;
+		}
+		const prefix = `... [${omittedChars} chars omitted] ...\n`;
+		const maxBody = Math.max(0, maxChars - prefix.length);
+		const body = text.length > maxBody ? text.slice(text.length - maxBody) : text;
+		return prefix + body;
+	}
+
+	private flushToolUpdateKey(key: string): void {
+		const pending = this.pendingToolUpdates.get(key);
+		if (!pending) return;
+		this.pendingToolUpdates.delete(key);
+		clearTimeout(pending.timer);
+		const finalText = DaemonBridge.finalizeBoundedFlushText(
+			pending.text,
+			pending.omittedChars,
+			this.toolUpdateMaxFlushChars,
+		);
+		let nextPartial: Record<string, unknown>;
+		if (pending.mode === "snapshot_stdout") {
+			const prevDetails = isRecord(pending.partialResult.details) ? pending.partialResult.details : {};
+			nextPartial = {
+				...pending.partialResult,
+				details: { ...prevDetails, stdout: finalText },
+			};
+		} else {
+			nextPartial = {
+				...pending.partialResult,
+				content: [{ type: "text", text: finalText }],
+			};
+		}
+		const nextInner: Record<string, unknown> = {
+			...pending.innerEvent,
+			partialResult: nextPartial,
+		};
+		const envelope = pending.watched
+			? { ...pending.baseEvent, event: nextInner, watched: true }
+			: { activeSessionId: pending.sid, ...pending.baseEvent, event: nextInner };
+		this.push("session.event", envelope, pending.sid);
+	}
+
+	private flushUserPythonOutputKey(key: string): void {
+		const pending = this.pendingUserPythonOutputs.get(key);
+		if (!pending) return;
+		this.pendingUserPythonOutputs.delete(key);
+		clearTimeout(pending.timer);
+		const finalChunk = DaemonBridge.finalizeBoundedFlushText(
+			pending.chunk,
+			pending.omittedChars,
+			this.toolUpdateMaxFlushChars,
+		);
+		const nextInner: Record<string, unknown> = {
+			...pending.innerEvent,
+			chunk: finalChunk,
+		};
+		const envelope = pending.watched
+			? { ...pending.baseEvent, event: nextInner, watched: true }
+			: { activeSessionId: pending.sid, ...pending.baseEvent, event: nextInner };
+		this.push("session.event", envelope, pending.sid);
+	}
+
+	private flushToolUpdateForCall(sid: string, toolCallId?: string): void {
+		for (const [k, p] of [...this.pendingToolUpdates.entries()]) {
+			if (p.sid === sid && (toolCallId === undefined || p.toolCallId === toolCallId)) {
+				this.flushToolUpdateKey(k);
+			}
+		}
+	}
+
+	private flushUserPythonOutputsForSession(sid: string, runId?: string, excludeName?: string): void {
+		for (const [k, p] of [...this.pendingUserPythonOutputs.entries()]) {
+			if (
+				p.sid === sid &&
+				(runId === undefined || p.runId === runId) &&
+				(excludeName === undefined || p.name !== excludeName)
+			) {
+				this.flushUserPythonOutputKey(k);
+			}
+		}
+	}
+
+	private flushCoalescedUpdatesForSession(sid: string): void {
+		this.flushToolUpdateForCall(sid);
+		this.flushUserPythonOutputsForSession(sid);
+	}
+
+	private clearCoalescedUpdatesForSession(sid: string): void {
+		for (const [k, p] of [...this.pendingToolUpdates.entries()]) {
+			if (p.sid === sid) {
+				clearTimeout(p.timer);
+				this.pendingToolUpdates.delete(k);
+			}
+		}
+		for (const [k, p] of [...this.pendingUserPythonOutputs.entries()]) {
+			if (p.sid === sid) {
+				clearTimeout(p.timer);
+				this.pendingUserPythonOutputs.delete(k);
+			}
+		}
+	}
+
+	private clearAllCoalescedUpdates(): void {
+		for (const p of this.pendingToolUpdates.values()) {
+			clearTimeout(p.timer);
+		}
+		this.pendingToolUpdates.clear();
+		for (const p of this.pendingUserPythonOutputs.values()) {
+			clearTimeout(p.timer);
+		}
+		this.pendingUserPythonOutputs.clear();
+	}
+
+	private tryCoalesceSessionEvent(sid: string, event: AgentConnectionEvent, watched: boolean): boolean {
+		if (event.type !== "session_event" || !isRecord(event.event)) return false;
+		const inner = event.event as unknown as Record<string, unknown>;
+		const innerType = typeof inner.type === "string" ? inner.type : "";
+		const baseEvent = event as unknown as Record<string, unknown>;
+
+		if (innerType === "tool_execution_update") {
+			const toolCallId = typeof inner.toolCallId === "string" ? inner.toolCallId : "";
+			const toolName = typeof inner.toolName === "string" ? inner.toolName : "";
+			const partial = isRecord(inner.partialResult) ? inner.partialResult : undefined;
+			if (!partial) {
+				this.flushToolUpdateForCall(sid, toolCallId || undefined);
+				return false;
+			}
+			const details = isRecord(partial.details) ? partial.details : undefined;
+			if (details?.status === "starting") {
+				this.flushToolUpdateForCall(sid, toolCallId || undefined);
+				return false;
+			}
+
+			const key = `${sid}\0${toolCallId || toolName || "default"}\0${watched ? "w" : "a"}`;
+			let mode: PendingToolUpdate["mode"];
+			let incomingText: string;
+
+			if (typeof details?.stdout === "string") {
+				mode = "snapshot_stdout";
+				incomingText = details.stdout;
+			} else {
+				const textOnly = DaemonBridge.extractTextOnlyContent(partial.content);
+				if (textOnly === undefined) {
+					// Non-text content (e.g. images): flush prior buffered text and emit immediately.
+					this.flushToolUpdateForCall(sid, toolCallId || undefined);
+					return false;
+				}
+				incomingText = textOnly;
+				const prev = this.pendingToolUpdates.get(key);
+				if (toolName === "bash") {
+					mode = "snapshot_content";
+				} else if (toolName === "ipython" || toolName === "python" || toolName === "repl") {
+					mode = "delta";
+				} else if (
+					prev &&
+					prev.text.length > 0 &&
+					incomingText.length >= prev.text.length &&
+					incomingText.startsWith(prev.text)
+				) {
+					mode = "snapshot_content";
+				} else {
+					mode = "delta";
+				}
+			}
+
+			const existing = this.pendingToolUpdates.get(key);
+			if (existing && existing.mode !== mode) {
+				this.flushToolUpdateKey(key);
+			}
+
+			const current = this.pendingToolUpdates.get(key);
+			const isSnapshot = mode !== "delta";
+			if (current) {
+				const merged = DaemonBridge.mergeBoundedFlushText(
+					current.text,
+					incomingText,
+					current.omittedChars,
+					this.toolUpdateMaxFlushChars,
+					isSnapshot,
+				);
+				current.text = merged.text;
+				current.omittedChars = merged.omittedChars;
+				current.baseEvent = baseEvent;
+				current.innerEvent = {
+					...current.innerEvent,
+					...inner,
+					...(inner.args === undefined && current.innerEvent.args !== undefined
+						? { args: current.innerEvent.args }
+						: {}),
+				};
+				current.partialResult = partial;
+				return true;
+			}
+
+			const merged = DaemonBridge.mergeBoundedFlushText(
+				"",
+				incomingText,
+				0,
+				this.toolUpdateMaxFlushChars,
+				isSnapshot,
+			);
+			const timer = setTimeout(() => this.flushToolUpdateKey(key), this.toolUpdateCoalesceMs);
+			if (typeof timer.unref === "function") timer.unref();
+			this.pendingToolUpdates.set(key, {
+				key,
+				sid,
+				toolCallId,
+				toolName,
+				watched,
+				baseEvent,
+				innerEvent: inner,
+				partialResult: partial,
+				mode,
+				text: merged.text,
+				omittedChars: merged.omittedChars,
+				timer,
+			});
+			return true;
+		}
+
+		if (innerType === "user_python_output") {
+			const incomingChunk =
+				typeof inner.chunk === "string" ? inner.chunk : typeof inner.text === "string" ? inner.text : undefined;
+			if (incomingChunk === undefined) return false;
+			const runId = typeof inner.runId === "string" ? inner.runId : "";
+			const name = typeof inner.name === "string" ? inner.name : "stdout";
+			// Preserve stdout/stderr ordering when stream switches within the same run.
+			this.flushUserPythonOutputsForSession(sid, runId, name);
+			const key = `${sid}\0${runId}\0${name}\0${watched ? "w" : "a"}`;
+			const current = this.pendingUserPythonOutputs.get(key);
+			if (current) {
+				const merged = DaemonBridge.mergeBoundedFlushText(
+					current.chunk,
+					incomingChunk,
+					current.omittedChars,
+					this.toolUpdateMaxFlushChars,
+					false,
+				);
+				current.chunk = merged.text;
+				current.omittedChars = merged.omittedChars;
+				current.baseEvent = baseEvent;
+				current.innerEvent = inner;
+				return true;
+			}
+			const merged = DaemonBridge.mergeBoundedFlushText("", incomingChunk, 0, this.toolUpdateMaxFlushChars, false);
+			const timer = setTimeout(() => this.flushUserPythonOutputKey(key), this.toolUpdateCoalesceMs);
+			if (typeof timer.unref === "function") timer.unref();
+			this.pendingUserPythonOutputs.set(key, {
+				key,
+				sid,
+				runId,
+				name,
+				watched,
+				baseEvent,
+				innerEvent: inner,
+				chunk: merged.text,
+				omittedChars: merged.omittedChars,
+				timer,
+			});
+			return true;
+		}
+
+		return false;
 	}
 
 	private onSessionConnectionEvent(entry: SessionEntry, event: AgentConnectionEvent, fallbackSessionId: string): void {
@@ -849,6 +1437,8 @@ export class DaemonBridge {
 		if (isDuplicateSessionEvent(entry, event)) return;
 		const sid = entry.activeSessionId ?? fallbackSessionId;
 		if (event.type === "session_replaced" || event.type === "session_resynced") {
+			this.flushCoalescedUpdatesForSession(sid);
+			entry.pythonBusy = false;
 			// Keep both activeSessionId and persistent sessionId mappings in sync.
 			const st = event.type === "session_replaced" ? event.state : event.snapshot.state;
 			if (st) this.updateEntryMetadata(entry, st);
@@ -862,8 +1452,50 @@ export class DaemonBridge {
 		}
 		if (event.type === "closed") {
 			entry.active = false;
+			entry.agentBusy = false;
+			entry.pythonBusy = false;
+			entry.activeToolCalls?.clear();
+			this.clearCoalescedUpdatesForSession(sid);
 			this.push("session.closed", { error: event.error, activeSessionId: sid }, sid);
+			if (entry !== this.primary) {
+				this.retirePrimaryBinding(entry);
+			}
 			return;
+		}
+		if (event.type === "session_event" && isRecord(event.event)) {
+			const inner = event.event as unknown as Record<string, unknown>;
+			const innerType = typeof inner.type === "string" ? inner.type : "";
+			if (innerType === "agent_start") {
+				entry.agentBusy = true;
+				entry.busyStateVersion = (entry.busyStateVersion ?? 0) + 1;
+			} else if (innerType === "tool_execution_start") {
+				if (!entry.activeToolCalls) entry.activeToolCalls = new Set<string>();
+				const tcId = typeof inner.toolCallId === "string" && inner.toolCallId ? inner.toolCallId : "__tool__";
+				entry.activeToolCalls.add(tcId);
+				entry.busyStateVersion = (entry.busyStateVersion ?? 0) + 1;
+			} else if (innerType === "tool_execution_end") {
+				const tcId = typeof inner.toolCallId === "string" && inner.toolCallId ? inner.toolCallId : undefined;
+				this.flushToolUpdateForCall(sid, tcId);
+				entry.activeToolCalls?.delete(tcId ?? "__tool__");
+				entry.busyStateVersion = (entry.busyStateVersion ?? 0) + 1;
+			} else if (innerType === "user_python_start") {
+				entry.pythonBusy = true;
+				entry.busyStateVersion = (entry.busyStateVersion ?? 0) + 1;
+			} else if (innerType === "user_python_end") {
+				this.flushUserPythonOutputsForSession(sid);
+				entry.pythonBusy = false;
+				entry.busyStateVersion = (entry.busyStateVersion ?? 0) + 1;
+			} else if (innerType === "agent_end" || innerType === "turn_end") {
+				this.flushCoalescedUpdatesForSession(sid);
+				if (innerType === "agent_end") {
+					entry.agentBusy = false;
+					entry.activeToolCalls?.clear();
+					entry.busyStateVersion = (entry.busyStateVersion ?? 0) + 1;
+				}
+			}
+			if (this.tryCoalesceSessionEvent(sid, event, false)) {
+				return;
+			}
 		}
 		this.push("session.event", { activeSessionId: sid, ...event }, sid);
 	}
@@ -890,8 +1522,10 @@ export class DaemonBridge {
 				(e.activeSessionId === trimmed ||
 					e.sessionId === trimmed ||
 					e.key === trimmed ||
-					(typeof (e as unknown as Record<string, unknown>).agentId === "string" && (e as unknown as Record<string, unknown>).agentId === trimmed) ||
-					(typeof (e as unknown as Record<string, unknown>).rlmChildId === "string" && (e as unknown as Record<string, unknown>).rlmChildId === trimmed)),
+					(typeof (e as unknown as Record<string, unknown>).agentId === "string" &&
+						(e as unknown as Record<string, unknown>).agentId === trimmed) ||
+					(typeof (e as unknown as Record<string, unknown>).rlmChildId === "string" &&
+						(e as unknown as Record<string, unknown>).rlmChildId === trimmed)),
 		);
 	}
 
@@ -997,9 +1631,18 @@ export class DaemonBridge {
 	}
 
 	private retirePrimaryBinding(entry: SessionEntry): void {
+		const sid = entry.activeSessionId ?? entry.key;
 		entry.active = false;
+		entry.agentBusy = false;
+		entry.pythonBusy = false;
+		entry.activeToolCalls?.clear();
 		entry.subscriptionId = 0;
-		try { entry.unsubscribe(); } catch { /* ignore */ }
+		if (sid) this.clearCoalescedUpdatesForSession(sid);
+		try {
+			entry.unsubscribe();
+		} catch {
+			/* ignore */
+		}
 		entry.unsubscribe = () => {};
 		if (entry.kernel) {
 			void entry.kernel.shutdown().catch(() => undefined);
@@ -1007,6 +1650,38 @@ export class DaemonBridge {
 		}
 		void entry.connection.dispose().catch(() => undefined);
 		this.removeSessionEntry(entry);
+	}
+
+	private retireEntriesForClient(targetClient: BridgeDaemonClient): void {
+		for (const entry of [...new Set(this.sessions.values())]) {
+			if (entry.client === targetClient || !entry.active) {
+				if (this.primary === entry) this.primary = undefined;
+				this.retirePrimaryBinding(entry);
+			}
+		}
+	}
+
+	private retireStaleEntries(options?: {
+		keepPrimary?: boolean;
+		keepActiveSessionId?: string;
+		matchingClient?: BridgeDaemonClient;
+	}): void {
+		for (const entry of [...new Set(this.sessions.values())]) {
+			const clientOk = !options?.matchingClient || !entry.client || entry.client === options.matchingClient;
+			if (options?.keepPrimary && entry === this.primary && entry.active && clientOk) {
+				continue;
+			}
+			if (
+				options?.keepActiveSessionId &&
+				entry.active &&
+				clientOk &&
+				this.isSessionIdMatch(entry, options.keepActiveSessionId)
+			) {
+				continue;
+			}
+			if (this.primary === entry) this.primary = undefined;
+			this.retirePrimaryBinding(entry);
+		}
 	}
 
 	private removeSessionEntry(entry: SessionEntry): void {
@@ -1026,8 +1701,17 @@ export class DaemonBridge {
 		const client = await this.ensureClient();
 		const command: Record<string, unknown> = { ...rawSource, type: commandType };
 		const globalCommands = new Set([
-			"list", "create", "list_saved_sessions", "delete_saved_session", "rename_saved_session",
-			"roster_subscribe", "roster_unsubscribe", "shutdown", "restart", "prepare_update_restart", "list_agent_peers",
+			"list",
+			"create",
+			"list_saved_sessions",
+			"delete_saved_session",
+			"rename_saved_session",
+			"roster_subscribe",
+			"roster_unsubscribe",
+			"shutdown",
+			"restart",
+			"prepare_update_restart",
+			"list_agent_peers",
 		]);
 		if (!globalCommands.has(commandType) && command.activeSessionId === undefined) {
 			if (typeof command.sessionId === "string" && command.sessionId) {
@@ -1042,24 +1726,30 @@ export class DaemonBridge {
 			command.streamingBehavior = resolveStreamingBehavior(command);
 			if (command.queueIfBusy === undefined) command.queueIfBusy = true;
 			// Never silently drop a prompt sent to a non-primary session id via daemon.raw.
-			if (command.activeSessionId === this.primary?.activeSessionId && typeof command.sessionId === "string" && command.sessionId) {
+			if (
+				command.activeSessionId === this.primary?.activeSessionId &&
+				typeof command.sessionId === "string" &&
+				command.sessionId
+			) {
 				const known = this.findEntryByAnySessionId(command.sessionId);
 				if (known?.activeSessionId && known.activeSessionId !== this.primary?.activeSessionId) {
 					command.activeSessionId = known.activeSessionId;
 				}
 			}
 		}
-		const timeoutMs = typeof params.timeoutMs === "number"
-			? params.timeoutMs
-			: typeof command.timeoutMs === "number"
-				? (command.timeoutMs as number)
-				: commandType === "prompt_and_wait" || commandType === "wait_for_headless_completion"
-					? -1
-					: 60_000;
+		const timeoutMs =
+			typeof params.timeoutMs === "number"
+				? params.timeoutMs
+				: typeof command.timeoutMs === "number"
+					? (command.timeoutMs as number)
+					: commandType === "prompt_and_wait" || commandType === "wait_for_headless_completion"
+						? -1
+						: 60_000;
 		delete command.timeoutMs;
-		const res = timeoutMs < 0
-			? await client.request(command as { type: string })
-			: await client.request(command as { type: string }, timeoutMs);
+		const res =
+			timeoutMs < 0
+				? await client.request(command as { type: string })
+				: await client.request(command as { type: string }, timeoutMs);
 		return unwrapDaemonData(res);
 	}
 
@@ -1072,7 +1762,11 @@ export class DaemonBridge {
 	private attachRosterMessageListener(client: BridgeDaemonClient): void {
 		if (this.rosterClientUnsub && this.rosterClient === client) return;
 		if (this.rosterClientUnsub) {
-			try { this.rosterClientUnsub(); } catch { /* ignore */ }
+			try {
+				this.rosterClientUnsub();
+			} catch {
+				/* ignore */
+			}
 			this.rosterClientUnsub = undefined;
 		}
 		this.rosterClient = undefined;
@@ -1149,9 +1843,121 @@ export class DaemonBridge {
 		return [];
 	}
 
+	private findInactiveEntryByAnySessionId(id: string): SessionEntry | undefined {
+		const trimmed = id.trim();
+		if (!trimmed) return undefined;
+		const direct = this.sessions.get(trimmed) ?? this.sessionAliases.get(trimmed);
+		if (direct) return direct;
+		return Array.from(new Set(this.sessions.values())).find(
+			(e) =>
+				e.activeSessionId === trimmed || e.sessionId === trimmed || e.key === trimmed || e.sessionFile === trimmed,
+		);
+	}
+
+	private async agentAbort(params: Record<string, unknown>): Promise<unknown> {
+		const rawSid =
+			asString(params.sessionId)?.trim() ||
+			asString(params.activeSessionId)?.trim() ||
+			asString(params.agentId)?.trim() ||
+			"";
+
+		if (!rawSid) {
+			if (!this.primary) {
+				throw new BridgeError(
+					"not_connected",
+					"Daemon is not connected yet. Call daemon.start or daemon.connect first.",
+				);
+			}
+			if (this.primary.active) {
+				await this.primary.connection.abort();
+				return { aborted: true };
+			}
+			if (this.primary.activeSessionId) {
+				const client = await this.ensureClient();
+				unwrapDaemonData(
+					await client.request({ type: "abort", activeSessionId: this.primary.activeSessionId }, 15_000),
+				);
+				return { aborted: true, activeSessionId: this.primary.activeSessionId };
+			}
+			throw new BridgeError("not_connected", "Primary session is inactive and has no activeSessionId.");
+		}
+
+		// 1. Active attached entry -> use its direct connection.abort().
+		let activeEntry = this.findEntryByAnySessionId(rawSid);
+		if (!activeEntry) {
+			activeEntry = Array.from(new Set(this.sessions.values())).find((e) => e.active && e.sessionFile === rawSid);
+		}
+		if (
+			!activeEntry &&
+			this.primary?.active &&
+			(this.primary.activeSessionId === rawSid || this.primary.sessionId === rawSid)
+		) {
+			activeEntry = this.primary;
+		}
+		if (activeEntry?.active) {
+			try {
+				await activeEntry.connection.abort();
+				return { aborted: true };
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				if (activeEntry.active && !/disposed|closed|not connected/i.test(msg)) {
+					throw err;
+				}
+			}
+		}
+
+		// 2. Fallback for watched-only, closed/inactive, or unattached daemon sessions:
+		// resolve target activeSessionId from inactive entries, watchers, daemon list, or rawSid
+		// and send `{ type: "abort", activeSessionId }` directly via daemon client.
+		let targetActiveSessionId: string | undefined;
+		const inactiveEntry = this.findInactiveEntryByAnySessionId(rawSid);
+		if (inactiveEntry?.activeSessionId) {
+			targetActiveSessionId = inactiveEntry.activeSessionId;
+		}
+		if (!targetActiveSessionId) {
+			const directWatcher = this.watchers.get(`watch:${rawSid}`);
+			if (directWatcher?.sessionId) {
+				targetActiveSessionId = directWatcher.sessionId;
+			} else {
+				for (const w of this.watchers.values()) {
+					if (w.sessionId === rawSid || w.targetSessionId === rawSid) {
+						targetActiveSessionId = w.sessionId;
+						break;
+					}
+				}
+			}
+		}
+		const client = await this.ensureClient();
+		if (!targetActiveSessionId) {
+			try {
+				const summaries = await this.listActiveSummaries(client);
+				const canonRaw = canonicalPath(rawSid);
+				const match = summaries.find(
+					(s) =>
+						s.activeSessionId === rawSid ||
+						s.sessionId === rawSid ||
+						s.id === rawSid ||
+						s.rlmChildId === rawSid ||
+						(s.sessionFile !== undefined && canonicalPath(s.sessionFile) === canonRaw),
+				);
+				if (match?.activeSessionId) {
+					targetActiveSessionId = match.activeSessionId;
+				}
+			} catch {
+				// Fall back to sending rawSid directly below.
+			}
+		}
+		const finalActiveId = targetActiveSessionId || rawSid;
+		unwrapDaemonData(await client.request({ type: "abort", activeSessionId: finalActiveId }, 15_000));
+		return { aborted: true, activeSessionId: finalActiveId };
+	}
+
 	private requireEntry(sessionId?: unknown): SessionEntry {
 		if (!this.primary) {
-			throw new BridgeError("not_connected", "Daemon is not connected yet. Call daemon.start or daemon.connect first.");
+			throw new BridgeError(
+				"not_connected",
+				"Daemon is not connected yet. Call daemon.start or daemon.connect first.",
+			);
 		}
 		if (sessionId === undefined || sessionId === null || sessionId === "") {
 			return this.primary;
@@ -1163,7 +1969,10 @@ export class DaemonBridge {
 			if (entry.sessionFile === sid) return entry;
 		}
 		if (this.primary.activeSessionId === sid || this.primary.sessionId === sid) return this.primary;
-		throw new BridgeError("session_not_found", `Session is not attached in gui-host: ${sid}. Use session.open or session.watch first.`);
+		throw new BridgeError(
+			"session_not_found",
+			`Session is not attached in gui-host: ${sid}. Use session.open or session.watch first.`,
+		);
 	}
 
 	/**
@@ -1195,24 +2004,32 @@ export class DaemonBridge {
 	}
 
 	private async sessionOpen(params: Record<string, unknown>): Promise<unknown> {
-		const sessionPathParam = typeof params.sessionPath === "string" && params.sessionPath.trim() ? params.sessionPath.trim() : undefined;
-		const activeIdParam = (typeof params.activeSessionId === "string" && params.activeSessionId.trim() ? params.activeSessionId.trim() : undefined)
-			?? (typeof params.sessionId === "string" && params.sessionId.trim() ? params.sessionId.trim() : undefined)
-			?? (typeof params.rlmChildId === "string" && params.rlmChildId.trim() ? params.rlmChildId.trim() : undefined);
+		const sessionPathParam =
+			typeof params.sessionPath === "string" && params.sessionPath.trim() ? params.sessionPath.trim() : undefined;
+		const activeIdParam =
+			(typeof params.activeSessionId === "string" && params.activeSessionId.trim()
+				? params.activeSessionId.trim()
+				: undefined) ??
+			(typeof params.sessionId === "string" && params.sessionId.trim() ? params.sessionId.trim() : undefined) ??
+			(typeof params.rlmChildId === "string" && params.rlmChildId.trim() ? params.rlmChildId.trim() : undefined);
 		await this.ensureDaemon(this.primaryCwd);
 		const client = await this.ensureClient();
 		// Check if already active in daemon.
 		const active = await this.listActiveSummaries(client);
 		let summary: SessionSummary | undefined;
 		if (activeIdParam) {
-			summary = active.find((s) =>
-				s.activeSessionId === activeIdParam ||
-				s.sessionId === activeIdParam ||
-				s.id === activeIdParam ||
-				s.rlmChildId === activeIdParam,
+			summary = active.find(
+				(s) =>
+					s.activeSessionId === activeIdParam ||
+					s.sessionId === activeIdParam ||
+					s.id === activeIdParam ||
+					s.rlmChildId === activeIdParam,
 			);
 			if (!summary && !sessionPathParam) {
-				throw new BridgeError("session_not_found", `Active session ${activeIdParam} was not found on the connected daemon.`);
+				throw new BridgeError(
+					"session_not_found",
+					`Active session ${activeIdParam} was not found on the connected daemon.`,
+				);
 			}
 		}
 		if (!summary && sessionPathParam) {
@@ -1247,28 +2064,39 @@ export class DaemonBridge {
 			return { state: await entry.connection.getState(), activeSessionId: targetActiveId, attached: true };
 		}
 		const summaryActiveId = summary?.activeSessionId;
-		if (summaryActiveId && this.primary && (this.primary.activeSessionId === summaryActiveId || this.primary.key === summaryActiveId)) {
+		if (
+			summaryActiveId &&
+			this.primary &&
+			(this.primary.activeSessionId === summaryActiveId || this.primary.key === summaryActiveId)
+		) {
 			if (summary?.rlmChildId) this.sessionAliases.set(summary.rlmChildId, this.primary);
 			this.closeWatchersForSession(summaryActiveId, this.primary.sessionId);
-			return { state: await this.primary.connection.getState(), activeSessionId: summaryActiveId, openedInPlace: true };
+			return {
+				state: await this.primary.connection.getState(),
+				activeSessionId: summaryActiveId,
+				openedInPlace: true,
+			};
 		}
 		// Open in a separate attached connection so other sessions stay alive.
 		let targetActiveId = summary?.activeSessionId;
 		if (!targetActiveId) {
 			const createAgentDir = this.resolveSessionCreateAgentDir();
 			summary = unwrapDaemonData(
-				await client.request({
-					type: "create",
-					sessionPath: resolvedSessionPath,
-					config: {
-						...(originalCwd ? { cwd: originalCwd } : {}),
-						...(createAgentDir ? { agentDir: createAgentDir } : {}),
-						executionMode: "interactive",
+				await client.request(
+					{
+						type: "create",
+						sessionPath: resolvedSessionPath,
+						config: {
+							...(originalCwd ? { cwd: originalCwd } : {}),
+							...(createAgentDir ? { agentDir: createAgentDir } : {}),
+							executionMode: "interactive",
+						},
+						env: collectDaemonClientEnv(),
+						launchEnv: this.collectLaunchEnvForCurrentSocket(),
+						lifecycle: "resident",
 					},
-					env: collectDaemonClientEnv(),
-					launchEnv: this.collectLaunchEnvForCurrentSocket(),
-					lifecycle: "resident",
-				}, 60_000),
+					60_000,
+				),
 			) as SessionSummary;
 			targetActiveId = summary.activeSessionId;
 		}
@@ -1306,20 +2134,23 @@ export class DaemonBridge {
 		const createAgentDir = this.resolveSessionCreateAgentDir();
 		const createSessionDir = this.resolveSessionCreateSessionDir();
 		const created = unwrapDaemonData(
-			await client.request({
-				type: "create",
-				config: {
-					cwd,
-					...(createAgentDir ? { agentDir: createAgentDir } : {}),
-					...(createSessionDir ? { sessionDir: createSessionDir } : {}),
-					executionMode: "interactive",
-					...(modelRef ? { model: modelRef } : {}),
-					...(thinking ? { thinking } : {}),
+			await client.request(
+				{
+					type: "create",
+					config: {
+						cwd,
+						...(createAgentDir ? { agentDir: createAgentDir } : {}),
+						...(createSessionDir ? { sessionDir: createSessionDir } : {}),
+						executionMode: "interactive",
+						...(modelRef ? { model: modelRef } : {}),
+						...(thinking ? { thinking } : {}),
+					},
+					env: collectDaemonClientEnv(),
+					launchEnv: this.collectLaunchEnvForCurrentSocket(),
+					lifecycle: "resident",
 				},
-				env: collectDaemonClientEnv(),
-				launchEnv: this.collectLaunchEnvForCurrentSocket(),
-				lifecycle: "resident",
-			}, 60_000),
+				60_000,
+			),
 		) as SessionSummary;
 		if (!created.activeSessionId) throw new BridgeError("daemon_error", "session.new returned no activeSessionId");
 		const existing = this.findEntryByAnySessionId(created.activeSessionId);
@@ -1357,7 +2188,8 @@ export class DaemonBridge {
 	}
 
 	private async sessionFork(params: Record<string, unknown>): Promise<unknown> {
-		const sessionPathParam = typeof params.sessionPath === "string" && params.sessionPath ? params.sessionPath : undefined;
+		const sessionPathParam =
+			typeof params.sessionPath === "string" && params.sessionPath ? params.sessionPath : undefined;
 		const cwdParam = typeof params.cwd === "string" && params.cwd ? params.cwd : undefined;
 		const entryIdParam = typeof params.entryId === "string" && params.entryId ? params.entryId : undefined;
 		await this.ensureDaemon(this.primaryCwd);
@@ -1375,13 +2207,20 @@ export class DaemonBridge {
 		}
 
 		// Case B: sessionPath without entryId -> fork saved session file into a new session file, then open it.
-		if (sessionPathParam && (!activeSessionId || canonicalPath(sessionPathParam) !== (sessionFile ? canonicalPath(sessionFile) : ""))) {
+		if (
+			sessionPathParam &&
+			(!activeSessionId || canonicalPath(sessionPathParam) !== (sessionFile ? canonicalPath(sessionFile) : ""))
+		) {
 			const sessionDir = params.sessionDir ? String(params.sessionDir) : undefined;
 			const targetCwd = cwdParam ?? SessionManager.open(sessionPathParam).getCwd();
 			const forked = SessionManager.forkFrom(sessionPathParam, targetCwd, sessionDir);
 			const forkedPath = forked.getSessionFile();
 			const opened = await this.sessionOpen({ sessionPath: forkedPath });
-			return { ...(isRecord(opened) ? opened : { result: opened }), forkedFrom: sessionPathParam, sessionPath: forkedPath };
+			return {
+				...(isRecord(opened) ? opened : { result: opened }),
+				forkedFrom: sessionPathParam,
+				sessionPath: forkedPath,
+			};
 		}
 
 		// Case C: fork current target session at its latest leaf/position (default when no entryId given).
@@ -1394,16 +2233,22 @@ export class DaemonBridge {
 				const branch = sm.getBranch();
 				const last = branch[branch.length - 1];
 				if (last && typeof last.id === "string") targetEntryId = last.id;
-			} catch { /* ignore */ }
+			} catch {
+				/* ignore */
+			}
 		}
 		if (!targetEntryId && activeSessionId) {
-
 		}
 		if (targetEntryId && activeSessionId) {
 			try {
 				const res = await entry.connection.fork(targetEntryId, { position: "at" });
 				const newState = await entry.connection.getState().catch(() => undefined);
-				return { ...res, forkedAtEntryId: targetEntryId, activeSessionId: newState?.activeSessionId ?? activeSessionId, sessionPath: newState?.sessionFile ?? entry.sessionFile };
+				return {
+					...res,
+					forkedAtEntryId: targetEntryId,
+					activeSessionId: newState?.activeSessionId ?? activeSessionId,
+					sessionPath: newState?.sessionFile ?? entry.sessionFile,
+				};
 			} catch {
 				// Fall through to raw client command / SessionManager fallback.
 			}
@@ -1418,7 +2263,9 @@ export class DaemonBridge {
 					activeSessionId: newState?.activeSessionId ?? activeSessionId,
 					sessionPath: newState?.sessionFile ?? entry.sessionFile,
 				};
-			} catch { /* fall through to file-level fork */ }
+			} catch {
+				/* fall through to file-level fork */
+			}
 		}
 		if (sessionFile) {
 			const sessionDir = params.sessionDir ? String(params.sessionDir) : undefined;
@@ -1426,9 +2273,16 @@ export class DaemonBridge {
 			const forked = SessionManager.forkFrom(sessionFile, targetCwd, sessionDir);
 			const forkedPath = forked.getSessionFile();
 			const opened = await this.sessionOpen({ sessionPath: forkedPath });
-			return { ...(isRecord(opened) ? opened : { result: opened }), forkedFrom: sessionFile, sessionPath: forkedPath };
+			return {
+				...(isRecord(opened) ? opened : { result: opened }),
+				forkedFrom: sessionFile,
+				sessionPath: forkedPath,
+			};
 		}
-		throw new BridgeError("invalid_params", "session.fork could not resolve an active session or sessionPath to fork");
+		throw new BridgeError(
+			"invalid_params",
+			"session.fork could not resolve an active session or sessionPath to fork",
+		);
 	}
 
 	private async sessionWatch(params: Record<string, unknown>): Promise<unknown> {
@@ -1451,9 +2305,13 @@ export class DaemonBridge {
 		let targetActiveId = sessionId;
 		try {
 			const summaries = await this.listActiveSummaries(await this.ensureClient());
-			const match = summaries.find((s) => s.activeSessionId === sessionId || s.sessionId === sessionId || s.rlmChildId === sessionId);
+			const match = summaries.find(
+				(s) => s.activeSessionId === sessionId || s.sessionId === sessionId || s.rlmChildId === sessionId,
+			);
 			if (match?.activeSessionId) targetActiveId = match.activeSessionId;
-		} catch { /* keep raw sessionId */ }
+		} catch {
+			/* keep raw sessionId */
+		}
 		// Re-check after async lookup in case an entry or watcher was attached concurrently.
 		const attachedNow = this.findEntryByAnySessionId(sessionId) ?? this.findEntryByAnySessionId(targetActiveId);
 		if (attachedNow) {
@@ -1481,9 +2339,12 @@ export class DaemonBridge {
 		const unsubscribe = watcher.subscribe((event: AgentConnectionEvent) => {
 			// If any attached entry now covers this session, skip watcher streaming events
 			// and close the watcher so it cannot resume delivering later.
-			const hasPrimarySub = this.findEntryByAnySessionId(sessionId) ?? this.findEntryByAnySessionId(canonicalId) ??
+			const hasPrimarySub =
+				this.findEntryByAnySessionId(sessionId) ??
+				this.findEntryByAnySessionId(canonicalId) ??
 				Array.from(new Set(this.sessions.values())).some(
-					(e) => e.active && (e.activeSessionId === sessionId || e.sessionId === sessionId || e.key === canonicalId),
+					(e) =>
+						e.active && (e.activeSessionId === sessionId || e.sessionId === sessionId || e.key === canonicalId),
 				);
 			if (hasPrimarySub && event.type !== "extension_ui_request") {
 				const rec = this.watchers.get(key);
@@ -1494,6 +2355,21 @@ export class DaemonBridge {
 			if (event.type === "extension_ui_request") {
 				this.push("extension_ui_request", { ...event.request, sessionId: canonicalId, watched: true }, canonicalId);
 			} else if (event.type !== "session_resynced" && event.type !== "session_replaced") {
+				if (event.type === "session_event" && isRecord(event.event)) {
+					const inner = event.event as unknown as Record<string, unknown>;
+					const innerType = typeof inner.type === "string" ? inner.type : "";
+					if (innerType === "tool_execution_end") {
+						const tcId = typeof inner.toolCallId === "string" && inner.toolCallId ? inner.toolCallId : undefined;
+						this.flushToolUpdateForCall(canonicalId, tcId);
+					} else if (innerType === "user_python_end") {
+						this.flushUserPythonOutputsForSession(canonicalId);
+					} else if (innerType === "agent_end" || innerType === "turn_end") {
+						this.flushCoalescedUpdatesForSession(canonicalId);
+					}
+					if (this.tryCoalesceSessionEvent(canonicalId, event, true)) {
+						return;
+					}
+				}
 				// Never emit watched events under a persistent sessionId that differs from activeSessionId:
 				// Rust routes by sessionId, and mismatched ids drop or misroute deltas.
 				this.push("session.event", { ...event, watched: true }, canonicalId);
@@ -1504,7 +2380,11 @@ export class DaemonBridge {
 			sessionId: canonicalId,
 			targetSessionId: sessionId,
 			unsubscribe: () => {
-				try { unsubscribe(); } catch { /* ignore */ }
+				try {
+					unsubscribe();
+				} catch {
+					/* ignore */
+				}
 			},
 			close: watcher.close,
 		});
@@ -1517,7 +2397,11 @@ export class DaemonBridge {
 		const w = this.watchers.get(key);
 		if (w) {
 			this.watchers.delete(key);
-			try { w.unsubscribe(); } catch { /* ignore */ }
+			try {
+				w.unsubscribe();
+			} catch {
+				/* ignore */
+			}
 			if (w.close) await w.close();
 		}
 		return { watching: false, sessionId };
@@ -1547,7 +2431,10 @@ export class DaemonBridge {
 	private resolveSessionCreateSessionDir(): string | undefined {
 		const desktopDir = desktopAgentDirForSocket(this.socketPath, process.env);
 		if (desktopDir) {
-			return resolveIsolatedDesktopSessionDir({ ...process.env, PA_DAEMON_SOCKET: this.socketPath }) || joinPath(desktopDir, "sessions");
+			return (
+				resolveIsolatedDesktopSessionDir({ ...process.env, PA_DAEMON_SOCKET: this.socketPath }) ||
+				joinPath(desktopDir, "sessions")
+			);
 		}
 		if (isDesktopDaemonMode(process.env)) return undefined;
 		return resolveDesktopSessionDir();
@@ -1558,7 +2445,11 @@ export class DaemonBridge {
 	}
 
 	private async ensureEntryStreaming(entry: SessionEntry): Promise<SessionEntry> {
-		try { await entry.connection.flushBufferedSessionEvents?.(); } catch { /* ignore */ }
+		try {
+			await entry.connection.flushBufferedSessionEvents?.();
+		} catch {
+			/* ignore */
+		}
 		return entry;
 	}
 
@@ -1638,7 +2529,8 @@ export class DaemonBridge {
 
 	private async applyModel(entry: SessionEntry, modelRef: string): Promise<AgentConnectionModel> {
 		const catalog = entry.connection.getModelCatalog ? await entry.connection.getModelCatalog() : undefined;
-		const models = catalog?.models ?? (entry.connection.getAvailableModels ? await entry.connection.getAvailableModels() : []);
+		const models =
+			catalog?.models ?? (entry.connection.getAvailableModels ? await entry.connection.getAvailableModels() : []);
 		const matched = findExactModelReferenceMatch(modelRef, models);
 		if (matched) {
 			return entry.connection.setModel(matched.provider, matched.id);
@@ -1665,7 +2557,10 @@ export class DaemonBridge {
 	private parseThinking(level: string): ThinkingLevel {
 		const normalized = level.toLowerCase() as ThinkingLevel;
 		if (!VALID_THINKING_LEVELS.includes(normalized)) {
-			throw new BridgeError("invalid_params", `Invalid thinking level "${level}". Supported: ${VALID_THINKING_LEVELS.join(", ")}`);
+			throw new BridgeError(
+				"invalid_params",
+				`Invalid thinking level "${level}". Supported: ${VALID_THINKING_LEVELS.join(", ")}`,
+			);
 		}
 		return normalized;
 	}
@@ -1683,10 +2578,7 @@ export class DaemonBridge {
 				const client = await this.ensureClient();
 				const sid = this.primary?.activeSessionId;
 				if (!sid) return;
-				await client.request(
-					{ type: "get_model_catalog", activeSessionId: sid } as { type: string },
-					15_000,
-				);
+				await client.request({ type: "get_model_catalog", activeSessionId: sid } as { type: string }, 15_000);
 			},
 		};
 	}
@@ -1701,12 +2593,15 @@ export class DaemonBridge {
 		const scope = params.scope === "project" ? "project" : "global";
 		const cwdParam = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
 		const resolvedCwd = cwdParam ? resolvePath(cwdParam) : this.primaryCwd;
-		const filePath = scope === "project" ? joinPath(resolvedCwd, ".prime", "settings.json") : joinPath(agentDir, "settings.json");
+		const filePath =
+			scope === "project" ? joinPath(resolvedCwd, ".prime", "settings.json") : joinPath(agentDir, "settings.json");
 		let settings: Record<string, unknown> = {};
 		try {
 			const { SettingsManager } = await import("../../coding-agent/src/core/settings-manager.js");
 			const sm = SettingsManager.create(resolvedCwd, agentDir);
-			settings = structuredClone(scope === "project" ? sm.getProjectSettings() : sm.getGlobalSettings()) as unknown as Record<string, unknown>;
+			settings = structuredClone(
+				scope === "project" ? sm.getProjectSettings() : sm.getGlobalSettings(),
+			) as unknown as Record<string, unknown>;
 		} catch {
 			settings = {};
 		}
@@ -1718,14 +2613,18 @@ export class DaemonBridge {
 			const client = await raceWithTimeout(this.ensureClient(), 4000, "timeout");
 			const sid = this.primary?.activeSessionId;
 			if (sid) {
-				const stRes = await client.request({ type: "get_connection_state", activeSessionId: sid } as { type: string }, 4000).catch(() => undefined);
+				const stRes = await client
+					.request({ type: "get_connection_state", activeSessionId: sid } as { type: string }, 4000)
+					.catch(() => undefined);
 				if (stRes?.success && isRecord(stRes.data)) {
 					for (const k of ["thinkingLevel", "steeringMode", "followUpMode", "autoCompactionEnabled"]) {
 						if (stRes.data[k] !== undefined) daemonInfo[k] = stRes.data[k];
 					}
 				}
 			}
-		} catch { /* daemon fields optional when disconnected */ }
+		} catch {
+			/* daemon fields optional when disconnected */
+		}
 		return { settings, path: filePath, scope, daemon: daemonInfo };
 	}
 
@@ -1736,7 +2635,8 @@ export class DaemonBridge {
 		const agentDir = resolveDesktopAgentDir();
 		const cwdParam = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
 		const resolvedCwd = cwdParam ? resolvePath(cwdParam) : this.primaryCwd;
-		const filePath = scope === "project" ? joinPath(resolvedCwd, ".prime", "settings.json") : joinPath(agentDir, "settings.json");
+		const filePath =
+			scope === "project" ? joinPath(resolvedCwd, ".prime", "settings.json") : joinPath(agentDir, "settings.json");
 		const effectiveKey = key === "retryEnabled" ? "retry.enabled" : key;
 		await withSettingsWriteLock(async () => {
 			const current = await readJsonRecord(filePath);
@@ -1759,14 +2659,27 @@ export class DaemonBridge {
 					await sendCmd("set_steering_mode", { mode: value }).catch((e) => appliedErrors.push(String(e)));
 				} else if (effectiveKey === "followUpMode" && (value === "all" || value === "one-at-a-time")) {
 					await sendCmd("set_follow_up_mode", { mode: value }).catch((e) => appliedErrors.push(String(e)));
-				} else if ((effectiveKey === "compaction.enabled" || effectiveKey === "autoCompactionEnabled") && typeof value === "boolean") {
+				} else if (
+					(effectiveKey === "compaction.enabled" || effectiveKey === "autoCompactionEnabled") &&
+					typeof value === "boolean"
+				) {
 					await sendCmd("set_auto_compaction", { enabled: value }).catch((e) => appliedErrors.push(String(e)));
 				} else if (effectiveKey === "defaultThinkingLevel" && typeof value === "string") {
 					await sendCmd("set_thinking_level", { level: value }).catch((e) => appliedErrors.push(String(e)));
 				}
 			}
-		} catch { /* offline save is fine */ }
-		return { saved: true, key, value, scope, path: filePath, runtimeApplied, ...(appliedErrors.length ? { runtimeErrors: appliedErrors } : {}) };
+		} catch {
+			/* offline save is fine */
+		}
+		return {
+			saved: true,
+			key,
+			value,
+			scope,
+			path: filePath,
+			runtimeApplied,
+			...(appliedErrors.length ? { runtimeErrors: appliedErrors } : {}),
+		};
 	}
 
 	private async modelsList(): Promise<unknown> {
@@ -1782,7 +2695,12 @@ export class DaemonBridge {
 		const spaceIdx = cleanInput.search(/\s/);
 		const rawName = spaceIdx === -1 ? cleanInput.slice(1) : cleanInput.slice(1, spaceIdx);
 		const inlineArgs = spaceIdx === -1 ? "" : cleanInput.slice(spaceIdx).trim();
-		const argsStr = params.args !== undefined ? (typeof params.args === "string" ? params.args : JSON.stringify(params.args)) : inlineArgs;
+		const argsStr =
+			params.args !== undefined
+				? typeof params.args === "string"
+					? params.args
+					: JSON.stringify(params.args)
+				: inlineArgs;
 		const name = resolveBuiltinSlashCommandName(rawName);
 		const entry = this.requireEntry(params.sessionId);
 		const slashPromptOpts = { streamingBehavior: resolveStreamingBehavior(params), queueIfBusy: true } as const;
@@ -1808,39 +2726,66 @@ export class DaemonBridge {
 				if (!argsStr) {
 					return { handled: "rpc", command: name, result: await this.modelsList() };
 				}
-				return { handled: "rpc", command: name, result: await this.modelSet({ model: argsStr, sessionId: params.sessionId }) };
+				return {
+					handled: "rpc",
+					command: name,
+					result: await this.modelSet({ model: argsStr, sessionId: params.sessionId }),
+				};
 			}
 			case "effort":
 			case "thinking": {
 				if (!argsStr) {
 					const st = await entry.connection.getState();
-					return { handled: "rpc", command: "effort", result: { thinkingLevel: st.thinkingLevel, available: st.availableThinkingLevels } };
+					return {
+						handled: "rpc",
+						command: "effort",
+						result: { thinkingLevel: st.thinkingLevel, available: st.availableThinkingLevels },
+					};
 				}
-				return { handled: "rpc", command: name, result: await this.thinkingSet({ level: argsStr, sessionId: params.sessionId }) };
+				return {
+					handled: "rpc",
+					command: name,
+					result: await this.thinkingSet({ level: argsStr, sessionId: params.sessionId }),
+				};
 			}
 			case "new":
 			case "clear":
 				return { handled: "rpc", command: "new", result: await entry.connection.newSession() };
 			case "fork":
-				if (!argsStr && !params.entryId) throw new BridgeError("invalid_params", "/fork requires an entry id or session path");
+				if (!argsStr && !params.entryId)
+					throw new BridgeError("invalid_params", "/fork requires an entry id or session path");
 				if (argsStr && argsStr.endsWith(".jsonl")) {
 					return { handled: "rpc", command: "fork", result: await this.sessionFork({ sessionPath: argsStr }) };
 				}
 				return { handled: "rpc", command: "fork", result: await entry.connection.fork(argsStr) };
 			case "resume": {
-				if (!argsStr) return { handled: "rpc", command: "resume", result: await this.hub.handle("sessions.list", {}) };
+				if (!argsStr)
+					return { handled: "rpc", command: "resume", result: await this.hub.handle("sessions.list", {}) };
 				return { handled: "rpc", command: "resume", result: await this.sessionOpen({ sessionPath: argsStr }) };
 			}
 			case "name":
 			case "rename":
-				if (!argsStr) return { handled: "rpc", command: "name", result: { name: (await entry.connection.getState()).sessionName } };
+				if (!argsStr)
+					return {
+						handled: "rpc",
+						command: "name",
+						result: { name: (await entry.connection.getState()).sessionName },
+					};
 				await entry.connection.setSessionName(argsStr);
 				return { handled: "rpc", command: "name", result: { name: argsStr } };
 			case "export": {
 				if (argsStr.endsWith(".jsonl")) {
-					return { handled: "rpc", command: "export", result: { path: await entry.connection.exportToJsonl(argsStr) } };
+					return {
+						handled: "rpc",
+						command: "export",
+						result: { path: await entry.connection.exportToJsonl(argsStr) },
+					};
 				}
-				return { handled: "rpc", command: "export", result: { path: await entry.connection.exportToHtml(argsStr || undefined) } };
+				return {
+					handled: "rpc",
+					command: "export",
+					result: { path: await entry.connection.exportToHtml(argsStr || undefined) },
+				};
 			}
 			case "import":
 				return { handled: "rpc", command: "import", result: await entry.connection.importFromJsonl(argsStr) };
@@ -1862,7 +2807,11 @@ export class DaemonBridge {
 				const tokens = argsStr.split(/\s+/).filter(Boolean);
 				const depth = Number(tokens[0]);
 				if (!Number.isInteger(depth)) throw new BridgeError("invalid_params", "/rlm-max-depth requires an integer");
-				return { handled: "rpc", command: name, result: await entry.connection.setRlmMaxDepth(depth, { global: tokens.includes("--global") }) };
+				return {
+					handled: "rpc",
+					command: name,
+					result: await entry.connection.setRlmMaxDepth(depth, { global: tokens.includes("--global") }),
+				};
 			}
 			case "btw":
 			case "side": {
@@ -1872,20 +2821,29 @@ export class DaemonBridge {
 			}
 			case "tier":
 				if (!entry.connection.setServiceTier || !argsStr) {
-					throw new BridgeError("unsupported_command", `Slash command /${name} cannot be executed headlessly with current arguments`);
+					throw new BridgeError(
+						"unsupported_command",
+						`Slash command /${name} cannot be executed headlessly with current arguments`,
+					);
 				}
 				await entry.connection.setServiceTier(argsStr as "default" | "flex" | "priority" | "auto");
 				return { handled: "rpc", command: "tier", result: { serviceTier: argsStr } };
 			default: {
 				// Check if it is an extension/prompt/skill command returned by getCommands.
-				const commands = entry.connection.getCommands ? ((await entry.connection.getCommands()) as { name: string }[]) : [];
-				const isExtensionCmd = Array.isArray(commands) && commands.some((c) => c.name === rawName || c.name === name);
+				const commands = entry.connection.getCommands
+					? ((await entry.connection.getCommands()) as { name: string }[])
+					: [];
+				const isExtensionCmd =
+					Array.isArray(commands) && commands.some((c) => c.name === rawName || c.name === name);
 				if (isExtensionCmd) {
 					await entry.connection.prompt(`/${name}${argsStr ? ` ${argsStr}` : ""}`, slashPromptOpts);
 					return { handled: "prompt", command: name };
 				}
 				// UI-only commands (settings, theme, scoped-models, share, copy, quit, etc.):
-				throw new BridgeError("unsupported_command", `Slash command /${name} is UI-only or not supported over the bridge`);
+				throw new BridgeError(
+					"unsupported_command",
+					`Slash command /${name} is UI-only or not supported over the bridge`,
+				);
 			}
 		}
 	}
@@ -1906,9 +2864,22 @@ export class DaemonBridge {
 			this.kernelHydrated.add(kernel);
 			const candidateSnaps = entry.sessionFile
 				? [
-					joinPath(dirname(entry.sessionFile), "..", "..", "session-artifacts", entry.sessionId ?? "", "kernel-state.dill"),
-					joinPath(dirname(entry.sessionFile), "..", "session-artifacts", entry.sessionId ?? "", "kernel-state.dill"),
-				]
+						joinPath(
+							dirname(entry.sessionFile),
+							"..",
+							"..",
+							"session-artifacts",
+							entry.sessionId ?? "",
+							"kernel-state.dill",
+						),
+						joinPath(
+							dirname(entry.sessionFile),
+							"..",
+							"session-artifacts",
+							entry.sessionId ?? "",
+							"kernel-state.dill",
+						),
+					]
 				: [];
 			const snapPath = candidateSnaps.find((p) => existsSync(p));
 			if (snapPath && existsSync(snapPath)) {
@@ -1921,7 +2892,6 @@ export class DaemonBridge {
 		}
 		return kernel;
 	}
-
 
 	private normalizeDaemonExecuteResult(data: unknown, durationMs: number): Omit<RawCodeRun, "kernelSource"> {
 		let rec: Record<string, unknown> = isRecord(data) ? data : {};
@@ -1953,7 +2923,8 @@ export class DaemonBridge {
 		if (Array.isArray(rec.attachments)) {
 			for (const a of rec.attachments) {
 				if (!isRecord(a)) continue;
-				const b64 = typeof a.data === "string" ? a.data : typeof a.dataBase64 === "string" ? a.dataBase64 : undefined;
+				const b64 =
+					typeof a.data === "string" ? a.data : typeof a.dataBase64 === "string" ? a.dataBase64 : undefined;
 				if (a.mimeType === INSPECT_TRANSPORT_MIME && b64) {
 					inspectPayloads.push({ data: b64, ...(typeof a.path === "string" ? { path: a.path } : {}) });
 					continue;
@@ -1984,7 +2955,39 @@ export class DaemonBridge {
 	}
 
 	private static isUnsupportedDaemonCommandMessage(msg: string): boolean {
-		return /unknown\s+(daemon\s+)?command|unrecognized\s+command|unsupported\s+(command|type)|command\s+(type\s+)?not\s+(supported|recognized)|not\s+support.*execute_python|execute_python.*not\s+support/i.test(msg);
+		return /unknown\s+(daemon\s+)?command|unrecognized\s+command|unsupported\s+(command|type)|command\s+(type\s+)?not\s+(supported|recognized)|not\s+support.*execute_python|execute_python.*not\s+support/i.test(
+			msg,
+		);
+	}
+
+	private static isKernelBusyMessage(msg: string): boolean {
+		return /kernel\s+is\s+busy|kernel_busy/i.test(msg);
+	}
+
+	private isEntryBusyForSilentInspect(entry: SessionEntry): boolean {
+		return Boolean(entry.agentBusy || entry.pythonBusy || (entry.activeToolCalls && entry.activeToolCalls.size > 0));
+	}
+
+	private isInspectOutputTruncationError(err: unknown, run: RawCodeRun): boolean {
+		if (err instanceof SyntaxError) {
+			return true;
+		}
+		if (
+			err &&
+			typeof err === "object" &&
+			typeof (err as NodeJS.ErrnoException).code === "string" &&
+			(err as NodeJS.ErrnoException).code!.startsWith("Z_")
+		) {
+			return true;
+		}
+		if (err instanceof BridgeError && err.code === "python_error" && /^Missing JSON markers/i.test(err.message)) {
+			const hasStartMarker =
+				run.stdout.includes("__PA_JSON_BEGIN__") ||
+				run.stdout.includes("__PA_B64_BEGIN__") ||
+				(run.inspectPayloads?.length ?? 0) > 0;
+			return hasStartMarker || run.stdout.length >= 32_768;
+		}
+		return false;
 	}
 
 	/**
@@ -1997,7 +3000,12 @@ export class DaemonBridge {
 		code: string,
 		timeoutMs = 60_000,
 		silent = false,
+		options?: { failIfBusy?: boolean },
 	): Promise<RawCodeRun> {
+		const failIfBusy = options?.failIfBusy === true;
+		if (failIfBusy && this.isEntryBusyForSilentInspect(entry)) {
+			throw new BridgeError("kernel_busy", "Kernel is busy executing an active turn or tool");
+		}
 		if (entry.daemonPythonSupported !== false) {
 			const client = await this.ensureClient();
 			if (!entry.activeSessionId) {
@@ -2005,22 +3013,27 @@ export class DaemonBridge {
 			}
 			const startedAt = Date.now();
 			try {
-				const response = await client.request(
-					{
-						type: "execute_python",
-						activeSessionId: entry.activeSessionId,
-						code,
-						silent: true,
-					},
-					timeoutMs,
-				);
+				const execCmd: Record<string, unknown> & { type: string } = {
+					type: "execute_python",
+					activeSessionId: entry.activeSessionId,
+					code,
+					silent: true,
+					...(failIfBusy ? { failIfBusy: true } : {}),
+				};
+				const response = await client.request(execCmd, timeoutMs);
 				if (response.success) {
 					entry.daemonPythonSupported = true;
 					const norm = this.normalizeDaemonExecuteResult(response.data, Date.now() - startedAt);
+					if (failIfBusy && norm.error && DaemonBridge.isKernelBusyMessage(norm.error)) {
+						throw new BridgeError("kernel_busy", norm.error);
+					}
 					return {
 						...norm,
 						kernelSource: "daemon",
 					};
+				}
+				if (DaemonBridge.isKernelBusyMessage(response.error ?? "")) {
+					throw new BridgeError("kernel_busy", response.error || "Kernel is busy");
 				}
 				if (this.isUnknownCommandFailure(response)) {
 					entry.daemonPythonSupported = false;
@@ -2029,11 +3042,21 @@ export class DaemonBridge {
 					throw new BridgeError("daemon_error", response.error ?? "execute_python failed");
 				}
 			} catch (error) {
-				// Only fall back on unknown-command rejections (or capability errors), not execution bugs.
-				if (error instanceof BridgeError && error.code === "daemon_error" && !DaemonBridge.isUnsupportedDaemonCommandMessage(error.message)) {
+				if (error instanceof BridgeError && error.code === "kernel_busy") {
 					throw error;
 				}
 				const msg = error instanceof Error ? error.message : String(error);
+				if (DaemonBridge.isKernelBusyMessage(msg)) {
+					throw new BridgeError("kernel_busy", msg);
+				}
+				// Only fall back on unknown-command rejections (or capability errors), not execution bugs.
+				if (
+					error instanceof BridgeError &&
+					error.code === "daemon_error" &&
+					!DaemonBridge.isUnsupportedDaemonCommandMessage(error.message)
+				) {
+					throw error;
+				}
 				if (
 					(isRecord(error) && typeof error.name === "string" && /CapabilityUnavailable/.test(error.name)) ||
 					DaemonBridge.isUnsupportedDaemonCommandMessage(msg)
@@ -2074,7 +3097,13 @@ export class DaemonBridge {
 		return buf.toString("utf8");
 	}
 
-	private extractJsonFromRun(run: { stdout: string; resultRepr?: string; error?: string; kernelSource: string; inspectPayloads?: Array<{ data: string; path?: string }> }): unknown {
+	private extractJsonFromRun(run: {
+		stdout: string;
+		resultRepr?: string;
+		error?: string;
+		kernelSource: string;
+		inspectPayloads?: Array<{ data: string; path?: string }>;
+	}): unknown {
 		if (run.error) {
 			return { error: run.error, kernelSource: run.kernelSource };
 		}
@@ -2124,12 +3153,21 @@ export class DaemonBridge {
 			code,
 			typeof params.timeoutMs === "number" ? params.timeoutMs : 60_000,
 			params.silent === true,
+			{ failIfBusy: params.failIfBusy === true },
 		);
 		return {
 			stdout: run.stdout,
 			stderr: run.stderr,
 			...(run.resultRepr !== undefined ? { result: run.resultRepr, resultRepr: run.resultRepr } : {}),
-			...(run.images && run.images.length > 0 ? { images: run.images.map(({ mimeType, dataBase64, path }) => ({ mimeType, dataBase64, ...(path ? { path } : {}) })) } : {}),
+			...(run.images && run.images.length > 0
+				? {
+						images: run.images.map(({ mimeType, dataBase64, path }) => ({
+							mimeType,
+							dataBase64,
+							...(path ? { path } : {}),
+						})),
+					}
+				: {}),
 			durationMs: run.durationMs,
 			...(run.error ? { error: run.error } : {}),
 			kernelSource: run.kernelSource,
@@ -2138,27 +3176,51 @@ export class DaemonBridge {
 
 	private async inspectList(params: Record<string, unknown>): Promise<unknown> {
 		const entry = await this.resolveEntryForInspect(params);
+		const dedupKey = entry.activeSessionId ?? entry.key;
+		const inFlight = this.inspectListInFlight.get(dedupKey);
+		if (inFlight) return inFlight;
+
+		const work = this.doInspectList(entry).finally(() => {
+			if (this.inspectListInFlight.get(dedupKey) === work) {
+				this.inspectListInFlight.delete(dedupKey);
+			}
+		});
+		this.inspectListInFlight.set(dedupKey, work);
+		return work;
+	}
+
+	private async doInspectList(entry: SessionEntry): Promise<unknown> {
+		// Never catch timeout / kernel_busy / transport errors here into paged fallback!
+		const run = await this.runCode(entry, buildInspectListCode(), 30_000, true, { failIfBusy: true });
+		const kernelSource = run.kernelSource;
+		if (run.error) return { variables: [], error: run.error, kernelSource };
+
 		let raw: unknown;
-		let kernelSource = "daemon";
-		let run: RawCodeRun | undefined;
 		try {
-			run = await this.runCode(entry, buildInspectListCode(), 30_000, true);
-			kernelSource = run.kernelSource;
-			if (run.error) return { variables: [], error: run.error, kernelSource: run.kernelSource };
 			raw = this.extractJsonFromRun(run);
-		} catch (firstErr) {
-			// Safety net when the target runtime cannot emit attachments and the namespace exceeds
-			// the 64 KiB stdout cap: fetch compact pages via python.exec-sized slices (<32 KiB/page).
-			kernelSource = run?.kernelSource ?? "daemon";
+		} catch (extractErr) {
+			// Only fall back to paged stdout slices when runCode actually completed and the
+			// payload was truncated (e.g. non-emit runtime hit the 64 KiB stdout cap).
+			if (!this.isInspectOutputTruncationError(extractErr, run)) {
+				if (extractErr instanceof BridgeError) throw extractErr;
+				throw new BridgeError(
+					"python_error",
+					extractErr instanceof Error ? extractErr.message : String(extractErr),
+				);
+			}
 			const paged = await this.inspectListPagedViaStdout(entry).catch(() => undefined);
 			if (paged) {
 				raw = paged;
-			} else if (firstErr instanceof BridgeError) {
-				throw firstErr;
+			} else if (extractErr instanceof BridgeError) {
+				throw extractErr;
 			} else {
-				throw new BridgeError("python_error", firstErr instanceof Error ? firstErr.message : String(firstErr));
+				throw new BridgeError(
+					"python_error",
+					extractErr instanceof Error ? extractErr.message : String(extractErr),
+				);
 			}
 		}
+
 		const list = Array.isArray(raw)
 			? (raw as { name: string; type: string; reprPreview: string; shape?: string; kind?: string }[])
 			: [];
@@ -2179,27 +3241,21 @@ export class DaemonBridge {
 
 	private async inspectListPagedViaStdout(entry: SessionEntry): Promise<unknown[] | undefined> {
 		const pageSize = 48;
-		const maxPages = 32;
+		const maxPages = 16;
+		const perPageTimeoutMs = 10_000;
+		const totalBudgetMs = 20_000;
+		const deadline = Date.now() + totalBudgetMs;
 		const out: unknown[] = [];
 		for (let page = 0; page < maxPages; page++) {
-			const code = `import json as __pa_j
-def __pa_pg__():
-    _ns = dict(globals())
-    _keys = [k for k in sorted(_ns) if not k.startswith("_") and k not in ("In","Out","get_ipython","exit","quit","open","rlm","mcp","bash","asyncio")]
-    _items = []
-    for _k in _keys[${page * pageSize}:${(page + 1) * pageSize}]:
-        _v = _ns[_k]
-        _mod = getattr(type(_v), "__module__", "") or ""
-        _typ = type(_v).__name__
-        try:
-            _r = repr(_v)
-        except Exception:
-            _r = "<repr error>"
-        if len(_r) > 200: _r = _r[:200] + "..."
-        _items.append({"name": _k, "type": f"{_mod}.{_typ}" if _mod and _mod != "builtins" else _typ, "reprPreview": _r})
-    return __pa_j.dumps({"total": len(_keys), "variables": _items}, ensure_ascii=False)
-print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
-			const r = await this.runCode(entry, code, 30_000, true);
+			const remainingMs = deadline - Date.now();
+			if (remainingMs <= 250) return undefined;
+			const code = buildInspectPagedListCode(page * pageSize, (page + 1) * pageSize);
+			let r: RawCodeRun;
+			try {
+				r = await this.runCode(entry, code, Math.min(perPageTimeoutMs, remainingMs), true, { failIfBusy: true });
+			} catch {
+				return undefined;
+			}
 			if (r.error) return undefined;
 			const m = r.stdout.match(/__PA_JSON_BEGIN__([\s\S]*?)__PA_JSON_END__/);
 			if (!m || m[1] === undefined) return undefined;
@@ -2216,24 +3272,27 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 		const entry = await this.resolveEntryForInspect(params);
 		const expr = p.expr ?? p.name;
 		if (!expr) throw new BridgeError("invalid_params", "inspect.eval requires expr or name");
-		const run = await this.runCode(entry, buildInspectDetailCode(expr), 30_000, true);
+		const run = await this.runCode(entry, buildInspectDetailCode(expr), 30_000, true, { failIfBusy: true });
 		if (run.error) return { error: run.error, kernelSource: run.kernelSource };
 		const raw = this.extractJsonFromRun(run);
-		return isRecord(raw) ? { ...raw, kernelSource: run.kernelSource } : { value: raw, kernelSource: run.kernelSource };
+		return isRecord(raw)
+			? { ...raw, kernelSource: run.kernelSource }
+			: { value: raw, kernelSource: run.kernelSource };
 	}
 
 	private async inspectAssign(params: Record<string, unknown>): Promise<unknown> {
 		const p = params as InspectAssignParams;
 		const entry = await this.resolveEntryForInspect(params);
 		const name = p.name ? requireString(p.name, "name") : undefined;
-		if (!name && !p.code) throw new BridgeError("invalid_params", "inspect.assign requires name (with value) or code");
+		if (!name && !p.code)
+			throw new BridgeError("invalid_params", "inspect.assign requires name (with value) or code");
 		if (name && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
 			throw new BridgeError("invalid_params", "name must be a valid Python identifier");
 		}
 		const code = p.code
 			? p.code
 			: `${name} = __import__("json").loads(${JSON.stringify(JSON.stringify(p.value ?? null))})`;
-		const run = await this.runCode(entry, code, 30_000, true);
+		const run = await this.runCode(entry, code, 30_000, true, { failIfBusy: true });
 		return { ok: !run.error, ...(run.error ? { error: run.error } : {}), name, kernelSource: run.kernelSource };
 	}
 
@@ -2244,18 +3303,24 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 		if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
 			throw new BridgeError("invalid_params", "name must be a valid Python identifier");
 		}
-		const run = await this.runCode(entry, `globals().pop(${JSON.stringify(name)}, None)`, 15_000, true);
+		const run = await this.runCode(entry, `globals().pop(${JSON.stringify(name)}, None)`, 15_000, true, {
+			failIfBusy: true,
+		});
 		return { ok: !run.error, ...(run.error ? { error: run.error } : {}), name, kernelSource: run.kernelSource };
 	}
 
 	private async resolveTargetActiveSessionId(params: Record<string, unknown>): Promise<string> {
 		await this.ensureDaemon(this.primaryCwd);
 		const client = await this.ensureClient();
-		const sessionPath = typeof params.sessionPath === "string" && params.sessionPath.trim() ? params.sessionPath.trim() : undefined;
-		const sidParam = (typeof params.activeSessionId === "string" && params.activeSessionId.trim() ? params.activeSessionId.trim() : undefined)
-			?? (typeof params.sessionId === "string" && params.sessionId.trim() ? params.sessionId.trim() : undefined)
-			?? (typeof params.rlmChildId === "string" && params.rlmChildId.trim() ? params.rlmChildId.trim() : undefined)
-			?? (typeof params.agentId === "string" && params.agentId.trim() ? params.agentId.trim() : undefined);
+		const sessionPath =
+			typeof params.sessionPath === "string" && params.sessionPath.trim() ? params.sessionPath.trim() : undefined;
+		const sidParam =
+			(typeof params.activeSessionId === "string" && params.activeSessionId.trim()
+				? params.activeSessionId.trim()
+				: undefined) ??
+			(typeof params.sessionId === "string" && params.sessionId.trim() ? params.sessionId.trim() : undefined) ??
+			(typeof params.rlmChildId === "string" && params.rlmChildId.trim() ? params.rlmChildId.trim() : undefined) ??
+			(typeof params.agentId === "string" && params.agentId.trim() ? params.agentId.trim() : undefined);
 		const explicitTarget = Boolean(sessionPath || sidParam);
 		const active = await this.listActiveSummaries(client);
 		const looksLikePath = (value: string) => value.includes("/") || value.includes("\\");
@@ -2291,18 +3356,21 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 			const originalCwd = this.readSessionOriginalCwd(resolvedSessionPath) ?? paramCwd;
 			const createAgentDir = this.resolveSessionCreateAgentDir();
 			const created = unwrapDaemonData(
-				await client.request({
-					type: "create",
-					sessionPath: resolvedSessionPath,
-					config: {
-						...(originalCwd ? { cwd: originalCwd } : {}),
-						...(createAgentDir ? { agentDir: createAgentDir } : {}),
-						executionMode: "interactive",
+				await client.request(
+					{
+						type: "create",
+						sessionPath: resolvedSessionPath,
+						config: {
+							...(originalCwd ? { cwd: originalCwd } : {}),
+							...(createAgentDir ? { agentDir: createAgentDir } : {}),
+							executionMode: "interactive",
+						},
+						env: collectDaemonClientEnv(),
+						launchEnv: this.collectLaunchEnvForCurrentSocket(),
+						lifecycle: "resident",
 					},
-					env: collectDaemonClientEnv(),
-					launchEnv: this.collectLaunchEnvForCurrentSocket(),
-					lifecycle: "resident",
-				}, 60_000),
+					60_000,
+				),
 			) as SessionSummary;
 			if (created.activeSessionId) return created.activeSessionId;
 		}
@@ -2315,7 +3383,9 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 					entry.activeSessionId === sidParam ||
 					entry.sessionId === sidParam ||
 					entry.key === sidParam ||
-					(entry.sessionFile && (entry.sessionFile === sidParam || (looksLikePath(sidParam) && canonicalPath(entry.sessionFile) === canonicalPath(sidParam))))
+					(entry.sessionFile &&
+						(entry.sessionFile === sidParam ||
+							(looksLikePath(sidParam) && canonicalPath(entry.sessionFile) === canonicalPath(sidParam))))
 				) {
 					return entry.activeSessionId;
 				}
@@ -2340,11 +3410,20 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 
 	private normalizeImageAttachment(raw: unknown): Record<string, unknown> | undefined {
 		if (!isRecord(raw)) return undefined;
-		const dataBase64 = typeof raw.dataBase64 === "string" ? raw.dataBase64
-			: typeof raw.data === "string" ? raw.data
-			: typeof raw.base64 === "string" ? raw.base64 : undefined;
-		const mimeType = typeof raw.mimeType === "string" ? raw.mimeType
-			: typeof raw.mediaType === "string" ? raw.mediaType : "image/png";
+		const dataBase64 =
+			typeof raw.dataBase64 === "string"
+				? raw.dataBase64
+				: typeof raw.data === "string"
+					? raw.data
+					: typeof raw.base64 === "string"
+						? raw.base64
+						: undefined;
+		const mimeType =
+			typeof raw.mimeType === "string"
+				? raw.mimeType
+				: typeof raw.mediaType === "string"
+					? raw.mediaType
+					: "image/png";
 		const out: Record<string, unknown> = { mimeType };
 		if (dataBase64) out.dataBase64 = dataBase64;
 		if (typeof raw.path === "string") out.path = raw.path;
@@ -2369,9 +3448,21 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 					textParts.push(block);
 				} else if (isRecord(block)) {
 					if (block.type === "text" && typeof block.text === "string") textParts.push(block.text);
-					else if (block.type === "thinking" && typeof block.thinking === "string") thinkingParts.push(block.thinking);
+					else if (block.type === "thinking" && typeof block.thinking === "string")
+						thinkingParts.push(block.thinking);
 					else if (block.type === "image" || block.type === "image_url") {
-						const img = this.normalizeImageAttachment(block.type === "image_url" && isRecord(block.image_url) ? { ...block.image_url, data: typeof block.image_url.url === "string" ? block.image_url.url.split(",")[1] : undefined, mimeType: "image/png" } : block);
+						const img = this.normalizeImageAttachment(
+							block.type === "image_url" && isRecord(block.image_url)
+								? {
+										...block.image_url,
+										data:
+											typeof block.image_url.url === "string"
+												? block.image_url.url.split(",")[1]
+												: undefined,
+										mimeType: "image/png",
+									}
+								: block,
+						);
 						if (img) images.push(img);
 					} else if (block.type === "toolCall" || block.type === "tool_call") {
 						toolCalls.push(block);
@@ -2393,12 +3484,20 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 		const result = details && typeof details.result === "string" ? details.result : undefined;
 		const durationMs = details && typeof details.durationMs === "number" ? details.durationMs : undefined;
 		const diffs = details && Array.isArray(details.diffs) ? details.diffs : undefined;
-		const sentAgentMessages = details && Array.isArray(details.sentAgentMessages)
-			? details.sentAgentMessages
-			: (Array.isArray(raw.sentAgentMessages) ? raw.sentAgentMessages : undefined);
+		const sentAgentMessages =
+			details && Array.isArray(details.sentAgentMessages)
+				? details.sentAgentMessages
+				: Array.isArray(raw.sentAgentMessages)
+					? raw.sentAgentMessages
+					: undefined;
 
 		const role = typeof raw.role === "string" ? raw.role : "unknown";
-		const isAgentMsg = raw.customType === "agent_message" || role === "custom" && isRecord(raw.details) && typeof raw.details.message === "string" && isRecord(raw.details.from);
+		const isAgentMsg =
+			raw.customType === "agent_message" ||
+			(role === "custom" &&
+				isRecord(raw.details) &&
+				typeof raw.details.message === "string" &&
+				isRecord(raw.details.from));
 
 		return {
 			...raw,
@@ -2432,7 +3531,7 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 			if (!entry?.connection.getMessages) throw err;
 			usedFallback = true;
 			const got = await entry.connection.getMessages();
-			rawMessages = Array.isArray(got) ? got : (isRecord(got) && Array.isArray(got.messages) ? got.messages : []);
+			rawMessages = Array.isArray(got) ? got : isRecord(got) && Array.isArray(got.messages) ? got.messages : [];
 		}
 
 		const normalized = rawMessages.map((m) => this.normalizeHistoryMessage(m));
@@ -2454,7 +3553,9 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 		try {
 			const sData = unwrapDaemonData(await client.request({ type: "get_session_stats", activeSessionId }, 30_000));
 			if (isRecord(sData)) stats = sData;
-		} catch { /* fall back to connection stats below */ }
+		} catch {
+			/* fall back to connection stats below */
+		}
 
 		let state: AgentConnectionState | undefined;
 		const entry = this.findAttachedEntryByActiveId(activeSessionId);
@@ -2462,7 +3563,9 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 			if (entry) {
 				state = await entry.connection.getState();
 			} else {
-				const rawState = unwrapDaemonData(await client.request({ type: "get_connection_state", activeSessionId }, 30_000));
+				const rawState = unwrapDaemonData(
+					await client.request({ type: "get_connection_state", activeSessionId }, 30_000),
+				);
 				if (isRecord(rawState)) state = rawState as unknown as AgentConnectionState;
 			}
 		} catch {
@@ -2473,7 +3576,9 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 			try {
 				const sData = await entry.connection.getSessionStats();
 				if (isRecord(sData)) stats = sData;
-			} catch { /* keep empty stats */ }
+			} catch {
+				/* keep empty stats */
+			}
 		}
 
 		// Context occupancy is window-scoped and distinct from cumulative session billing tokens.
@@ -2507,14 +3612,20 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 			output: outputTokens,
 			cacheRead: cacheReadTokens,
 			cacheWrite: cacheWriteTokens,
-			total: pickNumber(rawTokens.total) ?? (inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens),
+			total: pickNumber(rawTokens.total) ?? inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens,
 		};
 		const cost = pickNumber(stats.cost) ?? 0;
 
 		const modelObj = state?.model ?? stats.model;
 		const model = isRecord(modelObj)
-			? (typeof modelObj.id === "string" ? (typeof modelObj.provider === "string" ? `${modelObj.provider}/${modelObj.id}` : modelObj.id) : String(modelObj.id ?? ""))
-			: (typeof modelObj === "string" ? modelObj : null);
+			? typeof modelObj.id === "string"
+				? typeof modelObj.provider === "string"
+					? `${modelObj.provider}/${modelObj.id}`
+					: modelObj.id
+				: String(modelObj.id ?? "")
+			: typeof modelObj === "string"
+				? modelObj
+				: null;
 		const provider = isRecord(modelObj) && typeof modelObj.provider === "string" ? modelObj.provider : undefined;
 		const modelId = isRecord(modelObj) && typeof modelObj.id === "string" ? modelObj.id : undefined;
 
@@ -2551,7 +3662,9 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 		let activeSummaries: SessionSummary[] = [];
 		try {
 			activeSummaries = await this.listActiveSummaries(client);
-		} catch { /* tolerate */ }
+		} catch {
+			/* tolerate */
+		}
 
 		let state: AgentConnectionState | undefined;
 		try {
@@ -2559,13 +3672,18 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 			if (entry) {
 				state = await entry.connection.getState();
 			} else {
-				const rawState = unwrapDaemonData(await client.request({ type: "get_connection_state", activeSessionId }, 30_000));
+				const rawState = unwrapDaemonData(
+					await client.request({ type: "get_connection_state", activeSessionId }, 30_000),
+				);
 				if (isRecord(rawState)) state = rawState as unknown as AgentConnectionState;
 			}
-		} catch { /* tolerate */ }
+		} catch {
+			/* tolerate */
+		}
 
-		const selfSummary = activeSummaries.find((s) => s.activeSessionId === activeSessionId)
-			?? activeSummaries.find((s) => s.sessionId === state?.sessionId);
+		const selfSummary =
+			activeSummaries.find((s) => s.activeSessionId === activeSessionId) ??
+			activeSummaries.find((s) => s.sessionId === state?.sessionId);
 
 		const self: Record<string, unknown> = {
 			activeSessionId,
@@ -2582,7 +3700,7 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 			rlmDepth: selfSummary?.rlmDepth ?? 0,
 			isStreaming: Boolean(state?.isStreaming ?? selfSummary?.isStreaming ?? false),
 			thinkingLevel: state?.thinkingLevel ?? selfSummary?.thinkingLevel ?? null,
-			model: state?.model ? `${state.model.provider}/${state.model.id}` : selfSummary?.model ?? null,
+			model: state?.model ? `${state.model.provider}/${state.model.id}` : (selfSummary?.model ?? null),
 		};
 
 		// Children via get_rlm_children (tolerate unsupported command).
@@ -2597,7 +3715,9 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 				try {
 					const ch = await entry.connection.getRlmChildSnapshots();
 					if (Array.isArray(ch)) rawChildren = ch;
-				} catch { /* tolerate */ }
+				} catch {
+					/* tolerate */
+				}
 			}
 		}
 
@@ -2619,7 +3739,8 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 		// Also include child sessions from daemon session list (covers passive / non-rlm child runtimes).
 		for (const s of activeSummaries) {
 			if (s.activeSessionId === activeSessionId) continue;
-			const isChild = (s.parentActiveSessionId && s.parentActiveSessionId === activeSessionId) ||
+			const isChild =
+				(s.parentActiveSessionId && s.parentActiveSessionId === activeSessionId) ||
 				(!selfSummary?.sessionId || s.parentSessionId !== selfSummary.sessionId ? false : false) ||
 				(s.runtimeKind === "subagent" && s.parentSessionId && s.parentSessionId === self.sessionId);
 			if (!isChild) continue;
@@ -2656,7 +3777,9 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 				peerList = pData.peers;
 				peersRawSource = "list_agent_peers";
 			}
-		} catch { /* fall back to active summaries / roster */ }
+		} catch {
+			/* fall back to active summaries / roster */
+		}
 
 		const peers: Record<string, unknown>[] = [];
 		const peerIds = new Set<string>();
@@ -2708,8 +3831,9 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 		const parentActive = typeof self.parentActiveSessionId === "string" ? self.parentActiveSessionId : undefined;
 		const parentSession = typeof self.parentSessionId === "string" ? self.parentSessionId : undefined;
 		if (parentActive || parentSession) {
-			const ps = activeSummaries.find((s) =>
-				(parentActive && s.activeSessionId === parentActive) || (parentSession && s.sessionId === parentSession),
+			const ps = activeSummaries.find(
+				(s) =>
+					(parentActive && s.activeSessionId === parentActive) || (parentSession && s.sessionId === parentSession),
 			);
 			if (ps) {
 				parent = {
@@ -2724,7 +3848,13 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 					status: ps.isStreaming ? "running" : "idle",
 				};
 			} else {
-				parent = { id: parentSession ?? parentActive, sessionId: parentSession ?? null, activeSessionId: parentActive ?? null, name: null, status: "inactive" };
+				parent = {
+					id: parentSession ?? parentActive,
+					sessionId: parentSession ?? null,
+					activeSessionId: parentActive ?? null,
+					name: null,
+					status: "inactive",
+				};
 			}
 		}
 
@@ -2734,16 +3864,44 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 	private async inspectDetail(params: Record<string, unknown>): Promise<unknown> {
 		const name = requireString(params.name ?? params.expr, "name");
 		const entry = await this.resolveEntryForInspect(params);
-		const run = await this.runCode(entry, buildInspectVarDetailCode(name), 30_000, true);
+		const dedupKey = `${entry.activeSessionId ?? entry.key}\0${name}`;
+		const inFlight = this.inspectDetailInFlight.get(dedupKey);
+		if (inFlight) return inFlight;
+
+		const work = this.doInspectDetail(entry, name).finally(() => {
+			if (this.inspectDetailInFlight.get(dedupKey) === work) {
+				this.inspectDetailInFlight.delete(dedupKey);
+			}
+		});
+		this.inspectDetailInFlight.set(dedupKey, work);
+		return work;
+	}
+
+	private async doInspectDetail(entry: SessionEntry, name: string): Promise<unknown> {
+		const run = await this.runCode(entry, buildInspectVarDetailCode(name), 30_000, true, { failIfBusy: true });
 		if (run.error) {
 			return { name, error: run.error, kernelSource: run.kernelSource };
 		}
 		const raw = this.extractJsonFromRun(run);
 		if (!isRecord(raw)) {
-			return { name, repr: String(raw), isImage: false, isDataFrame: false, sizeLabel: "", kernelSource: run.kernelSource };
+			return {
+				name,
+				repr: String(raw),
+				isImage: false,
+				isDataFrame: false,
+				sizeLabel: "",
+				kernelSource: run.kernelSource,
+			};
 		}
 		if (raw.error) {
-			return { name, error: raw.error, isImage: false, isDataFrame: false, sizeLabel: "", kernelSource: run.kernelSource };
+			return {
+				name,
+				error: raw.error,
+				isImage: false,
+				isDataFrame: false,
+				sizeLabel: "",
+				kernelSource: run.kernelSource,
+			};
 		}
 		return {
 			...raw,
@@ -2782,16 +3940,27 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 	async dispose(): Promise<void> {
 		this.rosterSubscribed = false;
 		this.clearRosterSubscription();
+		this.clearAllCoalescedUpdates();
+		this.inspectListInFlight.clear();
+		this.inspectDetailInFlight.clear();
 		for (const [k, w] of [...this.watchers.entries()]) {
 			this.watchers.delete(k);
-			try { w.unsubscribe(); } catch { /* ignore */ }
+			try {
+				w.unsubscribe();
+			} catch {
+				/* ignore */
+			}
 			if (w.close) await w.close().catch(() => undefined);
 		}
 		const uniqueEntries = new Set(this.sessions.values());
 		for (const entry of uniqueEntries) {
 			entry.active = false;
 			entry.subscriptionId = 0;
-			try { entry.unsubscribe(); } catch { /* ignore */ }
+			try {
+				entry.unsubscribe();
+			} catch {
+				/* ignore */
+			}
 			if (entry.kernel) await entry.kernel.shutdown().catch(() => undefined);
 			await entry.connection.dispose().catch(() => undefined);
 		}
@@ -2804,7 +3973,11 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 		if (this.client) {
 			const c = this.client;
 			this.client = undefined;
-			try { c.close(); } catch { /* ignore */ }
+			try {
+				c.close();
+			} catch {
+				/* ignore */
+			}
 		}
 	}
 }
