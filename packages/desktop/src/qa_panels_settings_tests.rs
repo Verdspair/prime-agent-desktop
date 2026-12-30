@@ -135,76 +135,35 @@ struct FakePipeDaemon {
 
 impl FakePipeDaemon {
     fn start() -> Self {
-        use std::io::{Read, Write};
-        use std::os::windows::io::{FromRawHandle, IntoRawHandle};
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, DisconnectNamedPipe};
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn ConnectNamedPipe(h: isize, overlapped: *const core::ffi::c_void) -> i32;
-        }
-        static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pipe_path = format!(
-            r"\\.\pipe\pa-qa-panels-{}-{}-{}",
-            std::process::id(),
-            seq,
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
-        );
+        use std::sync::atomic::Ordering;
+
+        let mut server = crate::ipc::test_server::TestIpcServer::bind_nonblocking("qa-panels");
+        let pipe_path = server.endpoint().to_string();
         let received = Arc::new(Mutex::new(Vec::new()));
         let outbox = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let received_t = received.clone();
         let outbox_t = outbox.clone();
         let stop_t = stop.clone();
-        let path_t = pipe_path.clone();
 
         let join = std::thread::spawn(move || {
-            let wide: Vec<u16> = path_t.encode_utf16().chain(std::iter::once(0)).collect();
-            let handle = unsafe {
-                CreateNamedPipeW(
-                    wide.as_ptr(),
-                    0x00000003, // PIPE_ACCESS_DUPLEX
-                    0x00000001, // PIPE_NOWAIT (byte mode = 0)
-                    255,
-                    65536,
-                    65536,
-                    1000,
-                    std::ptr::null(),
-                )
-            };
-            if handle == INVALID_HANDLE_VALUE { return; }
-            let mut file = unsafe { std::fs::File::from_raw_handle(handle as *mut core::ffi::c_void) };
-            let mut connected = false;
-            let mut pending = Vec::<u8>::new();
-            let mut buf = [0u8; 16384];
-            'serve: while !stop_t.load(Ordering::Acquire) {
-                if !connected {
-                    let ok = unsafe { ConnectNamedPipe(handle, std::ptr::null()) };
-                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                    if ok != 0 || err == 535 {
-                        connected = true;
-                    } else if err == 536 {
-                        std::thread::sleep(Duration::from_millis(2));
-                        continue;
-                    } else {
-                        break;
-                    }
-                }
-                if let Ok(n) = file.read(&mut buf) {
-                    if n > 0 {
-                        pending.extend_from_slice(&buf[..n]);
-                        while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
-                            let line: Vec<u8> = pending.drain(..=pos).collect();
-                            if line.iter().all(|b| b.is_ascii_whitespace()) { continue; }
-                            if let Ok(v) = serde_json::from_slice::<Value>(&line) {
-                                received_t.lock().unwrap().push(v);
-                            }
+            let mut conn_opt = None;
+            while !stop_t.load(Ordering::Acquire) {
+                if conn_opt.is_none() {
+                    match server.try_accept() {
+                        Ok(Some(c)) => conn_opt = Some(c),
+                        Ok(None) => {
+                            std::thread::sleep(Duration::from_millis(2));
+                            continue;
                         }
+                        Err(_) => break,
                     }
                 }
-                // Flush pending responses queued by the test.
+                let Some(ref mut conn) = conn_opt else { continue; };
+                let msgs = conn.try_read_json_lines();
+                if !msgs.is_empty() {
+                    received_t.lock().unwrap().extend(msgs);
+                }
                 let batch: Vec<String> = {
                     let mut ob = outbox_t.lock().unwrap();
                     if ob.is_empty() { Vec::new() } else { std::mem::take(&mut *ob) }
@@ -212,27 +171,11 @@ impl FakePipeDaemon {
                 for line in batch {
                     let mut bytes = line.into_bytes();
                     bytes.push(b'\n');
-                    let mut written_total = 0usize;
-                    while written_total < bytes.len() {
-                        if stop_t.load(Ordering::Acquire) { break 'serve; }
-                        match file.write(&bytes[written_total..]) {
-                            Ok(w) if w > 0 => written_total += w,
-                            Ok(_) => std::thread::sleep(Duration::from_millis(2)),
-                            Err(e) => {
-                                if matches!(e.raw_os_error(), Some(109) | Some(233)) {
-                                    break 'serve;
-                                }
-                                std::thread::sleep(Duration::from_millis(2));
-                            }
-                        }
+                    if conn.write_all(&bytes).is_err() {
+                        return;
                     }
                 }
                 std::thread::sleep(Duration::from_millis(2));
-            }
-            let raw = file.into_raw_handle() as isize;
-            unsafe {
-                let _ = DisconnectNamedPipe(raw);
-                let _ = CloseHandle(raw);
             }
         });
         Self { received, outbox, stop, join: Some(join), pipe_path }

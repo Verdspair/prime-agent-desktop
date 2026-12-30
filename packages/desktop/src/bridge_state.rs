@@ -15,18 +15,10 @@ use crate::state::PrimeAgentApp;
 
 pub type StreamBlock = crate::mock::Block;
 
-pub const DESKTOP_PIPE_NAME: &str = r"\\.\pipe\prime-agent-gui-desktop";
-const DESKTOP_DAEMON_SOCKET: &str = r"\\.\pipe\prime-agent-desktop-daemon";
-const DESKTOP_KERNEL_PYTHON: &str =
-    r"C:\Users\nkanf\.local\share\prime-agent-desktop\kernel-venv\Scripts\python.exe";
-const DESKTOP_KERNEL_VENV: &str =
-    r"C:\Users\nkanf\.local\share\prime-agent-desktop\kernel-venv";
-const DEFAULT_CLI_ENTRY: &str =
-    r"C:\Users\nkanf\dev\prime-agent\packages\coding-agent\dist\cli.js";
-const DEFAULT_GUI_HOST_SCRIPT: &str =
-    r"C:\Users\nkanf\dev\prime-agent\packages\gui-host\dist\gui-host.mjs";
-const FALLBACK_GUI_HOST_SCRIPT: &str =
-    r"C:\Users\nkanf\dev\prime-agent\packages\gui-host\dist-test\gui-host.mjs";
+/// Canonical cross-platform `gui-host` bridge endpoint (Named Pipe on Windows, Unix domain socket on macOS/Linux).
+pub fn desktop_bridge_endpoint() -> String {
+    crate::platform::default_bridge_endpoint()
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum BridgeConnectionState {
@@ -165,8 +157,7 @@ impl BridgeController {
         self.stop.store(true, Ordering::Relaxed);
         if let Ok(mut children) = self.spawned_children.lock() {
             for mut c in children.drain(..) {
-                let _ = c.kill();
-                let _ = c.wait();
+                crate::platform::terminate_child_gracefully(&mut c);
             }
         }
     }
@@ -435,8 +426,7 @@ impl BridgeController {
                         }
                         if stopped || !has_running && ctrl.stop.load(Ordering::Relaxed) {
                             for mut c in children.drain(..) {
-                                let _ = c.kill();
-                                let _ = c.wait();
+                                crate::platform::terminate_child_gracefully(&mut c);
                             }
                             break;
                         }
@@ -444,8 +434,7 @@ impl BridgeController {
                     if stopped {
                         if let Ok(mut children) = spawned_children.lock() {
                             for mut c in children.drain(..) {
-                                let _ = c.kill();
-                                let _ = c.wait();
+                                crate::platform::terminate_child_gracefully(&mut c);
                             }
                         }
                         break;
@@ -456,70 +445,71 @@ impl BridgeController {
     }
 }
 
-fn resolve_script_path() -> Option<std::path::PathBuf> {
-    if let Ok(p) = std::env::var("PA_GUI_HOST_SCRIPT") {
-        let pb = std::path::PathBuf::from(p);
-        if pb.exists() { return Some(pb); }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join("prime-agent-gui-host.mjs");
-            if sibling.exists() { return Some(sibling); }
-        }
-    }
-    let primary = std::path::PathBuf::from(DEFAULT_GUI_HOST_SCRIPT);
-    if primary.exists() { return Some(primary); }
-    let fallback = std::path::PathBuf::from(FALLBACK_GUI_HOST_SCRIPT);
-    if fallback.exists() { return Some(fallback); }
-    None
-}
-
-
-fn resolve_packaged_cli_entry() -> String {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let bundled = dir.join("runtime").join("dist").join("bundle").join("cli.js");
-            if bundled.exists() { return bundled.to_string_lossy().into_owned(); }
-            let plain = dir.join("runtime").join("dist").join("cli.js");
-            if plain.exists() { return plain.to_string_lossy().into_owned(); }
-        }
-    }
-    DEFAULT_CLI_ENTRY.to_string()
-}
-
 fn spawn_gui_host_child(children: &Arc<Mutex<Vec<Child>>>) -> Result<(), String> {
-    // Avoid spawning duplicates if a gui-host pipe is already listening.
-    if BridgeClient::connect(DESKTOP_PIPE_NAME).is_ok() {
+    let bridge_endpoint = crate::platform::default_bridge_endpoint();
+    // Avoid spawning duplicates if a gui-host endpoint is already listening.
+    // On Unix, intentionally do NOT unlink a stale socket here; gui-host handles
+    // atomic stale-socket probing and cleanup to avoid concurrent launch races.
+    if BridgeClient::connect(&bridge_endpoint).is_ok() {
         return Ok(());
     }
-    let script = resolve_script_path().ok_or_else(|| "gui-host script not found".to_string())?;
-    // Isolate the desktop daemon's agentDir/sessionDir from CLI/user profiles so
-    // desktop-spawned gui-host children never share sessions with external agents.
-    let desktop_agent_dir = std::path::Path::new(DESKTOP_KERNEL_VENV)
-        .parent()
-        .map(|p| p.join("agent-home"))
-        .unwrap_or_else(|| std::path::PathBuf::from("agent-home"));
-    let mut cmd = Command::new("node");
+    let script = crate::platform::resolve_gui_host_script()
+        .ok_or_else(|| "gui-host script not found".to_string())?;
+    let node_bin = crate::platform::resolve_node_bin();
+
+    // Canonical isolated desktop home, runtime dir, prefs, and kernel-venv (Section 4.2 contract).
+    let desktop_home = crate::platform::desktop_data_dir();
+    let desktop_runtime = crate::platform::desktop_runtime_dir();
+    let desktop_agent_dir = crate::platform::desktop_agent_dir();
+    let desktop_session_dir = crate::platform::desktop_session_dir();
+    let desktop_prefs_path = crate::platform::desktop_prefs_file();
+    let desktop_daemon_socket = crate::platform::default_desktop_daemon_socket();
+    let pipe_file = crate::platform::default_bridge_pipe_file();
+    let kernel_venv = crate::platform::desktop_kernel_venv_dir();
+    let kernel_python = crate::platform::kernel_venv_python(&kernel_venv);
+
+    let mut cmd = Command::new(&node_bin);
     cmd.arg(&script);
-    cmd.env("PA_GUI_PIPE", DESKTOP_PIPE_NAME)
-        .env("PA_DAEMON_SOCKET", DESKTOP_DAEMON_SOCKET)
-        .env("PRIME_AGENT_KERNEL_PYTHON", DESKTOP_KERNEL_PYTHON)
-        .env("PRIME_AGENT_KERNEL_VENV", DESKTOP_KERNEL_VENV)
-        .env("PA_DESKTOP_MODE", "1")
+    cmd.env("PA_DESKTOP_MODE", "1")
+        .env("PA_DESKTOP_HOME", &desktop_home)
+        .env("PA_DESKTOP_RUNTIME_DIR", &desktop_runtime)
         .env("PA_DESKTOP_AGENT_DIR", &desktop_agent_dir)
+        .env("PA_DESKTOP_SESSION_DIR", &desktop_session_dir)
+        .env("PA_DESKTOP_PREFS_PATH", &desktop_prefs_path)
+        .env("PA_GUI_PIPE", &bridge_endpoint)
+        .env("PA_GUI_PIPE_FILE", &pipe_file)
+        .env("PA_DAEMON_SOCKET", &desktop_daemon_socket)
         .env("PRIME_AGENT_CODING_AGENT_DIR", &desktop_agent_dir)
-        .env("PRIME_AGENT_SESSION_DIR", desktop_agent_dir.join("sessions"))
-        .env("PA_CLI_ENTRY", std::env::var("PA_CLI_ENTRY").unwrap_or_else(|_| resolve_packaged_cli_entry()))
+        .env("PRIME_AGENT_SESSION_DIR", &desktop_session_dir)
+        .env("PRIME_AGENT_KERNEL_VENV", &kernel_venv)
         .env("PYTHONUTF8", "1")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+
+    // Only set PRIME_AGENT_KERNEL_PYTHON when the venv executable already exists so
+    // first-run bootstrap can create the isolated venv cleanly under PRIME_AGENT_KERNEL_VENV.
+    if kernel_python.exists() {
+        cmd.env("PRIME_AGENT_KERNEL_PYTHON", &kernel_python);
+    } else {
+        cmd.env_remove("PRIME_AGENT_KERNEL_PYTHON");
     }
-    let child = cmd.spawn().map_err(|e| format!("failed to spawn node gui-host: {}", e))?;
-    log_bridge(&format!("spawned gui-host child pid={} script={}", child.id(), script.display()));
+
+    if let Some(cli_entry) = crate::platform::resolve_cli_entry() {
+        cmd.env("PA_CLI_ENTRY", &cli_entry);
+    }
+
+    crate::platform::apply_no_window(&mut cmd);
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn node ({}) gui-host: {}", node_bin.display(), e))?;
+    log_bridge(&format!(
+        "spawned gui-host child pid={} node={} script={} endpoint={}",
+        child.id(),
+        node_bin.display(),
+        script.display(),
+        bridge_endpoint
+    ));
     if let Ok(mut guard) = children.lock() {
         guard.push(child);
     }
@@ -544,13 +534,14 @@ fn run_connection_loop(ctrl: &Arc<BridgeController>, children: &Arc<Mutex<Vec<Ch
         }
         attempts += 1;
         ctrl.set_state(BridgeConnectionState::Connecting);
-        match BridgeClient::connect(DESKTOP_PIPE_NAME) {
+        let bridge_endpoint = crate::platform::default_bridge_endpoint();
+        match BridgeClient::connect(&bridge_endpoint) {
             Ok(client) => {
-                log_bridge("connected to gui-host pipe");
-                // Register this pipe connection with GuiCommandRelay so Python `gui` commands
+                log_bridge(&format!("connected to gui-host endpoint {}", bridge_endpoint));
+                // Register this bridge connection with GuiCommandRelay so Python `gui` commands
                 // are pushed to this Rust desktop client (`gui.command` notifications).
                 let _ = client.send_request("gui.registerDesktop", json!({ "label": "prime-agent-desktop-gpui" }));
-                let cwd = std::env::current_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "C:\\Users\\nkanf".into());
+                let cwd = crate::platform::initial_workspace_cwd();
                 match client.call_blocking("daemon.connect", json!({ "cwd": cwd }), Duration::from_secs(90)) {
                     Ok(res) => {
                         let state_obj = res.get("state").cloned().unwrap_or(res.clone());

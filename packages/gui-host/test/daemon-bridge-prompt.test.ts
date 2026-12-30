@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-process.env.PA_DAEMON_SOCKET = process.env.PA_DAEMON_SOCKET || "\\\\.\\pipe\\pa-gui-host-unit-test-inert";
+process.env.PA_DAEMON_SOCKET = process.env.PA_DAEMON_SOCKET || (
+	process.platform === "win32"
+		? "\\\\.\\pipe\\pa-gui-host-unit-test-inert"
+		: join(tmpdir(), "pa-gui-host-unit-test-inert.sock")
+);
 
 const { DaemonBridge, resolveStreamingBehavior } = await import("../src/daemon-bridge.ts");
 

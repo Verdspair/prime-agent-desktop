@@ -1,10 +1,120 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter as pathDelimiter, posix as posixPath } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { ensureKernelPython } from "../../coding-agent/src/core/kernel/bootstrap.js";
 import type { OutputImage } from "./protocol.js";
 import { isRecord } from "./protocol.js";
+
+/**
+ * Merge extra PYTHONPATH entries ahead of an inherited PYTHONPATH using `path.delimiter`,
+ * deduplicating entries without clobbering user/environment paths.
+ */
+export function mergePythonPath(
+	extraPaths: readonly (string | undefined)[],
+	existingPythonPath?: string,
+	delimiter: string = pathDelimiter,
+): string | undefined {
+	const merged: string[] = [];
+	const seen = new Set<string>();
+	const addPart = (raw: string | undefined) => {
+		if (!raw) return;
+		for (const part of raw.split(delimiter)) {
+			const trimmed = part.trim();
+			if (!trimmed || seen.has(trimmed)) continue;
+			seen.add(trimmed);
+			merged.push(trimmed);
+		}
+	};
+	for (const p of extraPaths) addPart(p);
+	addPart(existingPythonPath);
+	return merged.length > 0 ? merged.join(delimiter) : undefined;
+}
+
+/**
+ * Return common macOS/Linux directories containing a `uv` binary that are not yet in `PATH`
+ * (critical when launched from macOS Finder/Dock with minimal `/usr/bin:/bin` PATH).
+ */
+export function findFallbackUvDirs(
+	platform: NodeJS.Platform = process.platform,
+	env: NodeJS.ProcessEnv = process.env,
+	homeDir: string = homedir(),
+	existsFn: (p: string) => boolean = existsSync,
+): string[] {
+	if (platform === "win32") return [];
+	const existing = new Set(
+		(env.PATH ?? "")
+			.split(":")
+			.map((d) => d.trim())
+			.filter(Boolean),
+	);
+	const candidates = [
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+		posixPath.join(homeDir, ".local", "bin"),
+		posixPath.join(homeDir, ".cargo", "bin"),
+	];
+	const found: string[] = [];
+	for (const dir of candidates) {
+		if (existing.has(dir)) continue;
+		if (existsFn(posixPath.join(dir, "uv"))) {
+			found.push(dir);
+		}
+	}
+	return found;
+}
+
+/** Return `PATH` augmented with any discovered fallback `uv` directories on POSIX. */
+export function augmentPathWithFallbackUv(
+	platform: NodeJS.Platform = process.platform,
+	env: NodeJS.ProcessEnv = process.env,
+	homeDir: string = homedir(),
+	existsFn: (p: string) => boolean = existsSync,
+): string | undefined {
+	const extra = findFallbackUvDirs(platform, env, homeDir, existsFn);
+	if (extra.length === 0) return env.PATH;
+	const current = env.PATH?.trim();
+	return current ? `${current}:${extra.join(":")}` : extra.join(":");
+}
+
+function signalProcessGroupOrChild(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
+	if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
+		try {
+			process.kill(-child.pid, signal);
+			return;
+		} catch {
+			// Fall back to signaling the direct child if not a process group leader.
+		}
+	}
+	try {
+		child.kill(signal);
+	} catch {
+		// Ignore already-exited child.
+	}
+}
+
+function waitForChildExit(child: ChildProcessWithoutNullStreams, timeoutMs: number): Promise<boolean> {
+	if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+	if (timeoutMs <= 0) return Promise.resolve(false);
+	return new Promise<boolean>((resolveWait) => {
+		let settled = false;
+		const finish = (exited: boolean) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			child.off("exit", onExit);
+			child.off("close", onExit);
+			resolveWait(exited);
+		};
+		const onExit = () => finish(true);
+		const timer = setTimeout(() => finish(child.exitCode !== null || child.signalCode !== null), timeoutMs);
+		if (typeof timer.unref === "function") timer.unref();
+		child.once("exit", onExit);
+		child.once("close", onExit);
+	});
+}
 
 interface KernelFrame {
 	event: string;
@@ -64,6 +174,8 @@ export class DirectReplKernel {
 			pythonPath?: string;
 			cwd?: string;
 			pythonPathEnv?: string;
+			shutdownGraceMs?: number;
+			shutdownKillMs?: number;
 		},
 	) {}
 
@@ -84,17 +196,20 @@ export class DirectReplKernel {
 		const resolved = await this.resolvePython();
 		const python = resolved.python;
 		const extraPaths = [this.options.pythonPathEnv].filter((p): p is string => Boolean(p));
+		const mergedPythonPath = mergePythonPath(extraPaths, process.env.PYTHONPATH);
 		const requestedCwd = this.options.cwd && existsSync(this.options.cwd) ? this.options.cwd : process.cwd();
 		const child = spawn(python, ["-m", "rlm.repl"], {
 			cwd: requestedCwd,
 			env: {
 				...process.env,
-				...(extraPaths.length > 0 ? { PYTHONPATH: extraPaths.join(process.platform === "win32" ? ";" : ":") } : {}),
+				...(mergedPythonPath ? { PYTHONPATH: mergedPythonPath } : {}),
 				PYTHONUTF8: "1",
 				PYTHONIOENCODING: "utf-8",
 				PRIME_AGENT_KERNEL_OWNER_PID: String(process.pid),
 			},
 			stdio: ["pipe", "pipe", "pipe"],
+			windowsHide: true,
+			detached: process.platform !== "win32",
 		});
 		this.child = child;
 		this.stdoutDecoder = new StringDecoder("utf8");
@@ -152,7 +267,7 @@ export class DirectReplKernel {
 				this.readyPromise = undefined;
 				this.readyResolve = undefined;
 				this.readyReject = undefined;
-				try { child.kill(); } catch { /* ignore */ }
+				void this.terminateChild(child, 0, this.options.shutdownKillMs ?? 1500);
 			}
 			throw err;
 		} finally {
@@ -163,9 +278,37 @@ export class DirectReplKernel {
 	private async resolvePython(): Promise<{ python: string }> {
 		if (this.options.pythonPath) return { python: this.options.pythonPath };
 		if (process.env.PA_PYTHON_PATH) return { python: process.env.PA_PYTHON_PATH };
+		// On macOS/Linux (e.g. Finder/Dock launch), augment PATH with common Homebrew/Cargo/local uv dirs.
+		if (process.platform !== "win32") {
+			const augmented = augmentPathWithFallbackUv();
+			if (augmented && augmented !== process.env.PATH) {
+				process.env.PATH = augmented;
+			}
+		}
 		// Use the official kernel bootstrap so pyvenv.cfg, runtime version, and dependencies match Prime Agent.
 		const python = await ensureKernelPython();
 		return { python };
+	}
+
+	private async terminateChild(
+		child: ChildProcessWithoutNullStreams,
+		graceMs: number,
+		killMs: number,
+	): Promise<void> {
+		try {
+			child.stdin.end();
+		} catch {
+			// Ignore already-closed stdin.
+		}
+		if (await waitForChildExit(child, graceMs)) return;
+		if (process.platform === "win32") {
+			try { child.kill(); } catch { /* ignore */ }
+			await waitForChildExit(child, killMs);
+			return;
+		}
+		signalProcessGroupOrChild(child, "SIGTERM");
+		if (await waitForChildExit(child, killMs)) return;
+		signalProcessGroupOrChild(child, "SIGKILL");
 	}
 
 	private onData(chunk: Buffer): void {
@@ -386,11 +529,11 @@ export class DirectReplKernel {
 		} catch {
 			// Ignore shutdown write failures.
 		}
-		try {
-			child.kill();
-		} catch {
-			// Ignore already-exited child.
-		}
+		await this.terminateChild(
+			child,
+			this.options.shutdownGraceMs ?? 300,
+			this.options.shutdownKillMs ?? 1500,
+		);
 	}
 }
 
@@ -481,7 +624,7 @@ def __pa_emit_payload__(__pa_text__):
                 }})
                 return
             __pa_chunk_size__ = 512 * 1024
-            __pa_total__ = (__pa_comp__ + __pa_chunk_size__ - 1) // __pa_chunk_size__
+            __pa_total__ = (len(__pa_comp__) + __pa_chunk_size__ - 1) // __pa_chunk_size__
             for __pa_idx__ in range(__pa_total__):
                 __pa_emit__({__pa_outer__: {
                     "mime_type": "application/vnd.prime-agent.inspect+json",

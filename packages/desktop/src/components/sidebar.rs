@@ -2975,7 +2975,7 @@ fn render_meta_agent_row(
                 this.sidebar_menu = None;
             }
             let m = ev.modifiers();
-            if m.control {
+            if m.secondary(cx) {
                 this.handle_sidebar_session_click(idx, true, m.shift, cx);
             } else if m.shift {
                 open_agent_session_optimistically_split(this, idx, cx);
@@ -3327,7 +3327,7 @@ fn menu_item_row(
                     .flex_shrink_0()
                     .text_size(px(10.))
                     .text_color(shortcut_c)
-                    .child(spec.shortcut),
+                    .child(crate::platform::fmt_shortcut(spec.shortcut)),
             )
         })
             .tooltip(tip_fn(spec.label.to_string()))
@@ -3485,7 +3485,7 @@ fn render_context_menu(
     if let Some(fh) = read_view(|v| v.menu_focus.clone()) {
         panel = panel.track_focus(&fh).capture_key_down(cx.listener(
             |this, ev: &KeyDownEvent, _w, cx| {
-                if ev.keystroke.modifiers.control && ev.keystroke.modifiers.shift && ev.keystroke.key.as_str().eq_ignore_ascii_case("d") {
+                if ev.keystroke.modifiers.secondary(cx) && ev.keystroke.modifiers.shift && ev.keystroke.key.as_str().eq_ignore_ascii_case("d") {
                 let next = SHOW_DAEMON_BADGES.with(|b| !b.get());
                 SHOW_DAEMON_BADGES.with(|b| b.set(next));
                 cx.stop_propagation();
@@ -3903,7 +3903,7 @@ pub fn render_sidebar(
         }))
 .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
             let ks = &ev.keystroke;
-            if ks.modifiers.control && ks.modifiers.shift && !ks.modifiers.alt && ks.key.as_str() == "f" {
+            if ks.modifiers.secondary(cx) && ks.modifiers.shift && !ks.modifiers.alt && ks.key.as_str() == "f" {
                 with_view(|v| v.filter_open = true);
                 let ent = ensure_filter_input_with_window(window, cx);
                 ent.update(cx, |s, cx_in| {
@@ -3914,7 +3914,7 @@ pub fn render_sidebar(
                 cx.notify();
                 return;
             }
-            if ks.modifiers.control && ks.key.as_str() == "n" {
+            if ks.modifiers.secondary(cx) && !ks.modifiers.shift && !ks.modifiers.alt && ks.key.as_str() == "n" {
                 let labels = read_view(|v| v.workspace_labels.clone());
                 let root_idx = focused_project_root(this, &labels);
                 if let Some(cwd) = this.sessions.get(root_idx).map(|s| project_key_of(&s.cwd)) {

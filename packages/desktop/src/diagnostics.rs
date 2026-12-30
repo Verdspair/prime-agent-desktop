@@ -1,8 +1,8 @@
 //! Independent crash & panic diagnostics: breadcrumbs, redacted log bundles, and one-click GitHub Issue reporting.
 //!
 //! Design notes (researched from Zed / VS Code / Sentry practices):
-//! - Never overwrite previous crash logs: append-only rotating-safe log files under `%LOCALAPPDATA%\Prime Agent Desktop\crash-reports`
-//!   with fallback to `%TEMP%` (works even if the install folder is read-only).
+//! - Never overwrite previous crash logs: append-only rotating-safe log files under the OS crash-reports directory
+//!   with fallback to the system temp directory (works even if the install folder is read-only).
 //! - Keep a thread-safe ring buffer of the last 32 user/action breadcrumbs so a crash report explains WHAT led to it.
 //! - Redact PII (user profile folder name, API tokens such as sk-*, ghp_*, bearer tokens) before exporting or opening GitHub.
 //! - Never panic inside panic handling or diagnostics collection: all file/process operations are best-effort.
@@ -20,7 +20,7 @@ use serde_json::json;
 
 pub const GITHUB_ISSUES_NEW_URL: &str = "https://github.com/nkanf-dev/prime-agent-desktop/issues/new";
 
-/// Max URL length we pass to `cmd /c start` for a pre-filled GitHub issue (Windows safe margin).
+/// Max URL length we pass to the OS URL opener for a pre-filled GitHub issue (safe cross-platform margin).
 pub const MAX_ISSUE_URL_LEN: usize = 6400;
 const MAX_BREADCRUMBS: usize = 32;
 const LOG_TAIL_BYTES: u64 = 200 * 1024; // 200 KB per log tail in export bundles
@@ -80,8 +80,7 @@ fn now_secs() -> u64 {
     now_ms() / 1000
 }
 
-fn format_local_timestamp() -> String {
-    let secs = now_secs();
+fn utc_ymdhms(secs: u64) -> (i64, u64, u64, u64, u64, u64) {
     let days = secs / 86400;
     let tod = secs % 86400;
     let (h, m, s) = (tod / 3600, (tod % 3600) / 60, tod % 60);
@@ -96,6 +95,11 @@ fn format_local_timestamp() -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let mth = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if mth <= 2 { y + 1 } else { y };
+    (year, mth, d, h, m, s)
+}
+
+fn format_local_timestamp() -> String {
+    let (year, mth, d, h, m, s) = utc_ymdhms(now_secs());
     format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02}", year, mth, d, h, m, s)
 }
 
@@ -216,11 +220,9 @@ pub fn redact_text(input: &str) -> String {
 }
 
 fn crash_reports_dir() -> PathBuf {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let dir = PathBuf::from(local).join("Prime Agent Desktop").join("crash-reports");
-        if std::fs::create_dir_all(&dir).is_ok() {
-            return dir;
-        }
+    let dir = crate::platform::crash_reports_dir();
+    if std::fs::create_dir_all(&dir).is_ok() {
+        return dir;
     }
     let fallback = std::env::temp_dir().join("prime-agent-desktop-crash-reports");
     let _ = std::fs::create_dir_all(&fallback);
@@ -322,7 +324,12 @@ fn system_info_text(app_version: &str) -> String {
     let proc_count = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let mut s = String::new();
     s.push_str(&format!("App Version: {}\n", app_version));
-    s.push_str(&format!("OS: Windows (arch={})\n", std::env::consts::ARCH));
+    s.push_str(&format!(
+        "OS: {} ({}, arch={})\n",
+        crate::platform::os_arch_display(),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
     s.push_str(&format!("Logical CPUs: {}\n", proc_count));
     s.push_str(&format!("Process PID: {}\n", std::process::id()));
     s.push_str(&format!("Time: {}\n", format_local_timestamp()));
@@ -338,46 +345,200 @@ pub struct ExportOutcome {
     pub message: String,
 }
 
-fn run_powershell_no_window(script: &str, timeout_secs: u64) -> Result<String, String> {
-    let mut cmd = std::process::Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    // Run via child + poll loop with timeout so diagnostics never hang forever.
-    let mut child = cmd.spawn().map_err(|e| format!("failed to spawn powershell: {e}"))?;
-    let t0 = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut out = String::new();
-                if let Some(mut stdout) = child.stdout.take() {
-                    let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
-                }
-                if !status.success() {
-                    return Err(format!("powershell exited with status {}: {}", status, out));
-                }
-                return Ok(out);
+// ---------------------------------------------------------------------------
+// Pure-Rust standard ZIP archive writer (CRC-32 + Stored method 0 + UTF-8)
+// ---------------------------------------------------------------------------
+
+const fn make_crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            if (c & 1) != 0 {
+                c = 0xEDB8_8320 ^ (c >> 1);
+            } else {
+                c >>= 1;
             }
-            Ok(None) => {
-                if t0.elapsed().as_secs() >= timeout_secs {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("Compress-Archive timed out".into());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(60));
-            }
-            Err(e) => return Err(format!("try_wait failed: {e}")),
+            k += 1;
         }
+        table[i] = c;
+        i += 1;
     }
+    table
 }
 
-/// Build report.json and sidecar logs into a fresh folder and zip it via PowerShell Compress-Archive.
+const CRC32_TABLE: [u32; 256] = make_crc32_table();
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
+    }
+    !crc
+}
+
+fn dos_datetime_now() -> (u16, u16) {
+    let (year, month, day, hour, min, sec) = utc_ymdhms(now_secs());
+    let dos_year = year.clamp(1980, 2107) as u16 - 1980;
+    let dos_date = ((dos_year & 0x7F) << 9) | (((month as u16) & 0x0F) << 5) | ((day as u16) & 0x1F);
+    let dos_time = (((hour as u16) & 0x1F) << 11) | (((min as u16) & 0x3F) << 5) | (((sec / 2) as u16) & 0x1F);
+    (dos_time, dos_date)
+}
+
+fn collect_zip_files(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("read_dir failed for {}: {e}", dir.display()))?;
+    let mut items: Vec<std::fs::DirEntry> = Vec::new();
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("read_dir entry error: {e}"))?;
+        items.push(entry);
+    }
+    items.sort_by_key(|e| e.file_name());
+    for entry in items {
+        let ftype = entry.file_type().map_err(|e| format!("file_type error: {e}"))?;
+        if ftype.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().replace('\\', "/");
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{}/{}", prefix, name)
+        };
+        let path = entry.path();
+        if ftype.is_dir() {
+            collect_zip_files(&path, &rel, out)?;
+        } else if ftype.is_file() {
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+/// Write all regular files under `src_dir` into a standard ZIP archive at `zip_path`
+/// using pure Rust (CRC-32, stored method 0, UTF-8 filenames, forward-slash entry paths).
+fn write_directory_to_zip(src_dir: &Path, zip_path: &Path) -> Result<(), String> {
+    struct CentralRecord {
+        name: Vec<u8>,
+        crc: u32,
+        size: u32,
+        local_offset: u32,
+    }
+
+    let root_prefix = src_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    collect_zip_files(src_dir, &root_prefix, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if files.len() > u16::MAX as usize {
+        return Err("Too many files for standard ZIP archive".to_string());
+    }
+    if let Some(parent) = zip_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create zip parent dir failed: {e}"))?;
+    }
+
+    let file = std::fs::File::create(zip_path).map_err(|e| format!("create zip failed: {e}"))?;
+    let mut w = std::io::BufWriter::new(file);
+    let (dos_time, dos_date) = dos_datetime_now();
+    let utf8_flag: u16 = 0x0800;
+    let version_needed: u16 = 20;
+    let version_made_by: u16 = 0x0314; // Unix + ZIP 2.0
+    let ext_attrs_reg_file: u32 = 0o100644u32 << 16;
+
+    let mut offset: u64 = 0;
+    let mut records: Vec<CentralRecord> = Vec::with_capacity(files.len());
+
+    for (entry_name, path) in files {
+        let norm_name = entry_name.replace('\\', "/");
+        let name_bytes = norm_name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len())
+            .map_err(|_| format!("ZIP entry name too long: {}", norm_name))?;
+        let data = std::fs::read(&path)
+            .map_err(|e| format!("read file failed for {}: {e}", path.display()))?;
+        let data_len = u32::try_from(data.len())
+            .map_err(|_| format!("File too large for standard ZIP: {}", path.display()))?;
+        let local_offset = u32::try_from(offset)
+            .map_err(|_| "ZIP archive exceeds 4 GiB standard ZIP limit".to_string())?;
+        let crc = crc32(&data);
+
+        // Local file header (30 bytes + filename + payload)
+        w.write_all(b"PK\x03\x04").map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&version_needed.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&utf8_flag.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&0u16.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?; // method 0 (stored)
+        w.write_all(&dos_time.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&dos_date.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&crc.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&data_len.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&data_len.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&name_len.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&0u16.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?; // extra len
+        w.write_all(name_bytes).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&data).map_err(|e| format!("zip write failed: {e}"))?;
+
+        offset = offset
+            .checked_add(30 + (name_bytes.len() as u64) + (data.len() as u64))
+            .ok_or_else(|| "ZIP offset overflow".to_string())?;
+        records.push(CentralRecord {
+            name: name_bytes.to_vec(),
+            crc,
+            size: data_len,
+            local_offset,
+        });
+    }
+
+    let cd_offset = u32::try_from(offset)
+        .map_err(|_| "ZIP central directory offset exceeds 4 GiB limit".to_string())?;
+    let mut cd_size: u64 = 0;
+
+    // Central directory headers (46 bytes + filename each)
+    for rec in &records {
+        let name_len = rec.name.len() as u16;
+        w.write_all(b"PK\x01\x02").map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&version_made_by.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&version_needed.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&utf8_flag.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&0u16.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?; // method 0 (stored)
+        w.write_all(&dos_time.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&dos_date.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&rec.crc.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&rec.size.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&rec.size.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&name_len.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&0u16.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?; // extra len
+        w.write_all(&0u16.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?; // comment len
+        w.write_all(&0u16.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?; // disk start
+        w.write_all(&0u16.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?; // internal attrs
+        w.write_all(&ext_attrs_reg_file.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&rec.local_offset.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+        w.write_all(&rec.name).map_err(|e| format!("zip write failed: {e}"))?;
+        cd_size += 46 + rec.name.len() as u64;
+    }
+
+    let cd_size_u32 = u32::try_from(cd_size)
+        .map_err(|_| "ZIP central directory exceeds 4 GiB limit".to_string())?;
+    let entry_count = records.len() as u16;
+
+    // End of central directory record (22 bytes)
+    w.write_all(b"PK\x05\x06").map_err(|e| format!("zip write failed: {e}"))?;
+    w.write_all(&0u16.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?; // disk number
+    w.write_all(&0u16.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?; // cd start disk
+    w.write_all(&entry_count.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+    w.write_all(&entry_count.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+    w.write_all(&cd_size_u32.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+    w.write_all(&cd_offset.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?;
+    w.write_all(&0u16.to_le_bytes()).map_err(|e| format!("zip write failed: {e}"))?; // comment len
+
+    w.flush().map_err(|e| format!("zip flush failed: {e}"))?;
+    Ok(())
+}
+
+/// Build report.json and sidecar logs into a fresh folder and archive it as a standard ZIP file.
 /// Returns the created zip path. Runs synchronously; callers should run on a background thread.
 pub fn export_error_bundle_sync(
     custom_note: &str,
@@ -410,7 +571,8 @@ pub fn export_error_bundle_sync(
         "schema_version": 1,
         "exported_at": format_local_timestamp(),
         "app_version": app_version,
-        "target": "x86_64-pc-windows-msvc",
+        "os": crate::platform::os_arch_display(),
+        "target": format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
         "pid": std::process::id(),
         "custom_note": custom_note,
         "latest_panic_message": last_message,
@@ -437,19 +599,13 @@ pub fn export_error_bundle_sync(
     let _ = std::fs::write(base_dir.join("soft-errors.log"), if ev_tail.is_empty() { "(no soft errors recorded)\n".to_string() } else { ev_tail });
 
     // Export to Desktop when available, else crash_reports_dir
-    let out_dir = std::env::var_os("USERPROFILE")
-        .map(|u| PathBuf::from(u).join("Desktop"))
+    let out_dir = crate::platform::desktop_dir()
         .filter(|p| p.is_dir())
         .unwrap_or_else(crash_reports_dir);
     let zip_path = out_dir.join(format!("prime-agent-desktop-error-report-{}.zip", stamp));
-    let ps = format!(
-        "$ErrorActionPreference='Stop'; Compress-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-        ps_escape(&base_dir.to_string_lossy()),
-        ps_escape(&zip_path.to_string_lossy())
-    );
-    run_powershell_no_window(&ps, 30)?;
+    write_directory_to_zip(&base_dir, &zip_path)?;
     if !zip_path.exists() {
-        return Err("Compress-Archive completed but zip file was not created".into());
+        return Err("ZIP export completed but zip file was not created".into());
     }
     Ok(ExportOutcome {
         zip_path: zip_path.to_string_lossy().into_owned(),
@@ -459,19 +615,29 @@ pub fn export_error_bundle_sync(
     })
 }
 
-fn ps_escape(s: &str) -> String {
-    s.replace('\'', "''")
-}
-
-/// Reveal the exported zip file in Explorer (selected) using native Shell API (reliable on Win11).
+/// Reveal the exported file (selected) or open a directory in the OS file manager on a background thread.
 pub fn reveal_in_explorer(path: &str) {
-    crate::components::path_pills::open_path_location(path, false, false);
+    let owned = PathBuf::from(path);
+    let is_dir = owned.is_dir();
+    let _ = std::thread::Builder::new()
+        .name("pa-diag-reveal".into())
+        .spawn(move || {
+            if let Err(e) = crate::platform::reveal_in_file_manager(&owned, is_dir) {
+                append_event_log("reveal-error", &e);
+            }
+        });
 }
 
-/// Open the crash reports folder in Explorer.
+/// Open the crash reports folder in the OS file manager on a background thread.
 pub fn open_crash_logs_folder() {
-    let dir = crash_reports_dir().to_string_lossy().into_owned();
-    crate::components::path_pills::open_path_location(&dir, true, false);
+    let dir = crash_reports_dir();
+    let _ = std::thread::Builder::new()
+        .name("pa-diag-open-logs".into())
+        .spawn(move || {
+            if let Err(e) = crate::platform::reveal_in_file_manager(&dir, true) {
+                append_event_log("open-logs-error", &e);
+            }
+        });
 }
 
 fn url_encode(s: &str) -> String {
@@ -534,9 +700,10 @@ pub fn build_github_issue_payload(
         if crumb_md.is_empty() { crumb_md = "- (none recorded)\n".to_string(); }
         let note_cut: String = note_safe.chars().take(note_limit).collect();
         let ctx_cut: String = ctx_str.chars().take(ctx_limit).collect();
+        let os_arch = crate::platform::os_arch_display();
         let body = format!(
-            "### Environment\n- Version: {}\n- OS: Windows x64\n- Time: {}\n\n### Notes\n{}\n\n### Context\n```json\n{}\n```\n\n### Recent Actions\n{}\n\n<details>\n<summary>Latest panic / error details</summary>\n\n```\n{}\n```\n</details>\n",
-            app_version, format_local_timestamp(), if note_cut.trim().is_empty() { "(no note)" } else { note_cut.as_str() }, ctx_cut, crumb_md, redact_text(&compact_block)
+            "### Environment\n- Version: {}\n- OS: {}\n- Time: {}\n\n### Notes\n{}\n\n### Context\n```json\n{}\n```\n\n### Recent Actions\n{}\n\n<details>\n<summary>Latest panic / error details</summary>\n\n```\n{}\n```\n</details>\n",
+            app_version, os_arch, format_local_timestamp(), if note_cut.trim().is_empty() { "(no note)" } else { note_cut.as_str() }, ctx_cut, crumb_md, redact_text(&compact_block)
         );
         let title = if has_panic { format!("[Crash Report] {}", title_short) } else { format!("[Bug Report] {} - {}", app_version, title_short) };
         let url = format!("{}?title={}&body={}", GITHUB_ISSUES_NEW_URL, url_encode(&title), url_encode(&body));
@@ -553,21 +720,8 @@ pub fn build_github_issue_payload(
 
 /// Open the pre-filled GitHub issue in the default browser without spawning a visible console window.
 pub fn open_github_issue_url(url: &str) {
-    #[cfg(target_os = "windows")]
-    unsafe {
-        use std::os::windows::ffi::OsStrExt;
-        #[link(name = "shell32")]
-        extern "system" {
-            fn ShellExecuteW(hwnd: *mut std::ffi::c_void, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> *mut std::ffi::c_void;
-        }
-        let to_wide = |s: &str| -> Vec<u16> { std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect() };
-        let op_w = to_wide("open");
-        let url_w = to_wide(url);
-        ShellExecuteW(std::ptr::null_mut(), op_w.as_ptr(), url_w.as_ptr(), std::ptr::null(), std::ptr::null(), 1);
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = url;
+    if let Err(e) = crate::platform::open_url(url) {
+        append_event_log("open-url-error", &e);
     }
 }
 
@@ -873,50 +1027,58 @@ pub fn show_fatal_error_dialog_and_offer_recovery(panic_summary: &str) {
     if FATAL_RELAUNCH_IN_PROGRESS.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(_) => return,
-    };
-    let dir = exe.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    let vbs = format!("{}\\Prime Agent Desktop.vbs", dir);
-    let log_dir = crash_reports_dir().to_string_lossy().into_owned();
-
-    // Write a small dedicated PowerShell script that pops a WinForms MessageBox with explicit buttons
-    // (Yes = restart app attempt recovery, No = open logs folder, Cancel = close) in a separate process.
-    let ps_path = std::env::temp_dir().join(format!("pa-error-dialog-{}.ps1", now_ms()));
-    let esc = |s: &str| s.replace('\'', "''");
-    let body_preview: String = panic_summary.lines().take(8).collect::<Vec<_>>().join("\n");
-    let ps_script = format!(
-        "$ErrorActionPreference='SilentlyContinue'\n\
-         Add-Type -AssemblyName System.Windows.Forms | Out-Null\n\
-         Add-Type -AssemblyName System.Drawing | Out-Null\n\
-         $msg = @'\nPrime Agent Desktop hit a panic error.\n\n{msg}\n\n[Yes] Attempt Recovery & Restart App\n[No] Open Crash Logs Folder\n[Cancel] Close (keep current window if still responsive)\n'@\n\
-         $res = [System.Windows.Forms.MessageBox]::Show($msg, 'Prime Agent Desktop - Error & Recovery', [System.Windows.Forms.MessageBoxButtons]::YesNoCancel, [System.Windows.Forms.MessageBoxIcon]::Error, [System.Windows.Forms.MessageBoxDefaultButton]::Button1)\n\
-         if ($res -eq 'Yes') {{\n\
-             if (Test-Path '{vbs}') {{ Start-Process wscript.exe -ArgumentList '\"{vbs}\"' }} else {{ Start-Process '{exe}' }}\n\
-         }} elseif ($res -eq 'No') {{\n\
-             Start-Process explorer.exe -ArgumentList '\"{logdir}\"'\n\
-         }}\n\
-         Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n",
-        msg = esc(&body_preview),
-        vbs = esc(&vbs),
-        exe = esc(&exe.to_string_lossy()),
-        logdir = esc(&log_dir),
-    );
-    let _ = std::fs::write(&ps_path, ps_script.as_bytes());
-    let mut cmd = std::process::Command::new("powershell.exe");
-    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &ps_path.to_string_lossy()]);
-    #[cfg(target_os = "windows")]
+    #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let dir = exe.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let vbs = format!("{}\\Prime Agent Desktop.vbs", dir);
+        let log_dir = crash_reports_dir().to_string_lossy().into_owned();
+
+        // Write a small dedicated PowerShell script that pops a WinForms MessageBox with explicit buttons
+        // (Yes = restart app attempt recovery, No = open logs folder, Cancel = close) in a separate process.
+        let ps_path = std::env::temp_dir().join(format!("pa-error-dialog-{}.ps1", now_ms()));
+        let esc = |s: &str| s.replace('\'', "''");
+        let body_preview: String = panic_summary.lines().take(8).collect::<Vec<_>>().join("\n");
+        let ps_script = format!(
+            "$ErrorActionPreference='SilentlyContinue'\n\
+             Add-Type -AssemblyName System.Windows.Forms | Out-Null\n\
+             Add-Type -AssemblyName System.Drawing | Out-Null\n\
+             $msg = @'\nPrime Agent Desktop hit a panic error.\n\n{msg}\n\n[Yes] Attempt Recovery & Restart App\n[No] Open Crash Logs Folder\n[Cancel] Close (keep current window if still responsive)\n'@\n\
+             $res = [System.Windows.Forms.MessageBox]::Show($msg, 'Prime Agent Desktop - Error & Recovery', [System.Windows.Forms.MessageBoxButtons]::YesNoCancel, [System.Windows.Forms.MessageBoxIcon]::Error, [System.Windows.Forms.MessageBoxDefaultButton]::Button1)\n\
+             if ($res -eq 'Yes') {{\n\
+                 if (Test-Path '{vbs}') {{ Start-Process wscript.exe -ArgumentList '\"{vbs}\"' }} else {{ Start-Process '{exe}' }}\n\
+             }} elseif ($res -eq 'No') {{\n\
+                 Start-Process explorer.exe -ArgumentList '\"{logdir}\"'\n\
+             }}\n\
+             Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n",
+            msg = esc(&body_preview),
+            vbs = esc(&vbs),
+            exe = esc(&exe.to_string_lossy()),
+            logdir = esc(&log_dir),
+        );
+        let _ = std::fs::write(&ps_path, ps_script.as_bytes());
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &ps_path.to_string_lossy()]);
+        crate::platform::apply_no_window(&mut cmd);
+        let _ = cmd.spawn();
     }
-    let _ = cmd.spawn();
+    #[cfg(not(windows))]
+    {
+        let log_dir = crash_reports_dir();
+        crate::platform::show_fatal_error_recovery(
+            "Prime Agent Desktop - Error & Recovery",
+            panic_summary,
+            &log_dir,
+        );
+    }
 }
 
-/// Fallback simple native MessageBox (synchronous, inside current process) when spawning helper fails.
+/// Fallback simple native fatal error dialog (synchronous, inside current process) when spawning helper fails.
 pub fn show_native_fatal_error_box(panic_summary: &str) {
-    #[cfg(target_os = "windows")]
+    #[cfg(windows)]
     unsafe {
         use std::os::windows::ffi::OsStrExt;
         #[link(name = "user32")]
@@ -941,17 +1103,24 @@ pub fn show_native_fatal_error_box(panic_summary: &str) {
                 if std::path::Path::new(&vbs).exists() {
                     let mut c = std::process::Command::new("wscript.exe");
                     c.arg(&vbs);
-                    use std::os::windows::process::CommandExt;
-                    c.creation_flags(0x0800_0000);
+                    crate::platform::apply_no_window(&mut c);
                     let _ = c.spawn();
                 } else {
-                    use std::os::windows::process::CommandExt;
                     let mut c = std::process::Command::new(&exe);
-                    c.creation_flags(0x0800_0000);
+                    crate::platform::apply_no_window(&mut c);
                     let _ = c.spawn();
                 }
             }
         }
+    }
+    #[cfg(not(windows))]
+    {
+        let log_dir = crash_reports_dir();
+        crate::platform::show_fatal_error_recovery(
+            "Prime Agent Desktop - Error & Recovery",
+            panic_summary,
+            &log_dir,
+        );
     }
 }
 
@@ -1051,8 +1220,11 @@ mod tests {
         let res = export_error_bundle_sync("unit-test export check", &json!({"source": "unit_test"}), "0.9.8-desktop-3-test");
         assert!(res.is_ok(), "export must succeed: {:?}", res.err());
         let out = res.unwrap();
-        assert!(Path::new(&out.zip_path).exists(), "zip must exist");
-        assert!(Path::new(&out.zip_path).metadata().unwrap().len() > 200, "zip must not be empty");
+        let zip_bytes = std::fs::read(&out.zip_path).expect("zip must exist and be readable");
+        assert!(zip_bytes.len() > 200, "zip must not be empty");
+        assert_eq!(&zip_bytes[0..4], b"PK\x03\x04", "zip must start with local file header signature");
+        assert!(zip_bytes.windows(4).any(|w| w == b"PK\x01\x02"), "zip must contain central directory header");
+        assert_eq!(&zip_bytes[zip_bytes.len() - 22..zip_bytes.len() - 18], b"PK\x05\x06", "zip must end with EOCD record");
         let base = PathBuf::from(&out.report_dir);
         assert!(base.join("report.json").exists(), "report.json exists");
         assert!(base.join("panic.log").exists(), "panic.log exists");
@@ -1061,6 +1233,59 @@ mod tests {
         assert!(rj.contains("unit-test export check"), "custom note preserved in report.json");
         let _ = std::fs::remove_file(&out.zip_path);
         let _ = std::fs::remove_dir_all(&out.report_dir);
+    }
+
+    #[test]
+    fn pure_rust_crc32_and_zip_archive_structure() {
+        assert_eq!(crc32(b""), 0x0000_0000);
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+
+        let tmp = std::env::temp_dir().join(format!("pa-diag-zip-ut-{}", now_ms()));
+        let src = tmp.join("bundle-root");
+        let nested = src.join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(src.join("hello.txt"), b"hello world").unwrap();
+        std::fs::write(nested.join("utf8-\u{4E2D}\u{6587}.txt"), b"123456789").unwrap();
+
+        let zip_path = tmp.join("out.zip");
+        write_directory_to_zip(&src, &zip_path).expect("zip creation must succeed");
+        let bytes = std::fs::read(&zip_path).unwrap();
+        assert_eq!(&bytes[0..4], b"PK\x03\x04");
+        let eocd = &bytes[bytes.len() - 22..];
+        assert_eq!(&eocd[0..4], b"PK\x05\x06");
+        let total = u16::from_le_bytes([eocd[10], eocd[11]]);
+        assert_eq!(total, 2, "must contain exactly 2 entries");
+        let cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]) as usize;
+        let cd_offset = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]) as usize;
+        let cd = &bytes[cd_offset..cd_offset + cd_size];
+        let mut cursor = 0usize;
+        let mut names = Vec::new();
+        while cursor < cd.len() {
+            assert_eq!(&cd[cursor..cursor + 4], b"PK\x01\x02");
+            let flags = u16::from_le_bytes([cd[cursor + 8], cd[cursor + 9]]);
+            assert_eq!(flags & 0x0800, 0x0800, "UTF-8 flag must be set");
+            let name_len = u16::from_le_bytes([cd[cursor + 28], cd[cursor + 29]]) as usize;
+            let name = std::str::from_utf8(&cd[cursor + 46..cursor + 46 + name_len]).unwrap().to_string();
+            assert!(!name.contains('\\'), "entry path must use forward slashes: {name}");
+            names.push(name);
+            cursor += 46 + name_len;
+        }
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"bundle-root/hello.txt".to_string()));
+        assert!(names.iter().any(|n| n.starts_with("bundle-root/sub/utf8-")));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn system_info_and_issue_body_use_platform_os_arch() {
+        let expected = crate::platform::os_arch_display();
+        let sys = system_info_text("0.9.8-desktop-5");
+        assert!(sys.contains(&expected), "system_info_text missing {expected}: {sys}");
+        assert!(sys.contains(std::env::consts::OS));
+        assert!(sys.contains(std::env::consts::ARCH));
+
+        let (_url, body, _trunc) = build_github_issue_payload("0.9.8-desktop-5", "note", &json!({}));
+        assert!(body.contains(&format!("- OS: {}", expected)), "issue body missing {expected}: {body}");
     }
 
     #[test]

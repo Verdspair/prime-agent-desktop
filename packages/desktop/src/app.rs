@@ -75,8 +75,8 @@ impl Render for PrimeAgentApp {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if crate::ui_orchestrator::handle_tui_keybindings(this, ev, window, cx) { return; }
                 let ks0 = &ev.keystroke;
-                // Ctrl+F: if focus is inside a conversation or not inside a search input, open chat search
-                if ks0.modifiers.control && !ks0.modifiers.shift && ks0.key.as_str() == "f" {
+                // Cmd/Ctrl+F: if focus is inside a conversation or not inside a search input, open chat search
+                if ks0.modifiers.secondary(cx) && !ks0.modifiers.shift && !ks0.modifiers.alt && ks0.key.as_str() == "f" {
                     // Open chat search on the focused conversation pane (fallback to first conversation leaf)
                     let tree_c = this.bundle.trees[this.preset_idx].clone();
                     let mut conv_ids: Vec<String> = Vec::new();
@@ -105,7 +105,7 @@ impl Render for PrimeAgentApp {
                     cx.stop_propagation();
                     return;
                 }
-                if ks.modifiers.control && (ks.key == "," || ks.key.as_str() == ",") {
+                if ks.modifiers.secondary(cx) && !ks.modifiers.alt && (ks.key == "," || ks.key.as_str() == ",") {
                     this.settings_open = !this.settings_open;
                     cx.notify();
                     return;
@@ -121,7 +121,7 @@ impl Render for PrimeAgentApp {
                 }
             }))
             .child(crate::components::theme_canvas::render_theme_background_fill(&p))
-            .child(titlebar::render_titlebar(&p, cx))
+            .child(titlebar::render_titlebar(&p, _window, cx))
             .when_some(crate::layout::render_error_recovery_banner(self, cx), |d, el| d.child(el))
             .when_some(crate::components::app_updater::render_update_banner(&p, cx), |d, el| d.child(el))
             .child(

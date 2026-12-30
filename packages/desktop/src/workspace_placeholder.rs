@@ -76,6 +76,11 @@ pub struct ReconcileChanges {
 /// and sidebar project groups. Strips the Windows verbatim prefix, converts
 /// separators to `/`, drops trailing slashes, and lowercases for Windows.
 pub fn normalize_cwd_key(path: &str) -> String {
+    normalize_cwd_key_for(path, cfg!(windows))
+}
+
+/// Parameterized path normalization helper (case-insensitive on Windows, case-preserving on Unix).
+pub fn normalize_cwd_key_for(path: &str, case_insensitive: bool) -> String {
     let trimmed = path.trim();
     let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
     let unified = stripped.replace('\\', "/");
@@ -86,7 +91,7 @@ pub fn normalize_cwd_key(path: &str) -> String {
     } else {
         trimmed_end
     };
-    if cfg!(windows) {
+    if case_insensitive {
         root_safe.to_ascii_lowercase()
     } else {
         root_safe.to_string()
@@ -356,7 +361,25 @@ mod tests {
 
     #[test]
     fn path_normalization_and_folder_name() {
+        // Explicit cross-platform rules verified on every host OS
+        assert_eq!(
+            normalize_cwd_key_for(r"\\?\C:\Users\Foo\Bar\", true),
+            normalize_cwd_key_for("c:/users/foo/bar", true)
+        );
+        assert_eq!(normalize_cwd_key_for("/Users/Foo/Bar/", false), "/Users/Foo/Bar");
+        assert_ne!(
+            normalize_cwd_key_for("/Users/Foo/Bar", false),
+            normalize_cwd_key_for("/users/foo/bar", false)
+        );
+
+        #[cfg(windows)]
         assert_eq!(normalize_cwd_key(r"\\?\C:\Users\Foo\Bar\"), normalize_cwd_key("c:/users/foo/bar"));
+        #[cfg(not(windows))]
+        {
+            assert_eq!(normalize_cwd_key("/Users/Foo/Bar/"), "/Users/Foo/Bar");
+            assert_ne!(normalize_cwd_key("/Users/Foo/Bar"), normalize_cwd_key("/users/foo/bar"));
+        }
+
         assert_eq!(folder_name_of(r"C:\dev\my-project"), "my-project");
         assert_eq!(folder_name_of("/home/user/demo/"), "demo");
         assert_eq!(folder_name_of(""), "workspace");
@@ -367,7 +390,12 @@ mod tests {
     #[test]
     fn begin_inserts_immediately_and_dedups_creating() {
         let mut list = PendingWorkspaceList::default();
-        let (k1, created1) = list.begin(r"C:\dev\alpha", 1_000, &["sid-old".into()]);
+        let (p1, p2) = if cfg!(windows) {
+            (r"C:\dev\alpha", "c:/dev/alpha/")
+        } else {
+            ("/dev/alpha", "/dev/alpha/")
+        };
+        let (k1, created1) = list.begin(p1, 1_000, &["sid-old".into()]);
         assert!(created1);
         assert_eq!(list.items.len(), 1);
         assert_eq!(list.items[0].status, "creating");
@@ -376,7 +404,7 @@ mod tests {
         assert_eq!(list.items[0].display_label(), "Creating session...");
 
         // Second click for same path while creating does not spawn a duplicate.
-        let (k2, created2) = list.begin("c:/dev/alpha/", 1_050, &["sid-old".into()]);
+        let (k2, created2) = list.begin(p2, 1_050, &["sid-old".into()]);
         assert!(!created2);
         assert_eq!(k1, k2);
         assert_eq!(list.items.len(), 1);
@@ -385,22 +413,27 @@ mod tests {
     #[test]
     fn preexisting_sessions_in_same_cwd_do_not_replace_placeholder() {
         let mut list = PendingWorkspaceList::default();
-        let (key, _) = list.begin(r"C:\dev\alpha", 1_000, &["sid-1".into(), "sid-2".into()]);
+        let (p_alpha, p_other, p_alpha_variant) = if cfg!(windows) {
+            (r"C:\dev\alpha", r"C:\dev\other", "c:/dev/alpha/")
+        } else {
+            ("/dev/alpha", "/dev/other", "/dev/alpha/")
+        };
+        let (key, _) = list.begin(p_alpha, 1_000, &["sid-1".into(), "sid-2".into()]);
 
         // Existing session in same cwd arrives in sessions.list: placeholder must stay.
-        let ch = list.reconcile(&pair(&[("sid-1".into(), r"C:\dev\alpha".into())]), 2_000);
+        let ch = list.reconcile(&pair(&[("sid-1".into(), p_alpha.into())]), 2_000);
         assert!(!ch.changed);
         assert_eq!(list.items.len(), 1);
 
         // Unrelated cwd session also leaves it alone.
-        list.reconcile(&pair(&[("sid-9".into(), r"C:\dev\other".into())]), 2_100);
+        list.reconcile(&pair(&[("sid-9".into(), p_other.into())]), 2_100);
         assert_eq!(list.items.len(), 1);
 
         // New session with matching cwd replaces it seamlessly.
         let ch = list.reconcile(
             &pair(&[
-                ("sid-1".into(), r"C:\dev\alpha".into()),
-                ("sid-new".into(), r"c:/dev/alpha/".into()),
+                ("sid-1".into(), p_alpha.into()),
+                ("sid-new".into(), p_alpha_variant.into()),
             ]),
             2_500,
         );

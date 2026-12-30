@@ -190,7 +190,13 @@ fn render_pill_inner(
 
         .when(!open, |d| {
 
-            d.tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Chat detail level (Ctrl+O to cycle)").build(w, cx))
+            d.tooltip(|w, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(format!(
+                    "Chat detail level ({} to cycle)",
+                    crate::platform::fmt_shortcut("Ctrl+O")
+                ))
+                .build(w, cx)
+            })
 
         })
 

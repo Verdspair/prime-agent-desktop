@@ -4,7 +4,7 @@
 //! - Built-in presets (Focus / Command / Debug) are starting templates, exposed
 //!   only inside a small `Templates` strip. There is no top-level Restore button.
 //! - Users save their current free-form tiled tree as a named `LayoutProfile`
-//!   in `assets/layout_profiles.json`. Saving or applying a profile only touches
+//!   in the desktop config directory (`layout_profiles.json`). Saving or applying a profile only touches
 //!   `TileNode` structure and `bindings`; it never kills or restarts an Agent.
 //! - `TileNode` in `state.rs` only derives `Clone, Debug` (no `Serialize` /
 //!   `Deserialize`). `SerializableNode` is a lossless pure-data mirror of it.
@@ -27,7 +27,7 @@ use crate::icons::icon;
 use crate::state::{PaneType, TileNode};
 use crate::theme::ThemePalette;
 
-pub const PROFILES_PATH: &str = "assets/layout_profiles.json";
+pub const PROFILES_FILENAME: &str = "layout_profiles.json";
 
 // ---------------------------------------------------------------------------
 // Pure serializable mirror of TileNode
@@ -222,13 +222,8 @@ thread_local! {
     static PROFILE_ACTIONS: RefCell<Vec<ProfileAction>> = const { RefCell::new(Vec::new()) };
 }
 
-fn read_profiles_from_disk() -> Vec<LayoutProfile> {
-    let Ok(raw) = std::fs::read_to_string(PROFILES_PATH) else {
-        return Vec::new();
-    };
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return Vec::new();
-    };
+fn parse_profiles_json(raw: &str) -> Option<Vec<LayoutProfile>> {
+    let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
     let items = match &val {
         serde_json::Value::Array(arr) => arr.clone(),
         serde_json::Value::Object(map) => map
@@ -250,7 +245,20 @@ fn read_profiles_from_disk() -> Vec<LayoutProfile> {
             out.push(LayoutProfile { id, name, tree });
         }
     }
-    out
+    Some(out)
+}
+
+fn read_profiles_from_disk() -> Vec<LayoutProfile> {
+    for path in crate::platform::ui_pref_read_paths(PROFILES_FILENAME) {
+        if path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Some(parsed) = parse_profiles_json(&raw) {
+                    return parsed;
+                }
+            }
+        }
+    }
+    Vec::new()
 }
 
 fn cached_profiles() -> Vec<LayoutProfile> {
@@ -265,16 +273,17 @@ fn cached_profiles() -> Vec<LayoutProfile> {
 }
 
 fn write_profiles_to_disk(list: &[LayoutProfile]) -> Result<(), String> {
-    if let Some(parent) = std::path::Path::new(PROFILES_PATH).parent() {
+    let path = crate::platform::ui_pref_write_path(PROFILES_FILENAME);
+    if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| format!("Create directory failed: {e}"))?;
         }
     }
     let json = serde_json::to_string_pretty(list).map_err(|e| format!("Serialize failed: {e}"))?;
-    let tmp_path = format!("{PROFILES_PATH}.tmp");
-    std::fs::write(&tmp_path, json).map_err(|e| format!("Write file failed: {e}"))?;
-    if let Err(e) = std::fs::rename(&tmp_path, PROFILES_PATH) {
-        std::fs::write(PROFILES_PATH, serde_json::to_string_pretty(list).map_err(|e2| e2.to_string())?)
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, &json).map_err(|e| format!("Write file failed: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp_path, &path) {
+        std::fs::write(&path, &json)
             .map_err(|e2| format!("Replace file failed ({e}; {e2})"))?;
         let _ = std::fs::remove_file(&tmp_path);
     }

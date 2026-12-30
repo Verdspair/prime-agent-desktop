@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Metric shown on the right side of each sidebar session row.
@@ -199,16 +199,15 @@ struct PrefsFile {
     metric: SidebarMetric,
 }
 
-fn prefs_path() -> PathBuf {
-    let rel = PathBuf::from("assets/sidebar_prefs.json");
-    if rel.exists() || PathBuf::from("assets").is_dir() {
-        return rel;
-    }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/sidebar_prefs.json")
-}
-
 fn load_metric() -> SidebarMetric {
-    load_metric_from_path(&prefs_path()).unwrap_or(SidebarMetric::Context)
+    for path in crate::platform::ui_pref_read_paths("sidebar_prefs.json") {
+        if path.is_file() {
+            if let Some(m) = load_metric_from_path(&path) {
+                return m;
+            }
+        }
+    }
+    SidebarMetric::Context
 }
 
 thread_local! {
@@ -223,7 +222,8 @@ pub fn set_metric(m: SidebarMetric) {
     METRIC.with(|cur| {
         *cur.borrow_mut() = m;
     });
-    let _ = save_metric_to_path(m, &prefs_path());
+    let path = crate::platform::ui_pref_write_path("sidebar_prefs.json");
+    let _ = save_metric_to_path(m, &path);
 }
 
 pub(crate) fn save_metric_to_path(m: SidebarMetric, path: &Path) -> std::io::Result<()> {

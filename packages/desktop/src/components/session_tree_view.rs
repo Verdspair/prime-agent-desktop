@@ -867,7 +867,7 @@ fn toolbar_icon_button(
     btn_bg: Hsla,
     btn_border: Hsla,
     hover_bg: Hsla,
-    tooltip_label: &'static str,
+    tooltip_label: impl Into<String>,
     cx: &mut gpui_kit::Context<PrimeAgentApp>,
     on_click: impl Fn(&mut PrimeAgentApp, &mut gpui_kit::Context<PrimeAgentApp>) + 'static,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
@@ -1300,7 +1300,13 @@ pub fn render_session_tree_view(
         if eye_active { accent_soft } else { bg_card },
         if eye_active { alpha(accent, 0.35) } else { border_subtle },
         bg_hover,
-        if is_fork_mode { "Toggle user filter" } else { if tools_visible { "Hide tool results (Ctrl+T)" } else { "Show tool results (Ctrl+T)" } },
+        if is_fork_mode {
+            "Toggle user filter".to_string()
+        } else if tools_visible {
+            format!("Hide tool results ({})", crate::platform::fmt_shortcut("Ctrl+T"))
+        } else {
+            format!("Show tool results ({})", crate::platform::fmt_shortcut("Ctrl+T"))
+        },
         cx,
         move |_this, cx| {
             if is_fork_mode {
@@ -1424,7 +1430,7 @@ pub fn render_session_tree_view(
                     .bg(accent_soft)
                     .text_size(px(10.))
                     .text_color(accent)
-                    .child("No tools (Ctrl+T to show)"),
+                    .child(format!("No tools ({} to show)", crate::platform::fmt_shortcut("Ctrl+T"))),
             );
         }
         search_bar_opt = Some(bar);
@@ -1813,7 +1819,7 @@ pub fn render_session_tree_view(
                         .flex_row()
                         .items_center()
                         .gap(px(4.))
-                        .child(kbd_chip("Ctrl+T", p))
+                        .child(kbd_chip(&crate::platform::fmt_shortcut("Ctrl+T"), p))
                         .child(div().text_size(px(10.)).text_color(text_faint).child(if tools_visible { "No tools" } else { "With tools" })),
                 )
                 .child(

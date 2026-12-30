@@ -1,3 +1,6 @@
+pub mod platform;
+#[cfg(test)]
+pub mod ipc;
 pub mod split_interaction;
 pub mod diagnostics;
 pub mod tile_ops;
@@ -64,7 +67,10 @@ fn register_external_assets(cx: &mut App) {
 
 fn load_fonts(cx: &mut App) {
     use std::borrow::Cow;
-    let dir = std::path::Path::new("assets/fonts");
+    let dir = crate::platform::resolve_assets_dir()
+        .map(|assets| assets.join("fonts"))
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(|| std::path::PathBuf::from("assets/fonts"));
     let mut fonts = Vec::new();
     for name in ["MapleMono-NF-CN-Regular.ttf", "MapleMono-NF-CN-Bold.ttf", "MapleMono-NF-CN-SemiBold.ttf", "MapleMono-NF-CN-Italic.ttf"] {
         let p = dir.join(name);
@@ -75,7 +81,9 @@ fn load_fonts(cx: &mut App) {
         }
     }
     if !fonts.is_empty() {
-        cx.text_system().add_fonts(fonts).expect("Failed to load Maple Mono fonts");
+        if let Err(e) = cx.text_system().add_fonts(fonts) {
+            crate::diagnostics::append_event_log("fonts", &format!("Failed to load Maple Mono fonts: {}", e));
+        }
     }
 }
 
@@ -96,24 +104,31 @@ fn with_main_app<F: FnOnce(&mut state::PrimeAgentApp, &mut gpui_kit::Context<sta
 }
 
 pub fn bind_global_keys(cx: &mut App) {
-    cx.bind_keys([
-        gpui_kit::KeyBinding::new("ctrl-,", ToggleSettings, None),
-        gpui_kit::KeyBinding::new("alt-1", PresetFocus, None),
-        gpui_kit::KeyBinding::new("alt-2", PresetCommand, None),
-        gpui_kit::KeyBinding::new("alt-3", PresetDebug, None),
-        gpui_kit::KeyBinding::new("ctrl-shift-t", CycleThemeGlobal, None),
-        gpui_kit::KeyBinding::new("alt-/", ToggleSidebar, None),
-        gpui_kit::KeyBinding::new("alt-d", SplitRight, None),
-        gpui_kit::KeyBinding::new("alt-shift-d", SplitDown, None),
-        gpui_kit::KeyBinding::new("ctrl-shift-w", ClosePaneGlobal, None),
-        gpui_kit::KeyBinding::new("escape", EscapeGlobal, None),
-        gpui_kit::KeyBinding::new("ctrl-alt-z", UndoCloseGlobal, None),
-        gpui_kit::KeyBinding::new("ctrl-o", OrchVerbosity, None),
-        gpui_kit::KeyBinding::new("ctrl-r", OrchHeartbeatPanel, None),
-        gpui_kit::KeyBinding::new("ctrl-l", OrchModelDropdown, None),
-        gpui_kit::KeyBinding::new("ctrl-shift-p", OrchCommandPalette, None),
-        gpui_kit::KeyBinding::new("ctrl-k", OrchCommandPalette, None),
-    ]);
+    // GPUI 0.3 `KeyBinding::new` rejects `"secondary-..."` (os = None); use `KeyBinding::load(..., cx)`
+    // so `"secondary-"` resolves via `cx.platform_info().os` (`Cmd` on macOS, `Ctrl` on Windows/Linux).
+    let kb = |keys: &str, action: Box<dyn gpui_kit::Action>| -> gpui_kit::KeyBinding {
+        gpui_kit::KeyBinding::load(keys, action, None, false, None, cx)
+            .unwrap_or_else(|e| panic!("invalid global keybinding '{}': {:?}", keys, e))
+    };
+    let bindings = [
+        kb("secondary-,", Box::new(ToggleSettings)),
+        kb("alt-1", Box::new(PresetFocus)),
+        kb("alt-2", Box::new(PresetCommand)),
+        kb("alt-3", Box::new(PresetDebug)),
+        kb("secondary-shift-t", Box::new(CycleThemeGlobal)),
+        kb("alt-/", Box::new(ToggleSidebar)),
+        kb("alt-d", Box::new(SplitRight)),
+        kb("alt-shift-d", Box::new(SplitDown)),
+        kb("secondary-shift-w", Box::new(ClosePaneGlobal)),
+        kb("escape", Box::new(EscapeGlobal)),
+        kb("secondary-alt-z", Box::new(UndoCloseGlobal)),
+        kb("secondary-o", Box::new(OrchVerbosity)),
+        kb("secondary-r", Box::new(OrchHeartbeatPanel)),
+        kb("secondary-l", Box::new(OrchModelDropdown)),
+        kb("secondary-shift-p", Box::new(OrchCommandPalette)),
+        kb("secondary-k", Box::new(OrchCommandPalette)),
+    ];
+    cx.bind_keys(bindings);
     cx.on_action(|_: &ToggleSettings, cx| with_main_app(|this, cx| { this.settings_open = !this.settings_open; cx.notify(); }, cx));
     cx.on_action(|_: &PresetFocus, cx| {
         if crate::components::workspace_picker::is_workspace_picker_open() {
@@ -289,6 +304,9 @@ pub fn run_native() {
             titlebar: Some(gpui_kit::TitlebarOptions {
                 title: Some("Prime Agent".into()),
                 appears_transparent: true,
+                #[cfg(target_os = "macos")]
+                traffic_light_position: Some(gpui_kit::point(px(12.), px(11.))),
+                #[cfg(not(target_os = "macos"))]
                 traffic_light_position: None,
             }),
             inactive_frame_interval: None,

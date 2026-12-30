@@ -448,5 +448,21 @@ const zipPy = [
 
 ].join("\n");
 
-execFileSync("python", ["-c", zipPy, stagingDir, zipPath], { stdio: "inherit" });
+function runPython(args) {
+	if (process.platform === "win32") {
+		execFileSync("python", args, { stdio: "inherit" });
+		return;
+	}
+	try {
+		execFileSync("python3", args, { stdio: "inherit" });
+	} catch (err) {
+		if (err && err.code === "ENOENT") {
+			execFileSync("python", args, { stdio: "inherit" });
+			return;
+		}
+		throw err;
+	}
+}
+
+runPython(["-c", zipPy, stagingDir, zipPath]);
 

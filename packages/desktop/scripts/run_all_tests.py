@@ -5,17 +5,28 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_TOOLCHAIN = "nightly-2026-10-31"
+
+
+def cargo_prefix() -> list[str]:
+    """Build the cargo command prefix honoring PA_RUST_TOOLCHAIN (use 'none' or '' for system cargo)."""
+    toolchain = os.environ.get("PA_RUST_TOOLCHAIN", DEFAULT_TOOLCHAIN).strip()
+    if not toolchain or toolchain.lower() == "none":
+        return ["cargo"]
+    return ["rustup", "run", toolchain, "cargo"]
 
 
 def find_test_exe(jobs: int = 2) -> str:
     cmd = [
-        "rustup", "run", "nightly-2026-10-31", "cargo", "test", f"-j{jobs}",
+        *cargo_prefix(),
+        "test", f"-j{jobs}",
         "--lib", "--features", "test-support", "--no-run", "--message-format=json",
     ]
     r = subprocess.run(cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=600)
@@ -50,11 +61,12 @@ def find_test_exe(jobs: int = 2) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--jobs", type=int, default=2, help="Cargo build parallelism (-j)")
     ap.add_argument("--filter", default="")
     ap.add_argument("--timeout", type=int, default=30)
     args = ap.parse_args()
 
-    exe = find_test_exe()
+    exe = find_test_exe(jobs=args.jobs)
     r_list = subprocess.run([exe, "--list", "--format", "terse"], capture_output=True, text=True, timeout=30)
     tests = [
         line.split(": test")[0].strip()

@@ -274,22 +274,24 @@ fn section_label(text: &str, c: &PaletteColors) -> gpui_kit::Div {
 
 
 
-const THEME_PREF_PATH: &str = "assets/theme_pref.json";
+fn fmt_shortcut_combo_for(s: &str, os: crate::platform::TargetOs) -> String {
+    s.split(" / ")
+        .map(|part| crate::platform::fmt_shortcut_for(part, os))
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
 
-
+fn fmt_shortcut_combo(s: &str) -> String {
+    fmt_shortcut_combo_for(s, crate::platform::current_os())
+}
 
 fn persist_theme_choice(theme_name: &str) {
-
-    if let Some(parent) = std::path::Path::new(THEME_PREF_PATH).parent() {
-
+    let path = crate::platform::ui_pref_write_path("theme_pref.json");
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let _ = std::fs::create_dir_all(parent);
-
     }
-
     let payload = serde_json::json!({ "theme_name": theme_name }).to_string();
-
-    let _ = std::fs::write(THEME_PREF_PATH, payload);
-
+    let _ = std::fs::write(path, payload);
 }
 
 
@@ -737,7 +739,7 @@ fn render_layout(
 
                 .child(div().text_size(px(11.)).text_color(c.text_secondary).child(*desc))
 
-                .child(keycap(key, c)),
+                .child(keycap(&fmt_shortcut_combo(key), c)),
 
         );
 
@@ -1585,7 +1587,7 @@ fn render_path_pills_card(c: &PaletteColors, cx: &mut Context<PrimeAgentApp>) ->
         )
         .child(
             div().text_size(px(10.5)).text_color(c.text_muted)
-                .child("Turn file and folder paths in messages into clickable capsules that open in File Explorer (enabled by default)."),
+                .child(format!("Turn file and folder paths in messages into clickable capsules that open in {} (enabled by default).", crate::platform::file_manager_name())),
         )
         .child(
             div().w_full().flex().flex_row().gap_2()
@@ -1834,7 +1836,7 @@ fn render_shortcuts(c: &PaletteColors) -> gpui_kit::Div {
 
                 )
 
-                .child(div().flex_shrink_0().child(keycap(key, c))),
+                .child(div().flex_shrink_0().child(keycap(&fmt_shortcut_combo(key), c))),
 
         );
 
@@ -2934,6 +2936,18 @@ mod i18n_catalog_tests {
 
         }
 
+    }
+
+    #[test]
+    fn shortcut_combo_formats_per_platform() {
+        use super::fmt_shortcut_combo_for;
+        use crate::platform::TargetOs;
+        assert_eq!(fmt_shortcut_combo_for("Ctrl+Shift+P / Ctrl+K", TargetOs::Windows), "Ctrl+Shift+P / Ctrl+K");
+        assert_eq!(fmt_shortcut_combo_for("Ctrl+Shift+P / Ctrl+K", TargetOs::Linux), "Ctrl+Shift+P / Ctrl+K");
+        assert_eq!(fmt_shortcut_combo_for("Ctrl+Shift+P / Ctrl+K", TargetOs::MacOs), "Cmd+Shift+P / Cmd+K");
+        assert_eq!(fmt_shortcut_combo_for("Alt+D / Alt+Shift+D", TargetOs::MacOs), "Option+D / Option+Shift+D");
+        assert_eq!(fmt_shortcut_combo_for("Alt+1 / 2 / 3", TargetOs::MacOs), "Option+1 / 2 / 3");
+        assert_eq!(fmt_shortcut_combo_for("Esc", TargetOs::MacOs), "Esc");
     }
 
 }

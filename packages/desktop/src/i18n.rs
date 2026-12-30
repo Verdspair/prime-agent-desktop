@@ -319,32 +319,9 @@ pub fn system_locale() -> &'static str {
 }
 
 fn detect_system_locale_raw() -> String {
-    #[cfg(target_os = "windows")]
-    {
-        unsafe extern "system" {
-            fn GetUserDefaultLocaleName(locale_name: *mut u16, cch_locale_name: i32) -> i32;
-        }
-        const LOCALE_NAME_MAX_LENGTH: usize = 85;
-        let mut buf = [0u16; LOCALE_NAME_MAX_LENGTH];
-        let len = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
-        if len > 0 {
-            let slice = &buf[..(len as usize).saturating_sub(1).min(buf.len())];
-            let s = String::from_utf16_lossy(slice);
-            if let Some(norm) = normalize_locale_tag(&s) {
-                return norm;
-            }
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-            if let Ok(val) = std::env::var(var) {
-                if !val.trim().is_empty() && val.trim() != "C" && val.trim() != "POSIX" {
-                    if let Some(norm) = normalize_locale_tag(&val) {
-                        return norm;
-                    }
-                }
-            }
+    if let Some(raw) = crate::platform::system_locale() {
+        if let Some(norm) = normalize_locale_tag(&raw) {
+            return norm;
         }
     }
     FALLBACK_LOCALE.to_string()
@@ -377,21 +354,7 @@ pub fn read_saved_language_pref() -> Option<String> {
 
 #[cfg(not(test))]
 fn candidate_desktop_prefs_paths() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Ok(custom) = std::env::var("PA_DESKTOP_PREFS_PATH") {
-        if !custom.trim().is_empty() {
-            // Match TS `resolveDesktopPrefsPath()`: explicit env override is authoritative.
-            paths.push(PathBuf::from(custom.trim()));
-            return paths;
-        }
-    }
-    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        paths.push(PathBuf::from(home).join(".local/share/prime-agent-desktop/gui-desktop-prefs.json"));
-    }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        paths.push(PathBuf::from(local).join("prime-agent-desktop").join("gui-desktop-prefs.json"));
-    }
-    paths
+    crate::platform::desktop_prefs_candidates()
 }
 
 /// Persist the language preference directly to the local `gui-desktop-prefs.json` file

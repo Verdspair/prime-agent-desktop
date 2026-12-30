@@ -33,8 +33,8 @@ use crate::components::workspace_picker::{WorkspaceAction, WorkspaceInputTarget}
 use crate::mock::AgentStatus;
 use crate::state::{PaneType, PrimeAgentApp, TileNode};
 
-const RECENT_WORKSPACES_PATH: &str = "assets/recent_workspaces.json";
-const THEME_PREF_PATH: &str = "assets/theme_pref.json";
+const RECENT_WORKSPACES_FILENAME: &str = "recent_workspaces.json";
+const THEME_PREF_FILENAME: &str = "theme_pref.json";
 const ESC_DOUBLE_WINDOW_MS: u64 = 500;
 const HEARTBEAT_AUTO_REFRESH_SECS: u64 = 5;
 const MAX_RECENT_WORKSPACES: usize = 24;
@@ -154,25 +154,31 @@ fn normalize_path_key(p: &str) -> String {
 }
 
 fn read_recent_workspaces_from_disk() -> Vec<String> {
-    let mut list: Vec<String> = Vec::new();
-    if let Ok(raw) = std::fs::read_to_string(RECENT_WORKSPACES_PATH) {
-        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-            if let Some(arr) = v.get("paths").and_then(Value::as_array).or_else(|| v.as_array()) {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        let t = s.trim();
-                        if !t.is_empty() {
-                            list.push(t.to_string());
+    for path in crate::platform::ui_pref_read_paths(RECENT_WORKSPACES_FILENAME) {
+        if !path.is_file() {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                let mut list: Vec<String> = Vec::new();
+                if let Some(arr) = v.get("paths").and_then(Value::as_array).or_else(|| v.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            let t = s.trim();
+                            if !t.is_empty() {
+                                list.push(t.to_string());
+                            }
                         }
                     }
                 }
+                if list.len() > MAX_RECENT_WORKSPACES {
+                    list.truncate(MAX_RECENT_WORKSPACES);
+                }
+                return list;
             }
         }
     }
-    if list.len() > MAX_RECENT_WORKSPACES {
-        list.truncate(MAX_RECENT_WORKSPACES);
-    }
-    list
+    Vec::new()
 }
 
 pub fn load_recent_workspaces() -> Vec<String> {
@@ -187,9 +193,13 @@ pub fn load_recent_workspaces() -> Vec<String> {
 }
 
 fn persist_recent_workspaces(list: &[String]) {
+    let path = crate::platform::ui_pref_write_path(RECENT_WORKSPACES_FILENAME);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let payload = json!({ "paths": list });
     if let Ok(text) = serde_json::to_string_pretty(&payload) {
-        let _ = std::fs::write(RECENT_WORKSPACES_PATH, text);
+        let _ = std::fs::write(path, text);
     }
 }
 
@@ -742,6 +752,37 @@ fn handle_heartbeat_actions(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgent
     }
 }
 
+async fn resolve_folder_prompt_result<E: std::fmt::Display, C>(
+    res: Result<Result<Option<Vec<std::path::PathBuf>>, E>, C>,
+    async_cx: &gpui_kit::AsyncApp,
+) -> Result<Option<std::path::PathBuf>, String> {
+    match res {
+        Ok(Ok(Some(paths))) => Ok(paths.into_iter().next()),
+        Ok(Ok(None)) | Err(_) => Ok(None),
+        Ok(Err(err)) => {
+            #[cfg(not(target_os = "windows"))]
+            {
+                let fallback = async_cx
+                    .background_executor()
+                    .spawn(async { crate::platform::pick_folder_fallback() })
+                    .await;
+                if let Some(path) = fallback {
+                    return Ok(Some(path));
+                }
+                eprintln!(
+                    "[ui_orchestrator] native folder dialog failed ({err}); fallback picker returned none"
+                );
+                Err("Native folder picker unavailable. Type a folder path directly, or install xdg-desktop-portal / zenity / kdialog.".to_string())
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let _ = (err, async_cx);
+                Ok(None)
+            }
+        }
+    }
+}
+
 fn handle_workspace_actions(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgentApp>) {
     for action in workspace_picker::drain_pending_workspace_actions() {
         match action {
@@ -753,13 +794,20 @@ fn handle_workspace_actions(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgent
                     prompt: Some("Open folder as workspace".into()),
                 });
                 cx.spawn(async move |this, async_cx| {
-                    if let Ok(Ok(Some(paths))) = rx.await {
-                        if let Some(first) = paths.into_iter().next() {
+                    match resolve_folder_prompt_result(rx.await, async_cx).await {
+                        Ok(Some(first)) => {
                             let pstr = first.to_string_lossy().to_string();
                             let _ = this.update(async_cx, |app_inner, c| {
                                 open_workspace_in_app(app_inner, &pstr, c);
                             });
                         }
+                        Err(msg) => {
+                            let _ = this.update(async_cx, |app_inner, c| {
+                                push_toast(app_inner, msg, "warning");
+                                c.notify();
+                            });
+                        }
+                        Ok(None) => {}
                     }
                 })
                 .detach();
@@ -772,8 +820,8 @@ fn handle_workspace_actions(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgent
                     prompt: Some("Select parent folder".into()),
                 });
                 cx.spawn(async move |this, async_cx| {
-                    if let Ok(Ok(Some(paths))) = rx.await {
-                        if let Some(first) = paths.into_iter().next() {
+                    match resolve_folder_prompt_result(rx.await, async_cx).await {
+                        Ok(Some(first)) => {
                             let pstr = first.to_string_lossy().to_string();
                             let _ = this.update(async_cx, |_app_inner, c| {
                                 workspace_picker::set_workspace_input_value(
@@ -783,6 +831,13 @@ fn handle_workspace_actions(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgent
                                 );
                             });
                         }
+                        Err(msg) => {
+                            let _ = this.update(async_cx, |app_inner, c| {
+                                push_toast(app_inner, msg, "warning");
+                                c.notify();
+                            });
+                        }
+                        Ok(None) => {}
                     }
                 })
                 .detach();
@@ -795,8 +850,8 @@ fn handle_workspace_actions(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgent
                     prompt: Some("Select git clone target folder".into()),
                 });
                 cx.spawn(async move |this, async_cx| {
-                    if let Ok(Ok(Some(paths))) = rx.await {
-                        if let Some(first) = paths.into_iter().next() {
+                    match resolve_folder_prompt_result(rx.await, async_cx).await {
+                        Ok(Some(first)) => {
                             let pstr = first.to_string_lossy().to_string();
                             let _ = this.update(async_cx, |_app_inner, c| {
                                 workspace_picker::set_workspace_input_value(
@@ -806,6 +861,13 @@ fn handle_workspace_actions(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgent
                                 );
                             });
                         }
+                        Err(msg) => {
+                            let _ = this.update(async_cx, |app_inner, c| {
+                                push_toast(app_inner, msg, "warning");
+                                c.notify();
+                            });
+                        }
+                        Ok(None) => {}
                     }
                 })
                 .detach();
@@ -1132,8 +1194,12 @@ fn open_model_dropdown_real(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgent
 
 fn persist_theme_pref(app: &PrimeAgentApp) {
     if let Some(theme) = app.themes.get(app.theme_idx % app.themes.len().max(1)) {
+        let path = crate::platform::ui_pref_write_path(THEME_PREF_FILENAME);
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let payload = json!({ "theme_name": theme.name });
-        let _ = std::fs::write(THEME_PREF_PATH, payload.to_string());
+        let _ = std::fs::write(path, payload.to_string());
     }
 }
 

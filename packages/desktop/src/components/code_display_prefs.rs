@@ -7,17 +7,8 @@ thread_local! {
     static CODE_EXPAND_DEFAULT: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
-fn prefs_file_path() -> Option<std::path::PathBuf> {
-    if let Ok(p) = std::env::var("PA_DESKTOP_PREFS_PATH") {
-        if !p.trim().is_empty() { return Some(std::path::PathBuf::from(p)); }
-    }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        return Some(std::path::PathBuf::from(local).join("prime-agent-desktop").join("gui-desktop-prefs.json"));
-    }
-    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        return Some(std::path::PathBuf::from(home).join(".local/share/prime-agent-desktop/gui-desktop-prefs.json"));
-    }
-    None
+fn prefs_file_path() -> std::path::PathBuf {
+    crate::platform::desktop_prefs_file()
 }
 
 pub fn code_expanded_by_default() -> bool {
@@ -46,31 +37,43 @@ pub(crate) fn set_test_code_expanded_default(v: Option<bool>) {
 }
 
 fn read_from_disk() -> Option<bool> {
-    let path = prefs_file_path()?;
-    let txt = std::fs::read_to_string(path).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&txt).ok()?;
-    let obj = val.get("prefs").unwrap_or(&val);
-    obj.get("expand_code_blocks_by_default").and_then(|v| v.as_bool())
+    for path in crate::platform::desktop_prefs_candidates() {
+        let Ok(txt) = std::fs::read_to_string(&path) else { continue; };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else { continue; };
+        let obj = val.get("prefs").unwrap_or(&val);
+        if let Some(v) = obj.get("expand_code_blocks_by_default").and_then(|v| v.as_bool()) {
+            return Some(v);
+        }
+    }
+    None
 }
 
 pub fn set_code_expanded_by_default(v: bool, cx: &mut gpui_kit::App) {
     CODE_EXPAND_DEFAULT.with(|c| c.set(Some(v)));
-    if let Some(path) = prefs_file_path() {
-        let mut root = std::fs::read_to_string(&path).ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
-        if !root.is_object() { root = serde_json::json!({}); }
-        // Write under top-level `prefs` if that structure is already used, else top-level field too for compatibility
-        root["expand_code_blocks_by_default"] = serde_json::json!(v);
-        if let Some(prefs) = root.get_mut("prefs") {
-            if let Some(pm) = prefs.as_object_mut() {
-                pm.insert("expand_code_blocks_by_default".to_string(), serde_json::json!(v));
-            }
+    let path = prefs_file_path();
+    let mut root = std::fs::read_to_string(&path).ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .or_else(|| {
+            crate::platform::desktop_prefs_candidates()
+                .into_iter()
+                .find_map(|p| {
+                    std::fs::read_to_string(&p)
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                })
+        })
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !root.is_object() { root = serde_json::json!({}); }
+    // Write under top-level `prefs` if that structure is already used, else top-level field too for compatibility
+    root["expand_code_blocks_by_default"] = serde_json::json!(v);
+    if let Some(prefs) = root.get_mut("prefs") {
+        if let Some(pm) = prefs.as_object_mut() {
+            pm.insert("expand_code_blocks_by_default".to_string(), serde_json::json!(v));
         }
-        if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
-        if let Ok(serialized) = serde_json::to_string_pretty(&root) {
-            let _ = std::fs::write(path, serialized);
-        }
+    }
+    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+    if let Ok(serialized) = serde_json::to_string_pretty(&root) {
+        let _ = std::fs::write(path, serialized);
     }
     cx.refresh_windows();
 }

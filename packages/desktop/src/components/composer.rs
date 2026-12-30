@@ -918,13 +918,32 @@ pub fn render_composer(
                 prompt: Some("Attach files or images".into()),
             });
             cx.spawn(async move |this, async_cx| {
-                if let Ok(Ok(Some(paths))) = rx.await {
-                    let _ = this.update(async_cx, |app, cx| {
-                        for path in paths {
-                            app.add_attachment_for_leaf(&attach_leaf, path, cx);
-                        }
-                        cx.notify();
-                    });
+                match rx.await {
+                    Ok(Ok(Some(paths))) => {
+                        let _ = this.update(async_cx, |app, cx| {
+                            for path in paths {
+                                app.add_attachment_for_leaf(&attach_leaf, path, cx);
+                            }
+                            cx.notify();
+                        });
+                    }
+                    Ok(Ok(None)) => {
+                        // User dismissed the file picker without selecting files.
+                    }
+                    Ok(Err(err)) => {
+                        let (log_detail, ui_status) = format_file_picker_error_notice(&err.to_string());
+                        crate::diagnostics::append_event_log("composer-file-picker", &log_detail);
+                        let _ = this.update(async_cx, |app, cx| {
+                            app.bridge_state_label = ui_status;
+                            cx.notify();
+                        });
+                    }
+                    Err(_) => {
+                        crate::diagnostics::append_event_log(
+                            "composer-file-picker",
+                            "Attachment file picker channel closed before returning a result",
+                        );
+                    }
                 }
             })
             .detach();
@@ -1442,9 +1461,29 @@ pub fn delivery_mode_badge(
     el.into_any_element()
 }
 
+fn format_file_picker_error_notice(err: &str) -> (String, String) {
+    let trimmed = err.trim();
+    let reason = if trimmed.is_empty() { "unknown error" } else { trimmed };
+    let log_detail = format!(
+        "Attachment file picker failed (on Linux, ensure xdg-desktop-portal is running; drag-and-drop and clipboard paste remain available): {}",
+        reason
+    );
+    let short_reason = if reason.chars().count() > 80 {
+        let head: String = reason.chars().take(77).collect();
+        format!("{}...", head)
+    } else {
+        reason.to_string()
+    };
+    let ui_status = format!("File picker unavailable: {} (try drag-and-drop or paste)", short_reason);
+    (log_detail, ui_status)
+}
+
 #[cfg(test)]
 mod delivery_mode_tests {
-    use super::{current_delivery_mode, cycle_delivery_mode, delivery_mode_short_label, normalize_delivery_mode, set_delivery_mode};
+    use super::{
+        current_delivery_mode, cycle_delivery_mode, delivery_mode_short_label,
+        format_file_picker_error_notice, normalize_delivery_mode, set_delivery_mode,
+    };
 
     #[test]
     fn delivery_mode_switching_and_normalization() {
@@ -1467,6 +1506,23 @@ mod delivery_mode_tests {
         assert_eq!(normalize_delivery_mode("steer"), Some("steer"));
 
         assert!(set_delivery_mode("steer"));
+    }
+
+    #[test]
+    fn file_picker_error_notice_formats_and_truncates_utf8_safely() {
+        let (log, ui) = format_file_picker_error_notice("org.freedesktop.portal.Desktop not found");
+        assert!(log.contains("xdg-desktop-portal"));
+        assert!(log.contains("org.freedesktop.portal.Desktop not found"));
+        assert!(ui.contains("File picker unavailable"));
+        assert!(ui.contains("drag-and-drop"));
+
+        let (empty_log, empty_ui) = format_file_picker_error_notice("   ");
+        assert!(empty_log.contains("unknown error"));
+        assert!(empty_ui.contains("unknown error"));
+
+        let long_cjk = "门户服务错误".repeat(25);
+        let (_, truncated_ui) = format_file_picker_error_notice(&long_cjk);
+        assert!(truncated_ui.contains("..."));
     }
 }
 

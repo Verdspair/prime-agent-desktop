@@ -9,24 +9,23 @@
 //!   after process exit with delayed cleanup of `.old` files via a detached
 //!   command (`ping 127.0.0.1` delay + `del`).
 //!
-//! Prime Agent Desktop ships a portable zip installed per-user in
-//! `%LOCALAPPDATA%\Programs\Prime Agent Desktop` (no UAC needed). While the GUI is
-//! running its exe cannot be overwritten, so applying an update works like this:
-//!   1. Background `curl.exe` downloads `latest.json` (or falls back to GitHub's
-//!      `/releases/latest` API) and compares versions.
-//!   2. Background `curl.exe` downloads `prime-agent-desktop-<version>-win-x64.zip`
-//!      to `%TEMP%\pa-desktop-update`, verifies SHA-256 when provided, and extracts
-//!      with Windows built-in `tar.exe` (PowerShell `Expand-Archive` fallback).
+//! Prime Agent Desktop ships portable per-user bundles across Windows (`.zip`),
+//! macOS (`.tar.gz` containing `Prime Agent Desktop.app`), and Linux (`.tar.gz`).
+//! Applying an update works in four non-blocking phases:
+//!   1. Background `curl` downloads `latest.json` (multi-platform `"platforms"` map,
+//!      with backward-compatible top-level `url`/`sha256` fallback on Windows x64)
+//!      or falls back to GitHub's `/releases/latest` API / redirect tag.
+//!   2. Background `curl` downloads the target platform archive into the temp staging
+//!      folder, verifies SHA-256 with a pure-Rust FIPS 180-4 streaming hasher, validates
+//!      archive entries against path traversal, and extracts it.
 //!   3. Only when the user clicks `Restart & Update` (never interrupting work on
-//!      download completion), we write `apply-update-<version>.cmd` and launch it
-//!      detached and hidden via `wscript.exe` (`Run(..., 0, False)`).
-//!   4. The script waits up to ~30s for the GUI PID to exit, mirrors staged files
-//!      into the install folder via `robocopy /E` (exit codes 0..=7 are success and
-//!      unrelated user files in the install folder are preserved), restarts via
-//!      `Prime Agent Desktop.vbs` (or `prime-agent-desktop.exe`), and self-deletes.
+//!      download completion), we write an OS-native detached swap script (`.cmd` on
+//!      Windows, `/bin/sh` on macOS/Linux) and exit the GUI.
+//!   4. The detached script waits for the GUI PID to exit, replaces the installation
+//!      (Windows `robocopy /E`, macOS atomic `.app` swap with `ditto` fallback, Linux
+//!      `cp -a`), relaunches the updated app, cleans up staging, and self-deletes.
 //!
-//! No new Cargo dependencies are introduced. All subprocesses are created with
-//! `CREATE_NO_WINDOW` (0x08000000).
+//! No new Cargo dependencies are introduced.
 
 #![allow(dead_code)]
 
@@ -56,6 +55,122 @@ pub const GITHUB_LATEST_API_URL: &str =
 pub const AUTO_CHECK_DELAY_SECS: u64 = 8;
 pub const AUTO_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Archive container format for release artifacts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveKind {
+    Zip,
+    TarGz,
+}
+
+/// Canonical release target supported by the multi-platform auto-updater.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateTarget {
+    WindowsX64,
+    MacosArm64,
+    MacosX64,
+    LinuxX64,
+    LinuxArm64,
+}
+
+impl UpdateTarget {
+    pub fn current() -> Option<Self> {
+        Self::from_os_arch(std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    pub fn from_os_arch(os: &str, arch: &str) -> Option<Self> {
+        match (os, arch) {
+            ("windows", "x86_64") => Some(Self::WindowsX64),
+            ("macos", "aarch64") => Some(Self::MacosArm64),
+            ("macos", "x86_64") => Some(Self::MacosX64),
+            ("linux", "x86_64") => Some(Self::LinuxX64),
+            ("linux", "aarch64") => Some(Self::LinuxArm64),
+            _ => None,
+        }
+    }
+
+    pub fn manifest_key(&self) -> &'static str {
+        match self {
+            Self::WindowsX64 => "windows-x86_64",
+            Self::MacosArm64 => "macos-aarch64",
+            Self::MacosX64 => "macos-x86_64",
+            Self::LinuxX64 => "linux-x86_64",
+            Self::LinuxArm64 => "linux-aarch64",
+        }
+    }
+
+    pub fn manifest_aliases(&self) -> &'static [&'static str] {
+        match self {
+            Self::WindowsX64 => &["win-x64", "windows-x64"],
+            Self::MacosArm64 => &["macos-arm64", "darwin-arm64", "darwin-aarch64"],
+            Self::MacosX64 => &["macos-x64", "darwin-x64", "darwin-x86_64"],
+            Self::LinuxX64 => &["linux-x64"],
+            Self::LinuxArm64 => &["linux-arm64"],
+        }
+    }
+
+    pub fn asset_suffix(&self) -> &'static str {
+        match self {
+            Self::WindowsX64 => "-win-x64.zip",
+            Self::MacosArm64 => "-macos-arm64.tar.gz",
+            Self::MacosX64 => "-macos-x64.tar.gz",
+            Self::LinuxX64 => "-linux-x64.tar.gz",
+            Self::LinuxArm64 => "-linux-arm64.tar.gz",
+        }
+    }
+
+    pub fn archive_kind(&self) -> ArchiveKind {
+        match self {
+            Self::WindowsX64 => ArchiveKind::Zip,
+            Self::MacosArm64 | Self::MacosX64 | Self::LinuxX64 | Self::LinuxArm64 => ArchiveKind::TarGz,
+        }
+    }
+
+    pub fn executable_name(&self) -> &'static str {
+        match self {
+            Self::WindowsX64 => "prime-agent-desktop.exe",
+            Self::MacosArm64 | Self::MacosX64 | Self::LinuxX64 | Self::LinuxArm64 => "prime-agent-desktop",
+        }
+    }
+
+    fn asset_arch_token(&self) -> &'static str {
+        match self {
+            Self::WindowsX64 => "-win-x64",
+            Self::MacosArm64 => "-macos-arm64",
+            Self::MacosX64 => "-macos-x64",
+            Self::LinuxX64 => "-linux-x64",
+            Self::LinuxArm64 => "-linux-arm64",
+        }
+    }
+
+    fn archive_extension(&self) -> &'static str {
+        match self.archive_kind() {
+            ArchiveKind::Zip => ".zip",
+            ArchiveKind::TarGz => ".tar.gz",
+        }
+    }
+}
+
+fn current_update_target() -> Result<UpdateTarget, String> {
+    UpdateTarget::current().ok_or_else(|| {
+        format!(
+            "In-app auto-updates are not supported for {}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    })
+}
+
+fn archive_kind_for_url(url: &str, target: UpdateTarget) -> ArchiveKind {
+    let clean = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    if clean.ends_with(".tar.gz") || clean.ends_with(".tgz") {
+        ArchiveKind::TarGz
+    } else if clean.ends_with(".zip") {
+        ArchiveKind::Zip
+    } else {
+        target.archive_kind()
+    }
+}
 
 /// Lifecycle status consumed by the Settings About UI.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,19 +332,33 @@ pub fn read_bundle_manifest_version(dir: &Path) -> Option<String> {
     }
 }
 
+/// Candidate directories containing `bundle-manifest.json` for a given executable directory
+/// (portable exe dir, macOS `.app/Contents/Resources`, Linux AppDir `../share/prime-agent-desktop`).
+pub fn bundle_manifest_candidate_dirs(exe_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![exe_dir.to_path_buf()];
+    if let Some(parent) = exe_dir.parent() {
+        dirs.push(parent.join("Resources"));
+        dirs.push(parent.join("Resources").join("runtime-root"));
+        dirs.push(parent.join("share").join("prime-agent-desktop"));
+    }
+    dirs
+}
+
 /// Version of the currently running installation.
-/// Reads `<exe_dir>/bundle-manifest.json` `version` first (most accurate for a
-/// portable install bundle), then falls back to compile-time version info.
+/// Reads `bundle-manifest.json` next to the executable (or in macOS `.app/Contents/Resources`
+/// / Linux AppDir `../share/prime-agent-desktop`), then falls back to compile-time version info.
 pub fn current_version_string() -> &'static str {
     static VER: OnceLock<String> = OnceLock::new();
     VER.get_or_init(|| {
         let compile_ver = compile_time_version_string().to_string();
         if let Some(dir) = current_exe_dir() {
-            if let Some(mv) = read_bundle_manifest_version(&dir) {
-                // In the prototype crate Cargo.toml is `0.9.9` which is not a desktop
-                // release tag, so an installed bundle manifest is authoritative.
-                if !compile_ver.contains("-desktop-") || mv != compile_ver {
-                    return mv;
+            for candidate_dir in bundle_manifest_candidate_dirs(&dir) {
+                if let Some(mv) = read_bundle_manifest_version(&candidate_dir) {
+                    // In the prototype crate Cargo.toml is `0.9.9` which is not a desktop
+                    // release tag, so an installed bundle manifest is authoritative.
+                    if !compile_ver.contains("-desktop-") || mv != compile_ver {
+                        return mv;
+                    }
                 }
             }
         }
@@ -243,14 +372,80 @@ pub fn current_exe_dir() -> Option<PathBuf> {
         .and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
-/// Directory to overwrite during update; refuses dev `target` build folders.
+/// True when `dir` is inside a Cargo `target/debug` or `target/release` directory
+/// (handles both Windows backslash and Unix forward-slash separators).
+pub fn is_dev_build_dir(dir: &Path) -> bool {
+    let normalized = dir.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    normalized.contains("/target/debug") || normalized.contains("/target/release")
+}
+
+fn is_macos_app_dir_path(dir: &Path) -> bool {
+    dir.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("app"))
+        .unwrap_or(false)
+}
+
+fn resolve_linux_appdir_root(exe_path: &Path) -> Option<PathBuf> {
+    let bin_dir = exe_path.parent()?;
+    if bin_dir.file_name().and_then(|n| n.to_str()) != Some("bin") {
+        return None;
+    }
+    let usr_dir = bin_dir.parent()?;
+    if usr_dir.file_name().and_then(|n| n.to_str()) != Some("usr") {
+        return None;
+    }
+    let appdir = usr_dir.parent()?;
+    if appdir.join("AppRun").is_file() {
+        Some(appdir.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn is_current_exe_linux_appdir() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| resolve_linux_appdir_root(&exe))
+        .is_some()
+}
+
+fn check_install_dir_writable(install_dir: &Path) -> Result<(), String> {
+    // Replacing a macOS `.app` bundle requires write permission in its parent folder (e.g. `/Applications`).
+    let probe_dir = if is_macos_app_dir_path(install_dir) {
+        install_dir.parent().unwrap_or(install_dir)
+    } else {
+        install_dir
+    };
+    let probe = probe_dir.join(format!(".pa-update-write-probe-{}", std::process::id()));
+    match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "Install location `{}` is not writable ({e}). Move Prime Agent Desktop to a user-writable folder or install the update manually.",
+            install_dir.display()
+        )),
+    }
+}
+
+/// Directory (or macOS `.app` / Linux AppDir root) to overwrite during update;
+/// refuses dev `target` build folders and non-writable locations.
 pub fn install_dir_for_update() -> Result<PathBuf, String> {
-    let dir = current_exe_dir().ok_or_else(|| "Cannot locate current executable directory".to_string())?;
-    let lower = dir.to_string_lossy().to_ascii_lowercase();
-    if lower.contains(r"\target\debug") || lower.contains(r"\target\release") {
+    let exe = std::env::current_exe()
+        .map_err(|_| "Cannot locate current executable path".to_string())?;
+    if let Some(exe_dir) = exe.parent() {
+        if is_dev_build_dir(exe_dir) {
+            return Err("This is a development build directory. Install a packaged release to use in-app auto-update.".to_string());
+        }
+    }
+    let root = resolve_linux_appdir_root(&exe).unwrap_or_else(|| crate::platform::app_bundle_root(&exe));
+    if is_dev_build_dir(&root) {
         return Err("This is a development build directory. Install a packaged release to use in-app auto-update.".to_string());
     }
-    Ok(dir)
+    check_install_dir_writable(&root)?;
+    Ok(root)
 }
 
 // ---------------------------------------------------------------------------
@@ -281,8 +476,27 @@ fn validate_https_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Parse a fixed-name `latest.json` manifest.
-pub fn parse_latest_json(text: &str) -> Result<LatestReleaseInfo, String> {
+fn parse_optional_sha256_field(obj: &Value, context: &str) -> Result<Option<String>, String> {
+    match obj
+        .get("sha256")
+        .and_then(|x| x.as_str())
+        .map(normalize_sha256)
+        .filter(|s| !s.is_empty())
+    {
+        Some(h) if is_valid_sha256_hex(&h) => Ok(Some(h)),
+        Some(bad) => Err(format!("{context} has invalid sha256 `{bad}`")),
+        None => Ok(None),
+    }
+}
+
+/// Parse a fixed-name `latest.json` manifest for a specific `UpdateTarget`.
+///
+/// Lookup order:
+/// 1. `v["platforms"][target.manifest_key()]` (then `target.manifest_aliases()`).
+/// 2. If `platforms` is absent or missing `target`:
+///    - On `WindowsX64`: fall back to legacy top-level `v["url"]` / `v["sha256"]`.
+///    - On macOS/Linux: return an explicit error so Unix never downloads a Windows `.zip`.
+pub fn parse_latest_json_for_target(text: &str, target: UpdateTarget) -> Result<LatestReleaseInfo, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("Invalid latest.json: {e}"))?;
     let raw_ver = v
         .get("version")
@@ -300,23 +514,43 @@ pub fn parse_latest_json(text: &str) -> Result<LatestReleaseInfo, String> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| version.clone());
-    let url = v
-        .get("url")
-        .and_then(|x| x.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "latest.json is missing `url`".to_string())?;
-    validate_https_url(&url)?;
-    let sha256 = match v
-        .get("sha256")
-        .and_then(|x| x.as_str())
-        .map(normalize_sha256)
-        .filter(|s| !s.is_empty())
-    {
-        Some(h) if is_valid_sha256_hex(&h) => Some(h),
-        Some(bad) => return Err(format!("latest.json has invalid sha256 `{bad}`")),
-        None => None,
+
+    let platform_entry: Option<&Value> = v
+        .get("platforms")
+        .and_then(|x| x.as_object())
+        .and_then(|map| {
+            std::iter::once(target.manifest_key())
+                .chain(target.manifest_aliases().iter().copied())
+                .find_map(|key| map.get(key))
+        });
+
+    let (url, sha256) = if let Some(entry) = platform_entry {
+        let url = entry
+            .get("url")
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("latest.json platform `{}` is missing `url`", target.manifest_key()))?;
+        validate_https_url(&url)?;
+        let sha256 = parse_optional_sha256_field(entry, "latest.json")?;
+        (url, sha256)
+    } else if target == UpdateTarget::WindowsX64 {
+        let url = v
+            .get("url")
+            .and_then(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "latest.json is missing `url`".to_string())?;
+        validate_https_url(&url)?;
+        let sha256 = parse_optional_sha256_field(&v, "latest.json")?;
+        (url, sha256)
+    } else {
+        return Err(format!(
+            "No release artifact published for {} in latest.json",
+            target.manifest_key()
+        ));
     };
+
     Ok(LatestReleaseInfo {
         version,
         tag,
@@ -327,8 +561,16 @@ pub fn parse_latest_json(text: &str) -> Result<LatestReleaseInfo, String> {
     })
 }
 
-/// Parse GitHub `/releases/latest` API JSON and pick the Windows x64 zip asset.
-pub fn parse_github_release_latest(text: &str) -> Result<LatestReleaseInfo, String> {
+/// Parse a fixed-name `latest.json` manifest for the current runtime target.
+pub fn parse_latest_json(text: &str) -> Result<LatestReleaseInfo, String> {
+    parse_latest_json_for_target(text, current_update_target()?)
+}
+
+fn parse_github_release_latest_for_target_ex(
+    text: &str,
+    target: UpdateTarget,
+    prefer_appdir: bool,
+) -> Result<LatestReleaseInfo, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
     let raw_tag = v
         .get("tag_name")
@@ -340,22 +582,55 @@ pub fn parse_github_release_latest(text: &str) -> Result<LatestReleaseInfo, Stri
         return Err(format!("Release tag `{tag}` is not a valid desktop version"));
     }
 
+    let suffix = target.asset_suffix();
+    let token = target.asset_arch_token();
+    let ext = target.archive_extension();
+    let expected_name = format!("prime-agent-desktop-{version}{suffix}");
+    let appdir_expected_name = format!("prime-agent-desktop-{version}{token}-AppDir{ext}");
+    let is_linux = matches!(target, UpdateTarget::LinuxX64 | UpdateTarget::LinuxArm64);
+
     let mut chosen_url: Option<String> = None;
     let mut chosen_sha: Option<String> = None;
-    let expected_name = format!("prime-agent-desktop-{version}-win-x64.zip");
+    let mut saw_other_archive_asset = false;
 
     if let Some(assets) = v.get("assets").and_then(|x| x.as_array()) {
-        // Prefer the exact expected filename; otherwise any prime-agent-desktop *-win-x64.zip.
-        for prefer_exact in [true, false] {
+        for asset in assets {
+            let name = asset.get("name").and_then(|x| x.as_str()).unwrap_or("");
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".zip") || lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+                saw_other_archive_asset = true;
+            }
+        }
+
+        // Priority passes:
+        // 0: Linux AppDir exact match (only if running inside an AppDir)
+        // 1: Exact expected filename for `target`
+        // 2: Loose filename matching `prime-agent-desktop`, arch token, and archive extension
+        //    (excluding `-AppDir` on Linux unless `prefer_appdir` is set)
+        for pass in 0u8..=2 {
+            if pass == 0 && !(is_linux && prefer_appdir) {
+                continue;
+            }
             for asset in assets {
                 let name = asset.get("name").and_then(|x| x.as_str()).unwrap_or("");
                 let lower = name.to_ascii_lowercase();
-                if !lower.ends_with(".zip") {
+                if !lower.ends_with(ext) {
                     continue;
                 }
-                let exact = name == expected_name;
-                let loose = lower.contains("prime-agent-desktop") && lower.contains("-win-x64");
-                if (prefer_exact && exact) || (!prefer_exact && loose) {
+                let is_appdir_asset = lower.contains("appdir");
+                let matched = match pass {
+                    0 => name == appdir_expected_name,
+                    1 => name == expected_name,
+                    _ => {
+                        let base_ok = lower.contains("prime-agent-desktop") && lower.contains(token);
+                        if is_linux {
+                            base_ok && (prefer_appdir == is_appdir_asset)
+                        } else {
+                            base_ok
+                        }
+                    }
+                };
+                if matched {
                     chosen_url = asset
                         .get("browser_download_url")
                         .and_then(|x| x.as_str())
@@ -374,11 +649,18 @@ pub fn parse_github_release_latest(text: &str) -> Result<LatestReleaseInfo, Stri
         }
     }
 
-    let url = chosen_url.unwrap_or_else(|| {
-        format!(
-            "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{tag}/prime-agent-desktop-{version}-win-x64.zip"
-        )
-    });
+    let url = match chosen_url {
+        Some(u) => u,
+        None if saw_other_archive_asset => {
+            return Err(format!(
+                "Release `{tag}` does not include an artifact for {}",
+                target.manifest_key()
+            ));
+        }
+        None => format!(
+            "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{tag}/prime-agent-desktop-{version}{suffix}"
+        ),
+    };
     validate_https_url(&url)?;
     let notes: String = v
         .get("body")
@@ -398,33 +680,44 @@ pub fn parse_github_release_latest(text: &str) -> Result<LatestReleaseInfo, Stri
     })
 }
 
+/// Parse GitHub `/releases/latest` API JSON and pick the asset matching `target`.
+pub fn parse_github_release_latest_for_target(text: &str, target: UpdateTarget) -> Result<LatestReleaseInfo, String> {
+    parse_github_release_latest_for_target_ex(text, target, false)
+}
+
+/// Parse GitHub `/releases/latest` API JSON for the current runtime target.
+pub fn parse_github_release_latest(text: &str) -> Result<LatestReleaseInfo, String> {
+    parse_github_release_latest_for_target_ex(text, current_update_target()?, is_current_exe_linux_appdir())
+}
+
 /// Extract the tag from a resolved `https://github.com/<owner>/<repo>/releases/tag/<tag>` URL.
 /// Used as a rate-limit-free fallback when api.github.com returns 403 rate limits.
 pub fn tag_from_release_redirect_url(effective_url: &str) -> Option<String> {
     let marker = "/releases/tag/";
     let idx = effective_url.find(marker)?;
     let rest = &effective_url[idx + marker.len()..];
-    let tag = rest.split(['?', '#', '/']).next()?.trim();
-    if tag.is_empty() {
-        return None;
-    }
-    let ver = tag.strip_prefix('v').unwrap_or(tag);
-    if parse_desktop_version(ver).is_none() {
+    let tag = rest
+        .split(['?', '#', '/'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if tag.is_empty() || parse_desktop_version(tag).is_none() {
         return None;
     }
     Some(tag.to_string())
 }
 
-/// Build release metadata from just a tag when both latest.json and the GitHub API
-/// are unavailable. Asset URLs on github.com are not subject to the REST API rate limit.
-pub fn release_info_for_tag(tag: &str) -> Result<LatestReleaseInfo, String> {
+/// Build release metadata from just a tag and explicit `UpdateTarget` when both `latest.json`
+/// and the GitHub API are unavailable. Asset URLs on github.com are not subject to REST API rate limits.
+pub fn release_info_for_tag_and_target(tag: &str, target: UpdateTarget) -> Result<LatestReleaseInfo, String> {
     let tag = tag.trim();
     let version = tag.strip_prefix('v').unwrap_or(tag).to_string();
     if parse_desktop_version(&version).is_none() {
         return Err(format!("Invalid release tag `{tag}`"));
     }
     let url = format!(
-        "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{tag}/prime-agent-desktop-{version}-win-x64.zip"
+        "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{tag}/prime-agent-desktop-{version}{}",
+        target.asset_suffix()
     );
     let notes = format!("Prime Agent Desktop {version} release (see GitHub release page for full notes).");
     Ok(LatestReleaseInfo {
@@ -435,6 +728,11 @@ pub fn release_info_for_tag(tag: &str) -> Result<LatestReleaseInfo, String> {
         published_at: None,
         notes,
     })
+}
+
+/// Build release metadata from just a tag for the current runtime target.
+pub fn release_info_for_tag(tag: &str) -> Result<LatestReleaseInfo, String> {
+    release_info_for_tag_and_target(tag, current_update_target()?)
 }
 
 // ---------------------------------------------------------------------------
@@ -448,31 +746,41 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn prefs_path() -> PathBuf {
+fn updater_prefs_path() -> PathBuf {
+    crate::platform::ui_pref_write_path("updater-prefs.json")
+}
+
+fn updater_prefs_read_candidates() -> Vec<PathBuf> {
+    let mut candidates = vec![updater_prefs_path()];
+    #[cfg(windows)]
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let dir = PathBuf::from(local).join("Prime Agent Desktop");
-        let _ = fs::create_dir_all(&dir);
-        dir.join("updater-prefs.json")
-    } else {
-        staging_root().join("updater-prefs.json")
+        let legacy = PathBuf::from(local)
+            .join("Prime Agent Desktop")
+            .join("updater-prefs.json");
+        if !candidates.contains(&legacy) {
+            candidates.push(legacy);
+        }
     }
+    candidates
 }
 
 fn load_prefs() -> UpdaterPrefs {
-    if let Ok(text) = fs::read_to_string(prefs_path()) {
-        if let Ok(v) = serde_json::from_str::<Value>(&text) {
-            return UpdaterPrefs {
-                last_auto_check_unix: v.get("last_auto_check_unix").and_then(|x| x.as_u64()).unwrap_or(0),
-                auto_check_enabled: v.get("auto_check_enabled").and_then(|x| x.as_bool()).unwrap_or(true),
-                auto_download_enabled: v.get("auto_download_enabled").and_then(|x| x.as_bool()).unwrap_or(true),
-            };
+    for path in updater_prefs_read_candidates() {
+        if let Ok(text) = fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                return UpdaterPrefs {
+                    last_auto_check_unix: v.get("last_auto_check_unix").and_then(|x| x.as_u64()).unwrap_or(0),
+                    auto_check_enabled: v.get("auto_check_enabled").and_then(|x| x.as_bool()).unwrap_or(true),
+                    auto_download_enabled: v.get("auto_download_enabled").and_then(|x| x.as_bool()).unwrap_or(true),
+                };
+            }
         }
     }
     UpdaterPrefs::default()
 }
 
 fn save_prefs(p: &UpdaterPrefs) {
-    let path = prefs_path();
+    let path = updater_prefs_path();
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -515,9 +823,10 @@ pub fn should_run_automatic_check(last_check_unix: u64, now_unix: u64, interval_
 }
 
 // ---------------------------------------------------------------------------
-// Process helpers (curl.exe, PowerShell Expand-Archive, certutil)
+// Process helpers (cross-platform curl) & Pure-Rust FIPS 180-4 SHA-256
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 fn system_tool(rel_from_system32: &str, fallback: &str) -> PathBuf {
     if let Some(root) = std::env::var_os("SystemRoot") {
         let p = PathBuf::from(root).join("System32").join(rel_from_system32);
@@ -529,21 +838,25 @@ fn system_tool(rel_from_system32: &str, fallback: &str) -> PathBuf {
 }
 
 fn curl_path() -> PathBuf {
-    system_tool("curl.exe", "curl.exe")
+    #[cfg(windows)]
+    {
+        system_tool("curl.exe", "curl.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        let usr_bin = Path::new("/usr/bin/curl");
+        if usr_bin.is_file() {
+            usr_bin.to_path_buf()
+        } else {
+            PathBuf::from("curl")
+        }
+    }
 }
 
+#[cfg(windows)]
 fn powershell_path() -> PathBuf {
     system_tool(r"WindowsPowerShell\v1.0\powershell.exe", "powershell.exe")
 }
-
-#[cfg(target_os = "windows")]
-fn apply_no_window(cmd: &mut std::process::Command) {
-    use std::os::windows::process::CommandExt;
-    cmd.creation_flags(CREATE_NO_WINDOW);
-}
-
-#[cfg(not(target_os = "windows"))]
-fn apply_no_window(_cmd: &mut std::process::Command) {}
 
 fn curl_fetch_text(url: &str, max_time_secs: u64) -> Result<String, String> {
     let mut cmd = std::process::Command::new(curl_path());
@@ -562,8 +875,8 @@ fn curl_fetch_text(url: &str, max_time_secs: u64) -> Result<String, String> {
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped());
-    apply_no_window(&mut cmd);
-    let out = cmd.output().map_err(|e| format!("Could not run curl.exe: {e}"))?;
+    crate::platform::apply_no_window(&mut cmd);
+    let out = cmd.output().map_err(|e| format!("Could not run curl: {e}"))?;
     if !out.status.success() {
         return Err(format!("HTTP request failed (curl exit {})", out.status.code().unwrap_or(-1)));
     }
@@ -575,7 +888,9 @@ fn curl_download_to(url: &str, dest: &Path, max_time_secs: u64) -> Result<(), St
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Could not create download folder: {e}"))?;
     }
-    let part = dest.with_extension("zip.downloading");
+    let mut part_os = dest.as_os_str().to_os_string();
+    part_os.push(".downloading");
+    let part = PathBuf::from(part_os);
     let _ = fs::remove_file(&part);
     let mut cmd = std::process::Command::new(curl_path());
     cmd.args([
@@ -597,10 +912,10 @@ fn curl_download_to(url: &str, dest: &Path, max_time_secs: u64) -> Result<(), St
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::null())
     .stderr(std::process::Stdio::piped());
-    apply_no_window(&mut cmd);
+    crate::platform::apply_no_window(&mut cmd);
     let out = cmd.output().map_err(|e| {
         let _ = fs::remove_file(&part);
-        format!("Could not launch curl.exe download: {e}")
+        format!("Could not launch curl download: {e}")
     })?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -617,46 +932,156 @@ fn curl_download_to(url: &str, dest: &Path, max_time_secs: u64) -> Result<(), St
     }
     fs::rename(&part, dest).map_err(|e| {
         let _ = fs::remove_file(&part);
-        format!("Could not save downloaded zip: {e}")
+        format!("Could not save downloaded archive: {e}")
     })
 }
 
-fn compute_sha256(file: &Path) -> Result<String, String> {
-    let certutil = system_tool("certutil.exe", "certutil.exe");
-    let mut c1 = std::process::Command::new(&certutil);
-    c1.arg("-hashfile").arg(file).arg("SHA256")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    apply_no_window(&mut c1);
-    if let Ok(out) = c1.output() {
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let hex: String = line.chars().filter(|c| c.is_ascii_hexdigit()).collect();
-                if hex.len() == 64 {
-                    return Ok(hex.to_ascii_lowercase());
-                }
-            }
+const SHA256_H0: [u32; 8] = [
+    0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
+    0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+];
+
+const SHA256_K: [u32; 64] = [
+    0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
+    0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
+    0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+    0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
+    0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
+    0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+    0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+    0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+];
+
+/// Pure-Rust FIPS 180-4 SHA-256 streaming hasher (zero external crates, zero subprocesses).
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256 {
+    fn new() -> Self {
+        Self {
+            state: SHA256_H0,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
         }
     }
 
-    let script = format!(
-        "(Get-FileHash -Algorithm SHA256 -LiteralPath '{}').Hash.ToLowerInvariant()",
-        ps_quote(&file.to_string_lossy())
-    );
-    let mut c2 = std::process::Command::new(powershell_path());
-    c2.args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    apply_no_window(&mut c2);
-    let out = c2.output().map_err(|e| format!("Could not run SHA-256 check: {e}"))?;
-    let digest = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
-    if digest.len() == 64 && digest.chars().all(|c| c.is_ascii_hexdigit()) {
-        Ok(digest)
-    } else {
-        Err("Could not compute SHA-256 hash of the downloaded file".to_string())
+    fn compress(state: &mut [u32; 8], block: &[u8]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let j = i * 4;
+            w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
     }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            Self::compress(&mut self.state, &data[..64]);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let total_bits = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            Self::compress(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
+        Self::compress(&mut self.state, &self.buf);
+
+        let mut hex = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{:08x}", word);
+        }
+        hex
+    }
+}
+
+fn sha256_bytes(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.finalize_hex()
+}
+
+fn compute_sha256(file: &Path) -> Result<String, String> {
+    use std::io::Read;
+    let mut f = fs::File::open(file)
+        .map_err(|e| format!("Could not open file for SHA-256 verification: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("Could not read file for SHA-256 verification: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize_hex())
 }
 
 fn verify_sha256(file: &Path, expected: Option<&str>) -> Result<(), String> {
@@ -683,13 +1108,10 @@ fn verify_sha256(file: &Path, expected: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn ps_quote(s: &str) -> String {
     s.replace('\'', "''")
 }
-
-/// Extract the downloaded zip into `dest` without showing any console window.
-/// Primary: Windows built-in `C:\\Windows\\System32\\tar.exe` (bsdtar; reliable,
-/// supports long paths). Fallback: PowerShell `Expand-Archive`.
 /// Reject archive entry paths that could escape the extraction root (Zip-Slip).
 fn validate_zip_entry_path(entry: &str) -> Result<(), String> {
     if entry.is_empty() {
@@ -804,6 +1226,7 @@ fn validate_zip_archive_entries(zip: &Path) -> Result<usize, String> {
     Ok(count)
 }
 
+#[cfg(windows)]
 fn expand_zip(zip: &Path, dest: &Path) -> Result<(), String> {
     validate_zip_archive_entries(zip)?;
     if dest.exists() {
@@ -817,7 +1240,7 @@ fn expand_zip(zip: &Path, dest: &Path) -> Result<(), String> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    apply_no_window(&mut tcmd);
+    crate::platform::apply_no_window(&mut tcmd);
     if let Ok(out) = tcmd.output() {
         if out.status.success() {
             return Ok(());
@@ -835,7 +1258,7 @@ fn expand_zip(zip: &Path, dest: &Path) -> Result<(), String> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
-    apply_no_window(&mut cmd);
+    crate::platform::apply_no_window(&mut cmd);
     let out = cmd.output().map_err(|e| {
         let _ = fs::remove_dir_all(dest);
         format!("Could not run Expand-Archive: {e}")
@@ -848,25 +1271,426 @@ fn expand_zip(zip: &Path, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Locate `prime-agent-desktop.exe` inside an extracted archive. Handles both
-/// root-level zip contents (`Compress-Archive OutputDir\*`) and a single top-level
-/// folder (`prime-agent-desktop-<version>-win-x64/...`).
-pub fn locate_extracted_bundle_root(extract_dir: &Path) -> Result<PathBuf, String> {
-    if extract_dir.join("prime-agent-desktop.exe").is_file() {
-        return Ok(extract_dir.to_path_buf());
+#[cfg(not(windows))]
+fn expand_zip(zip: &Path, dest: &Path) -> Result<(), String> {
+    validate_zip_archive_entries(zip)?;
+    if dest.exists() {
+        let _ = fs::remove_dir_all(dest);
     }
-    if let Ok(rd) = fs::read_dir(extract_dir) {
-        let mut subdirs: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir() && p.join("prime-agent-desktop.exe").is_file())
-            .collect();
-        subdirs.sort();
-        if let Some(first) = subdirs.into_iter().next() {
-            return Ok(first);
+    fs::create_dir_all(dest).map_err(|e| format!("Could not create extraction folder: {e}"))?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut dcmd = std::process::Command::new("ditto");
+        dcmd.args(["-x", "-k"]).arg(zip).arg(dest)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        if let Ok(out) = dcmd.output() {
+            if out.status.success() {
+                return Ok(());
+            }
         }
     }
-    Err("The downloaded archive does not contain prime-agent-desktop.exe".to_string())
+
+    let mut ucmd = std::process::Command::new("unzip");
+    ucmd.args(["-oq"]).arg(zip).arg("-d").arg(dest)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let out = ucmd.output().map_err(|e| {
+        let _ = fs::remove_dir_all(dest);
+        format!("Could not run unzip: {e}")
+    })?;
+    if !out.status.success() {
+        let _ = fs::remove_dir_all(dest);
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("Could not unpack zip: {}", err.trim().chars().take(300).collect::<String>()));
+    }
+    Ok(())
+}
+
+fn tar_bin_path() -> PathBuf {
+    #[cfg(unix)]
+    {
+        for p in ["/usr/bin/tar", "/bin/tar"] {
+            if Path::new(p).is_file() {
+                return PathBuf::from(p);
+            }
+        }
+        PathBuf::from("tar")
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from("tar")
+    }
+}
+
+fn validate_tar_entry_path(entry: &str) -> Result<(), String> {
+    if entry.is_empty() {
+        return Err("Archive contains an empty entry path".to_string());
+    }
+    if entry.contains('\0') || entry.contains('\r') || entry.contains('\n') {
+        return Err("Archive contains an entry path with control characters".to_string());
+    }
+    if entry.starts_with('/') || entry.starts_with('\\') {
+        return Err(format!("Refusing absolute tar archive entry `{entry}`"));
+    }
+    if entry.contains('\\') {
+        return Err(format!("Refusing backslash in tar archive entry `{entry}`"));
+    }
+    let bytes = entry.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(format!("Refusing drive-qualified tar archive entry `{entry}`"));
+    }
+    for part in entry.split('/') {
+        if part == ".." {
+            return Err(format!("Refusing path-traversal tar archive entry `{entry}`"));
+        }
+        if part.contains(':') {
+            return Err(format!("Refusing tar archive entry with invalid colon `{entry}`"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_symlink_within_root(link_path: &str, target: &str) -> Result<(), String> {
+    if target.is_empty() || target.contains('\0') || target.contains('\r') || target.contains('\n') {
+        return Err(format!("Refusing invalid symlink target for `{link_path}`"));
+    }
+    if target.starts_with('/') || target.starts_with('\\') {
+        return Err(format!("Refusing absolute symlink `{link_path}` -> `{target}`"));
+    }
+    let tbytes = target.as_bytes();
+    if (tbytes.len() >= 2 && tbytes[0].is_ascii_alphabetic() && tbytes[1] == b':') || target.contains('\\') {
+        return Err(format!("Refusing unsafe symlink target `{link_path}` -> `{target}`"));
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in link_path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => return Err(format!("Refusing path-traversal symlink `{link_path}`")),
+            s => stack.push(s),
+        }
+    }
+    // Remove the symlink filename itself to obtain its parent directory inside the extraction root.
+    if stack.pop().is_none() {
+        return Err(format!("Refusing root-level symlink `{link_path}`"));
+    }
+    for seg in target.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if stack.pop().is_none() {
+                    return Err(format!(
+                        "Refusing escaping symlink `{link_path}` -> `{target}`"
+                    ));
+                }
+            }
+            s => stack.push(s),
+        }
+    }
+    Ok(())
+}
+
+fn is_gnu_iso_date(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(|c| c.is_ascii_digit())
+        && b[5..7].iter().all(|c| c.is_ascii_digit())
+        && b[8..10].iter().all(|c| c.is_ascii_digit())
+}
+
+fn parse_tar_listing_line(line: &str) -> Result<(char, &str), String> {
+    let bytes = line.as_bytes();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() && spans.len() < 9 {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        spans.push((start, i));
+    }
+    if spans.is_empty() {
+        return Err("Empty tar listing line".to_string());
+    }
+    let mode = &line[spans[0].0..spans[0].1];
+    if mode.len() < 10 {
+        return Err(format!("Malformed tar listing mode `{mode}`"));
+    }
+    let mode_ch = mode.as_bytes()[0] as char;
+    if mode_ch == 'h' {
+        return Err(format!("Refusing hardlink tar archive entry: `{line}`"));
+    }
+    if !matches!(mode_ch, '-' | 'd' | 'l') {
+        return Err(format!(
+            "Refusing unsupported tar entry type `{mode_ch}` (device/fifo/special): `{line}`"
+        ));
+    }
+
+    // GNU tar (`-rwxr-xr-x user/group size YYYY-MM-DD HH:MM <path>`)
+    if spans.len() >= 6 {
+        let tok3 = &line[spans[3].0..spans[3].1];
+        let tok4 = &line[spans[4].0..spans[4].1];
+        if is_gnu_iso_date(tok3) && tok4.contains(':') {
+            let path = line[spans[4].1..].trim_start_matches(' ');
+            if !path.is_empty() {
+                return Ok((mode_ch, path));
+            }
+        }
+    }
+
+    // BSD tar (`-rwxr-xr-x nlink user group size Mon DD HH:MM|YYYY <path>`)
+    if spans.len() >= 9 {
+        let tok1 = &line[spans[1].0..spans[1].1];
+        let tok4 = &line[spans[4].0..spans[4].1];
+        let tok7 = &line[spans[7].0..spans[7].1];
+        let nlink_ok = tok1.bytes().all(|c| c.is_ascii_digit());
+        let size_ok = tok4.bytes().all(|c| c.is_ascii_digit());
+        let time_or_year_ok = tok7.contains(':') || (tok7.len() == 4 && tok7.bytes().all(|c| c.is_ascii_digit()));
+        if nlink_ok && size_ok && time_or_year_ok {
+            let path = line[spans[7].1..].trim_start_matches(' ');
+            if !path.is_empty() {
+                return Ok((mode_ch, path));
+            }
+        }
+    }
+
+    Err(format!("Unrecognized tar listing line: `{line}`"))
+}
+
+/// Validate `tar -tvzf` listing lines against path traversal, absolute paths,
+/// hardlinks, device/FIFO nodes, and escaping symlinks.
+pub fn validate_tar_listing_lines(listing: &str) -> Result<usize, String> {
+    let mut count = 0usize;
+    for raw_line in listing.lines() {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (mode_ch, path_field) = parse_tar_listing_line(line)?;
+        if mode_ch == 'l' {
+            let (link_path, target) = path_field.split_once(" -> ").ok_or_else(|| {
+                format!("Malformed symlink entry in tar listing: `{line}`")
+            })?;
+            validate_tar_entry_path(link_path)?;
+            validate_symlink_within_root(link_path, target)?;
+        } else {
+            validate_tar_entry_path(path_field)?;
+        }
+        count += 1;
+    }
+    if count == 0 {
+        return Err("Downloaded tar.gz archive is empty".to_string());
+    }
+    Ok(count)
+}
+
+fn validate_targz_archive_entries(archive: &Path) -> Result<usize, String> {
+    let mut cmd = std::process::Command::new(tar_bin_path());
+    cmd.env("LC_ALL", "C")
+        .arg("-tvzf")
+        .arg(archive)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    crate::platform::apply_no_window(&mut cmd);
+    let out = cmd.output().map_err(|e| format!("Could not inspect tar.gz archive: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "Could not list tar.gz archive: {}",
+            err.trim().chars().take(240).collect::<String>()
+        ));
+    }
+    let listing = String::from_utf8_lossy(&out.stdout);
+    validate_tar_listing_lines(&listing)
+}
+
+fn expand_targz(archive: &Path, dest: &Path) -> Result<(), String> {
+    validate_targz_archive_entries(archive)?;
+    if dest.exists() {
+        let _ = fs::remove_dir_all(dest);
+    }
+    fs::create_dir_all(dest).map_err(|e| format!("Could not create extraction folder: {e}"))?;
+
+    let mut cmd = std::process::Command::new(tar_bin_path());
+    cmd.env("LC_ALL", "C")
+        .arg("-xzf")
+        .arg(archive)
+        .arg("-C")
+        .arg(dest)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    crate::platform::apply_no_window(&mut cmd);
+    let out = cmd.output().map_err(|e| {
+        let _ = fs::remove_dir_all(dest);
+        format!("Could not extract tar.gz archive: {e}")
+    })?;
+    if !out.status.success() {
+        let _ = fs::remove_dir_all(dest);
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "Could not unpack tar.gz: {}",
+            err.trim().chars().take(300).collect::<String>()
+        ));
+    }
+    Ok(())
+}
+
+fn expand_archive(archive: &Path, dest: &Path, kind: ArchiveKind) -> Result<(), String> {
+    match kind {
+        ArchiveKind::Zip => expand_zip(archive, dest),
+        ArchiveKind::TarGz => expand_targz(archive, dest),
+    }
+}
+
+fn is_macos_app_bundle(dir: &Path) -> bool {
+    is_macos_app_dir_path(dir)
+        && dir
+            .join("Contents")
+            .join("MacOS")
+            .join("prime-agent-desktop")
+            .is_file()
+}
+
+fn is_linux_appdir(dir: &Path) -> bool {
+    dir.join("AppRun").is_file()
+        && dir
+            .join("usr")
+            .join("bin")
+            .join("prime-agent-desktop")
+            .is_file()
+}
+
+fn is_valid_staged_bundle(dir: &Path, target: UpdateTarget) -> bool {
+    match target {
+        UpdateTarget::WindowsX64 => dir.join("prime-agent-desktop.exe").is_file(),
+        UpdateTarget::MacosArm64 | UpdateTarget::MacosX64 => {
+            is_macos_app_bundle(dir) || dir.join("prime-agent-desktop").is_file()
+        }
+        UpdateTarget::LinuxX64 | UpdateTarget::LinuxArm64 => {
+            is_linux_appdir(dir) || dir.join("prime-agent-desktop").is_file()
+        }
+    }
+}
+
+fn find_macos_app_in_dir(dir: &Path) -> Option<PathBuf> {
+    let preferred = dir.join("Prime Agent Desktop.app");
+    if is_macos_app_bundle(&preferred) {
+        return Some(preferred);
+    }
+    let mut apps: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && is_macos_app_bundle(p))
+        .collect();
+    apps.sort();
+    apps.into_iter().next()
+}
+
+/// Locate the extracted bundle root for a specific `UpdateTarget`:
+/// - Windows: directory containing `prime-agent-desktop.exe`.
+/// - macOS: `Prime Agent Desktop.app` (containing `Contents/MacOS/prime-agent-desktop`), else flat `prime-agent-desktop`.
+/// - Linux: AppDir (`AppRun` + `usr/bin/prime-agent-desktop`), else flat `prime-agent-desktop`.
+pub fn locate_extracted_bundle_root_for(extract_dir: &Path, target: UpdateTarget) -> Result<PathBuf, String> {
+    match target {
+        UpdateTarget::WindowsX64 => {
+            let exe = target.executable_name();
+            if extract_dir.join(exe).is_file() {
+                return Ok(extract_dir.to_path_buf());
+            }
+            if let Ok(rd) = fs::read_dir(extract_dir) {
+                let mut subdirs: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir() && p.join(exe).is_file())
+                    .collect();
+                subdirs.sort();
+                if let Some(first) = subdirs.into_iter().next() {
+                    return Ok(first);
+                }
+            }
+            Err(format!("The downloaded archive does not contain {exe}"))
+        }
+        UpdateTarget::MacosArm64 | UpdateTarget::MacosX64 => {
+            if is_macos_app_bundle(extract_dir) {
+                return Ok(extract_dir.to_path_buf());
+            }
+            if let Some(app) = find_macos_app_in_dir(extract_dir) {
+                return Ok(app);
+            }
+            if let Ok(rd) = fs::read_dir(extract_dir) {
+                let mut subdirs: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                subdirs.sort();
+                for sub in &subdirs {
+                    if let Some(app) = find_macos_app_in_dir(sub) {
+                        return Ok(app);
+                    }
+                }
+                if extract_dir.join("prime-agent-desktop").is_file() {
+                    return Ok(extract_dir.to_path_buf());
+                }
+                for sub in subdirs {
+                    if sub.join("prime-agent-desktop").is_file() {
+                        return Ok(sub);
+                    }
+                }
+            } else if extract_dir.join("prime-agent-desktop").is_file() {
+                return Ok(extract_dir.to_path_buf());
+            }
+            Err("The downloaded archive does not contain Prime Agent Desktop.app or prime-agent-desktop".to_string())
+        }
+        UpdateTarget::LinuxX64 | UpdateTarget::LinuxArm64 => {
+            if is_linux_appdir(extract_dir) {
+                return Ok(extract_dir.to_path_buf());
+            }
+            if let Ok(rd) = fs::read_dir(extract_dir) {
+                let mut subdirs: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                subdirs.sort();
+                for sub in &subdirs {
+                    if is_linux_appdir(sub) {
+                        return Ok(sub.clone());
+                    }
+                }
+                if extract_dir.join("prime-agent-desktop").is_file() {
+                    return Ok(extract_dir.to_path_buf());
+                }
+                for sub in subdirs {
+                    if sub.join("prime-agent-desktop").is_file() {
+                        return Ok(sub);
+                    }
+                }
+            } else if extract_dir.join("prime-agent-desktop").is_file() {
+                return Ok(extract_dir.to_path_buf());
+            }
+            Err("The downloaded archive does not contain prime-agent-desktop".to_string())
+        }
+    }
+}
+
+/// Locate the extracted bundle root for the current runtime target.
+pub fn locate_extracted_bundle_root(extract_dir: &Path) -> Result<PathBuf, String> {
+    locate_extracted_bundle_root_for(extract_dir, current_update_target()?)
 }
 
 fn staging_root() -> PathBuf {
@@ -880,9 +1704,10 @@ fn sanitize_version_for_path(v: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Apply-update batch script generation (pure, unit-testable)
+// Apply-update swap script generation & detached launch (Windows / macOS / Linux)
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
 fn normalize_cmd_path(p: &Path) -> String {
     let s = p.to_string_lossy().replace('/', "\\");
     let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
@@ -890,12 +1715,13 @@ fn normalize_cmd_path(p: &Path) -> String {
     s.replace(['"', '\r', '\n'], "").trim_end_matches('\\').to_string()
 }
 
-/// Generate the external batch script that performs the swap after GUI exit.
+/// Generate the external Windows batch script that performs the swap after GUI exit.
 ///
 /// Uses `tasklist /FI "PID eq ..."` + `find " <pid> "` to detect process exit
 /// (works with localized Windows `INFO:` messages too), `robocopy /E` (exit 0..=7
 /// success) and `(goto) 2>nul & del /f /q "%~f0"` self-deletion (avoids cmd.exe
 /// "The batch file cannot be found" exit-code-1 quirk).
+#[cfg(windows)]
 pub fn build_apply_update_script(gui_pid: u32, staged_dir: &Path, install_dir: &Path) -> String {
     let src = normalize_cmd_path(staged_dir);
     let dst = normalize_cmd_path(install_dir);
@@ -956,8 +1782,9 @@ exit /b 1
     script_lf.replace('\n', "\r\n")
 }
 
-/// Spawn the batch script detached with no console window using a tiny temporary
+/// Spawn the Windows batch script detached with no console window using a tiny temporary
 /// WScript helper (`Run("cmd /d /c ""...cmd""", 0, False)`).
+#[cfg(windows)]
 fn launch_script_detached_hidden(script_path: &Path) -> Result<(), String> {
     let vbs_launcher = script_path.with_extension("launch.vbs");
     let script_str = normalize_cmd_path(script_path);
@@ -969,22 +1796,229 @@ fn launch_script_detached_hidden(script_path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Could not write launcher helper: {e}"))?;
     let mut cmd = std::process::Command::new("wscript.exe");
     cmd.arg(&vbs_launcher);
-    apply_no_window(&mut cmd);
+    crate::platform::apply_no_window(&mut cmd);
     cmd.spawn()
         .map_err(|e| format!("Could not launch detached updater helper: {e}"))?;
     // The batch script also cleans its launcher .vbs on next staging runs.
     Ok(())
 }
 
+/// Escape an arbitrary path safely for POSIX `/bin/sh` single-quoted strings.
+#[cfg(any(unix, test))]
+fn sh_single_quote(s: &str) -> String {
+    let cleaned = s.replace(['\0', '\r', '\n'], "");
+    let mut out = String::with_capacity(cleaned.len() + 4);
+    out.push('\'');
+    for ch in cleaned.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Generate the detached macOS `/bin/sh` script that swaps `Prime Agent Desktop.app`
+/// atomically (with cross-device `ditto` fallback & rollback), strips quarantine xattrs,
+/// relaunches via `open -n`, cleans staging, and self-deletes.
+#[cfg(any(target_os = "macos", test))]
+pub fn build_macos_apply_update_script(gui_pid: u32, staged_dir: &Path, install_dir: &Path) -> String {
+    let src_q = sh_single_quote(&staged_dir.to_string_lossy().trim_end_matches('/'));
+    let dst_q = sh_single_quote(&install_dir.to_string_lossy().trim_end_matches('/'));
+    let tmpl = r#"#!/bin/sh
+set -u
+GUI_PID=__PID__
+SRC=__SRC__
+DST=__DST__
+BACKUP="${DST}.old"
+STAGE_NEW="${DST}.new"
+TRIES=0
+MAX_TRIES=60
+
+while kill -0 "$GUI_PID" 2>/dev/null; do
+  TRIES=$((TRIES + 1))
+  if [ "$TRIES" -ge "$MAX_TRIES" ]; then
+    break
+  fi
+  sleep 0.5
+done
+
+relaunch_app() {
+  case "$DST" in
+    *.app)
+      open -n "$DST" >/dev/null 2>&1 || open -n -a "$DST" >/dev/null 2>&1 || true
+      ;;
+    *)
+      if [ -x "$DST/prime-agent-desktop" ]; then
+        nohup "$DST/prime-agent-desktop" >/dev/null 2>&1 &
+      fi
+      ;;
+  esac
+}
+
+rm -rf "$BACKUP" "$STAGE_NEW" 2>/dev/null || true
+
+SWAP_OK=0
+case "$DST" in
+  *.app)
+    SRC_DEV=$(stat -f '%d' "$SRC" 2>/dev/null || echo 1)
+    DST_PARENT=$(dirname "$DST")
+    DST_DEV=$(stat -f '%d' "$DST_PARENT" 2>/dev/null || echo 2)
+
+    if [ "$SRC_DEV" = "$DST_DEV" ]; then
+      if mv "$DST" "$BACKUP" 2>/dev/null; then
+        if mv "$SRC" "$DST" 2>/dev/null; then
+          SWAP_OK=1
+        else
+          mv "$BACKUP" "$DST" 2>/dev/null || true
+        fi
+      fi
+    fi
+
+    if [ "$SWAP_OK" -eq 0 ]; then
+      if ditto "$SRC" "$STAGE_NEW" 2>/dev/null; then
+        if mv "$DST" "$BACKUP" 2>/dev/null; then
+          if mv "$STAGE_NEW" "$DST" 2>/dev/null; then
+            SWAP_OK=1
+          else
+            rm -rf "$DST" 2>/dev/null || true
+            mv "$BACKUP" "$DST" 2>/dev/null || true
+          fi
+        fi
+      fi
+      rm -rf "$STAGE_NEW" 2>/dev/null || true
+    fi
+    ;;
+  *)
+    if ditto "$SRC" "$DST" 2>/dev/null || cp -a "$SRC/." "$DST/" 2>/dev/null; then
+      SWAP_OK=1
+    fi
+    ;;
+esac
+
+if [ "$SWAP_OK" -eq 1 ]; then
+  chmod +x "$DST/Contents/MacOS/prime-agent-desktop" "$DST/prime-agent-desktop" 2>/dev/null || true
+  xattr -dr com.apple.quarantine "$DST" 2>/dev/null || true
+  rm -rf "$BACKUP" "$SRC" 2>/dev/null || true
+fi
+
+relaunch_app
+rm -f "$0" 2>/dev/null || true
+exit 0
+"#;
+    tmpl.replace("__PID__", &gui_pid.to_string())
+        .replace("__SRC__", &src_q)
+        .replace("__DST__", &dst_q)
+}
+
+#[cfg(target_os = "macos")]
+pub fn build_apply_update_script(gui_pid: u32, staged_dir: &Path, install_dir: &Path) -> String {
+    build_macos_apply_update_script(gui_pid, staged_dir, install_dir)
+}
+
+/// Generate the detached Linux `/bin/sh` script that waits for GUI exit, moves the running
+/// binary aside to avoid `ETXTBSY`, copies staged files preserving executable bits via `cp -a`,
+/// relaunches detached via `nohup`, cleans staging, and self-deletes.
+#[cfg(any(all(unix, not(target_os = "macos")), test))]
+pub fn build_linux_apply_update_script(gui_pid: u32, staged_dir: &Path, install_dir: &Path) -> String {
+    let src_q = sh_single_quote(&staged_dir.to_string_lossy().trim_end_matches('/'));
+    let dst_q = sh_single_quote(&install_dir.to_string_lossy().trim_end_matches('/'));
+    let tmpl = r#"#!/bin/sh
+set -u
+GUI_PID=__PID__
+SRC=__SRC__
+DST=__DST__
+TRIES=0
+MAX_TRIES=60
+
+while kill -0 "$GUI_PID" 2>/dev/null; do
+  TRIES=$((TRIES + 1))
+  if [ "$TRIES" -ge "$MAX_TRIES" ]; then
+    break
+  fi
+  sleep 0.5
+done
+
+if [ -f "$SRC/AppRun" ] || [ -f "$DST/AppRun" ]; then
+  LAUNCH_BIN="$DST/AppRun"
+  RUNNING_BIN="$DST/usr/bin/prime-agent-desktop"
+else
+  LAUNCH_BIN="$DST/prime-agent-desktop"
+  RUNNING_BIN="$DST/prime-agent-desktop"
+fi
+
+if [ -f "$RUNNING_BIN" ]; then
+  mv -f "$RUNNING_BIN" "${RUNNING_BIN}.old" 2>/dev/null || true
+fi
+
+if cp -a "$SRC/." "$DST/" 2>/dev/null; then
+  rm -f "${RUNNING_BIN}.old" 2>/dev/null || true
+  chmod +x "$LAUNCH_BIN" "$RUNNING_BIN" 2>/dev/null || true
+  rm -rf "$SRC" 2>/dev/null || true
+else
+  if [ ! -f "$RUNNING_BIN" ] && [ -f "${RUNNING_BIN}.old" ]; then
+    mv -f "${RUNNING_BIN}.old" "$RUNNING_BIN" 2>/dev/null || true
+  fi
+fi
+
+nohup "$LAUNCH_BIN" >/dev/null 2>&1 &
+rm -f "$0" 2>/dev/null || true
+exit 0
+"#;
+    tmpl.replace("__PID__", &gui_pid.to_string())
+        .replace("__SRC__", &src_q)
+        .replace("__DST__", &dst_q)
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn build_apply_update_script(gui_pid: u32, staged_dir: &Path, install_dir: &Path) -> String {
+    build_linux_apply_update_script(gui_pid, staged_dir, install_dir)
+}
+
+#[cfg(unix)]
+fn launch_script_detached_hidden(script_path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(script_path, fs::Permissions::from_mode(0o700));
+    let quoted = sh_single_quote(&script_path.to_string_lossy());
+    let launch_cmd = format!("nohup /bin/sh {quoted} >/dev/null 2>&1 &");
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args(["-c", &launch_cmd])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not launch detached updater script: {e}"))
+}
+
+#[cfg(all(not(windows), not(unix)))]
+pub fn build_apply_update_script(_gui_pid: u32, _staged_dir: &Path, _install_dir: &Path) -> String {
+    String::new()
+}
+
+#[cfg(all(not(windows), not(unix)))]
+fn launch_script_detached_hidden(_script_path: &Path) -> Result<(), String> {
+    Err("In-app auto-update apply script is unsupported on this target".to_string())
+}
+
 /// Launch the staged update and exit the GUI so files are replaced cleanly.
 /// Only called from the explicit `Restart & Update` button.
 pub fn apply_prepared_update_and_restart(cx: &mut App) {
+    let target = match current_update_target() {
+        Ok(t) => t,
+        Err(e) => {
+            set_status(UpdateStatus::Error(e));
+            return;
+        }
+    };
     let (prepared, version) = {
         let g = shared().lock().unwrap_or_else(|e| e.into_inner());
         (g.prepared_dir.clone(), g.status_version_for_install())
     };
 
-    let Some(staged_dir) = prepared.filter(|d| d.join("prime-agent-desktop.exe").is_file()) else {
+    let Some(staged_dir) = prepared.filter(|d| is_valid_staged_bundle(d, target)) else {
         set_status(UpdateStatus::Error("The staged update is no longer available on disk. Please download it again.".to_string()));
         return;
     };
@@ -998,9 +2032,11 @@ pub fn apply_prepared_update_and_restart(cx: &mut App) {
     };
 
     let script = build_apply_update_script(std::process::id(), &staged_dir, &install_dir);
+    let script_ext = if cfg!(windows) { "cmd" } else { "sh" };
     let script_path = staging_root().join(format!(
-        "apply-update-{}.cmd",
-        sanitize_version_for_path(&version)
+        "apply-update-{}.{}",
+        sanitize_version_for_path(&version),
+        script_ext
     ));
     if let Err(e) = fs::write(&script_path, script.as_bytes()).map_err(|e| format!("Could not write update script: {e}")) {
         set_status(UpdateStatus::Error(e));
@@ -1010,8 +2046,7 @@ pub fn apply_prepared_update_and_restart(cx: &mut App) {
     set_status(UpdateStatus::Installing { version: version.clone() });
 
     // Stop and kill the gui-host node child spawned by this GUI instance first
-    // (learnharness kills child processes before quitAndInstall so files in the
-    // install bundle are never locked by an old node process during robocopy).
+    // so files in the install bundle are never locked by an old node process during swap.
     let main_weak = crate::MAIN_APP.with(|m| m.borrow().clone());
     if let Some(weak) = main_weak {
         let _ = weak.update(cx, |app, _| {
@@ -1028,7 +2063,7 @@ pub fn apply_prepared_update_and_restart(cx: &mut App) {
     }
 
     // Ask GPUI to close its windows gracefully, with a hard exit watchdog so the
-    // GUI PID releases prime-agent-desktop.exe within ~1.2s.
+    // GUI PID releases the executable within ~1.2s.
     cx.quit();
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(1200));
@@ -1079,11 +2114,12 @@ fn fetch_release_metadata() -> Result<LatestReleaseInfo, String> {
 }
 
 fn curl_effective_url(url: &str, max_time_secs: u64) -> Result<String, String> {
+    let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let mut cmd = std::process::Command::new(curl_path());
     cmd.args([
         "-sL",
         "-o",
-        "NUL",
+        null_sink,
         "-w",
         "%{url_effective}",
         "--max-time",
@@ -1096,8 +2132,8 @@ fn curl_effective_url(url: &str, max_time_secs: u64) -> Result<String, String> {
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::piped());
-    apply_no_window(&mut cmd);
-    let out = cmd.output().map_err(|e| format!("Could not run curl.exe: {e}"))?;
+    crate::platform::apply_no_window(&mut cmd);
+    let out = cmd.output().map_err(|e| format!("Could not run curl: {e}"))?;
     if !out.status.success() {
         return Err(format!("Redirect lookup failed (curl exit {})", out.status.code().unwrap_or(-1)));
     }
@@ -1200,31 +2236,37 @@ fn run_download_worker(release: LatestReleaseInfo) {
 
     let ver = release.version.clone();
     let res = (|| -> Result<PathBuf, String> {
+        let target = current_update_target()?;
+        let kind = archive_kind_for_url(&release.url, target);
         let root = staging_root();
         fs::create_dir_all(&root).map_err(|e| format!("Cannot create update cache directory: {e}"))?;
         let safe_ver = sanitize_version_for_path(&ver);
-        let zip_path = root.join(format!("{safe_ver}.zip"));
+        let ext = match kind {
+            ArchiveKind::Zip => "zip",
+            ArchiveKind::TarGz => "tar.gz",
+        };
+        let archive_path = root.join(format!("{safe_ver}.{ext}"));
         let extract_dir = root.join(format!("extracted-{safe_ver}"));
-        curl_download_to(&release.url, &zip_path, 600)?;
-        if let Err(e) = verify_sha256(&zip_path, release.sha256.as_deref()) {
-            let _ = fs::remove_file(&zip_path);
+        curl_download_to(&release.url, &archive_path, 600)?;
+        if let Err(e) = verify_sha256(&archive_path, release.sha256.as_deref()) {
+            let _ = fs::remove_file(&archive_path);
             return Err(e);
         }
-        if let Err(e) = expand_zip(&zip_path, &extract_dir) {
-            let _ = fs::remove_file(&zip_path);
+        if let Err(e) = expand_archive(&archive_path, &extract_dir, kind) {
+            let _ = fs::remove_file(&archive_path);
             let _ = fs::remove_dir_all(&extract_dir);
             return Err(e);
         }
-        let bundle_root = match locate_extracted_bundle_root(&extract_dir) {
+        let bundle_root = match locate_extracted_bundle_root_for(&extract_dir, target) {
             Ok(root_dir) => root_dir,
             Err(e) => {
-                let _ = fs::remove_file(&zip_path);
+                let _ = fs::remove_file(&archive_path);
                 let _ = fs::remove_dir_all(&extract_dir);
                 return Err(e);
             }
         };
-        // Keep the zip removed after successful extraction to conserve disk space.
-        let _ = fs::remove_file(&zip_path);
+        // Remove the downloaded archive after successful extraction to conserve disk space.
+        let _ = fs::remove_file(&archive_path);
         Ok(bundle_root)
     })();
 
@@ -1530,10 +2572,7 @@ pub fn render_update_banner(p: &ThemePalette, _cx: &mut Context<PrimeAgentApp>) 
 // ---------------------------------------------------------------------------
 
 fn open_external_url(url: &str) {
-    let mut cmd = std::process::Command::new("cmd");
-    cmd.args(["/c", "start", "", url]);
-    apply_no_window(&mut cmd);
-    let _ = cmd.spawn();
+    let _ = crate::platform::open_url(url);
 }
 
 fn alpha_color(mut c: Hsla, a: f32) -> Hsla {
@@ -1635,8 +2674,9 @@ fn status_line(p: &ThemePalette, status: &UpdateStatus) -> (String, Hsla, &'stat
 pub fn render_about_section(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> AnyElement {
     let status = current_update_status();
     let cur_ver = current_version_string().to_string();
-    let exe_dir = current_exe_dir()
-        .map(|d| d.display().to_string())
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .map(|exe| crate::platform::app_bundle_root(&exe).display().to_string())
         .unwrap_or_else(|| "Unknown".to_string());
 
     // Card 1: App identity and version badge.
@@ -1699,7 +2739,7 @@ pub fn render_about_section(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -
                             div()
                                 .text_size(px(11.5))
                                 .text_color(p.c(&p.text_muted))
-                                .child("Rust + GPUI native rendering (no Electron)  |  Architecture: x86_64-pc-windows-msvc"),
+                                .child(format!("Rust + GPUI native rendering (no Electron)  |  Platform: {}", crate::platform::os_arch_display())),
                         ),
                 ),
         )
@@ -1711,7 +2751,7 @@ pub fn render_about_section(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -
                 .text_size(px(11.5))
                 .text_color(p.c(&p.text_secondary))
                 .child(format!("Install location: {exe_dir}"))
-                .child("Daemon socket: \\\\.\\pipe\\prime-agent-desktop-daemon".to_string()),
+                .child(format!("Daemon socket: {}", crate::platform::default_desktop_daemon_socket())),
         );
 
     // Card 2: Software Update.
@@ -2124,20 +3164,104 @@ mod tests {
             "published_at": "2026-12-27T12:00:00Z",
             "notes": "- Faster startup\n- Bug fixes"
         }"#;
-        let info = parse_latest_json(raw).expect("valid latest.json");
+        let info = parse_latest_json_for_target(raw, UpdateTarget::WindowsX64).expect("valid legacy latest.json for Windows");
         assert_eq!(info.version, "0.9.8-desktop-2");
         assert_eq!(info.tag, "0.9.8-desktop-2");
         assert!(info.url.ends_with("prime-agent-desktop-0.9.8-desktop-2-win-x64.zip"));
         assert_eq!(info.sha256.as_deref(), Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"));
         assert!(info.notes.contains("Faster startup"));
 
+        // Legacy Windows-only manifest must NEVER feed a Windows zip to macOS or Linux.
+        for unix_target in [
+            UpdateTarget::MacosArm64,
+            UpdateTarget::MacosX64,
+            UpdateTarget::LinuxX64,
+            UpdateTarget::LinuxArm64,
+        ] {
+            let err = parse_latest_json_for_target(raw, unix_target)
+                .expect_err("legacy Windows-only manifest must reject non-Windows targets");
+            assert!(
+                err.contains(unix_target.manifest_key()),
+                "error should mention target key {}: {err}",
+                unix_target.manifest_key()
+            );
+        }
+
         let minimal = r#"{"tag":"0.9.8-desktop-3","url":"https://example.com/a.zip"}"#;
-        let info2 = parse_latest_json(minimal).expect("minimal with tag fallback");
+        let info2 = parse_latest_json_for_target(minimal, UpdateTarget::WindowsX64).expect("minimal with tag fallback");
         assert_eq!(info2.version, "0.9.8-desktop-3");
         assert!(info2.sha256.is_none());
 
-        assert!(parse_latest_json(r#"{"version":"0.9.8-desktop-2"}"#).is_err());
-        assert!(parse_latest_json("not json").is_err());
+        assert!(parse_latest_json_for_target(r#"{"version":"0.9.8-desktop-2"}"#, UpdateTarget::WindowsX64).is_err());
+        assert!(parse_latest_json_for_target("not json", UpdateTarget::WindowsX64).is_err());
+    }
+
+    #[test]
+    fn latest_manifest_multi_platform_and_aliases() {
+        let win_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+        let mac_arm_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+        let mac_x64_sha = "3333333333333333333333333333333333333333333333333333333333333333";
+        let lin_x64_sha = "4444444444444444444444444444444444444444444444444444444444444444";
+        let lin_arm_sha = "5555555555555555555555555555555555555555555555555555555555555555";
+        let multi = format!(
+            r#"{{
+                "version": "0.9.8-desktop-5",
+                "tag": "v0.9.8-desktop-5",
+                "url": "https://example.com/fallback-win.zip",
+                "sha256": "{win_sha}",
+                "platforms": {{
+                    "windows-x86_64": {{ "url": "https://example.com/win-x64.zip", "sha256": "{win_sha}", "format": "zip" }},
+                    "macos-aarch64": {{ "url": "https://example.com/macos-arm64.tar.gz", "sha256": "{mac_arm_sha}", "format": "tar.gz" }},
+                    "macos-x86_64": {{ "url": "https://example.com/macos-x64.tar.gz", "sha256": "{mac_x64_sha}", "format": "tar.gz" }},
+                    "linux-x86_64": {{ "url": "https://example.com/linux-x64.tar.gz", "sha256": "{lin_x64_sha}", "format": "tar.gz" }},
+                    "linux-aarch64": {{ "url": "https://example.com/linux-arm64.tar.gz", "sha256": "{lin_arm_sha}", "format": "tar.gz" }}
+                }}
+            }}"#
+        );
+
+        let w = parse_latest_json_for_target(&multi, UpdateTarget::WindowsX64).unwrap();
+        assert_eq!(w.url, "https://example.com/win-x64.zip");
+        assert_eq!(w.sha256.as_deref(), Some(win_sha));
+
+        let ma = parse_latest_json_for_target(&multi, UpdateTarget::MacosArm64).unwrap();
+        assert_eq!(ma.url, "https://example.com/macos-arm64.tar.gz");
+        assert_eq!(ma.sha256.as_deref(), Some(mac_arm_sha));
+
+        let mx = parse_latest_json_for_target(&multi, UpdateTarget::MacosX64).unwrap();
+        assert_eq!(mx.url, "https://example.com/macos-x64.tar.gz");
+        assert_eq!(mx.sha256.as_deref(), Some(mac_x64_sha));
+
+        let lx = parse_latest_json_for_target(&multi, UpdateTarget::LinuxX64).unwrap();
+        assert_eq!(lx.url, "https://example.com/linux-x64.tar.gz");
+        assert_eq!(lx.sha256.as_deref(), Some(lin_x64_sha));
+
+        let la = parse_latest_json_for_target(&multi, UpdateTarget::LinuxArm64).unwrap();
+        assert_eq!(la.url, "https://example.com/linux-arm64.tar.gz");
+        assert_eq!(la.sha256.as_deref(), Some(lin_arm_sha));
+
+        // Alias matching (`win-x64`, `darwin-arm64`, `macos-x64`, `linux-x64`, `linux-arm64`)
+        let aliased = format!(
+            r#"{{
+                "version": "0.9.8-desktop-6",
+                "platforms": {{
+                    "win-x64": {{ "url": "https://example.com/a-win.zip", "sha256": "{win_sha}" }},
+                    "darwin-arm64": {{ "url": "https://example.com/a-mac-arm.tar.gz", "sha256": "{mac_arm_sha}" }},
+                    "macos-x64": {{ "url": "https://example.com/a-mac-x64.tar.gz" }},
+                    "linux-x64": {{ "url": "https://example.com/a-lin-x64.tar.gz" }},
+                    "linux-arm64": {{ "url": "https://example.com/a-lin-arm64.tar.gz" }}
+                }}
+            }}"#
+        );
+        assert_eq!(parse_latest_json_for_target(&aliased, UpdateTarget::WindowsX64).unwrap().url, "https://example.com/a-win.zip");
+        assert_eq!(parse_latest_json_for_target(&aliased, UpdateTarget::MacosArm64).unwrap().url, "https://example.com/a-mac-arm.tar.gz");
+        assert_eq!(parse_latest_json_for_target(&aliased, UpdateTarget::MacosX64).unwrap().url, "https://example.com/a-mac-x64.tar.gz");
+        assert_eq!(parse_latest_json_for_target(&aliased, UpdateTarget::LinuxX64).unwrap().url, "https://example.com/a-lin-x64.tar.gz");
+        assert_eq!(parse_latest_json_for_target(&aliased, UpdateTarget::LinuxArm64).unwrap().url, "https://example.com/a-lin-arm64.tar.gz");
+
+        // Also ensure parse_latest_json works for current host when target is present.
+        if UpdateTarget::current().is_some() {
+            assert!(parse_latest_json(&multi).is_ok());
+        }
     }
 
     #[test]
@@ -2157,30 +3281,57 @@ mod tests {
                         "name": "prime-agent-desktop-0.9.8-desktop-2-win-x64.zip",
                         "browser_download_url": "https://github.com/nkanf-dev/prime-agent-desktop/releases/download/0.9.8-desktop-2/prime-agent-desktop-0.9.8-desktop-2-win-x64.zip",
                         "digest": "sha256:{sha64}"
+                    }},
+                    {{
+                        "name": "prime-agent-desktop-0.9.8-desktop-2-macos-arm64.tar.gz",
+                        "browser_download_url": "https://github.com/nkanf-dev/prime-agent-desktop/releases/download/0.9.8-desktop-2/prime-agent-desktop-0.9.8-desktop-2-macos-arm64.tar.gz"
+                    }},
+                    {{
+                        "name": "prime-agent-desktop-0.9.8-desktop-2-linux-x64-AppDir.tar.gz",
+                        "browser_download_url": "https://github.com/nkanf-dev/prime-agent-desktop/releases/download/0.9.8-desktop-2/prime-agent-desktop-0.9.8-desktop-2-linux-x64-AppDir.tar.gz"
+                    }},
+                    {{
+                        "name": "prime-agent-desktop-0.9.8-desktop-2-linux-x64.tar.gz",
+                        "browser_download_url": "https://github.com/nkanf-dev/prime-agent-desktop/releases/download/0.9.8-desktop-2/prime-agent-desktop-0.9.8-desktop-2-linux-x64.tar.gz"
                     }}
                 ]
             }}"###
         );
-        let info = parse_github_release_latest(&raw).expect("valid GitHub release JSON");
-        assert_eq!(info.version, "0.9.8-desktop-2");
-        assert_eq!(info.tag, "0.9.8-desktop-2");
+        let win = parse_github_release_latest_for_target(&raw, UpdateTarget::WindowsX64).expect("win asset");
+        assert_eq!(win.version, "0.9.8-desktop-2");
+        assert_eq!(win.tag, "0.9.8-desktop-2");
         assert_eq!(
-            info.url,
+            win.url,
             "https://github.com/nkanf-dev/prime-agent-desktop/releases/download/0.9.8-desktop-2/prime-agent-desktop-0.9.8-desktop-2-win-x64.zip"
         );
-        assert_eq!(info.sha256.as_deref(), Some(sha64.as_str()));
-        assert!(info.notes.contains("Faster rendering"));
+        assert_eq!(win.sha256.as_deref(), Some(sha64.as_str()));
+        assert!(win.notes.contains("Faster rendering"));
 
-        // Missing asset falls back to canonical download URL for tag.
+        let mac = parse_github_release_latest_for_target(&raw, UpdateTarget::MacosArm64).expect("mac asset");
+        assert!(mac.url.ends_with("prime-agent-desktop-0.9.8-desktop-2-macos-arm64.tar.gz"));
+
+        let lin = parse_github_release_latest_for_target(&raw, UpdateTarget::LinuxX64).expect("linux non-appdir asset");
+        assert!(lin.url.ends_with("prime-agent-desktop-0.9.8-desktop-2-linux-x64.tar.gz"));
+
+        let lin_appdir = parse_github_release_latest_for_target_ex(&raw, UpdateTarget::LinuxX64, true).expect("linux appdir asset");
+        assert!(lin_appdir.url.ends_with("prime-agent-desktop-0.9.8-desktop-2-linux-x64-AppDir.tar.gz"));
+
+        // Release that has assets for other platforms but not LinuxArm64 must error instead of guessing.
+        assert!(parse_github_release_latest_for_target(&raw, UpdateTarget::LinuxArm64).is_err());
+
+        // Missing asset list falls back to canonical download URL for tag and target.
         let no_assets = r#"{"tag_name":"v0.9.8-desktop-5","assets":[]}"#;
-        let info3 = parse_github_release_latest(no_assets).expect("fallback url");
+        let info3 = parse_github_release_latest_for_target(no_assets, UpdateTarget::WindowsX64).expect("fallback url");
         assert_eq!(info3.version, "0.9.8-desktop-5");
         assert_eq!(
             info3.url,
             "https://github.com/nkanf-dev/prime-agent-desktop/releases/download/v0.9.8-desktop-5/prime-agent-desktop-0.9.8-desktop-5-win-x64.zip"
         );
+        let mac_fb = parse_github_release_latest_for_target(no_assets, UpdateTarget::MacosArm64).expect("mac fallback");
+        assert!(mac_fb.url.ends_with("prime-agent-desktop-0.9.8-desktop-5-macos-arm64.tar.gz"));
     }
 
+    #[cfg(windows)]
     #[test]
     fn apply_update_script_content() {
         let staged = Path::new(r"C:\Users\test\AppData\Local\Temp\pa-desktop-update\extracted-0.9.8-desktop-2\prime-agent-desktop-0.9.8-desktop-2-win-x64");
@@ -2204,27 +3355,93 @@ mod tests {
     }
 
     #[test]
-    fn extract_root_supports_both_zip_layouts() {
+    fn macos_and_linux_apply_update_script_content() {
+        let mac_src = Path::new("/tmp/pa-desktop-update/extracted-0.9.8-desktop-5/Prime Agent Desktop.app");
+        let mac_dst = Path::new("/Users/alice's mac/Applications/Prime Agent Desktop.app");
+        let mac_s = build_macos_apply_update_script(12345, mac_src, mac_dst);
+        assert!(mac_s.starts_with("#!/bin/sh\n"));
+        assert!(mac_s.contains("GUI_PID=12345"));
+        assert!(mac_s.contains("kill -0 \"$GUI_PID\""));
+        assert!(mac_s.contains("SRC='/tmp/pa-desktop-update/extracted-0.9.8-desktop-5/Prime Agent Desktop.app'"));
+        assert!(mac_s.contains("DST='/Users/alice'\\''s mac/Applications/Prime Agent Desktop.app'"));
+        assert!(mac_s.contains("mv \"$DST\" \"$BACKUP\""));
+        assert!(mac_s.contains("ditto \"$SRC\" \"$STAGE_NEW\""));
+        assert!(mac_s.contains("xattr -dr com.apple.quarantine \"$DST\""));
+        assert!(mac_s.contains("open -n \"$DST\""));
+        assert!(mac_s.contains("rm -f \"$0\""));
+
+        let lin_src = Path::new("/tmp/pa-desktop-update/extracted-0.9.8-desktop-5/prime-agent-desktop-linux-x64");
+        let lin_dst = Path::new("/home/alice/My Apps/prime-agent-desktop");
+        let lin_s = build_linux_apply_update_script(54321, lin_src, lin_dst);
+        assert!(lin_s.starts_with("#!/bin/sh\n"));
+        assert!(lin_s.contains("GUI_PID=54321"));
+        assert!(lin_s.contains("kill -0 \"$GUI_PID\""));
+        assert!(lin_s.contains("SRC='/tmp/pa-desktop-update/extracted-0.9.8-desktop-5/prime-agent-desktop-linux-x64'"));
+        assert!(lin_s.contains("DST='/home/alice/My Apps/prime-agent-desktop'"));
+        assert!(lin_s.contains("cp -a \"$SRC/.\" \"$DST/\""));
+        assert!(lin_s.contains("nohup \"$LAUNCH_BIN\" >/dev/null 2>&1 &"));
+        assert!(lin_s.contains("rm -f \"$0\""));
+    }
+
+    #[test]
+    fn extract_root_supports_all_platform_layouts() {
         let base = std::env::temp_dir().join(format!("pa-updater-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
 
-        // Layout A: root-level files.
-        let flat = base.join("flat");
-        fs::create_dir_all(&flat).unwrap();
-        fs::write(flat.join("prime-agent-desktop.exe"), b"exe").unwrap();
-        assert_eq!(locate_extracted_bundle_root(&flat).unwrap(), flat);
+        // Windows Layout A: root-level files.
+        let win_flat = base.join("win-flat");
+        fs::create_dir_all(&win_flat).unwrap();
+        fs::write(win_flat.join("prime-agent-desktop.exe"), b"exe").unwrap();
+        assert_eq!(locate_extracted_bundle_root_for(&win_flat, UpdateTarget::WindowsX64).unwrap(), win_flat);
 
-        // Layout B: nested top-level folder (pack-portable.mjs).
-        let nested_root = base.join("nested");
-        let inner = nested_root.join("prime-agent-desktop-0.9.8-desktop-2-win-x64");
-        fs::create_dir_all(&inner).unwrap();
-        fs::write(inner.join("prime-agent-desktop.exe"), b"exe").unwrap();
-        assert_eq!(locate_extracted_bundle_root(&nested_root).unwrap(), inner);
+        // Windows Layout B: nested top-level folder (pack-portable.mjs).
+        let win_nested = base.join("win-nested");
+        let win_inner = win_nested.join("prime-agent-desktop-0.9.8-desktop-2-win-x64");
+        fs::create_dir_all(&win_inner).unwrap();
+        fs::write(win_inner.join("prime-agent-desktop.exe"), b"exe").unwrap();
+        assert_eq!(locate_extracted_bundle_root_for(&win_nested, UpdateTarget::WindowsX64).unwrap(), win_inner);
 
-        // Layout C: invalid.
+        // macOS Layout A: `.app` directly under extract dir.
+        let mac_root = base.join("mac-app");
+        let mac_app = mac_root.join("Prime Agent Desktop.app");
+        fs::create_dir_all(mac_app.join("Contents").join("MacOS")).unwrap();
+        fs::write(mac_app.join("Contents").join("MacOS").join("prime-agent-desktop"), b"macho").unwrap();
+        assert_eq!(locate_extracted_bundle_root_for(&mac_root, UpdateTarget::MacosArm64).unwrap(), mac_app);
+
+        // macOS Layout B: nested inside release folder.
+        let mac_nested = base.join("mac-nested");
+        let mac_nested_app = mac_nested.join("prime-agent-desktop-0.9.8-macos-arm64").join("Prime Agent Desktop.app");
+        fs::create_dir_all(mac_nested_app.join("Contents").join("MacOS")).unwrap();
+        fs::write(mac_nested_app.join("Contents").join("MacOS").join("prime-agent-desktop"), b"macho").unwrap();
+        assert_eq!(locate_extracted_bundle_root_for(&mac_nested, UpdateTarget::MacosArm64).unwrap(), mac_nested_app);
+
+        // macOS Layout C: flat binary.
+        let mac_flat = base.join("mac-flat");
+        fs::create_dir_all(&mac_flat).unwrap();
+        fs::write(mac_flat.join("prime-agent-desktop"), b"macho").unwrap();
+        assert_eq!(locate_extracted_bundle_root_for(&mac_flat, UpdateTarget::MacosArm64).unwrap(), mac_flat);
+
+        // Linux Layout A: AppDir.
+        let lin_appdir_parent = base.join("lin-appdir-parent");
+        let lin_appdir = lin_appdir_parent.join("PrimeAgentDesktop.AppDir");
+        fs::create_dir_all(lin_appdir.join("usr").join("bin")).unwrap();
+        fs::write(lin_appdir.join("AppRun"), b"#!/bin/sh").unwrap();
+        fs::write(lin_appdir.join("usr").join("bin").join("prime-agent-desktop"), b"elf").unwrap();
+        assert_eq!(locate_extracted_bundle_root_for(&lin_appdir_parent, UpdateTarget::LinuxX64).unwrap(), lin_appdir);
+
+        // Linux Layout B: flat dir & nested dir.
+        let lin_nested = base.join("lin-nested");
+        let lin_inner = lin_nested.join("prime-agent-desktop-0.9.8-linux-x64");
+        fs::create_dir_all(&lin_inner).unwrap();
+        fs::write(lin_inner.join("prime-agent-desktop"), b"elf").unwrap();
+        assert_eq!(locate_extracted_bundle_root_for(&lin_nested, UpdateTarget::LinuxX64).unwrap(), lin_inner);
+
+        // Invalid layout rejects for all targets.
         let bad = base.join("bad");
         fs::create_dir_all(&bad).unwrap();
-        assert!(locate_extracted_bundle_root(&bad).is_err());
+        for target in [UpdateTarget::WindowsX64, UpdateTarget::MacosArm64, UpdateTarget::LinuxX64] {
+            assert!(locate_extracted_bundle_root_for(&bad, target).is_err());
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -2242,12 +3459,107 @@ mod tests {
         assert_eq!(tag_from_release_redirect_url("https://github.com/nkanf-dev/prime-agent-desktop"), None);
         assert_eq!(tag_from_release_redirect_url("https://github.com/x/y/releases/tag/latest"), None);
 
-        let info = release_info_for_tag("0.9.8-desktop-2").unwrap();
-        assert_eq!(info.version, "0.9.8-desktop-2");
+        let win = release_info_for_tag_and_target("0.9.8-desktop-2", UpdateTarget::WindowsX64).unwrap();
+        assert_eq!(win.version, "0.9.8-desktop-2");
         assert_eq!(
-            info.url,
+            win.url,
             "https://github.com/nkanf-dev/prime-agent-desktop/releases/download/0.9.8-desktop-2/prime-agent-desktop-0.9.8-desktop-2-win-x64.zip"
         );
+
+        let mac = release_info_for_tag_and_target("0.9.8-desktop-2", UpdateTarget::MacosArm64).unwrap();
+        assert_eq!(
+            mac.url,
+            "https://github.com/nkanf-dev/prime-agent-desktop/releases/download/0.9.8-desktop-2/prime-agent-desktop-0.9.8-desktop-2-macos-arm64.tar.gz"
+        );
+
+        let lin = release_info_for_tag_and_target("0.9.8-desktop-2", UpdateTarget::LinuxX64).unwrap();
+        assert_eq!(
+            lin.url,
+            "https://github.com/nkanf-dev/prime-agent-desktop/releases/download/0.9.8-desktop-2/prime-agent-desktop-0.9.8-desktop-2-linux-x64.tar.gz"
+        );
+    }
+
+    #[test]
+    fn pure_rust_sha256_nist_vectors_and_streaming_file() {
+        // Official NIST FIPS 180-4 SHA-256 test vectors
+        assert_eq!(
+            sha256_bytes(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_bytes(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            sha256_bytes(b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+        );
+        // 1,000,000 repetitions of 'a' (also exercises >64 KiB streaming buffer in compute_sha256)
+        let million_a = vec![b'a'; 1_000_000];
+        assert_eq!(
+            sha256_bytes(&million_a),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+        let tmp = std::env::temp_dir().join(format!("pa-sha256-test-{}.bin", std::process::id()));
+        fs::write(&tmp, &million_a).unwrap();
+        assert_eq!(
+            compute_sha256(&tmp).unwrap(),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn is_dev_build_dir_cross_platform() {
+        assert!(is_dev_build_dir(Path::new(r"C:\dev\prime-agent\packages\desktop\target\debug")));
+        assert!(is_dev_build_dir(Path::new(r"C:\dev\prime-agent\packages\desktop\target\release")));
+        assert!(is_dev_build_dir(Path::new("/Users/dev/prime-agent/packages/desktop/target/debug")));
+        assert!(is_dev_build_dir(Path::new("/home/dev/prime-agent/packages/desktop/target/release")));
+        assert!(!is_dev_build_dir(Path::new(r"C:\Users\me\AppData\Local\Programs\Prime Agent Desktop")));
+        assert!(!is_dev_build_dir(Path::new("/Applications/Prime Agent Desktop.app")));
+        assert!(!is_dev_build_dir(Path::new("/home/me/.local/opt/prime-agent-desktop")));
+    }
+
+    #[test]
+    fn validate_tar_listing_lines_security_and_formats() {
+        // Clean GNU tar listing (macOS .app with spaces + internal relative symlink)
+        let gnu_ok = "\
+drwxr-xr-x runner/docker         0 2026-12-30 12:00 Prime Agent Desktop.app/
+drwxr-xr-x runner/docker         0 2026-12-30 12:00 Prime Agent Desktop.app/Contents/MacOS/
+-rwxr-xr-x runner/docker  12345678 2026-12-30 12:00 Prime Agent Desktop.app/Contents/MacOS/prime-agent-desktop
+lrwxr-xr-x runner/docker         0 2026-12-30 12:00 Prime Agent Desktop.app/Contents/Frameworks/Foo.framework/Versions/Current -> A
+lrwxr-xr-x runner/docker         0 2026-12-30 12:00 Prime Agent Desktop.app/Contents/MacOS/libfoo.dylib -> ../Frameworks/libfoo.dylib
+";
+        assert_eq!(validate_tar_listing_lines(gnu_ok).unwrap(), 5);
+
+        // Clean BSD tar listing (macOS bsdtar with spaces + Linux leading `./`)
+        let bsd_ok = "\
+drwxr-xr-x  0 staff  staff      0 Dec 30 12:00 ./
+drwxr-xr-x  0 staff  staff      0 Dec 30 12:00 ./Prime Agent Desktop.app/
+-rwxr-xr-x  0 staff  staff  98765 Dec 30  2026 ./Prime Agent Desktop.app/Contents/MacOS/prime-agent-desktop
+";
+        assert_eq!(validate_tar_listing_lines(bsd_ok).unwrap(), 3);
+
+        // Reject path traversal
+        assert!(validate_tar_listing_lines("-rw-r--r-- 0/0 10 2026-12-30 12:00 ../escape.txt\n").is_err());
+        assert!(validate_tar_listing_lines("-rw-r--r-- 0/0 10 2026-12-30 12:00 app/../../evil\n").is_err());
+        // Reject absolute path
+        assert!(validate_tar_listing_lines("-rw-r--r-- 0/0 10 2026-12-30 12:00 /etc/passwd\n").is_err());
+        // Reject absolute symlink
+        assert!(validate_tar_listing_lines("lrwxrwxrwx 0/0 0 2026-12-30 12:00 app/link -> /etc/passwd\n").is_err());
+        // Reject relative escaping symlink
+        assert!(validate_tar_listing_lines("lrwxrwxrwx 0/0 0 2026-12-30 12:00 app/link -> ../../etc/passwd\n").is_err());
+        // Reject hardlink
+        assert!(validate_tar_listing_lines("hrw-r--r-- 0/0 0 2026-12-30 12:00 a/b link to /etc/passwd\n").is_err());
+        // Reject char/block/fifo special devices
+        assert!(validate_tar_listing_lines("crw-r--r-- 0/0 1,3 2026-12-30 12:00 dev/null\n").is_err());
+        assert!(validate_tar_listing_lines("prw-r--r-- 0/0 0 2026-12-30 12:00 pipe\n").is_err());
+        // Reject empty archive
+        assert!(validate_tar_listing_lines("").is_err());
     }
 
     #[test]
@@ -2367,9 +3679,11 @@ mod tests {
 
     #[test]
     fn latest_json_rejects_non_https_urls_and_bad_sha256() {
-        assert!(parse_latest_json(r#"{"version":"0.9.8-desktop-2","url":"http://evil.com/a.zip"}"#).is_err());
-        assert!(parse_latest_json(r#"{"version":"0.9.8-desktop-2","url":"-o/tmp/pwn"}"#).is_err());
-        assert!(parse_latest_json(r#"{"version":"0.9.8-desktop-2","url":"https://example.com/a.zip","sha256":"not-hex"}"#).is_err());
-        assert!(parse_latest_json(r#"{"version":"vv0.9.8-desktop-2","url":"https://example.com/a.zip"}"#).is_err());
+        assert!(parse_latest_json_for_target(r#"{"version":"0.9.8-desktop-2","url":"http://evil.com/a.zip"}"#, UpdateTarget::WindowsX64).is_err());
+        assert!(parse_latest_json_for_target(r#"{"version":"0.9.8-desktop-2","url":"-o/tmp/pwn"}"#, UpdateTarget::WindowsX64).is_err());
+        assert!(parse_latest_json_for_target(r#"{"version":"0.9.8-desktop-2","url":"https://example.com/a.zip","sha256":"not-hex"}"#, UpdateTarget::WindowsX64).is_err());
+        assert!(parse_latest_json_for_target(r#"{"version":"vv0.9.8-desktop-2","url":"https://example.com/a.zip"}"#, UpdateTarget::WindowsX64).is_err());
+        assert!(parse_latest_json_for_target(r#"{"version":"0.9.8-desktop-2","platforms":{"macos-aarch64":{"url":"http://evil.com/a.tar.gz"}}}"#, UpdateTarget::MacosArm64).is_err());
+        assert!(parse_latest_json_for_target(r#"{"version":"0.9.8-desktop-2","platforms":{"linux-x86_64":{"url":"https://example.com/a.tar.gz","sha256":"zzzz"}}}"#, UpdateTarget::LinuxX64).is_err());
     }
 }

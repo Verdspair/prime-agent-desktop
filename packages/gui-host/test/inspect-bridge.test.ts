@@ -1,8 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { deflateSync, gzipSync } from "node:zlib";
 
-process.env.PA_DAEMON_SOCKET = process.env.PA_DAEMON_SOCKET || "\\\\.\\pipe\\pa-gui-host-inspect-test-inert";
+process.env.PA_DAEMON_SOCKET = process.env.PA_DAEMON_SOCKET || (
+	process.platform === "win32"
+		? "\\\\.\\pipe\\pa-gui-host-inspect-test-inert"
+		: join(tmpdir(), "pa-gui-host-inspect-test-inert.sock")
+);
 
 const { DaemonBridge } = await import("../src/daemon-bridge.ts");
 const { buildInspectListCode, INSPECT_TRANSPORT_MIME } = await import("../src/kernel-runner.ts");
@@ -338,7 +344,7 @@ test("inspect.detail and inspect.eval also resolve agentId/activeSessionId and p
 });
 
 test("inspect builders emit official attachment+json envelope compatible with ReplKernelManager", async () => {
-	const { buildInspectListCode, buildInspectDetailCode, buildInspectVarDetailCode } = await import("../src/kernel-runner.js");
+	const { buildInspectListCode, buildInspectDetailCode, buildInspectVarDetailCode } = await import("../src/kernel-runner.ts");
 	for (const code of [buildInspectListCode(), buildInspectVarDetailCode("x"), buildInspectDetailCode("x")]) {
 		// Outer MIME key must be application/vnd.prime-agent.attachment+json (required by parseAttachmentDisplay in repl-manager)
 		assert.ok(code.includes('"application/vnd.prime-agent.attachment+json"'), "must wrap payload in official ATTACHMENT_DISPLAY_MIME envelope");

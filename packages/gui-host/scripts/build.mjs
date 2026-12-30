@@ -1,6 +1,6 @@
 import * as esbuild from "esbuild";
 import { dirname, resolve } from "node:path";
-import { existsSync, symlinkSync, mkdirSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, symlinkSync, unlinkSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -48,8 +48,15 @@ const repoCaDir = resolve(pkgDir, "../coding-agent");
 if (outDir === resolve(pkgDir, "dist") && !existsSync(resolve(runtimeLink, "dist"))) {
 	try {
 		mkdirSync(outDir, { recursive: true });
-		symlinkSync(repoCaDir, runtimeLink, "junction");
+		try {
+			if (lstatSync(runtimeLink).isSymbolicLink()) {
+				unlinkSync(runtimeLink);
+			}
+		} catch {
+			// not an existing symlink
+		}
+		symlinkSync(repoCaDir, runtimeLink, process.platform === "win32" ? "junction" : "dir");
 	} catch (err) {
-		console.warn("[gui-host] could not create runtime junction (only needed for non-portable dev runs):", String(err));
+		console.warn("[gui-host] could not create runtime link (only needed for non-portable dev runs):", String(err));
 	}
 }

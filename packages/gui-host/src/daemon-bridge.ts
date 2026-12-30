@@ -1,5 +1,5 @@
 import { inflateSync } from "node:zlib";
-import { closeSync, existsSync, openSync, readSync, realpathSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync } from "node:fs";
 import { join as joinPath } from "node:path";
 import { dirname, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,15 +21,22 @@ import type {
 	AgentConnectionState,
 	AgentConnectionModel,
 } from "../../coding-agent/src/modes/agent-connection/types.js";
-import { getAgentDir } from "../../coding-agent/src/config.js";
-import { resolveDesktopAgentDir, resolveDesktopSessionDir } from "./desktop-paths.js";
 import {
+	ensurePrivateSocketDir,
+	isDesktopDaemonMode,
+	normalizeSocketKey,
+	resolveBundledCliEntry,
+	resolveDesktopAgentDir,
+	resolveDesktopSessionDir,
+	validateUnixSocketPathLength,
+} from "./desktop-paths.js";
+import {
+	daemonEnvForSocket,
 	desktopAgentDirForSocket,
-	desktopDaemonEnv,
 	filterSessionsForDesktopAgentDir,
 	prepareDesktopAgentHome,
-	resolveDesktopAgentDir as resolveIsolatedDesktopAgentDir,
 	resolveDesktopSessionDir as resolveIsolatedDesktopSessionDir,
+	resolveRealPathWithFallback,
 } from "./daemon-isolation.js";
 import {
 	listProviders,
@@ -180,11 +187,7 @@ export function resolveStreamingBehavior(params: Record<string, unknown>): "stee
 }
 
 function canonicalPath(p: string): string {
-	try {
-		return realpathSync.native(p);
-	} catch {
-		return resolvePath(p);
-	}
+	return resolveRealPathWithFallback(p);
 }
 
 function parseModelRef(model: string): { provider?: string; modelId: string } {
@@ -278,7 +281,13 @@ export class DaemonBridge {
 	constructor(deps?: Partial<DaemonBridgeDeps>) {
 		this.deps = {
 			createClient: deps?.createClient ?? ((socketPath) => new DaemonClient(socketPath) as unknown as BridgeDaemonClient),
-			ensureDaemon: deps?.ensureDaemon ?? ((socketPath, spawnCwd) => ensureInteractiveDaemonRunning(socketPath, spawnCwd, desktopDaemonEnv(process.env))),
+			ensureDaemon: deps?.ensureDaemon ?? ((socketPath, spawnCwd, env) => {
+				if (process.platform !== "win32") {
+					validateUnixSocketPathLength(socketPath, process.platform);
+					ensurePrivateSocketDir(socketPath, process.platform);
+				}
+				return ensureInteractiveDaemonRunning(socketPath, spawnCwd, env ?? daemonEnvForSocket(socketPath, process.env));
+			}),
 			attach:
 				deps?.attach ??
 				((client, activeSessionId) =>
@@ -390,8 +399,8 @@ export class DaemonBridge {
 				process.execArgv = [];
 			}
 		}
-		const daemonEnv = desktopDaemonEnv(process.env);
-		if (daemonEnv.PRIME_AGENT_CODING_AGENT_DIR) {
+		const daemonEnv = daemonEnvForSocket(this.socketPath, process.env);
+		if (desktopAgentDirForSocket(this.socketPath, process.env)) {
 			try { prepareDesktopAgentHome(daemonEnv); } catch { /* best-effort first-run seed */ }
 		}
 		const restoreArgv = () => {
@@ -410,17 +419,7 @@ export class DaemonBridge {
 
 	private resolveBundledCliEntry(): string | undefined {
 		const here = dirname(fileURLToPath(import.meta.url));
-		const candidates = [
-			process.env.PA_CLI_ENTRY,
-			process.env.PA_DAEMON_CLI_ENTRY,
-			resolvePath(here, "../../coding-agent/dist/cli.js"),
-			resolvePath(here, "../../coding-agent/dist/bundle/cli.js"),
-			resolvePath(here, "../node_modules/@earendil-works/pi-coding-agent/dist/cli.js"),
-		].filter((c): c is string => Boolean(c));
-		for (const candidate of candidates) {
-			if (existsSync(candidate)) return candidate;
-		}
-		return undefined;
+		return resolveBundledCliEntry(here, process.env);
 	}
 
 	async handleRequest(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
@@ -555,7 +554,8 @@ export class DaemonBridge {
 
 	private async ensureClient(): Promise<BridgeDaemonClient> {
 		const targetSocket = this.socketPath;
-		if (this.client && this.clientSocketPath !== undefined && this.clientSocketPath !== targetSocket) {
+		const targetKey = normalizeSocketKey(targetSocket);
+		if (this.client && this.clientSocketPath !== undefined && normalizeSocketKey(this.clientSocketPath) !== targetKey) {
 			const oldClient = this.client;
 			this.client = undefined;
 			this.clientSocketPath = undefined;
@@ -563,7 +563,7 @@ export class DaemonBridge {
 			try { oldClient.close(); } catch { /* ignore */ }
 		}
 		if (this.client?.isConnected) return this.client;
-		if (this.ensureClientInFlight && this.ensureClientInFlight.socketPath === targetSocket) {
+		if (this.ensureClientInFlight && normalizeSocketKey(this.ensureClientInFlight.socketPath) === targetKey) {
 			return this.ensureClientInFlight.promise;
 		}
 		if (this.client) {
@@ -587,7 +587,7 @@ export class DaemonBridge {
 				throw err;
 			}
 			// If socketPath switched while connecting, close the stale client and reconnect to the current socket.
-			if (this.socketPath !== targetSocket) {
+			if (normalizeSocketKey(this.socketPath) !== targetKey) {
 				try { client.close(); } catch { /* ignore */ }
 				return this.ensureClient();
 			}
@@ -635,13 +635,18 @@ export class DaemonBridge {
 			if (summary) {
 				targetActiveSessionId = summary.activeSessionId;
 			} else {
+				const createAgentDir = this.resolveSessionCreateAgentDir();
 				const created = unwrapDaemonData(
 					await client.request({
 						type: "create",
 						sessionPath: canon,
-						config: { cwd, agentDir: this.resolveSessionCreateAgentDir(), executionMode: "interactive" },
+						config: {
+							cwd,
+							...(createAgentDir ? { agentDir: createAgentDir } : {}),
+							executionMode: "interactive",
+						},
 						env: collectDaemonClientEnv(),
-						launchEnv: collectDaemonLaunchEnv(),
+						launchEnv: this.collectLaunchEnvForCurrentSocket(),
 						lifecycle: "resident",
 					}, 60_000),
 				) as SessionSummary;
@@ -654,12 +659,17 @@ export class DaemonBridge {
 			if (summary?.activeSessionId) {
 				targetActiveSessionId = summary.activeSessionId;
 			} else {
+				const createAgentDir = this.resolveSessionCreateAgentDir();
 				const created = unwrapDaemonData(
 					await client.request({
 						type: "create",
-						config: { cwd, agentDir: this.resolveSessionCreateAgentDir(), executionMode: "interactive" },
+						config: {
+							cwd,
+							...(createAgentDir ? { agentDir: createAgentDir } : {}),
+							executionMode: "interactive",
+						},
 						env: collectDaemonClientEnv(),
-						launchEnv: collectDaemonLaunchEnv(),
+						launchEnv: this.collectLaunchEnvForCurrentSocket(),
 						lifecycle: "resident",
 					}, 60_000),
 				) as SessionSummary;
@@ -1056,13 +1066,7 @@ export class DaemonBridge {
 	}
 
 	private desktopAgentDirForCurrentSocket(): string {
-		// Prefer daemon-isolation.ts resolution (socket-specific or PA_DAEMON_SOCKET / PA_DESKTOP_MODE),
-		// falling back to desktop-paths.ts when the bridge is in desktop mode without a named socket match.
-		const bySocket = desktopAgentDirForSocket(this.socketPath, process.env);
-		if (bySocket) return bySocket;
-		if (resolveIsolatedDesktopAgentDir()) return resolveIsolatedDesktopAgentDir();
-		const configured = resolveDesktopAgentDir();
-		return configured !== getAgentDir() ? configured : "";
+		return desktopAgentDirForSocket(this.socketPath, process.env);
 	}
 
 	private async savedSessions(params: Record<string, unknown> = {}): Promise<unknown> {
@@ -1077,7 +1081,7 @@ export class DaemonBridge {
 			: undefined;
 		// Aggregate across discovered daemons only when the user explicitly chose "All daemons"
 		// or explicitly requested a different daemonSocket (handled by the hub).
-		const wantsAllDaemons = scopePref === "all_daemons" || (targetSocket && targetSocket.toLowerCase() !== this.socketPath.toLowerCase());
+		const wantsAllDaemons = scopePref === "all_daemons" || (targetSocket && normalizeSocketKey(targetSocket) !== normalizeSocketKey(this.socketPath));
 		if (wantsAllDaemons) {
 			return this.hub.handle("sessions.saved", { ...params, scope: "all" });
 		}
@@ -1260,17 +1264,18 @@ export class DaemonBridge {
 		// Open in a separate attached connection so other sessions stay alive.
 		let targetActiveId = summary?.activeSessionId;
 		if (!targetActiveId) {
+			const createAgentDir = this.resolveSessionCreateAgentDir();
 			summary = unwrapDaemonData(
 				await client.request({
 					type: "create",
 					sessionPath: canon,
 					config: {
 						...(originalCwd ? { cwd: originalCwd } : {}),
-						agentDir: this.resolveSessionCreateAgentDir(),
+						...(createAgentDir ? { agentDir: createAgentDir } : {}),
 						executionMode: "interactive",
 					},
 					env: collectDaemonClientEnv(),
-					launchEnv: collectDaemonLaunchEnv(),
+					launchEnv: this.collectLaunchEnvForCurrentSocket(),
 					lifecycle: "resident",
 				}, 60_000),
 			) as SessionSummary;
@@ -1307,21 +1312,21 @@ export class DaemonBridge {
 		const thinking = typeof params.thinkingLevel === "string" ? params.thinkingLevel : undefined;
 		await this.ensureDaemon(cwd);
 		const client = await this.ensureClient();
+		const createAgentDir = this.resolveSessionCreateAgentDir();
+		const createSessionDir = this.resolveSessionCreateSessionDir();
 		const created = unwrapDaemonData(
 			await client.request({
 				type: "create",
 				config: {
 					cwd,
-					agentDir: resolveIsolatedDesktopAgentDir() || resolveDesktopAgentDir(),
-					...(resolveIsolatedDesktopSessionDir() || resolveDesktopSessionDir()
-						? { sessionDir: resolveIsolatedDesktopSessionDir() || resolveDesktopSessionDir() }
-						: {}),
+					...(createAgentDir ? { agentDir: createAgentDir } : {}),
+					...(createSessionDir ? { sessionDir: createSessionDir } : {}),
 					executionMode: "interactive",
 					...(modelRef ? { model: modelRef } : {}),
 					...(thinking ? { thinking } : {}),
 				},
 				env: collectDaemonClientEnv(),
-				launchEnv: collectDaemonLaunchEnv(),
+				launchEnv: this.collectLaunchEnvForCurrentSocket(),
 				lifecycle: "resident",
 			}, 60_000),
 		) as SessionSummary;
@@ -1539,8 +1544,26 @@ export class DaemonBridge {
 		return images.length > 0 ? images : undefined;
 	}
 
-	private resolveSessionCreateAgentDir(): string {
+	private resolveSessionCreateAgentDir(): string | undefined {
+		const desktopDir = desktopAgentDirForSocket(this.socketPath, process.env);
+		if (desktopDir) return desktopDir;
+		// When running in desktop mode against a non-desktop (Host) daemon, omit agentDir
+		// so the Host daemon uses its own defaultSessionConfig.agentDir instead of Desktop's.
+		if (isDesktopDaemonMode(process.env)) return undefined;
 		return resolveDesktopAgentDir();
+	}
+
+	private resolveSessionCreateSessionDir(): string | undefined {
+		const desktopDir = desktopAgentDirForSocket(this.socketPath, process.env);
+		if (desktopDir) {
+			return resolveIsolatedDesktopSessionDir({ ...process.env, PA_DAEMON_SOCKET: this.socketPath }) || joinPath(desktopDir, "sessions");
+		}
+		if (isDesktopDaemonMode(process.env)) return undefined;
+		return resolveDesktopSessionDir();
+	}
+
+	private collectLaunchEnvForCurrentSocket(): Record<string, string> {
+		return collectDaemonLaunchEnv(daemonEnvForSocket(this.socketPath, process.env));
 	}
 
 	private async ensureEntryStreaming(entry: SessionEntry): Promise<SessionEntry> {
@@ -1890,10 +1913,13 @@ export class DaemonBridge {
 		await kernel.start();
 		if (!this.kernelHydrated.has(kernel)) {
 			this.kernelHydrated.add(kernel);
-			const artifactDir = entry.sessionFile
-				? joinPath(dirname(entry.sessionFile), "..", "session-artifacts", entry.sessionId ?? "")
-				: undefined;
-			const snapPath = artifactDir ? joinPath(artifactDir, "kernel-state.dill") : undefined;
+			const candidateSnaps = entry.sessionFile
+				? [
+					joinPath(dirname(entry.sessionFile), "..", "..", "session-artifacts", entry.sessionId ?? "", "kernel-state.dill"),
+					joinPath(dirname(entry.sessionFile), "..", "session-artifacts", entry.sessionId ?? "", "kernel-state.dill"),
+				]
+				: [];
+			const snapPath = candidateSnaps.find((p) => existsSync(p));
 			if (snapPath && existsSync(snapPath)) {
 				try {
 					await kernel.restore(snapPath);
@@ -2246,13 +2272,18 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 			const canon = canonicalPath(sessionPath);
 			const found = active.find((s) => s.sessionFile && canonicalPath(s.sessionFile) === canon && s.activeSessionId);
 			if (found?.activeSessionId) return found.activeSessionId;
+			const createAgentDir = this.resolveSessionCreateAgentDir();
 			const created = unwrapDaemonData(
 				await client.request({
 					type: "create",
 					sessionPath: canon,
-					config: { cwd: this.primaryCwd, agentDir: this.resolveSessionCreateAgentDir(), executionMode: "interactive" },
+					config: {
+						cwd: this.primaryCwd,
+						...(createAgentDir ? { agentDir: createAgentDir } : {}),
+						executionMode: "interactive",
+					},
 					env: collectDaemonClientEnv(),
-					launchEnv: collectDaemonLaunchEnv(),
+					launchEnv: this.collectLaunchEnvForCurrentSocket(),
 					lifecycle: "resident",
 				}, 60_000),
 			) as SessionSummary;

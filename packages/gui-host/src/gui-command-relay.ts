@@ -30,6 +30,8 @@ export interface RelayClientHandle {
 	isDesktop: boolean;
 	label?: string;
 	closed?: boolean;
+	/** Serialized write queue callback (e.g. `GuiHostServer.enqueueWrite`). */
+	writeLine?: (text: string) => void;
 }
 
 export class GuiCommandRelayError extends Error {
@@ -70,6 +72,7 @@ export class GuiCommandRelay {
 	private readonly clients = new Map<string, RelayClientHandle>();
 	private readonly pending = new Map<string, PendingCall>();
 	private readonly idempotencyCache = new Map<string, { value: unknown; expiresAt: number }>();
+	private readonly fallbackWriteChains = new Map<string, Promise<void>>();
 	private enabled: boolean;
 	private readonly defaultTimeoutMs: number;
 	private allowCommands: Set<string> | null;
@@ -103,6 +106,7 @@ export class GuiCommandRelay {
 			this.rejectPendingForDesktop(clientId, "Desktop disconnected");
 		}
 		this.clients.delete(clientId);
+		this.fallbackWriteChains.delete(clientId);
 	}
 
 	dispose(): void {
@@ -113,6 +117,41 @@ export class GuiCommandRelay {
 		}
 		this.idempotencyCache.clear();
 		this.clients.clear();
+		this.fallbackWriteChains.clear();
+	}
+
+	private writeFrame(client: RelayClientHandle, line: string): void {
+		if (client.closed || client.socket.destroyed) {
+			throw new Error("Target client socket is closed");
+		}
+		if (typeof client.writeLine === "function") {
+			client.writeLine(line);
+			return;
+		}
+		const prev = this.fallbackWriteChains.get(client.id) ?? Promise.resolve();
+		const next = prev
+			.then(() => {
+				if (client.closed || client.socket.destroyed) return;
+				return new Promise<void>((resolveWrite) => {
+					let settled = false;
+					const done = () => {
+						if (settled) return;
+						settled = true;
+						resolveWrite();
+					};
+					try {
+						const ret = client.socket.write(line, done);
+						// Support minimal test doubles whose write(text) ignores the callback argument.
+						if (client.socket.write.length < 2 || ret === undefined) {
+							done();
+						}
+					} catch {
+						done();
+					}
+				});
+			})
+			.catch(() => undefined);
+		this.fallbackWriteChains.set(client.id, next);
 	}
 
 	private pruneIdempotency(): void {
@@ -247,7 +286,7 @@ export class GuiCommandRelay {
 			},
 		};
 		try {
-			desktop.socket.write(JSON.stringify(envelope) + "\n");
+			this.writeFrame(desktop, JSON.stringify(envelope) + "\n");
 		} catch (err) {
 			const p = this.pending.get(requestId);
 			if (p) {
@@ -290,7 +329,7 @@ export class GuiCommandRelay {
 		const line = JSON.stringify({ event, data: payload }) + "\n";
 		for (const c of this.clients.values()) {
 			if (!c.isDesktop && !c.closed && !c.socket.destroyed) {
-				try { c.socket.write(line); } catch { /* ignore */ }
+				try { this.writeFrame(c, line); } catch { /* ignore */ }
 			}
 		}
 	}

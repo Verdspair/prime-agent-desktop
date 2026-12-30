@@ -1,5 +1,6 @@
 use gpui_kit::{
-    div, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, Window, WindowControlArea,
+    div, prelude::*, px, AnyElement, Context, Decorations, FontWeight, MouseButton, Pixels, Window,
+    WindowControlArea,
 };
 
 use crate::icons::icon;
@@ -30,6 +31,13 @@ mod win32_zoom {
     }
 }
 
+fn start_window_move_real(window: &Window) {
+    #[cfg(all(not(target_os = "windows"), not(test)))]
+    window.start_window_move();
+    #[cfg(any(target_os = "windows", test))]
+    let _ = window;
+}
+
 fn toggle_zoom_real(window: &mut gpui_kit::Window) {
     #[cfg(target_os = "windows")]
     {
@@ -42,8 +50,10 @@ fn toggle_zoom_real(window: &mut gpui_kit::Window) {
             }
         }
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(all(not(target_os = "windows"), not(test)))]
     window.zoom_window();
+    #[cfg(all(not(target_os = "windows"), test))]
+    let _ = window;
 }
 
 fn toggle_zoom(_this: &mut PrimeAgentApp, _ev: &gpui_kit::ClickEvent, window: &mut Window, _cx: &mut Context<PrimeAgentApp>) {
@@ -54,14 +64,41 @@ thread_local! { pub static MAX_STATE: std::cell::Cell<bool> = const { std::cell:
 
 fn not_windows() -> bool { !cfg!(target_os = "windows") }
 
+fn macos_left_inset(is_fullscreen: bool) -> Pixels {
+    if is_fullscreen {
+        px(8.)
+    } else {
+        px(78.)
+    }
+}
+
+fn should_show_window_controls(os: crate::platform::TargetOs, decorations: Decorations) -> bool {
+    match os {
+        crate::platform::TargetOs::Windows => true,
+        crate::platform::TargetOs::MacOs => false,
+        crate::platform::TargetOs::Linux => matches!(decorations, Decorations::Client { .. }),
+    }
+}
+
 /// Render the 36px window title bar.
 ///
 /// Drag behavior: every non-interactive strip on this bar carries an explicit
 /// `WindowControlArea::Drag` hitbox. Buttons and other clickable children do NOT
 /// carry `Drag`, so their hitboxes win and clicks never start window dragging.
 /// On Windows, HTCAPTION drag strips toggle maximize/restore natively on double-click.
-pub fn render_titlebar(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> AnyElement {
+/// On non-Windows (Linux CSD / macOS), single-click initiates `start_window_move()`
+/// and double-click triggers `zoom_window()`.
+pub fn render_titlebar(p: &ThemePalette, window: &Window, cx: &mut Context<PrimeAgentApp>) -> AnyElement {
     let is_maximized_now = MAX_STATE.with(|m| m.get());
+    let show_window_controls = should_show_window_controls(
+        crate::platform::current_os(),
+        window.window_decorations(),
+    );
+    let mac_left_pad = if cfg!(target_os = "macos") {
+        Some(macos_left_inset(window.is_fullscreen()))
+    } else {
+        None
+    };
     let bg = p.c(&p.bg_sidebar);
     let border = p.c(&p.border_subtle);
     let text_secondary = p.c(&p.text_secondary);
@@ -75,7 +112,7 @@ pub fn render_titlebar(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> Any
         .cursor_pointer()
         .w(px(30.))
         .h(px(26.))
-        .ml(px(8.))
+        .when(!cfg!(target_os = "macos"), |d| d.ml(px(8.)))
         .mr(px(8.))
         .flex()
         .items_center()
@@ -93,7 +130,7 @@ pub fn render_titlebar(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> Any
         .child(icon("panel-left", 14., icon_color));
 
     // Brand label sitting inside a drag strip. Native HTCAPTION handles both drag and
-    // double-click maximize/restore via WM_NCLBUTTONDBLCLK -> DefWindowProc.
+    // double-click maximize/restore via WM_NCLBUTTONDBLCLK -> DefWindowProc on Windows.
     let brand_drag = div()
         .id("titlebar-brand-drag")
         .debug_selector(|| "titlebar-brand-drag".to_string())
@@ -102,9 +139,11 @@ pub fn render_titlebar(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> Any
         .items_center()
         .gap(px(7.))
         .window_control_area(WindowControlArea::Drag)
-        .when(not_windows(), |d| d.on_mouse_down(MouseButton::Left, |_ev, window, _cx| {
-            if _ev.click_count == 2 {
-                window.zoom_window();
+        .when(not_windows(), |d| d.on_mouse_down(MouseButton::Left, |ev, window, _cx| {
+            if ev.click_count == 1 {
+                start_window_move_real(window);
+            } else if ev.click_count == 2 {
+                toggle_zoom_real(window);
             }
         }))
         .child(
@@ -128,7 +167,16 @@ pub fn render_titlebar(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> Any
             div()
                 .h_full()
                 .w(px(10.))
-                .window_control_area(WindowControlArea::Drag),
+                .window_control_area(WindowControlArea::Drag)
+                .when(not_windows(), |d| {
+                    d.on_mouse_down(MouseButton::Left, |ev, window, _cx| {
+                        if ev.click_count == 1 {
+                            start_window_move_real(window);
+                        } else if ev.click_count == 2 {
+                            toggle_zoom_real(window);
+                        }
+                    })
+                }),
         );
 
     // Middle: clean flexible drag strip. On Windows, WindowControlArea::Drag maps to
@@ -136,7 +184,7 @@ pub fn render_titlebar(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> Any
     // HTCAPTION on WM_NCLBUTTONDBLCLK so DefWindowProcW toggles maximize/restore once.
     // Keeping a manual click_count == 2 handler here used to fire a second SC_MAXIMIZE /
     // SC_RESTORE on top of the native one, making the window only flash (maximize then
-    // immediately restore). Non-Windows platforms have no HTCAPTION, so keep manual zoom there.
+    // immediately restore). Non-Windows platforms have no HTCAPTION, so keep manual drag/zoom there.
     let middle_drag = div()
         .id("titlebar-middle-drag")
         .debug_selector(|| "titlebar-middle-drag".to_string())
@@ -146,7 +194,9 @@ pub fn render_titlebar(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> Any
         .window_control_area(WindowControlArea::Drag)
         .when(not_windows(), |d| {
             d.on_mouse_down(MouseButton::Left, |ev, window, _cx| {
-                if ev.click_count == 2 {
+                if ev.click_count == 1 {
+                    start_window_move_real(window);
+                } else if ev.click_count == 2 {
                     toggle_zoom_real(window);
                 }
             })
@@ -211,6 +261,7 @@ let controls = div()
         .flex()
         .flex_row()
         .items_center()
+        .when_some(mac_left_pad, |d, pad| d.pl(pad))
         .bg(bg)
         .border_b_1()
         .border_color(border)
@@ -218,8 +269,31 @@ let controls = div()
         .overflow_hidden()
         .child(left_cluster)
         .child(middle_drag)
-        .child(controls)
+        .when(show_window_controls, |d| d.child(controls))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod titlebar_platform_tests {
+    use super::*;
+    use crate::platform::TargetOs;
+
+    #[test]
+    fn macos_traffic_light_inset_respects_fullscreen() {
+        assert_eq!(macos_left_inset(false), px(78.));
+        assert_eq!(macos_left_inset(true), px(8.));
+    }
+
+    #[test]
+    fn window_controls_visibility_matches_platform_and_decorations() {
+        let csd = Decorations::Client { tiling: Default::default() };
+        assert!(should_show_window_controls(TargetOs::Windows, Decorations::Server));
+        assert!(should_show_window_controls(TargetOs::Windows, csd));
+        assert!(!should_show_window_controls(TargetOs::MacOs, Decorations::Server));
+        assert!(!should_show_window_controls(TargetOs::MacOs, csd));
+        assert!(!should_show_window_controls(TargetOs::Linux, Decorations::Server));
+        assert!(should_show_window_controls(TargetOs::Linux, csd));
+    }
 }
 
 #[cfg(all(test, feature = "test-support"))]

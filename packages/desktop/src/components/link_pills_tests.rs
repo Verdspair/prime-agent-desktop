@@ -88,6 +88,65 @@ fn link_kind_classification_repo_pr_issue_local_other() {
 }
 
 #[test]
+fn file_url_to_local_path_supports_windows_unc_and_posix() {
+    // Windows drive forms (existing compatibility).
+    assert_eq!(
+        file_url_to_local_path("file:///C:/Users/a%20b.txt"),
+        r"C:\Users\a b.txt"
+    );
+    assert_eq!(
+        file_url_to_local_path("file://localhost/C:/Users/a%20b.txt"),
+        r"C:\Users\a b.txt"
+    );
+    assert_eq!(
+        file_url_to_local_path("file://C:/Users/a%20b.txt"),
+        r"C:\Users\a b.txt"
+    );
+    assert_eq!(
+        file_url_to_local_path("file:///C:/tmp/dir/"),
+        r"C:\tmp\dir\"
+    );
+
+    // Windows UNC host form.
+    assert_eq!(
+        file_url_to_local_path("file://server/share/docs/my%20file.txt"),
+        r"\\server\share\docs\my file.txt"
+    );
+
+    // POSIX absolute paths keep leading '/' and '/' separators.
+    assert_eq!(
+        file_url_to_local_path("file:///Users/a%20b.txt"),
+        "/Users/a b.txt"
+    );
+    assert_eq!(
+        file_url_to_local_path("file://localhost/home/dev/my%20doc.md"),
+        "/home/dev/my doc.md"
+    );
+    assert_eq!(file_url_to_local_path("file:///tmp/dir/"), "/tmp/dir/");
+    assert_eq!(
+        file_url_to_local_path("file:///home/user/%E4%B8%AD%E6%96%87.md"),
+        "/home/user/中文.md"
+    );
+
+    // Link classification and open planning for POSIX paths.
+    let posix_dir = parse_link("file:///tmp/dir/", None).unwrap();
+    assert_eq!(posix_dir.kind, LinkKind::LocalFile { is_dir_hint: true });
+    assert_eq!(posix_dir.label, "dir");
+    assert_eq!(
+        plan_link_open(&posix_dir, true),
+        LinkOpenAction::RevealLocalPath(PathBuf::from("/tmp/dir/"))
+    );
+
+    let posix_file = parse_link("file://localhost/home/dev/my%20doc.md", None).unwrap();
+    assert_eq!(posix_file.kind, LinkKind::LocalFile { is_dir_hint: false });
+    assert_eq!(posix_file.label, "dev/my doc.md");
+    assert_eq!(
+        plan_link_open(&posix_file, false),
+        LinkOpenAction::OpenLocalPath(PathBuf::from("/home/dev/my doc.md"))
+    );
+}
+
+#[test]
 fn ast_repair_bold_bare_url_removes_literal_stars_and_keeps_prose() {
     let src = "仓库已推送到 **https://github.com/nkanf-dev/wallhaven-daily**（目前是私有仓库，想公开的话一句话我就能改）。";
     let mut ast = md::parse_markdown_ast(src);

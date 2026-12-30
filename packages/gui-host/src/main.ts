@@ -1,10 +1,18 @@
 import { randomUUID } from "node:crypto";
-import { createServer, type Server, type Socket } from "node:net";
-import { existsSync, writeFileSync, unlinkSync } from "node:fs";
+import { createConnection, createServer, type Server, type Socket } from "node:net";
+import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DaemonBridge } from "./daemon-bridge.js";
+import {
+	ensurePrivateSocketDir,
+	getCurrentUid,
+	normalizeEndpointName,
+	resolveBundledCliEntry,
+	resolveDesktopBridgeEndpoint,
+	validateUnixSocketPathLength,
+} from "./desktop-paths.js";
 import { GuiCommandRelay, GuiCommandRelayError } from "./gui-command-relay.js";
 import {
 	BridgeError,
@@ -31,25 +39,111 @@ interface ClientConnection {
 	closed: boolean;
 	isDesktop: boolean;
 	inFlightIds: Set<string>;
+	writeLine: (text: string) => void;
 }
 
 const MAX_NDJSON_LINE_CHARS = 256 * 1024 * 1024;
+const SOCKET_PROBE_TIMEOUT_MS = 500;
 
-export function resolvePipePath(explicit?: string): string {
-	const argIdx = process.argv.indexOf("--pipe");
-	const argPipe = argIdx !== -1 ? process.argv[argIdx + 1] : undefined;
-	const chosen = explicit || process.env.PA_GUI_PIPE || argPipe;
-	if (chosen) {
-		// Accept bare names (no path separators / pipe prefix) and turn them into full Windows pipe paths.
-		if (process.platform === "win32" && !chosen.startsWith("\\\\.\\pipe\\") && !chosen.includes("/") && !chosen.includes("\\")) {
-			return `\\\\.\\pipe\\${chosen}`;
+export interface ResolvePipePathOptions {
+	argv?: readonly string[];
+	env?: NodeJS.ProcessEnv;
+	platform?: NodeJS.Platform;
+	uid?: number;
+}
+
+function readCliFlagValue(argv: readonly string[], flag: string): string | undefined {
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i];
+		if (arg === flag && i + 1 < argv.length) {
+			const val = argv[i + 1]?.trim();
+			if (val) return val;
+		} else if (arg.startsWith(`${flag}=`)) {
+			const val = arg.slice(flag.length + 1).trim();
+			if (val) return val;
 		}
-		return chosen;
 	}
-	if (process.platform === "win32") {
-		return `\\\\.\\pipe\\prime-agent-gui-${process.pid}`;
+	return undefined;
+}
+
+/**
+ * Resolve the bridge IPC endpoint with cross-platform precedence:
+ * 1. Explicit argument
+ * 2. CLI flag (`--socket` / `--pipe`)
+ * 3. Platform-specific env alias (`PA_BRIDGE_SOCKET` on POSIX / `PA_BRIDGE_PIPE` on Windows)
+ * 4. Canonical env var (`PA_GUI_PIPE`)
+ * 5. Platform default (`\\.\pipe\prime-agent-gui-desktop` on Windows, `<PA_DESKTOP_RUNTIME_DIR>/gui.sock` on POSIX)
+ */
+export function resolvePipePath(explicit?: string, options?: ResolvePipePathOptions): string {
+	const argv = options?.argv ?? process.argv;
+	const env = options?.env ?? process.env;
+	const platform = options?.platform ?? process.platform;
+	const uid = options?.uid ?? getCurrentUid();
+
+	const cliSocket = readCliFlagValue(argv, "--socket");
+	const cliPipe = readCliFlagValue(argv, "--pipe");
+	const platformEnv = platform === "win32" ? env.PA_BRIDGE_PIPE?.trim() : env.PA_BRIDGE_SOCKET?.trim();
+	const chosen = explicit?.trim() || cliSocket || cliPipe || platformEnv || env.PA_GUI_PIPE?.trim();
+	if (chosen) {
+		return normalizeEndpointName(chosen, platform, undefined, env, uid);
 	}
-	return `/tmp/prime-agent-gui-${process.pid}.sock`;
+	return resolveDesktopBridgeEndpoint(platform, env, uid);
+}
+
+function writePipeFileAtomic(pipeFile: string, endpoint: string): void {
+	const isPosix = process.platform !== "win32";
+	const dir = dirname(pipeFile);
+	mkdirSync(dir, { recursive: true, ...(isPosix ? { mode: 0o700 } : {}) });
+	const tmp = `${pipeFile}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+	try {
+		writeFileSync(tmp, endpoint, { encoding: "utf8", ...(isPosix ? { mode: 0o600 } : {}) });
+		if (isPosix) {
+			chmodSync(tmp, 0o600);
+		}
+		renameSync(tmp, pipeFile);
+	} catch (err) {
+		try { unlinkSync(tmp); } catch { /* ignore */ }
+		throw err;
+	}
+}
+
+async function probeUnixSocket(socketPath: string, timeoutMs = SOCKET_PROBE_TIMEOUT_MS): Promise<"missing" | "stale" | "alive"> {
+	let st: ReturnType<typeof lstatSync>;
+	try {
+		st = lstatSync(socketPath);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return "missing";
+		throw err;
+	}
+	if (!st.isSocket()) {
+		throw new Error(`Refusing to bind Unix socket over non-socket path: ${socketPath}`);
+	}
+	return new Promise<"stale" | "alive">((resolveProbe, rejectProbe) => {
+		const sock = createConnection(socketPath);
+		let settled = false;
+		const finish = (outcome: "stale" | "alive", err?: Error) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			sock.removeAllListeners();
+			sock.destroy();
+			if (err) rejectProbe(err);
+			else resolveProbe(outcome);
+		};
+		const timer = setTimeout(() => {
+			// A live server with a stalled accept queue won't ECONNREFUSED; fail safe as alive.
+			finish("alive");
+		}, timeoutMs);
+		if (typeof timer.unref === "function") timer.unref();
+		sock.once("connect", () => finish("alive"));
+		sock.once("error", (err: NodeJS.ErrnoException) => {
+			if (err.code === "ECONNREFUSED" || err.code === "ENOENT") {
+				finish("stale");
+			} else {
+				finish("alive", err);
+			}
+		});
+	});
 }
 
 export class GuiHostServer {
@@ -60,6 +154,8 @@ export class GuiHostServer {
 	private readonly defaultTimeoutMs: number;
 	readonly relay = new GuiCommandRelay();
 	private listeningPromise: Promise<void> | undefined;
+	private boundSocketIdentity: { dev: number; ino: number } | undefined;
+	private writtenPipeFile: string | undefined;
 	private stopping = false;
 
 	constructor(options: GuiHostServerOptions = {}) {
@@ -76,24 +172,67 @@ export class GuiHostServer {
 
 	start(): Promise<void> {
 		if (this.listeningPromise) return this.listeningPromise;
-		this.listeningPromise = new Promise<void>((resolveListen, rejectListen) => {
+		this.listeningPromise = this.startInternal().catch((err) => {
+			this.listeningPromise = undefined;
+			throw err;
+		});
+		return this.listeningPromise;
+	}
+
+	private async startInternal(): Promise<void> {
+		const isPosix = process.platform !== "win32";
+		if (isPosix) {
+			validateUnixSocketPathLength(this.pipePath, process.platform);
+			ensurePrivateSocketDir(this.pipePath, process.platform);
+			const state = await probeUnixSocket(this.pipePath, SOCKET_PROBE_TIMEOUT_MS);
+			if (state === "alive") {
+				const err = new Error(`Another gui-host instance is already listening at ${this.pipePath}`) as NodeJS.ErrnoException;
+				err.code = "EADDRINUSE";
+				throw err;
+			}
+			if (state === "stale") {
+				try {
+					unlinkSync(this.pipePath);
+				} catch (err) {
+					if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+				}
+			}
+		}
+
+		await new Promise<void>((resolveListen, rejectListen) => {
 			const onError = (error: Error) => {
-				this.listeningPromise = undefined;
 				rejectListen(error);
 			};
 			this.server.once("error", onError);
 			this.server.listen(this.pipePath, () => {
 				this.server.off("error", onError);
-				const pipeFile = process.env.PA_GUI_PIPE_FILE;
+				try {
+					if (isPosix) {
+						chmodSync(this.pipePath, 0o600);
+						const st = statSync(this.pipePath);
+						this.boundSocketIdentity = { dev: st.dev, ino: st.ino };
+					}
+				} catch (err) {
+					this.server.close(() => rejectListen(err instanceof Error ? err : new Error(String(err))));
+					return;
+				}
+				const pipeFile = process.env.PA_GUI_PIPE_FILE?.trim();
 				if (pipeFile) {
-					try { writeFileSync(pipeFile, this.pipePath, "utf8"); } catch { /* non-fatal */ }
+					try {
+						writePipeFileAtomic(pipeFile, this.pipePath);
+						this.writtenPipeFile = pipeFile;
+					} catch {
+						// non-fatal
+					}
 				}
 				// Machine-readable discovery line on stdout for the parent process.
-				process.stdout.write(`${JSON.stringify({ event: "gui_host.listening", pipe: this.pipePath, pid: process.pid })}\n`);
+				const transport = process.platform === "win32" ? "named_pipe" : "unix";
+				process.stdout.write(
+					`${JSON.stringify({ event: "gui_host.listening", pipe: this.pipePath, transport, pid: process.pid })}\n`,
+				);
 				resolveListen();
 			});
 		});
-		return this.listeningPromise;
 	}
 
 	private acceptClient(socket: Socket): void {
@@ -108,6 +247,7 @@ export class GuiHostServer {
 			closed: false,
 			isDesktop: false,
 			inFlightIds: new Set<string>(),
+			writeLine: (text: string) => this.enqueueWrite(client, text),
 		};
 		this.clients.add(client);
 		this.relay.registerConnection(client);
@@ -291,6 +431,38 @@ export class GuiHostServer {
 			.catch(() => undefined);
 	}
 
+	/**
+	 * Synchronously unlink the owned Unix domain socket (verifying `{ dev, ino }`)
+	 * and `PA_GUI_PIPE_FILE`. Idempotent; safe to call both before `bridge.dispose()`
+	 * and from a force-exit timeout so a stalled dispose never leaks stale sockets.
+	 */
+	cleanupSocketFilesSync(): void {
+		if (process.platform !== "win32" && this.boundSocketIdentity) {
+			const identity = this.boundSocketIdentity;
+			this.boundSocketIdentity = undefined;
+			try {
+				const st = lstatSync(this.pipePath);
+				if (st.isSocket() && st.dev === identity.dev && st.ino === identity.ino) {
+					unlinkSync(this.pipePath);
+				}
+			} catch {
+				// ignore already-removed socket
+			}
+		}
+		const pipeFile = this.writtenPipeFile ?? process.env.PA_GUI_PIPE_FILE?.trim();
+		this.writtenPipeFile = undefined;
+		if (pipeFile) {
+			try {
+				const content = readFileSync(pipeFile, "utf8").trim();
+				if (content === this.pipePath) {
+					unlinkSync(pipeFile);
+				}
+			} catch {
+				// ignore missing/unreadable pipe file
+			}
+		}
+	}
+
 	async stop(): Promise<void> {
 		if (this.stopping) return;
 		this.stopping = true;
@@ -306,30 +478,17 @@ export class GuiHostServer {
 				this.server.close(() => res());
 			});
 		}
+		// Unlink socket and PA_GUI_PIPE_FILE immediately before slow bridge.dispose()
+		// so a stalled dispose or forceTimer exit never leaks a stale socket.
+		this.cleanupSocketFilesSync();
 		await this.bridge.dispose();
-		if (process.platform !== "win32" && this.pipePath.startsWith("/")) {
-			try { unlinkSync(this.pipePath); } catch { /* ignore */ }
-		}
-		const pipeFile = process.env.PA_GUI_PIPE_FILE;
-		if (pipeFile) {
-			try { unlinkSync(pipeFile); } catch { /* ignore */ }
-		}
 	}
 }
 
 export function configureDaemonLaunchArgv(): void {
 	if (process.env.PA_DAEMON_USE_CURRENT_ENTRY === "1") return;
 	const here = dirname(fileURLToPath(import.meta.url));
-	const candidates = [
-		process.env.PA_CLI_ENTRY,
-		process.env.PA_DAEMON_CLI_ENTRY,
-		resolve(here, "runtime/dist/bundle/cli.js"),
-		resolve(here, "runtime/dist/cli.js"),
-		resolve(here, "../../coding-agent/dist/cli.js"),
-		resolve(here, "../../coding-agent/dist/bundle/cli.js"),
-		resolve(here, "../node_modules/@earendil-works/pi-coding-agent/dist/cli.js"),
-	].filter((c): c is string => Boolean(c));
-	const cliEntry = candidates.find((c) => existsSync(c));
+	const cliEntry = resolveBundledCliEntry(here, process.env);
 	if (cliEntry) {
 		// ensureInteractiveDaemonRunning() spawns process.execPath [...execArgv, process.argv[1], "--mode", "daemon", ...].
 		// Point argv[1] at the official CLI and clear node/tsx execArgv flags that only apply to TS sources.
@@ -346,7 +505,10 @@ export async function main(): Promise<void> {
 	const shutdown = () => {
 		if (shuttingDown) return;
 		shuttingDown = true;
-		const forceTimer = setTimeout(() => process.exit(0), 3_000);
+		const forceTimer = setTimeout(() => {
+			host.cleanupSocketFilesSync();
+			process.exit(0);
+		}, 3_000);
 		if (typeof forceTimer.unref === "function") forceTimer.unref();
 		void host.stop().finally(() => {
 			clearTimeout(forceTimer);
@@ -355,13 +517,26 @@ export async function main(): Promise<void> {
 	};
 	process.on("SIGINT", shutdown);
 	process.on("SIGTERM", shutdown);
+	if (process.platform !== "win32") {
+		process.on("SIGHUP", shutdown);
+	}
 	process.on("unhandledRejection", (reason) => {
 		process.stderr.write(`[gui-host] unhandled rejection: ${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}\n`);
 	});
 }
 
-const entryPath = process.argv[1] ? resolve(process.argv[1]) : undefined;
-if (entryPath && import.meta.url === pathToFileURL(entryPath).href) {
+export function isDirectEntryModule(metaUrl: string, argv1: string | undefined): boolean {
+	if (!argv1) return false;
+	const resolvedArgv = resolve(argv1);
+	const metaPath = fileURLToPath(metaUrl);
+	try {
+		return realpathSync(metaPath) === realpathSync(resolvedArgv);
+	} catch {
+		return resolve(metaPath) === resolvedArgv || metaUrl === pathToFileURL(resolvedArgv).href;
+	}
+}
+
+if (isDirectEntryModule(import.meta.url, process.argv[1])) {
 	void main().catch((error) => {
 		process.stderr.write(`[gui-host] fatal: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
 		process.exit(1);

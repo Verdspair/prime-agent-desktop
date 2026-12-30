@@ -4,6 +4,12 @@
   "private": true,
   "scripts": {
     "build": "powershell -ExecutionPolicy Bypass -File ./scripts/build-release.ps1",
-    "test": "rustup run nightly-2026-10-31 cargo test --features test-support --lib"
+    "check": "rustup run nightly-2026-10-31 cargo check --all-targets --features test-support",
+    "test": "rustup run nightly-2026-10-31 cargo test --features test-support --lib",
+    "test:isolated": "node -e \"const cp=require('node:child_process');const a=['scripts/run_all_tests.py',...process.argv.slice(1)];let r=cp.spawnSync(process.platform==='win32'?'python':'python3',a,{stdio:'inherit'});if(r.error&&r.error.code==='ENOENT'&&process.platform!=='win32')r=cp.spawnSync('python',a,{stdio:'inherit'});process.exit(r.status??1)\" --",
+    "dev": "node -e \"const cp=require('node:child_process');const a=['scripts/dev_watch.py',...process.argv.slice(1)];let r=cp.spawnSync(process.platform==='win32'?'python':'python3',a,{stdio:'inherit'});if(r.error&&r.error.code==='ENOENT'&&process.platform!=='win32')r=cp.spawnSync('python',a,{stdio:'inherit'});process.exit(r.status??1)\" --",
+    "pack:win": "node -e \"const cp=require('node:child_process');const a=['scripts/pack_cross.py','--platform','windows','--arch','x64','--out-dir','release',...process.argv.slice(1)];let r=cp.spawnSync(process.platform==='win32'?'python':'python3',a,{stdio:'inherit'});if(r.error&&r.error.code==='ENOENT'&&process.platform!=='win32')r=cp.spawnSync('python',a,{stdio:'inherit'});process.exit(r.status??1)\" --",
+    "pack:mac": "node -e \"const cp=require('node:child_process');const a=['scripts/pack_cross.py','--platform','macos','--bundle-app','--out-dir','release',...process.argv.slice(1)];let r=cp.spawnSync(process.platform==='win32'?'python':'python3',a,{stdio:'inherit'});if(r.error&&r.error.code==='ENOENT'&&process.platform!=='win32')r=cp.spawnSync('python',a,{stdio:'inherit'});process.exit(r.status??1)\" --",
+    "pack:linux": "node -e \"const cp=require('node:child_process');const a=['scripts/pack_cross.py','--platform','linux','--format','appdir','--out-dir','release',...process.argv.slice(1)];let r=cp.spawnSync(process.platform==='win32'?'python':'python3',a,{stdio:'inherit'});if(r.error&&r.error.code==='ENOENT'&&process.platform!=='win32')r=cp.spawnSync('python',a,{stdio:'inherit'});process.exit(r.status??1)\" --"
   }
 }

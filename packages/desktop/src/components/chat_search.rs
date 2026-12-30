@@ -80,8 +80,8 @@ pub fn ensure_chat_search_hotkeys(cx: &mut App) {
                 }
             }
         }
-        // Sidebar search uses Ctrl+Shift+F so plain Ctrl+F is dedicated to chat search.
-        if ks.modifiers.control && ks.modifiers.shift && !ks.modifiers.alt && ks.key.as_str() == "f" {
+        // Sidebar search uses Cmd/Ctrl+Shift+F so plain Cmd/Ctrl+F is dedicated to chat search.
+        if ks.modifiers.secondary(cx) && ks.modifiers.shift && !ks.modifiers.alt && ks.key.as_str() == "f" {
             if let Some(main_weak) = crate::MAIN_APP.with(|m| m.borrow().clone()) {
                 if main_weak.update(cx, |app, app_cx| {
                     crate::components::sidebar::open_and_focus_search(app, window, app_cx);
@@ -92,7 +92,7 @@ pub fn ensure_chat_search_hotkeys(cx: &mut App) {
             }
             return;
         }
-        if ks.modifiers.control && !ks.modifiers.shift && !ks.modifiers.alt && !ks.modifiers.platform && ks.key.as_str() == "f" {
+        if ks.modifiers.secondary(cx) && !ks.modifiers.shift && !ks.modifiers.alt && ks.key.as_str() == "f" {
             let Some(main_weak) = crate::MAIN_APP.with(|m| m.borrow().clone()) else { return; };
             let leaf_opt: Option<String> = main_weak
                 .update(cx, |app, _| {
@@ -868,8 +868,8 @@ mod chat_search_hotkey_e2e_tests {
         let expected_leaf = conv_ids[0].clone();
         assert!(!chat_search_is_open(&expected_leaf));
 
-        // Press Ctrl+F to open search.
-        cx.simulate_keystrokes("ctrl-f");
+        // Press Cmd/Ctrl+F to open search.
+        cx.simulate_keystrokes("secondary-f");
         cx.run_until_parked();
         redraw(cx);
 
@@ -905,15 +905,15 @@ mod chat_search_hotkey_e2e_tests {
         assert!(!chat_search_is_open(&expected_leaf), "Esc closes chat search");
         assert!(cx.debug_bounds(Box::leak(format!("chat-search-bar-{}", expected_leaf).into_boxed_str())).is_none());
 
-        // Ctrl+Shift+F opens sidebar search instead of chat search.
-        cx.simulate_keystrokes("ctrl-shift-f");
+        // Cmd/Ctrl+Shift+F opens sidebar search instead of chat search.
+        cx.simulate_keystrokes("secondary-shift-f");
         cx.run_until_parked();
         redraw(cx);
         assert!(!chat_search_is_open(&expected_leaf), "Ctrl+Shift+F must NOT open chat search");
         assert!(crate::components::sidebar::sidebar_filter_open_for_test(), "Ctrl+Shift+F opens sidebar search");
 
-        // Even with sidebar filter input focused, Ctrl+F in chat scope switches to chat search and focuses it.
-        cx.simulate_keystrokes("ctrl-f");
+        // Even with sidebar filter input focused, Cmd/Ctrl+F in chat scope switches to chat search and focuses it.
+        cx.simulate_keystrokes("secondary-f");
         cx.run_until_parked();
         redraw(cx);
         assert!(chat_search_is_open(&expected_leaf), "Ctrl+F from sidebar input focus still opens chat search");
@@ -1000,8 +1000,8 @@ mod chat_search_nav_scroll_tests {
         });
         redraw_nav(wcx);
 
-        // Open chat search with Ctrl+F and type a query that matches all 45 blocks.
-        wcx.simulate_keystrokes("ctrl-f");
+        // Open chat search with Cmd/Ctrl+F and type a query that matches all 45 blocks.
+        wcx.simulate_keystrokes("secondary-f");
         wcx.run_until_parked();
         redraw_nav(wcx);
         assert!(chat_search_is_open("cs-leaf"), "Ctrl+F opens chat search on cs-leaf");

@@ -5,16 +5,22 @@ Named Pipe (Windows) or Unix domain socket (macOS / Linux). Commands sent here
 are executed by the desktop ``PrimeAgentApp`` command dispatcher, sharing the
 same reducer and ``layout_history`` undo stack as mouse clicks and shortcuts.
 
-Pipe discovery order (first match wins):
-1. ``pipe=...`` passed to ``gui.connect()`` or any command (or ``PA_GUI_PIPE``).
-2. File named by ``PA_GUI_PIPE_FILE`` (written by ``gui-host`` on startup).
-3. ``\\.\pipe\prime-agent-gui-desktop`` on Windows (``$TMPDIR/prime-agent-gui.sock``
-   on POSIX). Bare names in ``PA_GUI_PIPE`` such as ``my-gui`` become
-   ``\\.\pipe\my-gui`` automatically.
+Endpoint discovery order (first match wins):
+1. ``pipe=...`` passed to ``gui.connect()`` or any command.
+2. Platform-specific alias: ``PA_BRIDGE_SOCKET`` (POSIX) or ``PA_BRIDGE_PIPE`` (Windows).
+3. Canonical variable ``PA_GUI_PIPE``.
+4. File named by ``PA_GUI_PIPE_FILE`` (written atomically by ``gui-host`` on startup).
+5. Platform default: ``\\.\pipe\prime-agent-gui-desktop`` on Windows, or
+   ``<PA_DESKTOP_RUNTIME_DIR>/gui.sock`` on POSIX (``${XDG_RUNTIME_DIR}/prime-agent-desktop/gui.sock``
+   on Linux when ``XDG_RUNTIME_DIR`` is set and absolute, else ``/tmp/prime-agent-desktop-<uid>/gui.sock``).
+   Bare names such as ``my-gui`` become ``\\.\pipe\my-gui`` on Windows and
+   ``<PA_DESKTOP_RUNTIME_DIR>/my-gui.sock`` on POSIX automatically.
 
 Environment variables:
-- ``PA_GUI_PIPE``: pipe name or full pipe path.
-- ``PA_GUI_PIPE_FILE``: path to a file containing the pipe path.
+- ``PA_BRIDGE_SOCKET`` / ``PA_BRIDGE_PIPE``: platform-specific bridge endpoint override.
+- ``PA_GUI_PIPE``: cross-platform pipe/socket name or full endpoint path.
+- ``PA_GUI_PIPE_FILE``: path to a file containing the bridge endpoint path.
+- ``PA_DESKTOP_RUNTIME_DIR``: POSIX private runtime directory for desktop sockets.
 - ``PA_GUI_TIMEOUT``: default request timeout in seconds (default ``15``).
 
 Five common examples
@@ -70,6 +76,7 @@ from __future__ import annotations
 import difflib
 import json
 import os
+import posixpath
 import queue
 import socket
 import sys
@@ -142,35 +149,106 @@ class GuiConnectionError(ConnectionError):
     """Raised when the GUI bridge pipe/socket cannot be opened or drops."""
 
 
-def _default_pipe_path() -> str:
-    if os.name == "nt":
+def _current_uid() -> int:
+    getuid = getattr(os, "getuid", None)
+    return int(getuid()) if callable(getuid) else 0
+
+
+def _desktop_runtime_dir(
+    *,
+    env: dict[str, str] | os._Environ[str] | None = None,
+    os_name: str | None = None,
+    platform: str | None = None,
+    uid: int | None = None,
+) -> str:
+    cur_os = os.name if os_name is None else os_name
+    if cur_os == "nt":
+        return ""
+    cur_env = os.environ if env is None else env
+    cur_platform = sys.platform if platform is None else platform
+    cur_uid = _current_uid() if uid is None else uid
+
+    explicit = (cur_env.get("PA_DESKTOP_RUNTIME_DIR") or "").strip()
+    if explicit:
+        return posixpath.normpath(explicit)
+    if cur_platform.startswith("linux"):
+        xdg_runtime = (cur_env.get("XDG_RUNTIME_DIR") or "").strip()
+        if xdg_runtime and posixpath.isabs(xdg_runtime):
+            return posixpath.join(xdg_runtime, "prime-agent-desktop")
+    return f"/tmp/prime-agent-desktop-{cur_uid}"
+
+
+def _default_pipe_path(
+    *,
+    env: dict[str, str] | os._Environ[str] | None = None,
+    os_name: str | None = None,
+    platform: str | None = None,
+    uid: int | None = None,
+) -> str:
+    cur_os = os.name if os_name is None else os_name
+    if cur_os == "nt":
         return r"\\.\pipe\prime-agent-gui-desktop"
-    return os.path.join(tempfile.gettempdir(), "prime-agent-gui.sock")
+    return posixpath.join(
+        _desktop_runtime_dir(env=env, os_name=cur_os, platform=platform, uid=uid),
+        "gui.sock",
+    )
 
 
-def _normalize_pipe(path: str) -> str:
+def _normalize_pipe(
+    path: str,
+    *,
+    env: dict[str, str] | os._Environ[str] | None = None,
+    os_name: str | None = None,
+    platform: str | None = None,
+    uid: int | None = None,
+) -> str:
     path = path.strip()
-    if os.name == "nt" and path and not path.startswith("\\\\") and "/" not in path and "\\" not in path:
-        return "\\\\.\\pipe\\" + path
+    if not path:
+        return ""
+    cur_os = os.name if os_name is None else os_name
+    if cur_os == "nt":
+        if not path.startswith("\\\\") and "/" not in path and "\\" not in path:
+            return "\\\\.\\pipe\\" + path
+        return path
+    if "/" not in path and "\\" not in path:
+        file_name = path if path.endswith(".sock") else f"{path}.sock"
+        return posixpath.join(
+            _desktop_runtime_dir(env=env, os_name=cur_os, platform=platform, uid=uid),
+            file_name,
+        )
     return path
 
 
-def _resolve_pipe(pipe: str | None = None) -> str:
-    if pipe:
-        return _normalize_pipe(pipe)
-    env_pipe = os.environ.get("PA_GUI_PIPE")
+def _resolve_pipe(
+    pipe: str | None = None,
+    *,
+    env: dict[str, str] | os._Environ[str] | None = None,
+    os_name: str | None = None,
+    platform: str | None = None,
+    uid: int | None = None,
+) -> str:
+    cur_env = os.environ if env is None else env
+    cur_os = os.name if os_name is None else os_name
+    kw = dict(env=cur_env, os_name=cur_os, platform=platform, uid=uid)
+
+    if pipe and pipe.strip():
+        return _normalize_pipe(pipe, **kw)
+    platform_alias = cur_env.get("PA_BRIDGE_PIPE") if cur_os == "nt" else cur_env.get("PA_BRIDGE_SOCKET")
+    if platform_alias and platform_alias.strip():
+        return _normalize_pipe(platform_alias, **kw)
+    env_pipe = cur_env.get("PA_GUI_PIPE")
     if env_pipe and env_pipe.strip():
-        return _normalize_pipe(env_pipe)
-    pipe_file = os.environ.get("PA_GUI_PIPE_FILE")
+        return _normalize_pipe(env_pipe, **kw)
+    pipe_file = (cur_env.get("PA_GUI_PIPE_FILE") or "").strip()
     if pipe_file and os.path.isfile(pipe_file):
         try:
             with open(pipe_file, "r", encoding="utf-8") as fh:
                 val = fh.read().strip()
             if val:
-                return _normalize_pipe(val)
+                return _normalize_pipe(val, **kw)
         except OSError:
             pass
-    return _default_pipe_path()
+    return _default_pipe_path(**kw)
 
 
 class _WinNamedPipeStream:
@@ -334,13 +412,16 @@ class _PosixStream:
     def read(self, n: int, timeout: float = 0.5) -> bytes:
         self._s.settimeout(timeout)
         try:
-            return self._s.recv(n)
+            data = self._s.recv(n)
         except socket.timeout:
             return b""
         except OSError as exc:
             if self._closed:
                 raise GuiConnectionError("GUI socket closed") from exc
             raise GuiConnectionError(f"GUI socket read failed: {exc}") from exc
+        if not data:
+            raise GuiConnectionError("GUI socket closed by peer")
+        return data
 
     def close(self) -> None:
         self._closed = True

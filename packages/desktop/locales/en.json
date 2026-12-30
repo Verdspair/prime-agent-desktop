@@ -204,7 +204,7 @@
       "theme_palette": "Theme palette",
       "theme_saved_hint": "Theme selection applies immediately and is saved.",
       "theme_palette_trans": "Theme palette (includes Trans themes)",
-      "theme_saved_file_hint": "Theme selection applies immediately and is saved to assets/theme_pref.json."
+      "theme_saved_file_hint": "Theme selection applies immediately and is saved to desktop preferences."
     },
     "click": {
       "focus_only": "Focus only (keep slots)",
@@ -330,11 +330,11 @@
       "live_title": "Keyboard shortcuts (live bindings)"
     },
     "sidebar": {
-      "click_desc": "Choose what a single click does. Hold Ctrl+click to open beside.",
+      "click_desc": "Choose what a single click does. Hold Ctrl/Cmd+click to open beside.",
       "click_label": "Click session in sidebar",
       "metric_desc": "Right column shown next to each session in the sidebar (defaults to context %).",
       "metric_label": "Sidebar right metric",
-      "click_desc_full": "Choose what a single click does. Hold Ctrl+click to open beside temporarily; Shift+click to swap main pane."
+      "click_desc_full": "Choose what a single click does. Hold Ctrl/Cmd+click to open beside temporarily; Shift+click to swap main pane."
     },
     "tab": {
       "agents": "Agents",

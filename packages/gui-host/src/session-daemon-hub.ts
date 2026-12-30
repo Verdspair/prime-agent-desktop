@@ -1,20 +1,38 @@
+import { execFile } from "node:child_process";
 import { promises as fsp, existsSync } from "node:fs";
 import { dirname, basename, join, resolve } from "node:path";
-import { homedir } from "node:os";
+import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { DaemonClient } from "../../coding-agent/src/modes/daemon/daemon-client.js";
-import { defaultDaemonSocketPath } from "../../coding-agent/src/modes/daemon/daemon-socket.js";
+import { defaultDaemonSocketDir, defaultDaemonSocketPath } from "../../coding-agent/src/modes/daemon/daemon-socket.js";
 import { ensureInteractiveDaemonRunning } from "../../coding-agent/src/cli/daemon-launch.js";
-import { getAgentDir } from "../../coding-agent/src/config.js";
-import { desktopAgentDirForSocket, desktopDaemonEnv, filterSessionsForDesktopAgentDir, prepareDesktopAgentHome } from "./daemon-isolation.js";
+import {
+	daemonEnvForSocket,
+	desktopAgentDirForSocket,
+	filterSessionsForDesktopAgentDir,
+	prepareDesktopAgentHome,
+	resolveRealPathWithFallback,
+} from "./daemon-isolation.js";
+import {
+	ensurePrivateSocketDir,
+	isDesktopDaemonSocket,
+	normalizeSocketKey,
+	resolveBundledCliEntry,
+	resolveDesktopAgentDir,
+	resolveDesktopBridgeEndpoint,
+	resolveDesktopDaemonSocket,
+	resolveDesktopPrefsPath,
+	resolveDesktopRuntimeDir,
+	validateUnixSocketPathLength,
+} from "./desktop-paths.js";
 import { loadEntriesFromFileAsync } from "../../coding-agent/src/core/session-manager.js";
 import { exportFromFile } from "../../coding-agent/src/core/export-html/index.js";
 import { BridgeError, isRecord, requireString } from "./protocol.js";
 import { readJsonRecord, setByDotPathSafe, withSettingsWriteLock, writeJsonAtomic } from "./settings-store.js";
 import type { BridgeDaemonClient } from "./daemon-bridge.js";
 
-export const DESKTOP_DAEMON_SOCKET = process.platform === "win32"
-	? "\\\\.\\pipe\\prime-agent-desktop-daemon"
-	: join(dirname(defaultDaemonSocketPath()), "desktop.sock");
+export { normalizeSocketKey, resolveDesktopPrefsPath };
+export const DESKTOP_DAEMON_SOCKET = resolveDesktopDaemonSocket();
 
 export interface HubDeps {
 	getSocketPath: () => string;
@@ -45,13 +63,6 @@ export type DesktopPrefs = {
 	daemonLabels?: Record<string, string>;
 };
 
-export function resolveDesktopPrefsPath(): string {
-	if (process.env.PA_DESKTOP_PREFS_PATH && process.env.PA_DESKTOP_PREFS_PATH.trim()) {
-		return resolve(process.env.PA_DESKTOP_PREFS_PATH);
-	}
-	return join(homedir(), ".local", "share", "prime-agent-desktop", "gui-desktop-prefs.json");
-}
-
 let prefsWriteQueue: Promise<unknown> = Promise.resolve();
 
 export async function readDesktopPrefs(): Promise<DesktopPrefs> {
@@ -77,10 +88,6 @@ export async function mergeDesktopPrefs(patch: Record<string, unknown>): Promise
 	return result;
 }
 
-function normalizeSocketKey(p: string): string {
-	return p.trim().replace(/\//g, "\\").toLowerCase();
-}
-
 function inferDaemonLabel(socketPath: string, defaultSocket: string, prefs: DesktopPrefs): string {
 	const labels = prefs.daemonLabels;
 	if (isRecord(labels)) {
@@ -91,7 +98,7 @@ function inferDaemonLabel(socketPath: string, defaultSocket: string, prefs: Desk
 		}
 	}
 	if (normalizeSocketKey(socketPath) === normalizeSocketKey(defaultSocket)) return "Host";
-	if (socketPath.toLowerCase().includes("desktop")) return "Desktop";
+	if (isDesktopDaemonSocket(socketPath) || socketPath.toLowerCase().includes("desktop")) return "Desktop";
 	const short = socketPath.split(/[\\/]/).filter(Boolean).pop() ?? socketPath;
 	return short.replace(/^prime-agent-/, "").replace(/-daemon$/, "") || socketPath;
 }
@@ -108,8 +115,66 @@ function shortTimeout<T>(promise: Promise<T>, ms: number, label: string): Promis
 }
 
 function canonicalFile(p: string): string {
-	const r = resolve(p);
+	const r = resolveRealPathWithFallback(p);
 	return process.platform === "win32" ? r.replace(/\//g, "\\").toLowerCase() : r;
+}
+
+function isBridgeEndpointSocket(socketPath: string): boolean {
+	const bridgeKey = normalizeSocketKey(resolveDesktopBridgeEndpoint());
+	if (bridgeKey && normalizeSocketKey(socketPath) === bridgeKey) return true;
+	const base = basename(socketPath);
+	return base === "gui.sock" || base.startsWith("prime-agent-gui");
+}
+
+async function scanPosixSocketDirectory(dir: string): Promise<string[]> {
+	if (!dir || process.platform === "win32") return [];
+	const found: string[] = [];
+	try {
+		const entries = await fsp.readdir(dir);
+		await Promise.all(entries.map(async (entry) => {
+			const full = join(dir, entry);
+			if (isBridgeEndpointSocket(full)) return;
+			try {
+				const st = await fsp.lstat(full);
+				if (st.isSocket()) found.push(full);
+			} catch {
+				// ignore disappearing/unreadable entry
+			}
+		}));
+	} catch {
+		// directory does not exist or is unreadable
+	}
+	return found;
+}
+
+async function discoverPosixCandidateSockets(): Promise<string[]> {
+	if (process.platform === "win32") return [];
+	const results = new Set<string>();
+	const dirs = new Set<string>([defaultDaemonSocketDir(), resolveDesktopRuntimeDir()].filter(Boolean));
+	const dirLists = await Promise.all([...dirs].map((d) => scanPosixSocketDirectory(d)));
+	for (const list of dirLists) {
+		for (const sock of list) results.add(sock);
+	}
+	// On Linux, also check `ss -lxp` asynchronously (non-blocking, bounded timeout) for custom sockets.
+	if (process.platform === "linux") {
+		try {
+			const stdout = await new Promise<string>((resolveOut) => {
+				execFile("ss", ["-lxp"], { encoding: "utf8", timeout: 1500, maxBuffer: 2 * 1024 * 1024 }, (err, out) => {
+					resolveOut(!err && typeof out === "string" ? out : "");
+				});
+			});
+			for (const line of stdout.split("\n")) {
+				if (!line.includes("prime-agent") && !line.includes("daemon.sock")) continue;
+				for (const match of line.matchAll(/(\/[^\s'"]+\.sock)\b/g)) {
+					const sock = match[1];
+					if (sock && !isBridgeEndpointSocket(sock)) results.add(sock);
+				}
+			}
+		} catch {
+			// ss unavailable or timed out; directory scan above still covers standard daemons.
+		}
+	}
+	return [...results];
 }
 
 export class HubRpcManager {
@@ -189,12 +254,20 @@ export class HubRpcManager {
 		const activeSocket = this.deps.getSocketPath();
 		const prefs = await readDesktopPrefs().catch(() => ({}) as DesktopPrefs);
 
-		const candidates = new Set<string>([activeSocket, DESKTOP_DAEMON_SOCKET, defaultSocket]);
+		const desktopSocket = resolveDesktopDaemonSocket();
+		const candidates = new Set<string>([activeSocket, desktopSocket, defaultSocket]);
 		if (typeof prefs.preferredDaemonSocket === "string" && prefs.preferredDaemonSocket.trim()) {
 			candidates.add(prefs.preferredDaemonSocket.trim());
 		}
 		if (isRecord(prefs.daemonLabels)) {
 			for (const k of Object.keys(prefs.daemonLabels)) candidates.add(k);
+		}
+		// Discover POSIX Unix domain sockets asynchronously (never calling blocking spawnSync lsof/ss).
+		if (process.platform !== "win32") {
+			const extraSockets = await shortTimeout(discoverPosixCandidateSockets(), 2500, "discoverPosixCandidateSockets").catch(() => []);
+			for (const sock of extraSockets) {
+				candidates.add(sock);
+			}
 		}
 		const probeResults = await Promise.all([...candidates].map((s) => this.probeSocketReadOnly(s, 1500)));
 		const byNorm = new Map<string, Record<string, unknown>>();
@@ -203,30 +276,6 @@ export class HubRpcManager {
 			const sp = String(item.socketPath);
 			const k = normalizeSocketKey(sp);
 			byNorm.set(k, { ...item, source: normalizeSocketKey(sp) === normalizeSocketKey(activeSocket) ? "active" : "discovered" });
-		}
-
-		// On non-Windows official discoverDaemons scans unix sockets; on Windows scanListeningDaemons() returns []
-		// immediately with zero sync exec, and candidates probing above covers named pipes without any child process.
-		if (process.platform !== "win32") {
-			try {
-				const psMod = await import("../../coding-agent/src/cli/daemon-ps.js");
-				const discovered = await shortTimeout(psMod.discoverDaemons(), 3000, "discoverDaemons").catch(() => []);
-				for (const d of discovered) {
-					if (d.status === "orphan-file" && !candidates.has(d.socketPath)) continue;
-					const k = normalizeSocketKey(d.socketPath);
-					const prev = byNorm.get(k) ?? {};
-					byNorm.set(k, {
-						...prev,
-						socketPath: d.socketPath,
-						...(d.pid !== undefined ? { pid: d.pid } : {}),
-						...(d.version ? { version: d.version } : {}),
-						...(d.sessionCount !== undefined ? { sessionCount: d.sessionCount } : {}),
-						source: prev.source ?? "discovered",
-					});
-				}
-			} catch {
-				// ignore optional discovery errors
-			}
 		}
 
 		const activeKey = normalizeSocketKey(activeSocket);
@@ -271,20 +320,29 @@ export class HubRpcManager {
 				throw new BridgeError("daemon_unreachable", `Daemon is not running or unreachable at ${socketPath}`);
 			}
 			// Never auto-spawn onto default Host socket (avoid hijacking host TUI default pipe); desktop or explicit pipe ok.
+			const defaultHostSocket = defaultDaemonSocketPath();
+			if (normalizeSocketKey(socketPath) === normalizeSocketKey(defaultHostSocket)) {
+				throw new BridgeError("daemon_unreachable", `Host daemon is not running at ${socketPath}`);
+			}
 			const prevArgv1 = process.argv[1];
 			const prevExecArgv = process.execArgv;
 			if (!process.env.PA_DAEMON_USE_CURRENT_ENTRY) {
-				const cliEntry = process.env.PA_DAEMON_CLI_ENTRY || process.env.PA_CLI_ENTRY;
+				const here = dirname(fileURLToPath(import.meta.url));
+				const cliEntry = process.env.PA_DAEMON_CLI_ENTRY || process.env.PA_CLI_ENTRY || resolveBundledCliEntry(here, process.env);
 				if (cliEntry) {
 					process.argv[1] = cliEntry;
 					process.execArgv = [];
 				}
 			}
 			try {
-				const launchEnv = desktopDaemonEnv(socketPath.toLowerCase().includes("prime-agent-desktop")
-					? { ...process.env, PA_DAEMON_SOCKET: socketPath }
-					: process.env);
-				if (launchEnv.PRIME_AGENT_CODING_AGENT_DIR) prepareDesktopAgentHome(launchEnv);
+				const launchEnv = daemonEnvForSocket(socketPath, process.env);
+				if (desktopAgentDirForSocket(socketPath, process.env)) {
+					prepareDesktopAgentHome(launchEnv);
+				}
+				if (process.platform !== "win32") {
+					validateUnixSocketPathLength(socketPath, process.platform);
+					ensurePrivateSocketDir(socketPath, process.platform);
+				}
 				await shortTimeout(ensureInteractiveDaemonRunning(socketPath, this.deps.getPrimaryCwd(), launchEnv), 25_000, `ensure daemon ${socketPath}`);
 			} catch (err) {
 				throw new BridgeError("daemon_unreachable", `Daemon at ${socketPath} is not running and could not be started: ${err instanceof Error ? err.message : String(err)}`);
@@ -580,7 +638,7 @@ export class HubRpcManager {
 			: "";
 		if (!outputPath) {
 			const base = basename(sessionPath).replace(/\.jsonl$/i, "");
-			outputPath = join(process.env.TEMP || process.env.TMPDIR || dirname(sessionPath), `${base}-export-${Date.now()}.${format}`);
+			outputPath = join(process.env.TEMP || process.env.TMPDIR || tmpdir() || dirname(sessionPath), `${base}-export-${Date.now()}.${format}`);
 		}
 		await fsp.mkdir(dirname(outputPath), { recursive: true });
 
@@ -787,7 +845,8 @@ export class HubRpcManager {
 		const parentSessionPath = header && typeof header.parentSession === "string"
 			? header.parentSession
 			: header && typeof header.parentSessionPath === "string" ? header.parentSessionPath : null;
-		const created = firstTimestamp ?? st.birthtime.toISOString();
+		const statCreated = st.birthtimeMs > 0 ? st.birthtime.toISOString() : st.mtime.toISOString();
+		const created = firstTimestamp ?? statCreated;
 		const modified = st.mtime.toISOString();
 		const headerCwd = header && typeof header.cwd === "string" ? header.cwd : "";
 		const daemonTokenTotal = daemonStats && isRecord(daemonStats.tokens) && typeof daemonStats.tokens.total === "number"
@@ -829,7 +888,7 @@ export class HubRpcManager {
 		const scope = params.scope === "project" ? "project" : "global";
 		const cwdParam = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
 		const resolvedCwd = cwdParam ? resolve(cwdParam) : this.deps.getPrimaryCwd();
-		const agentDir = getAgentDir();
+		const agentDir = resolveDesktopAgentDir();
 		const filePath = scope === "project" ? join(resolvedCwd, ".prime", "settings.json") : join(agentDir, "settings.json");
 
 		const { SettingsManager } = await import("../../coding-agent/src/core/settings-manager.js");
@@ -872,7 +931,7 @@ export class HubRpcManager {
 		const scope = params.scope === "project" ? "project" : "global";
 		const cwdParam = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
 		const resolvedCwd = cwdParam ? resolve(cwdParam) : this.deps.getPrimaryCwd();
-		const filePath = scope === "project" ? join(resolvedCwd, ".prime", "settings.json") : join(getAgentDir(), "settings.json");
+		const filePath = scope === "project" ? join(resolvedCwd, ".prime", "settings.json") : join(resolveDesktopAgentDir(), "settings.json");
 
 		const effectiveKey = key === "retryEnabled" ? "retry.enabled" : key;
 		await withSettingsWriteLock(async () => {

@@ -7,6 +7,12 @@ import { DaemonBridge } from "../src/daemon-bridge.ts";
 
 test("sessionOpen preserves original workspace cwd from session header, never caller primaryCwd", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pa-ws-open-"));
+	const prevSocket = process.env.PA_DAEMON_SOCKET;
+	const prevPrefs = process.env.PA_DESKTOP_PREFS_PATH;
+	process.env.PA_DAEMON_SOCKET = process.platform === "win32"
+		? "\\\\.\\pipe\\pa-ws-open-unit-test-inert"
+		: join(dir, "inert.sock");
+	process.env.PA_DESKTOP_PREFS_PATH = join(dir, "gui-desktop-prefs.json");
 	try {
 		const otherWs = join(dir, "project-alpha");
 		const currentWs = join(dir, "project-beta");
@@ -66,6 +72,8 @@ test("sessionOpen preserves original workspace cwd from session header, never ca
 		assert.equal(createCalls.length, 1);
 		assert.equal(createCalls[0].config.cwd, otherWs, "sessionOpen must send original session cwd, not caller primaryCwd");
 	} finally {
+		if (prevSocket === undefined) delete process.env.PA_DAEMON_SOCKET; else process.env.PA_DAEMON_SOCKET = prevSocket;
+		if (prevPrefs === undefined) delete process.env.PA_DESKTOP_PREFS_PATH; else process.env.PA_DESKTOP_PREFS_PATH = prevPrefs;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });

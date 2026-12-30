@@ -1,8 +1,9 @@
-//! Windows Named Pipe NDJSON JSON-RPC client for connecting to Prime Agent's TS `gui-host`.
+//! Cross-platform NDJSON JSON-RPC client for connecting to Prime Agent's TS `gui-host`.
 //!
-//! Uses overlapped (non-blocking) Named Pipe I/O with event-driven reads (256 KiB buffer,
-//! unlimited drain per wake, zero-loss unbounded event queue) so streaming deltas are never
-//! delayed by PeekNamedPipe polling or small-buffer throughput caps.
+//! - Windows: overlapped (non-blocking) Named Pipe I/O with event-driven reads (256 KiB buffer,
+//!   unlimited drain per wake, zero-loss unbounded event queue).
+//! - macOS / Linux: full-duplex `UnixStream` split into dedicated reader (256 KiB buffer) and
+//!   blocking coalescing writer threads with clean `Shutdown::Both` teardown.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,7 +21,9 @@ pub enum BridgeEvent {
     Disconnected(String),
 }
 
+#[cfg(windows)]
 struct KernelEvent(*mut core::ffi::c_void);
+#[cfg(windows)]
 impl Drop for KernelEvent {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -28,7 +31,9 @@ impl Drop for KernelEvent {
         }
     }
 }
+#[cfg(windows)]
 unsafe impl Send for KernelEvent {}
+#[cfg(windows)]
 unsafe impl Sync for KernelEvent {}
 
 /// Maximum number of bridge events returned by a single `poll_events()` call.
@@ -38,15 +43,28 @@ pub const MAX_POLL_EVENTS: usize = 500;
 
 pub struct BridgeClient {
     write_tx: mpsc::Sender<Vec<u8>>,
+    #[cfg(windows)]
     write_signal: Arc<KernelEvent>,
+    #[cfg(unix)]
+    shutdown_stream: Option<std::os::unix::net::UnixStream>,
     rx: Mutex<mpsc::Receiver<BridgeEvent>>,
     pending: Arc<Mutex<HashMap<String, mpsc::Sender<(bool, Value, Option<String>)>>>>,
     seq: AtomicU64,
     alive: Arc<AtomicBool>,
 }
 
+#[cfg(unix)]
+impl Drop for BridgeClient {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+        if let Some(ref stream) = self.shutdown_stream {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
 
 impl BridgeClient {
+    #[cfg(windows)]
     pub fn connect(pipe_name: &str) -> Result<Arc<Self>, String> {
         use std::ptr;
         use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
@@ -329,6 +347,140 @@ impl BridgeClient {
         }))
     }
 
+    #[cfg(unix)]
+    pub fn connect(pipe_name: &str) -> Result<Arc<Self>, String> {
+        use std::io::{ErrorKind, Read, Write};
+        use std::net::Shutdown;
+        use std::os::unix::net::UnixStream;
+        use std::time::{Duration, Instant};
+
+        // Match Windows WaitNamedPipeW(2000) semantics: fail immediately when no socket/listener
+        // exists (NotFound / ConnectionRefused), and retry briefly on transient backlog pressure.
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        let writer_stream = loop {
+            match UnixStream::connect(pipe_name) {
+                Ok(s) => break s,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    if Instant::now() >= deadline {
+                        return Err(format!("Failed to connect unix socket {}: {}", pipe_name, e));
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => {
+                    return Err(format!("Failed to connect unix socket {}: {}", pipe_name, e));
+                }
+            }
+        };
+
+        let mut reader_stream = writer_stream
+            .try_clone()
+            .map_err(|e| format!("clone unix socket for reader: {}", e))?;
+        let shutdown_stream = writer_stream
+            .try_clone()
+            .map_err(|e| format!("clone unix socket for shutdown: {}", e))?;
+
+        let (evt_tx, evt_rx) = mpsc::channel::<BridgeEvent>();
+        let (write_tx, write_rx) = mpsc::channel::<Vec<u8>>();
+        let pending: Arc<Mutex<HashMap<String, mpsc::Sender<(bool, Value, Option<String>)>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let pending_reader = pending.clone();
+        let alive_reader = alive.clone();
+        let evt_tx_reader = evt_tx.clone();
+        std::thread::Builder::new()
+            .name("pa-bridge-read".into())
+            .spawn(move || {
+                let mut read_buf = vec![0u8; 256 * 1024];
+                let mut framer = NdjsonLineFramer::new();
+                let reason = loop {
+                    match reader_stream.read(&mut read_buf) {
+                        Ok(0) => break "socket eof".to_string(),
+                        Ok(n) => {
+                            framer.push_bytes(&read_buf[..n]);
+                            framer.drain_available(&pending_reader, &evt_tx_reader);
+                        }
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => break format!("socket read error: {}", e),
+                    }
+                };
+                if alive_reader.swap(false, Ordering::SeqCst) {
+                    fail_all_pending(&pending_reader, &reason);
+                    let _ = evt_tx_reader.send(BridgeEvent::Disconnected(reason));
+                }
+                let _ = reader_stream.shutdown(Shutdown::Both);
+            })
+            .map_err(|e| format!("spawn unix reader thread: {}", e))?;
+
+        let pending_writer = pending.clone();
+        let alive_writer = alive.clone();
+        let mut writer_stream = writer_stream;
+        std::thread::Builder::new()
+            .name("pa-bridge-write".into())
+            .spawn(move || {
+                let mut out_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+                while let Ok(first) = write_rx.recv() {
+                    out_buf.extend_from_slice(&first);
+                    while out_buf.len() < 1024 * 1024 {
+                        match write_rx.try_recv() {
+                            Ok(more) => out_buf.extend_from_slice(&more),
+                            Err(_) => break,
+                        }
+                    }
+                    if let Err(e) = writer_stream.write_all(&out_buf).and_then(|_| writer_stream.flush()) {
+                        let reason = format!("socket write error: {}", e);
+                        if alive_writer.swap(false, Ordering::SeqCst) {
+                            fail_all_pending(&pending_writer, &reason);
+                            let _ = evt_tx.send(BridgeEvent::Disconnected(reason));
+                        }
+                        let _ = writer_stream.shutdown(Shutdown::Both);
+                        return;
+                    }
+                    out_buf.clear();
+                    if out_buf.capacity() > 4 * 1024 * 1024 {
+                        out_buf.shrink_to(64 * 1024);
+                    }
+                }
+                let _ = writer_stream.shutdown(Shutdown::Both);
+            })
+            .map_err(|e| {
+                let _ = shutdown_stream.shutdown(Shutdown::Both);
+                format!("spawn unix writer thread: {}", e)
+            })?;
+
+        Ok(Arc::new(Self {
+            write_tx,
+            shutdown_stream: Some(shutdown_stream),
+            rx: Mutex::new(evt_rx),
+            pending,
+            seq: AtomicU64::new(1),
+            alive,
+        }))
+    }
+
+    #[cfg(all(not(windows), not(unix)))]
+    pub fn connect(_pipe_name: &str) -> Result<Arc<Self>, String> {
+        Err("BridgeClient::connect is unsupported on this target".to_string())
+    }
+
+    #[cfg(test)]
+    fn new_for_channel_test(rx: mpsc::Receiver<BridgeEvent>) -> Self {
+        let (wtx, _wrx) = mpsc::channel();
+        Self {
+            write_tx: wtx,
+            #[cfg(windows)]
+            write_signal: Arc::new(KernelEvent(unsafe {
+                create_event_w_raw(std::ptr::null(), 1, 0, std::ptr::null())
+            })),
+            #[cfg(unix)]
+            shutdown_stream: None,
+            rx: Mutex::new(rx),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            seq: AtomicU64::new(1),
+            alive: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
     pub fn send_request(&self, method: &str, params: Value) -> Result<String, String> {
         let id = format!("req-{}", self.seq.fetch_add(1, Ordering::Relaxed));
         self.send_with_id(method, params, &id)?;
@@ -361,6 +513,7 @@ impl BridgeClient {
         let mut line = serde_json::to_vec(&msg).map_err(|e| e.to_string())?;
         line.push(b'\n');
         self.write_tx.send(line).map_err(|e| format!("pipe write channel closed: {}", e))?;
+        #[cfg(windows)]
         unsafe { let _ = set_event_raw(self.write_signal.0); }
         Ok(())
     }
@@ -412,53 +565,58 @@ impl BridgeClient {
 
 
 // Raw kernel32 overlapped I/O bindings (avoids requiring the `Win32_System_IO` cargo feature).
-#[repr(C)]
-struct WinOverlapped {
-    internal: usize,
-    internal_high: usize,
-    offset: u32,
-    offset_high: u32,
-    h_event: *mut core::ffi::c_void,
+#[cfg(windows)]
+mod win_io {
+    #[repr(C)]
+    pub(super) struct WinOverlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        pub(super) h_event: *mut core::ffi::c_void,
+    }
+
+    pub(super) const ERROR_IO_PENDING: u32 = 997;
+    pub(super) const ERROR_IO_INCOMPLETE: u32 = 996;
+    pub(super) const ERROR_BROKEN_PIPE: u32 = 109;
+    pub(super) const ERROR_PIPE_NOT_CONNECTED: u32 = 233;
+    pub(super) const ERROR_HANDLE_EOF: u32 = 38;
+    pub(super) const ERROR_NO_DATA: u32 = 232;
+    pub(super) const ERROR_OPERATION_ABORTED: u32 = 995;
+    pub(super) const WAIT_OBJECT_0: u32 = 0;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ReadFile(hfile: isize, lpbuffer: *mut u8, nnumberofbytestoread: u32, lpnumberofbytesread: *mut u32, lpoverlapped: *mut WinOverlapped) -> i32;
+        fn WriteFile(hfile: isize, lpbuffer: *const u8, nnumberofbytestowrite: u32, lpnumberofbyteswritten: *mut u32, lpoverlapped: *mut WinOverlapped) -> i32;
+        pub(super) fn GetOverlappedResult(hfile: isize, lpoverlapped: *const WinOverlapped, lpnumberofbytestransferred: *mut u32, bwait: i32) -> i32;
+        pub(super) fn CancelIoEx(hfile: isize, lpoverlapped: *mut WinOverlapped) -> i32;
+        fn CreateEventW(lpeventattributes: *const core::ffi::c_void, bmanualreset: i32, binitialstate: i32, lpname: *const u16) -> *mut core::ffi::c_void;
+        fn ResetEvent(hevent: *mut core::ffi::c_void) -> i32;
+        fn SetEvent(hevent: *mut core::ffi::c_void) -> i32;
+        fn WaitForMultipleObjects(ncount: u32, lphandles: *const *mut core::ffi::c_void, bwaitall: i32, dwmilliseconds: u32) -> u32;
+        fn SetNamedPipeHandleState(hnamedpipe: isize, lpmode: *const u32, lpmaxcollectioncount: *const u32, lpcollectdataTimeout: *const u32) -> i32;
+        fn WaitForSingleObject(hhandle: *mut core::ffi::c_void, dwmilliseconds: u32) -> u32;
+        fn GetLastError() -> u32;
+    }
+
+    pub(super) unsafe fn read_file_raw(h: isize, buf: *mut u8, len: u32, n: *mut u32, ov: *mut WinOverlapped) -> i32 { ReadFile(h, buf, len, n, ov) }
+    pub(super) unsafe fn write_file_raw(h: isize, buf: *const u8, len: u32, n: *mut u32, ov: *mut WinOverlapped) -> i32 { WriteFile(h, buf, len, n, ov) }
+    pub(super) unsafe fn get_overlapped_result_raw(h: isize, ov: *const WinOverlapped, n: *mut u32, wait: i32) -> i32 { GetOverlappedResult(h, ov, n, wait) }
+    pub(super) unsafe fn cancel_io_ex_raw(h: isize, ov: *mut WinOverlapped) -> i32 { CancelIoEx(h, ov) }
+    pub(super) unsafe fn create_event_w_raw(a: *const core::ffi::c_void, manual: i32, init: i32, name: *const u16) -> *mut core::ffi::c_void { CreateEventW(a, manual, init, name) }
+    pub(super) unsafe fn reset_event_raw(ev: *mut core::ffi::c_void) -> i32 { ResetEvent(ev) }
+    pub(super) unsafe fn set_named_pipe_handle_state_raw(h: isize, mode: *const u32, maxc: *const u32, timeout: *const u32) -> i32 { SetNamedPipeHandleState(h, mode, maxc, timeout) }
+    pub(super) unsafe fn wait_for_single_object_raw(h: *mut core::ffi::c_void, ms: u32) -> u32 { WaitForSingleObject(h, ms) }
+    pub(super) unsafe fn set_event_raw(ev: *mut core::ffi::c_void) -> i32 { SetEvent(ev) }
+    pub(super) unsafe fn wait_for_multiple_objects_raw(n: u32, hs: *const *mut core::ffi::c_void, all: i32, ms: u32) -> u32 { WaitForMultipleObjects(n, hs, all, ms) }
+    pub(super) unsafe fn get_last_error_raw() -> u32 { GetLastError() }
+    #[link(name = "kernel32")]
+    extern "system" { #[link_name = "CloseHandle"] fn close_handle_ffi(h: isize) -> i32; }
+    pub(super) unsafe fn close_handle_raw(h: isize) -> i32 { close_handle_ffi(h) }
 }
-
-const ERROR_IO_PENDING: u32 = 997;
-const ERROR_IO_INCOMPLETE: u32 = 996;
-const ERROR_BROKEN_PIPE: u32 = 109;
-const ERROR_PIPE_NOT_CONNECTED: u32 = 233;
-const ERROR_HANDLE_EOF: u32 = 38;
-const ERROR_NO_DATA: u32 = 232;
-const ERROR_OPERATION_ABORTED: u32 = 995;
-const WAIT_OBJECT_0: u32 = 0;
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn ReadFile(hfile: isize, lpbuffer: *mut u8, nnumberofbytestoread: u32, lpnumberofbytesread: *mut u32, lpoverlapped: *mut WinOverlapped) -> i32;
-    fn WriteFile(hfile: isize, lpbuffer: *const u8, nnumberofbytestowrite: u32, lpnumberofbyteswritten: *mut u32, lpoverlapped: *mut WinOverlapped) -> i32;
-    fn GetOverlappedResult(hfile: isize, lpoverlapped: *const WinOverlapped, lpnumberofbytestransferred: *mut u32, bwait: i32) -> i32;
-    fn CancelIoEx(hfile: isize, lpoverlapped: *mut WinOverlapped) -> i32;
-    fn CreateEventW(lpeventattributes: *const core::ffi::c_void, bmanualreset: i32, binitialstate: i32, lpname: *const u16) -> *mut core::ffi::c_void;
-    fn ResetEvent(hevent: *mut core::ffi::c_void) -> i32;
-    fn SetEvent(hevent: *mut core::ffi::c_void) -> i32;
-    fn WaitForMultipleObjects(ncount: u32, lphandles: *const *mut core::ffi::c_void, bwaitall: i32, dwmilliseconds: u32) -> u32;
-    fn SetNamedPipeHandleState(hnamedpipe: isize, lpmode: *const u32, lpmaxcollectioncount: *const u32, lpcollectdataTimeout: *const u32) -> i32;
-    fn WaitForSingleObject(hhandle: *mut core::ffi::c_void, dwmilliseconds: u32) -> u32;
-    fn GetLastError() -> u32;
-}
-
-unsafe fn read_file_raw(h: isize, buf: *mut u8, len: u32, n: *mut u32, ov: *mut WinOverlapped) -> i32 { ReadFile(h, buf, len, n, ov) }
-unsafe fn write_file_raw(h: isize, buf: *const u8, len: u32, n: *mut u32, ov: *mut WinOverlapped) -> i32 { WriteFile(h, buf, len, n, ov) }
-unsafe fn get_overlapped_result_raw(h: isize, ov: *const WinOverlapped, n: *mut u32, wait: i32) -> i32 { GetOverlappedResult(h, ov, n, wait) }
-unsafe fn cancel_io_ex_raw(h: isize, ov: *mut WinOverlapped) -> i32 { CancelIoEx(h, ov) }
-unsafe fn create_event_w_raw(a: *const core::ffi::c_void, manual: i32, init: i32, name: *const u16) -> *mut core::ffi::c_void { CreateEventW(a, manual, init, name) }
-unsafe fn reset_event_raw(ev: *mut core::ffi::c_void) -> i32 { ResetEvent(ev) }
-unsafe fn set_named_pipe_handle_state_raw(h: isize, mode: *const u32, maxc: *const u32, timeout: *const u32) -> i32 { SetNamedPipeHandleState(h, mode, maxc, timeout) }
-unsafe fn wait_for_single_object_raw(h: *mut core::ffi::c_void, ms: u32) -> u32 { WaitForSingleObject(h, ms) }
-unsafe fn set_event_raw(ev: *mut core::ffi::c_void) -> i32 { SetEvent(ev) }
-unsafe fn wait_for_multiple_objects_raw(n: u32, hs: *const *mut core::ffi::c_void, all: i32, ms: u32) -> u32 { WaitForMultipleObjects(n, hs, all, ms) }
-unsafe fn get_last_error_raw() -> u32 { GetLastError() }
-#[link(name = "kernel32")]
-extern "system" { #[link_name = "CloseHandle"] fn close_handle_ffi(h: isize) -> i32; }
-unsafe fn close_handle_raw(h: isize) -> i32 { close_handle_ffi(h) }
+#[cfg(windows)]
+use win_io::*;
 
 /// Amortized O(1)-per-byte NDJSON framer with two independent cursors:
 /// - `line_start`: byte index of the start of the current (possibly incomplete) line.
@@ -709,37 +867,14 @@ mod tests {
 
     #[test]
     fn pipe_client_streams_high_volume_events_without_backpressure_stall() {
-        use std::io::Write;
-        use std::os::windows::io::FromRawHandle;
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn CreateNamedPipeW(name: *const u16, open_mode: u32, pipe_mode: u32, max_inst: u32, out_buf: u32, in_buf: u32, default_timeout: u32, sa: *const core::ffi::c_void) -> isize;
-            fn ConnectNamedPipe(h: isize, overlapped: *const core::ffi::c_void) -> i32;
-        }
-        let (raw, pipe_path) = {
-            let mut found = (0isize, String::new());
-            for _ in 0..10u32 {
-                static BC_PIPE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-                let seq = BC_PIPE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let path = format!(r"\\.\pipe\pa-bc-test-{}-{}", std::process::id(), seq + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as u64);
-                let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-                let h = unsafe { CreateNamedPipeW(wide.as_ptr(), 0x00000003, 0, 1, 4 * 1024 * 1024, 4 * 1024 * 1024, 0, std::ptr::null()) };
-                if h > 0 { found = (h, path); break; }
-            }
-            found
-        };
-        assert!(raw > 0, "CreateNamedPipeW failed");
-        let p2 = pipe_path.clone();
-        let client_thread = std::thread::spawn(move || BridgeClient::connect(&p2));
-        assert_ne!(unsafe { ConnectNamedPipe(raw, std::ptr::null()) }, 0, "ConnectNamedPipe failed");
-        let client = client_thread.join().unwrap().expect("BridgeClient::connect ok");
-        let mut server = unsafe { std::fs::File::from_raw_handle(raw as *mut std::ffi::c_void) };
+        let (client, mut server) =
+            crate::ipc::test_server::TestIpcServer::connect_pair_with_buf_size("bc", 4 * 1024 * 1024);
 
         let n_events = 5000usize;
         let writer = std::thread::spawn(move || {
             for i in 0..n_events {
                 let line = format!("{{\"event\":\"session.event\",\"sessionId\":\"child\",\"data\":{{\"i\":{},\"delta\":\"token-chunk-xxxxxxxxxxxxxxxxxxxxxxxx\"}}}}\n", i);
-                server.write_all(line.as_bytes()).expect("server pipe write");
+                server.write_all(line.as_bytes()).expect("server ipc write");
             }
         });
         let start = std::time::Instant::now();
@@ -756,6 +891,45 @@ mod tests {
         assert_eq!(seen.len(), n_events, "all 5000 events delivered promptly without loss");
         assert_eq!(seen[0], 0);
         assert_eq!(*seen.last().unwrap(), (n_events - 1) as u64);
+    }
+
+    #[test]
+    fn bridge_client_rpc_roundtrip_and_disconnect_wakes_pending_callers() {
+        let (client, mut server) = crate::ipc::test_server::TestIpcServer::connect_pair("bc-rpc");
+        assert!(client.is_connected());
+
+        let (req_id, resp_rx) = client
+            .send_request_with_channel("ping", json!({ "n": 42 }))
+            .expect("send_request_with_channel ok");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut got_req = None;
+        while std::time::Instant::now() < deadline {
+            for r in server.try_read_json_lines() {
+                if r.get("id").and_then(Value::as_str) == Some(req_id.as_str()) {
+                    got_req = Some(r);
+                    break;
+                }
+            }
+            if got_req.is_some() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let req = got_req.expect("server received ping request");
+        assert_eq!(req.get("method").and_then(Value::as_str), Some("ping"));
+        server.send_response(&req_id, true, json!({ "pong": 42 }), None).expect("send response");
+
+        let (ok, val, err) = resp_rx.recv_timeout(std::time::Duration::from_secs(2)).expect("response arrived");
+        assert!(ok && err.is_none());
+        assert_eq!(val.get("pong").and_then(Value::as_u64), Some(42));
+
+        // Queue another RPC, then force server disconnect: pending caller must wake immediately with ok=false.
+        let (_req2, rx2) = client
+            .send_request_with_channel("slow.op", json!({}))
+            .expect("send second rpc");
+        server.disconnect();
+        let (ok2, _val2, err2) = rx2.recv_timeout(std::time::Duration::from_secs(2)).expect("pending woken on disconnect");
+        assert!(!ok2);
+        assert!(err2.is_some());
     }
 }
 
@@ -878,15 +1052,7 @@ mod infra_stress_tests {
                 data: json!({ "i": i }),
             }).unwrap();
         }
-        let (wtx, _wrx) = mpsc::channel();
-        let client = BridgeClient {
-            write_tx: wtx,
-            write_signal: Arc::new(KernelEvent(unsafe { create_event_w_raw(std::ptr::null(), 1, 0, std::ptr::null()) })),
-            rx: Mutex::new(rx),
-            pending: Arc::new(Mutex::new(HashMap::new())),
-            seq: AtomicU64::new(1),
-            alive: Arc::new(AtomicBool::new(true)),
-        };
+        let client = BridgeClient::new_for_channel_test(rx);
         let mut all = Vec::new();
         for _ in 0..4 {
             let batch = client.poll_events();

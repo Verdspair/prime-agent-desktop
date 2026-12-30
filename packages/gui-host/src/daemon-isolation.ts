@@ -1,17 +1,41 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { join, posix as posixPath, resolve, win32 as win32Path } from "node:path";
+import { kernelVenvPython } from "../../coding-agent/src/core/kernel/bootstrap.js";
+import {
+	getCurrentUid,
+	isDesktopDaemonMode,
+	isDesktopDaemonSocket,
+	normalizeSocketKey,
+	resolveDesktopHomeDir,
+} from "./desktop-paths.js";
+
+export interface DesktopIsolationOptions {
+	platform?: NodeJS.Platform;
+	homeDir?: string;
+	existsFn?: (p: string) => boolean;
+	uid?: number;
+}
+
+function pathFor(platform: NodeJS.Platform): typeof win32Path | typeof posixPath {
+	return platform === "win32" ? win32Path : posixPath;
+}
 
 /**
  * Resolve the isolated agent home for the desktop daemon, if desktop isolation is active.
  * Returns "" when running against a non-desktop daemon so callers can fall back to defaults.
  */
-export function resolveDesktopAgentDir(env: NodeJS.ProcessEnv = process.env): string {
+export function resolveDesktopAgentDir(
+	env: NodeJS.ProcessEnv = process.env,
+	options?: DesktopIsolationOptions,
+): string {
 	const explicit = env.PA_DESKTOP_AGENT_DIR?.trim();
 	if (explicit) return explicit;
-	const socket = env.PA_DAEMON_SOCKET ?? "";
-	if (socket.toLowerCase().includes("prime-agent-desktop") || env.PA_DESKTOP_MODE === "1") {
-		return join(homedir(), ".local", "share", "prime-agent-desktop", "agent-home");
+	const platform = options?.platform ?? process.platform;
+	const uid = options?.uid ?? getCurrentUid();
+	if (isDesktopDaemonMode(env, platform, uid)) {
+		const p = pathFor(platform);
+		return p.join(resolveDesktopHomeDir(platform, env, options?.homeDir, options?.existsFn), "agent-home");
 	}
 	return "";
 }
@@ -21,20 +45,57 @@ export function resolveDesktopAgentDir(env: NodeJS.ProcessEnv = process.env): st
  * Only returns a non-empty path when the target socket itself is a desktop daemon socket
  * (or matches the bridge's configured desktop socket in desktop mode).
  */
-export function desktopAgentDirForSocket(socketPath: string | undefined, env: NodeJS.ProcessEnv = process.env): string {
-	if (typeof socketPath === "string" && socketPath.toLowerCase().includes("prime-agent-desktop")) {
-		return resolveDesktopAgentDir({ ...env, PA_DAEMON_SOCKET: socketPath });
+export function desktopAgentDirForSocket(
+	socketPath: string | undefined,
+	env: NodeJS.ProcessEnv = process.env,
+	options?: DesktopIsolationOptions,
+): string {
+	const platform = options?.platform ?? process.platform;
+	const uid = options?.uid ?? getCurrentUid();
+	if (isDesktopDaemonSocket(socketPath, platform, env, uid)) {
+		return resolveDesktopAgentDir({ ...env, PA_DAEMON_SOCKET: socketPath }, options);
 	}
-	if (socketPath && env.PA_DAEMON_SOCKET && socketPath.trim().toLowerCase() === env.PA_DAEMON_SOCKET.trim().toLowerCase()) {
-		return resolveDesktopAgentDir(env);
+	if (
+		socketPath &&
+		env.PA_DAEMON_SOCKET &&
+		normalizeSocketKey(socketPath, platform) === normalizeSocketKey(env.PA_DAEMON_SOCKET, platform)
+	) {
+		return resolveDesktopAgentDir(env, options);
 	}
 	return "";
 }
 
 /** Sessions directory under the desktop agent home, or "" outside desktop isolation mode. */
-export function resolveDesktopSessionDir(env: NodeJS.ProcessEnv = process.env): string {
-	const agentDir = resolveDesktopAgentDir(env);
-	return agentDir ? join(agentDir, "sessions") : "";
+export function resolveDesktopSessionDir(
+	env: NodeJS.ProcessEnv = process.env,
+	options?: DesktopIsolationOptions,
+): string {
+	const agentDir = resolveDesktopAgentDir(env, options);
+	if (!agentDir) return "";
+	const explicitSession = env.PA_DESKTOP_SESSION_DIR?.trim();
+	if (explicitSession) return explicitSession;
+	const platform = options?.platform ?? process.platform;
+	return pathFor(platform).join(agentDir, "sessions");
+}
+
+function resolveDesktopVenvPython(
+	desktopVenv: string,
+	platform: NodeJS.Platform,
+	existsFn: (p: string) => boolean,
+): string | undefined {
+	if (platform === "win32") {
+		const py = platform === process.platform
+			? kernelVenvPython(desktopVenv, platform)
+			: win32Path.join(desktopVenv, "Scripts", "python.exe");
+		return existsFn(py) ? py : undefined;
+	}
+	const primary = platform === process.platform
+		? kernelVenvPython(desktopVenv, platform)
+		: posixPath.join(desktopVenv, "bin", "python");
+	if (existsFn(primary)) return primary;
+	const py3 = posixPath.join(desktopVenv, "bin", "python3");
+	if (existsFn(py3)) return py3;
+	return undefined;
 }
 
 /**
@@ -42,25 +103,107 @@ export function resolveDesktopSessionDir(env: NodeJS.ProcessEnv = process.env): 
  * store settings/models/auth and session transcripts under the isolated desktop agent home.
  * Never deletes or moves host session files.
  */
-export function desktopDaemonEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function desktopDaemonEnv(
+	baseEnv: NodeJS.ProcessEnv,
+	options?: DesktopIsolationOptions,
+): NodeJS.ProcessEnv {
+	const platform = options?.platform ?? process.platform;
+	const existsFn = options?.existsFn ?? existsSync;
+	const p = pathFor(platform);
 	const env: NodeJS.ProcessEnv = { ...baseEnv };
-	const agentDir = resolveDesktopAgentDir(baseEnv);
+	const agentDir = resolveDesktopAgentDir(baseEnv, options);
 	if (!agentDir) return env;
+
+	const desktopRoot = resolveDesktopHomeDir(platform, baseEnv, options?.homeDir, existsFn);
 	env.PRIME_AGENT_CODING_AGENT_DIR = agentDir;
-	env.PRIME_AGENT_SESSION_DIR = join(agentDir, "sessions");
+	env.PRIME_AGENT_SESSION_DIR = baseEnv.PA_DESKTOP_SESSION_DIR?.trim() || p.join(agentDir, "sessions");
 	env.PA_DESKTOP_AGENT_DIR = agentDir;
+	env.PA_DESKTOP_HOME = desktopRoot;
 
 	// Never let the desktop daemon share/bootstrap the host CLI's kernel-venv: both daemons
 	// ship slightly different `prime-agent-runtime` hashes and would otherwise race to wipe
 	// `kernel-venv` (unlink python.exe -> EPERM when any kernel process is running).
-	const desktopRoot = join(homedir(), ".local", "share", "prime-agent-desktop");
-	const desktopVenv = baseEnv.PRIME_AGENT_KERNEL_VENV && baseEnv.PRIME_AGENT_KERNEL_VENV.toLowerCase().includes("prime-agent-desktop")
-		? baseEnv.PRIME_AGENT_KERNEL_VENV
-		: join(desktopRoot, "kernel-venv");
-	const desktopPy = join(desktopVenv, "Scripts", "python.exe");
-	if (existsSync(desktopPy)) {
-		env.PRIME_AGENT_KERNEL_VENV = desktopVenv;
+	// Always export PRIME_AGENT_KERNEL_VENV so first-run bootstrap targets the desktop venv,
+	// and only set PRIME_AGENT_KERNEL_PYTHON when the venv executable already exists.
+	const existingVenv = baseEnv.PRIME_AGENT_KERNEL_VENV?.trim();
+	const keepExistingVenv = Boolean(
+		existingVenv &&
+		(existingVenv.toLowerCase().includes("prime-agent-desktop") || isPathInside(existingVenv, desktopRoot, platform)),
+	);
+	const desktopVenv = keepExistingVenv ? existingVenv! : p.join(desktopRoot, "kernel-venv");
+	env.PRIME_AGENT_KERNEL_VENV = desktopVenv;
+
+	const desktopPy = resolveDesktopVenvPython(desktopVenv, platform, existsFn);
+	if (desktopPy) {
 		env.PRIME_AGENT_KERNEL_PYTHON = desktopPy;
+	} else {
+		delete env.PRIME_AGENT_KERNEL_PYTHON;
+	}
+	return env;
+}
+
+const DESKTOP_CONTROL_ENV_KEYS = [
+	"PA_DESKTOP_MODE",
+	"PA_DESKTOP_HOME",
+	"PA_DESKTOP_RUNTIME_DIR",
+	"PA_DESKTOP_AGENT_DIR",
+	"PA_DESKTOP_SESSION_DIR",
+	"PA_DESKTOP_PREFS_PATH",
+] as const;
+
+const DESKTOP_SCOPED_PRIME_KEYS = [
+	"PRIME_AGENT_CODING_AGENT_DIR",
+	"PRIME_AGENT_SESSION_DIR",
+	"PRIME_AGENT_KERNEL_VENV",
+	"PRIME_AGENT_KERNEL_PYTHON",
+] as const;
+
+/**
+ * Compute the daemon launch/worker environment for a specific target socket.
+ * - For desktop sockets: applies full desktop isolation (`desktopDaemonEnv`).
+ * - For non-desktop (Host) sockets: strips desktop-only env vars so desktop mode never leaks
+ *   `PRIME_AGENT_CODING_AGENT_DIR`, `PRIME_AGENT_SESSION_DIR`, or `PRIME_AGENT_KERNEL_*` into Host.
+ */
+export function daemonEnvForSocket(
+	socketPath: string | undefined,
+	baseEnv: NodeJS.ProcessEnv = process.env,
+	options?: DesktopIsolationOptions,
+): NodeJS.ProcessEnv {
+	const platform = options?.platform ?? process.platform;
+	const existsFn = options?.existsFn ?? existsSync;
+	const uid = options?.uid ?? getCurrentUid();
+
+	if (desktopAgentDirForSocket(socketPath, baseEnv, options)) {
+		return desktopDaemonEnv(
+			socketPath ? { ...baseEnv, PA_DAEMON_SOCKET: socketPath } : baseEnv,
+			options,
+		);
+	}
+
+	const env: NodeJS.ProcessEnv = { ...baseEnv };
+	const desktopRoot = resolveDesktopHomeDir(platform, baseEnv, options?.homeDir, existsFn);
+	const desktopAgent = resolveDesktopAgentDir(baseEnv, options);
+	const wasDesktopMode = isDesktopDaemonMode(baseEnv, platform, uid) || Boolean(baseEnv.PA_DESKTOP_AGENT_DIR?.trim());
+
+	for (const key of DESKTOP_CONTROL_ENV_KEYS) {
+		delete env[key];
+	}
+	if (socketPath) {
+		env.PA_DAEMON_SOCKET = socketPath;
+	} else if (isDesktopDaemonSocket(env.PA_DAEMON_SOCKET, platform, baseEnv, uid)) {
+		delete env.PA_DAEMON_SOCKET;
+	}
+
+	for (const key of DESKTOP_SCOPED_PRIME_KEYS) {
+		const val = env[key];
+		if (!val) continue;
+		const pointsIntoDesktop =
+			val.toLowerCase().includes("prime-agent-desktop") ||
+			isPathInside(val, desktopRoot, platform) ||
+			(desktopAgent ? isPathInside(val, desktopAgent, platform) : false);
+		if (wasDesktopMode || pointsIntoDesktop) {
+			delete env[key];
+		}
 	}
 	return env;
 }
@@ -69,6 +212,7 @@ export function desktopDaemonEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv 
  * Create the desktop agent-home (and its empty sessions/ directory) on first start and seed
  * non-session config templates (models.json, auth.json, settings.json) from the host agent home.
  * Never copies or modifies the host sessions/ directory. Existing desktop files are never overwritten.
+ * On POSIX, enforces `0o700` on `agent-home` / `sessions` and `0o600` on copied config/secret files.
  */
 export function prepareDesktopAgentHome(
 	env: NodeJS.ProcessEnv = process.env,
@@ -76,8 +220,14 @@ export function prepareDesktopAgentHome(
 ): string {
 	const agentDir = resolveDesktopAgentDir(env);
 	if (!agentDir) return "";
-	mkdirSync(agentDir, { recursive: true });
-	mkdirSync(join(agentDir, "sessions"), { recursive: true });
+	const isPosix = process.platform !== "win32";
+	const sessionsDir = join(agentDir, "sessions");
+	mkdirSync(agentDir, { recursive: true, ...(isPosix ? { mode: 0o700 } : {}) });
+	mkdirSync(sessionsDir, { recursive: true, ...(isPosix ? { mode: 0o700 } : {}) });
+	if (isPosix) {
+		try { chmodSync(agentDir, 0o700); } catch { /* ignore */ }
+		try { chmodSync(sessionsDir, 0o700); } catch { /* ignore */ }
+	}
 	for (const fileName of ["models.json", "auth.json", "settings.json"] as const) {
 		const dest = join(agentDir, fileName);
 		if (existsSync(dest)) continue;
@@ -89,11 +239,20 @@ export function prepareDesktopAgentHome(
 				const parsed = JSON.parse(readFileSync(source, "utf8")) as Record<string, unknown>;
 				if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
 					delete parsed.sessionDir;
-					writeFileSync(dest, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+					writeFileSync(dest, `${JSON.stringify(parsed, null, 2)}\n`, {
+						encoding: "utf8",
+						...(isPosix ? { mode: 0o600 } : {}),
+					});
+					if (isPosix) {
+						try { chmodSync(dest, 0o600); } catch { /* ignore */ }
+					}
 					continue;
 				}
 			}
 			copyFileSync(source, dest);
+			if (isPosix) {
+				try { chmodSync(dest, 0o600); } catch { /* ignore */ }
+			}
 		} catch {
 			// Best-effort template seeding: daemon startup still works with defaults.
 		}
@@ -101,18 +260,58 @@ export function prepareDesktopAgentHome(
 	return agentDir;
 }
 
+export const seedDesktopAgentHome = prepareDesktopAgentHome;
+
 function isNonEmptyString(value: unknown): value is string {
 	return typeof value === "string" && value.trim().length > 0;
 }
 
-function canonicalForCompare(filePath: string): string {
-	const resolved = resolve(filePath);
-	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+/**
+ * Resolve symlinks via `realpathSync` with a graceful ancestor fallback for non-existent paths,
+ * so macOS `/var` -> `/private/var` and `/tmp` -> `/private/tmp` compare consistently even
+ * for paths that do not exist yet.
+ */
+export function resolveRealPathWithFallback(
+	filePath: string,
+	platform: NodeJS.Platform = process.platform,
+): string {
+	const p = pathFor(platform);
+	const abs = platform === process.platform || p.isAbsolute(filePath)
+		? p.resolve(filePath)
+		: p.normalize(filePath);
+	if (platform !== process.platform) {
+		return abs;
+	}
+	const tail: string[] = [];
+	let cur = abs;
+	while (true) {
+		try {
+			const real = realpathSync.native ? realpathSync.native(cur) : realpathSync(cur);
+			return tail.length > 0 ? p.join(real, ...tail.reverse()) : real;
+		} catch {
+			const parent = p.dirname(cur);
+			if (parent === cur) return abs;
+			tail.push(p.basename(cur));
+			cur = parent;
+		}
+	}
 }
 
-function isPathInside(childPath: string, parentDir: string): boolean {
-	const rel = relative(resolve(parentDir), resolve(childPath));
-	return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+function canonicalForCompare(filePath: string, platform: NodeJS.Platform = process.platform): string {
+	const resolved = resolveRealPathWithFallback(filePath, platform);
+	return platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+export function isPathInside(
+	candidate: string,
+	root: string,
+	platform: NodeJS.Platform = process.platform,
+): boolean {
+	const p = pathFor(platform);
+	const normRoot = canonicalForCompare(root, platform);
+	const normCandidate = canonicalForCompare(candidate, platform);
+	const rel = p.relative(normRoot, normCandidate);
+	return rel === "" || (rel !== ".." && !rel.startsWith(`..${p.sep}`) && !p.isAbsolute(rel));
 }
 
 function looksLikePath(value: string): boolean {

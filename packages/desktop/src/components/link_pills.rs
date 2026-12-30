@@ -514,23 +514,51 @@ fn truncate_middle_chars(s: &str, max_chars: usize) -> String {
     format!("{}...{}", head, tail)
 }
 
+fn is_windows_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || b[2] == b'/' || b[2] == b'\\')
+}
+
 pub(crate) fn file_url_to_local_path(url: &str) -> String {
     let rest = strip_prefix_ci(url, "file://").unwrap_or(url);
-    // Strip optional localhost host (`file://localhost/C:/...`).
-    let path_part = if let Some(after_local) = strip_prefix_ci(rest, "localhost/") {
-        after_local
-    } else {
-        rest
-    };
-    let mut s = path_part.replace('/', "\\");
-    // Strip leading backslash of `/C:\...` drive form.
-    if s.len() >= 3 {
-        let b = s.as_bytes();
-        if b[0] == b'\\' && b[1].is_ascii_alphabetic() && b[2] == b':' {
-            s = s[1..].to_string();
+    // Handle `file://localhost/...` while preserving the leading `/` for POSIX paths.
+    if let Some(after_local) = strip_prefix_ci(rest, "localhost/") {
+        let decoded = percent_decode_str(&format!("/{}", after_local));
+        if is_windows_drive_prefix(&decoded[1..]) {
+            return decoded[1..].replace('/', "\\");
+        }
+        return decoded;
+    }
+    // 4-slash UNC form (`file:////server/share/...`).
+    if let Some(after_unc) = rest.strip_prefix("//") {
+        if !after_unc.is_empty() && !after_unc.starts_with('/') {
+            let decoded = percent_decode_str(after_unc);
+            return format!(r"\\{}", decoded.replace('/', "\\"));
         }
     }
-    percent_decode_str(&s)
+    // Standard local path (`file:///C:/...` or POSIX `file:///Users/...`).
+    if rest.starts_with('/') {
+        let decoded = percent_decode_str(rest);
+        if decoded.starts_with('/') && is_windows_drive_prefix(&decoded[1..]) {
+            return decoded[1..].replace('/', "\\");
+        }
+        return decoded;
+    }
+    // Non-empty authority: bare Windows drive (`file://C:/...`) or UNC (`file://server/share/...`).
+    let decoded = percent_decode_str(rest);
+    if is_windows_drive_prefix(&decoded) {
+        return decoded.replace('/', "\\");
+    }
+    if !decoded.is_empty() && !decoded.eq_ignore_ascii_case("localhost") {
+        return format!(r"\\{}", decoded.replace('/', "\\"));
+    }
+    if decoded.eq_ignore_ascii_case("localhost") {
+        return "/".to_string();
+    }
+    decoded
 }
 
 fn percent_decode_str(s: &str) -> String {
@@ -833,80 +861,23 @@ fn open_action_throttled(action: &LinkOpenAction) -> bool {
 }
 
 fn execute_link_open(action: &LinkOpenAction) {
-    match action {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match action {
         LinkOpenAction::OpenUrl(url) => {
             if !is_supported_link_url(url) {
                 return;
             }
-            open_os_target(url, false);
+            let _ = crate::platform::open_url(url);
         }
         LinkOpenAction::OpenLocalPath(p) => {
-            let s = p.to_string_lossy().to_string();
-            open_os_target(&s, false);
+            let _ = crate::platform::open_file(p);
         }
         LinkOpenAction::RevealLocalPath(p) => {
-            let s = p.to_string_lossy().to_string();
-            open_os_target(&s, true);
+            let is_dir = p.is_dir()
+                || p.to_string_lossy().ends_with('\\')
+                || p.to_string_lossy().ends_with('/');
+            let _ = crate::platform::reveal_in_file_manager(p, is_dir);
         }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn open_os_target(target: &str, reveal: bool) {
-    use std::os::windows::ffi::OsStrExt;
-
-    #[link(name = "shell32")]
-    unsafe extern "system" {
-        fn ShellExecuteW(
-            hwnd: *mut std::ffi::c_void,
-            lp_operation: *const u16,
-            lp_file: *const u16,
-            lp_parameters: *const u16,
-            lp_directory: *const u16,
-            n_show_cmd: i32,
-        ) -> *mut std::ffi::c_void;
-    }
-
-    let to_wide = |s: &str| -> Vec<u16> {
-        std::ffi::OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    };
-
-    if reveal && !target.starts_with("http") && !target.starts_with("mailto:") {
-        // Use Explorer `/select,<path>` passed as a single argv element (no cmd shell).
-        let sel_arg = format!("/select,{}", target);
-        let _ = std::process::Command::new("explorer.exe").arg(sel_arg).spawn();
-        return;
-    }
-
-    let verb = to_wide("open");
-    let file_w = to_wide(target);
-    unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file_w.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1, // SW_SHOWNORMAL
-        );
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn open_os_target(target: &str, reveal: bool) {
-    let mut cmd = std::process::Command::new("open");
-    if reveal && !target.starts_with("http") && !target.starts_with("mailto:") {
-        cmd.arg("-R");
-    }
-    let _ = cmd.arg(target).spawn();
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-fn open_os_target(target: &str, _reveal: bool) {
-    let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }));
 }
 
 // ---------------------------------------------------------------------------

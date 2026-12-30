@@ -650,159 +650,79 @@ fn agent_gui_list_agents_and_focus_agent_route_to_correct_session(cx: &mut TestA
 
 struct FakeBridgeServer {
     ctrl: std::sync::Arc<BridgeController>,
-    child: std::process::Child,
-    stdin: std::process::ChildStdin,
+    push_tx: std::sync::mpsc::Sender<Value>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
     #[allow(dead_code)]
     reqs_rx: std::sync::mpsc::Receiver<Value>,
 }
 
 impl Drop for FakeBridgeServer {
     fn drop(&mut self) {
-        use std::io::Write;
-        let _ = writeln!(self.stdin, "QUIT");
-        let _ = self.stdin.flush();
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut c) = self.ctrl.client.lock() {
             *c = None;
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
     }
 }
 
 impl FakeBridgeServer {
     fn start(sessions: Value, histories: Value) -> Self {
-        use std::io::{BufRead, BufReader};
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let pipe_name = format!(r"\\.\pipe\pa_qa_ss_{}_{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed));
-
-        let py_script = r#"
-import ctypes, json, sys, threading, time
-pipe_name = sys.argv[1]
-sessions_state = json.loads(sys.argv[2])
-histories = json.loads(sys.argv[3])
-k32 = ctypes.windll.kernel32
-k32.CreateNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
-k32.CreateNamedPipeW.restype = ctypes.c_void_p
-h = k32.CreateNamedPipeW(pipe_name, 3, 0, 1, 65536, 65536, 0, None)
-sys.stdout.write("READY\n"); sys.stdout.flush()
-k32.ConnectNamedPipe(ctypes.c_void_p(h), None)
-wlock = threading.Lock()
-
-def write_obj(obj):
-    data = (json.dumps(obj) + "\n").encode("utf-8")
-    with wlock:
-        written = ctypes.c_ulong(0)
-        k32.WriteFile(ctypes.c_void_p(h), data, len(data), ctypes.byref(written), None)
-
-stop = False
-def stdin_loop():
-    global sessions_state, histories, stop
-    for line in sys.stdin:
-        line = line.strip()
-        if not line: continue
-        if line == "QUIT":
-            stop = True
-            break
-        if line.startswith("SESSIONS "):
-            sessions_state = json.loads(line[len("SESSIONS "):])
-        elif line.startswith("HISTORY "):
-            pair = json.loads(line[len("HISTORY "):])
-            histories[pair[0]] = pair[1]
-        elif line.startswith("PUSH "):
-            write_obj(json.loads(line[len("PUSH "):]))
-
-t = threading.Thread(target=stdin_loop, daemon=True)
-t.start()
-
-buf = ctypes.create_string_buffer(65536)
-line_buf = b""
-while not stop:
-    avail = ctypes.c_ulong(0)
-    ok = k32.PeekNamedPipe(ctypes.c_void_p(h), None, 0, None, ctypes.byref(avail), None)
-    if not ok:
-        break
-    if avail.value > 0:
-        read = ctypes.c_ulong(0)
-        ok = k32.ReadFile(ctypes.c_void_p(h), buf, 65536, ctypes.byref(read), None)
-        if not ok or read.value == 0:
-            break
-        line_buf += buf.raw[:read.value]
-        while b"\n" in line_buf:
-            raw, line_buf = line_buf.split(b"\n", 1)
-            raw = raw.strip()
-            if not raw: continue
-            try:
-                req = json.loads(raw.decode("utf-8"))
-            except Exception:
-                continue
-            rid = req.get("id")
-            method = req.get("method")
-            params = req.get("params") or {}
-            sys.stdout.write("REQ " + json.dumps({"id": rid, "method": method, "params": params}) + "\n")
-            sys.stdout.flush()
-            if method == "sessions.list":
-                write_obj({"id": rid, "ok": True, "result": dict(sessions_state)})
-            elif method == "session.history":
-                sid = params.get("sessionId", "")
-                res = histories.get(sid, {"messages": [], "activeSessionId": sid})
-                write_obj({"id": rid, "ok": True, "result": res})
-            else:
-                write_obj({"id": rid, "ok": True, "result": {"ok": True}})
-    else:
-        time.sleep(0.003)
-try:
-    k32.DisconnectNamedPipe(ctypes.c_void_p(h))
-    k32.CloseHandle(ctypes.c_void_p(h))
-except Exception:
-    pass
-"#;
-        let mut child = std::process::Command::new("python")
-            .args([
-                "-u", "-c", py_script, &pipe_name,
-                &serde_json::to_string(&sessions).unwrap(),
-                &serde_json::to_string(&histories).unwrap(),
-            ])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn python pipe server");
-        let stdout = child.stdout.take().unwrap();
-        let mut reader = BufReader::new(stdout);
-        let mut first = String::new();
-        reader.read_line(&mut first).expect("read READY from python pipe server");
-        assert_eq!(first.trim(), "READY");
-        let stdin = child.stdin.take().unwrap();
-
-        let (tx, reqs_rx) = std::sync::mpsc::channel::<Value>();
-        std::thread::spawn(move || {
-            let mut l = String::new();
-            while reader.read_line(&mut l).unwrap_or(0) > 0 {
-                let s = l.trim();
-                if let Some(rest) = s.strip_prefix("REQ ") {
-                    if let Ok(v) = serde_json::from_str::<Value>(rest) {
-                        if tx.send(v).is_err() { break; }
-                    }
-                }
-                l.clear();
-            }
-        });
-
-        let client = crate::bridge_client::BridgeClient::connect(&pipe_name).expect("connect BridgeClient to fake pipe");
+        let (client, mut conn) = crate::ipc::test_server::TestIpcServer::connect_pair("qa-ss");
         let ctrl = std::sync::Arc::new(BridgeController::new());
         *ctrl.client.lock().unwrap() = Some(client);
         ctrl.set_state(BridgeConnectionState::Connected);
 
-        Self { ctrl, child, stdin, reqs_rx }
+        let (req_tx, reqs_rx) = std::sync::mpsc::channel::<Value>();
+        let (push_tx, push_rx) = std::sync::mpsc::channel::<Value>();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_t = stop.clone();
+
+        let handle = std::thread::spawn(move || {
+            while !stop_t.load(std::sync::atomic::Ordering::SeqCst) {
+                let mut did_work = false;
+                while let Ok(msg) = push_rx.try_recv() {
+                    did_work = true;
+                    if conn.send_json(&msg).is_err() {
+                        return;
+                    }
+                }
+                for req in conn.try_read_json_lines() {
+                    did_work = true;
+                    let rid = req.get("id").and_then(Value::as_str).unwrap_or("");
+                    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+                    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+                    let _ = req_tx.send(json!({ "id": rid, "method": method, "params": params }));
+                    let result = if method == "sessions.list" {
+                        sessions.clone()
+                    } else if method == "session.history" {
+                        let sid = params.get("sessionId").and_then(Value::as_str).unwrap_or("");
+                        histories
+                            .get(sid)
+                            .cloned()
+                            .unwrap_or_else(|| json!({ "messages": [], "activeSessionId": sid }))
+                    } else {
+                        json!({ "ok": true })
+                    };
+                    if conn.send_response(rid, true, result, None).is_err() {
+                        return;
+                    }
+                }
+                if !did_work {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        });
+
+        Self { ctrl, push_tx, stop, handle: Some(handle), reqs_rx }
     }
 
     fn push_notification(&mut self, event: &str, session_id: Option<&str>, data: &Value) {
-        use std::io::Write;
         let msg = json!({ "event": event, "sessionId": session_id, "data": data });
-        let s = format!("PUSH {}\n", serde_json::to_string(&msg).unwrap());
-        let _ = self.stdin.write_all(s.as_bytes());
-        let _ = self.stdin.flush();
+        let _ = self.push_tx.send(msg);
     }
 
     fn pump(&self, app_ent: &gpui_kit::Entity<PrimeAgentApp>, cx: &mut gpui_kit::VisualTestContext, dur: Duration) {

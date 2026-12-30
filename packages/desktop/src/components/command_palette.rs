@@ -548,30 +548,31 @@ pub fn builtin_palette_items(app: &PrimeAgentApp, recent_workspaces: &[String]) 
 fn builtin_palette_items_uncached(app: &PrimeAgentApp, recent_workspaces: &[String]) -> Vec<PaletteItem> {
     let mut out: Vec<PaletteItem> = Vec::new();
 
-    let actions: [(&str, &str, &str); 17] = [
-        ("new_session", "New session in current workspace", "Ctrl+N"),
-        ("open_workspace", "Open folder as workspace...", "Workspace"),
-        ("new_folder_workspace", "New project folder and open...", "Workspace"),
-        ("clone_repo", "Clone git repository into workspace...", "Workspace"),
-        ("open_settings", "Open Settings", "Ctrl+,"),
-        ("toggle_sidebar", "Toggle workspace sidebar", "Alt+/"),
-        ("switch_model", "Select model for focused session", app.model_name.as_str()),
-        ("cycle_thinking", "Cycle reasoning effort (thinking level)", app.thinking_level.as_str()),
-        ("abort_agent", "Interrupt current agent turn", "Esc"),
-        ("fork_session", "Fork session from a user message", "/fork"),
-        ("compact_context", "Compact current session context", "/compact"),
-        ("switch_theme", "Switch color theme", "Ctrl+Shift+T"),
-        ("split_right", "Split focused pane horizontally", "Alt+D"),
-        ("split_down", "Split focused pane vertically", "Alt+Shift+D"),
-        ("close_pane", "Close focused pane (detach only, keeps agent alive)", "Ctrl+Shift+W"),
-        ("undo_close_pane", "Undo last pane close", "Ctrl+Alt+Z"),
-        ("clear_palette_filter", "Show all command types", "Esc"),
+    let fmt_k = crate::platform::fmt_shortcut;
+    let actions: [(&str, &str, String); 17] = [
+        ("new_session", "New session in current workspace", fmt_k("Ctrl+N")),
+        ("open_workspace", "Open folder as workspace...", "Workspace".to_string()),
+        ("new_folder_workspace", "New project folder and open...", "Workspace".to_string()),
+        ("clone_repo", "Clone git repository into workspace...", "Workspace".to_string()),
+        ("open_settings", "Open Settings", fmt_k("Ctrl+,")),
+        ("toggle_sidebar", "Toggle workspace sidebar", fmt_k("Alt+/")),
+        ("switch_model", "Select model for focused session", app.model_name.clone()),
+        ("cycle_thinking", "Cycle reasoning effort (thinking level)", app.thinking_level.clone()),
+        ("abort_agent", "Interrupt current agent turn", "Esc".to_string()),
+        ("fork_session", "Fork session from a user message", "/fork".to_string()),
+        ("compact_context", "Compact current session context", "/compact".to_string()),
+        ("switch_theme", "Switch color theme", fmt_k("Ctrl+Shift+T")),
+        ("split_right", "Split focused pane horizontally", fmt_k("Alt+D")),
+        ("split_down", "Split focused pane vertically", fmt_k("Alt+Shift+D")),
+        ("close_pane", "Close focused pane (detach only, keeps agent alive)", fmt_k("Ctrl+Shift+W")),
+        ("undo_close_pane", "Undo last pane close", fmt_k("Ctrl+Alt+Z")),
+        ("clear_palette_filter", "Show all command types", "Esc".to_string()),
     ];
     for (payload, label, hint) in actions {
         out.push(PaletteItem {
             id: format!("action:{}", payload),
             label: label.to_string(),
-            hint: hint.to_string(),
+            hint,
             kind: PaletteItemKind::Action,
             payload: payload.to_string(),
         });

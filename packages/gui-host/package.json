@@ -3,12 +3,13 @@
 	"version": "0.9.9",
 	"private": true,
 	"type": "module",
-	"main": "dist/main.js",
+	"main": "dist/gui-host.mjs",
 	"scripts": {
 		"start": "tsx src/main.ts",
 		"build": "tsgo -p tsconfig.json && node scripts/build.mjs",
 		"typecheck": "tsgo --noEmit -p tsconfig.json",
-		"bundle": "node scripts/build.mjs"
+		"bundle": "node scripts/build.mjs",
+		"test": "node --import tsx --test test/*.test.ts"
 	},
 	"dependencies": {
 		"@earendil-works/pi-coding-agent": "^0.9.9"

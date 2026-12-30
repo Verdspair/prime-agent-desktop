@@ -142,7 +142,10 @@ impl<'de> Deserialize<'de> for PaneKeybindings {
         let raw = RawKb::deserialize(deserializer)?;
         let keep = |s: String| -> String {
             match s.as_str() {
-                "Ctrl+," | "Ctrl+Shift+T" | "Alt+1" | "Alt+2" | "Alt+3" | "Alt+/" | "Alt+D" | "Alt+Shift+D" | "Ctrl+Shift+W" => s,
+                "Ctrl+," | "Ctrl+Shift+T" | "Alt+1" | "Alt+2" | "Alt+3" | "Alt+/" | "Alt+D" | "Alt+Shift+D" | "Ctrl+Shift+W" => {
+                    crate::platform::fmt_shortcut(&s)
+                }
+                "Cmd+," | "Cmd+Shift+T" | "Option+1" | "Option+2" | "Option+3" | "Option+/" | "Option+D" | "Option+Shift+D" | "Cmd+Shift+W" => s,
                 _ => String::new(),
             }
         };
@@ -196,10 +199,10 @@ impl Default for PaneDefaults {
                 agent_picker: String::new(),
                 agent_cycle_next: String::new(),
                 agent_cycle_prev: String::new(),
-                split_right: "Alt+D".into(),
-                split_down: "Alt+Shift+D".into(),
+                split_right: crate::platform::fmt_shortcut("Alt+D"),
+                split_down: crate::platform::fmt_shortcut("Alt+Shift+D"),
                 zoom_toggle: String::new(),
-                close_pane: "Ctrl+Shift+W".into(),
+                close_pane: crate::platform::fmt_shortcut("Ctrl+Shift+W"),
                 header_reveal: String::new(),
             },
         }
@@ -1108,5 +1111,21 @@ mod tests {
         assert_eq!(d.limits.max_tool_tabs_per_slot, 8);
         assert!((d.drag.start_threshold_px - 8.0).abs() < f32::EPSILON);
         assert!(d.keybindings.zoom_toggle.is_empty());
+        assert_eq!(d.keybindings.split_right, crate::platform::fmt_shortcut("Alt+D"));
+        assert_eq!(d.keybindings.split_down, crate::platform::fmt_shortcut("Alt+Shift+D"));
+    }
+
+    #[test]
+    fn pane_keybindings_accepts_canonical_and_formatted_close_shortcut() {
+        let def = PaneDefaults::default();
+        assert_eq!(def.keybindings.close_pane, crate::platform::fmt_shortcut("Ctrl+Shift+W"));
+
+        let canonical: PaneKeybindings = serde_json::from_str(r#"{"close_pane":"Ctrl+Shift+W","split_right":"Alt+D"}"#).unwrap();
+        assert_eq!(canonical.close_pane, crate::platform::fmt_shortcut("Ctrl+Shift+W"));
+        assert_eq!(canonical.split_right, crate::platform::fmt_shortcut("Alt+D"));
+
+        let formatted: PaneKeybindings = serde_json::from_str(r#"{"close_pane":"Cmd+Shift+W","zoom_toggle":"Ctrl+P"}"#).unwrap();
+        assert_eq!(formatted.close_pane, "Cmd+Shift+W");
+        assert!(formatted.zoom_toggle.is_empty());
     }
 }

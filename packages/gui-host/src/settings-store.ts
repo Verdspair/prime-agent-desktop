@@ -95,12 +95,23 @@ export async function readJsonRecord(filePath: string): Promise<Record<string, u
 	}
 }
 
-export async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
-	await fsp.mkdir(dirname(filePath), { recursive: true });
+export async function writeJsonAtomic(
+	filePath: string,
+	value: unknown,
+	options?: { mode?: number },
+): Promise<void> {
+	const isPosix = process.platform !== "win32";
+	const mode = options?.mode ?? 0o600;
+	await fsp.mkdir(dirname(filePath), { recursive: true, ...(isPosix ? { mode: 0o700 } : {}) });
 	const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
 	const payload = `${JSON.stringify(value, null, 2)}\n`;
 	try {
-		await fsp.writeFile(tmp, payload, "utf8");
+		if (isPosix) {
+			await fsp.writeFile(tmp, payload, { encoding: "utf8", mode });
+			await fsp.chmod(tmp, mode);
+		} else {
+			await fsp.writeFile(tmp, payload, "utf8");
+		}
 		for (let attempt = 0; ; attempt++) {
 			try {
 				await fsp.rename(tmp, filePath);

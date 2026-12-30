@@ -2,11 +2,10 @@
 //! history reload safety, session routing, and bridge disconnect handling.
 //!
 //! Tests drive the REAL `bridge_state::pump_bridge_events` and `PrimeAgentApp` composer handlers
-//! through a loopback Windows Named Pipe connected by a real `BridgeClient`.
+//! through a cross-platform loopback IPC server connected by a real `BridgeClient`.
 
 #![cfg(feature = "test-support")]
 
-use std::io::{Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,115 +14,40 @@ use serde_json::{json, Value};
 use crate::bridge_client::BridgeClient;
 use crate::bridge_state::{pump_bridge_events, BridgeConnectionState, BridgeController};
 use crate::components::activity_status::{self, activity_for_agent, ActivityPhase};
+use crate::ipc::test_server::{TestIpcConn, TestIpcServer};
 use crate::mock::{AgentRole, AgentSessionData, AgentStatus, Block};
 use crate::state::PrimeAgentApp;
 use gpui_kit::{App, AppContext, Focusable, TestAppContext, VisualTestContext};
 
-#[link(name = "kernel32")]
-extern "system" {
-    fn CreateNamedPipeW(
-        lpName: *const u16,
-        dwOpenMode: u32,
-        dwPipeMode: u32,
-        nMaxInstances: u32,
-        nOutBufferSize: u32,
-        nInBufferSize: u32,
-        nDefaultTimeOut: u32,
-        lpSecurityAttributes: *const core::ffi::c_void,
-    ) -> isize;
-    fn ConnectNamedPipe(hNamedPipe: isize, lpOverlapped: *const core::ffi::c_void) -> i32;
-    fn DisconnectNamedPipe(hNamedPipe: isize) -> i32;
-    fn PeekNamedPipe(
-        hNamedPipe: isize,
-        lpBuffer: *mut u8,
-        nBufferSize: u32,
-        lpBytesRead: *mut u32,
-        lpTotalBytesAvail: *mut u32,
-        lpBytesLeftThisMessage: *mut u32,
-    ) -> i32;
-}
-
-const PIPE_ACCESS_DUPLEX_QA: u32 = 0x0003;
-
-/// A minimal in-process NDJSON pipe server speaking the gui-host wire protocol to a real `BridgeClient`.
+/// A minimal in-process NDJSON IPC server speaking the gui-host wire protocol to a real `BridgeClient`.
 struct FakePipeServer {
-    raw_handle: isize,
-    file: std::fs::File,
-    read_buf: Vec<u8>,
+    conn: TestIpcConn,
     pub requests: Vec<Value>,
 }
 
 impl FakePipeServer {
-    fn connect_pair(pipe_name: &str) -> (Arc<BridgeClient>, Self) {
-        let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
-        let handle = unsafe {
-            CreateNamedPipeW(
-                wide.as_ptr(),
-                PIPE_ACCESS_DUPLEX_QA,
-                0, // byte-stream, blocking pipe
-                1,
-                65536,
-                65536,
-                0,
-                std::ptr::null(),
-            )
-        };
-        assert!(handle != -1 && handle != 0, "CreateNamedPipeW failed: {:?}", std::io::Error::last_os_error());
-
-        let pipe_name_owned = pipe_name.to_string();
-        let client_thread = std::thread::spawn(move || BridgeClient::connect(&pipe_name_owned));
-
-        let ok = unsafe { ConnectNamedPipe(handle, std::ptr::null()) };
-        assert!(ok != 0 || std::io::Error::last_os_error().raw_os_error() == Some(535), "ConnectNamedPipe failed: {:?}", std::io::Error::last_os_error());
-
-        let client = client_thread.join().expect("client thread panicked").expect("BridgeClient connect failed");
-        let file = unsafe {
-            use std::os::windows::io::FromRawHandle;
-            std::fs::File::from_raw_handle(handle as *mut std::ffi::c_void)
-        };
-        (client, Self { raw_handle: handle, file, read_buf: Vec::new(), requests: Vec::new() })
+    fn connect_pair() -> (Arc<BridgeClient>, Self) {
+        let (client, conn) = TestIpcServer::connect_pair("qa-stream");
+        (client, Self { conn, requests: Vec::new() })
     }
 
     /// Send a JSON-RPC notification (server -> client).
     fn notify(&mut self, event: &str, session_id: Option<&str>, data: Value) {
-        let mut v = json!({ "event": event, "data": data });
-        if let Some(sid) = session_id {
-            v["sessionId"] = json!(sid);
-        }
-        self.send_json(&v);
+        self.conn
+            .send_notification(event, session_id, &data)
+            .expect("send notification to test ipc server");
     }
 
     /// Send a JSON-RPC response (server -> client).
     fn respond(&mut self, id: &str, result: Value) {
-        self.send_json(&json!({ "id": id, "ok": true, "result": result }));
-    }
-
-    fn send_json(&mut self, v: &Value) {
-        let mut bytes = serde_json::to_vec(v).expect("serialize json");
-        bytes.push(b'\n');
-        self.file.write_all(&bytes).expect("write to pipe server");
-        self.file.flush().expect("flush pipe server");
+        self.conn
+            .send_response(id, true, result, None)
+            .expect("send response to test ipc server");
     }
 
     /// Non-blocking drain of NDJSON requests sent by the client; records them in `self.requests`.
     fn drain_client_requests(&mut self) -> Vec<Value> {
-        loop {
-            let mut avail: u32 = 0;
-            let ok = unsafe {
-                PeekNamedPipe(self.raw_handle, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut avail, std::ptr::null_mut())
-            };
-            if ok == 0 || avail == 0 { break; }
-            let mut tmp = vec![0u8; avail as usize];
-            let n = self.file.read(&mut tmp).unwrap_or(0);
-            if n == 0 { break; }
-            self.read_buf.extend_from_slice(&tmp[..n]);
-            while let Some(pos) = self.read_buf.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = self.read_buf.drain(..=pos).collect();
-                if let Ok(v) = serde_json::from_slice::<Value>(&line) {
-                    self.requests.push(v);
-                }
-            }
-        }
+        self.requests.extend(self.conn.try_read_json_lines());
         self.requests.clone()
     }
 
@@ -143,9 +67,7 @@ impl FakePipeServer {
     }
 
     fn disconnect_pipe(&mut self) {
-        if self.raw_handle != 0 {
-            unsafe { DisconnectNamedPipe(self.raw_handle); }
-        }
+        self.conn.disconnect();
     }
 }
 
@@ -158,7 +80,7 @@ struct LiveHarness {
 }
 
 impl LiveHarness {
-    /// Create a `PrimeAgentApp` window wired to a real `BridgeClient` over a fresh loopback pipe.
+    /// Create a `PrimeAgentApp` window wired to a real `BridgeClient` over a fresh loopback IPC channel.
     fn new<'a>(cx: &'a mut TestAppContext, session_defs: &[(&str, &str, AgentRole)]) -> (gpui_kit::Entity<PrimeAgentApp>, &'a mut VisualTestContext, Self) {
         Self::new_inner(cx, session_defs, true)
     }
@@ -171,12 +93,7 @@ impl LiveHarness {
             crate::bind_global_keys(cx);
         });
 
-        let pipe_name = format!(
-            r"\\.\pipe\pa-gui-qa-stream-{}-{}",
-            std::process::id(),
-            PIPE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        let (client, server) = FakePipeServer::connect_pair(&pipe_name);
+        let (client, server) = FakePipeServer::connect_pair();
 
         let ctrl = Arc::new(BridgeController::new());
         if let Ok(mut slot) = ctrl.client.lock() { *slot = Some(client); }

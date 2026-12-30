@@ -204,7 +204,7 @@
       "theme_palette": "主题配色",
       "theme_saved_hint": "主题选择立即生效并自动保存。",
       "theme_palette_trans": "主题配色（含 Trans 主题）",
-      "theme_saved_file_hint": "主题选择立即生效并保存到 assets/theme_pref.json。"
+      "theme_saved_file_hint": "主题选择立即生效并保存到桌面偏好设置。"
     },
     "click": {
       "focus_only": "仅聚焦（不改动分栏）",
@@ -330,11 +330,11 @@
       "live_title": "键盘快捷键（实时生效）"
     },
     "sidebar": {
-      "click_desc": "选择单击会话时的行为。按住 Ctrl 点击可在旁边打开。",
+      "click_desc": "选择单击会话时的行为。按住 Ctrl/Cmd 点击可在旁边打开。",
       "click_label": "侧栏会话点击行为",
       "metric_desc": "侧栏每个会话右侧显示的列（默认为上下文百分比）。",
       "metric_label": "侧栏右侧指标",
-      "click_desc_full": "选择单击会话的行为。按住 Ctrl 点击可临时在旁边打开；按住 Shift 点击可交换主窗格。"
+      "click_desc_full": "选择单击会话的行为。按住 Ctrl/Cmd 点击可临时在旁边打开；按住 Shift 点击可交换主窗格。"
     },
     "tab": {
       "agents": "Agent",

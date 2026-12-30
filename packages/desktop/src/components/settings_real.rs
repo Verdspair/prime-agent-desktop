@@ -75,8 +75,13 @@ impl LoadState {
     }
 }
 
-pub const DEFAULT_HOST_DAEMON_SOCKET: &str = r"\\.\pipe\prime-agent-daemon";
-pub const DESKTOP_DAEMON_SOCKET: &str = r"\\.\pipe\prime-agent-desktop-daemon";
+pub fn default_host_daemon_socket() -> String {
+    crate::platform::default_host_daemon_socket()
+}
+
+pub fn desktop_daemon_socket() -> String {
+    crate::platform::default_desktop_daemon_socket()
+}
 
 pub fn short_socket_name(socket: &str) -> String {
     socket
@@ -88,7 +93,7 @@ pub fn short_socket_name(socket: &str) -> String {
 }
 
 fn default_label_for_socket(socket: &str, backend_label: Option<&str>, is_default: bool) -> String {
-    if is_default || socket == DEFAULT_HOST_DAEMON_SOCKET {
+    if is_default || socket == default_host_daemon_socket() {
         if let Some(l) = backend_label.filter(|s| !s.trim().is_empty()) {
             return l.to_string();
         }
@@ -471,19 +476,7 @@ fn hydrate_local_caches() {
 }
 
 fn read_local_desktop_prefs() -> Option<Value> {
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(custom) = std::env::var("PA_DESKTOP_PREFS_PATH") {
-        if !custom.trim().is_empty() {
-            candidates.push(std::path::PathBuf::from(custom));
-        }
-    }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        candidates.push(std::path::PathBuf::from(local).join("prime-agent-desktop").join("gui-desktop-prefs.json"));
-    }
-    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        candidates.push(std::path::PathBuf::from(home).join(".local/share/prime-agent-desktop/gui-desktop-prefs.json"));
-    }
-    for path in candidates {
+    for path in crate::platform::desktop_prefs_candidates() {
         if let Ok(txt) = std::fs::read_to_string(&path) {
             if let Ok(val) = serde_json::from_str::<Value>(&txt) {
                 return val.get("prefs").cloned().or(Some(val));
@@ -833,7 +826,7 @@ pub fn on_settings_rpc_response(tag: &str, ok: bool, result: &Value, error: Opti
                             .map(str::to_string)
                         else { continue };
                         let is_default = item.get("isDefault").and_then(Value::as_bool).unwrap_or(false)
-                            || socket == DEFAULT_HOST_DAEMON_SOCKET;
+                            || socket == default_host_daemon_socket();
                         let label = default_label_for_socket(
                             &socket,
                             item.get("label").and_then(Value::as_str),
@@ -1657,7 +1650,7 @@ pub fn render_general_real_section(
                                 .child(format!(
                                     "Socket: {}",
                                     if active_socket.is_empty() {
-                                        DESKTOP_DAEMON_SOCKET.to_string()
+                                        desktop_daemon_socket()
                                     } else {
                                         short_socket_name(&active_socket)
                                     }
@@ -3208,16 +3201,18 @@ mod settings_center_e2e_tests {
                 "terminal": { "showImages": true }
             },
             "path": "C:/Users/test/.prime/agent/settings.json",
-            "daemon": { "socket": DESKTOP_DAEMON_SOCKET, "thinkingLevel": "high", "steeringMode": "one-at-a-time" }
+            "daemon": { "socket": desktop_daemon_socket(), "thinkingLevel": "high", "steeringMode": "one-at-a-time" }
         })
     }
 
     fn sample_daemons_json() -> Value {
+        let host_sock = default_host_daemon_socket();
+        let desktop_sock = desktop_daemon_socket();
         json!({
-            "activeSocket": DESKTOP_DAEMON_SOCKET,
+            "activeSocket": desktop_sock,
             "daemons": [
                 {
-                    "socketPath": DEFAULT_HOST_DAEMON_SOCKET,
+                    "socketPath": host_sock,
                     "pid": 21992,
                     "label": "Host (default)",
                     "isDefault": true,
@@ -3226,7 +3221,7 @@ mod settings_center_e2e_tests {
                     "sessionCount": 5
                 },
                 {
-                    "socketPath": DESKTOP_DAEMON_SOCKET,
+                    "socketPath": desktop_sock,
                     "pid": 12345,
                     "label": "Desktop",
                     "isDefault": false,
@@ -3300,41 +3295,42 @@ mod settings_center_e2e_tests {
             Some("daemon refused steeringMode".to_string())
         );
 
+        let host_sock = default_host_daemon_socket();
         // Connect non-current Host daemon: immediate Switching + daemons.connect queued
-        assert!(connect_daemon(DEFAULT_HOST_DAEMON_SOCKET, None));
+        assert!(connect_daemon(&host_sock, None));
         assert_eq!(
-            settings_store_snapshot(|s| s.find_daemon(DEFAULT_HOST_DAEMON_SOCKET).map(|d| d.status.clone())),
+            settings_store_snapshot(|s| s.find_daemon(&host_sock).map(|d| d.status.clone())),
             Some(DaemonRowStatus::Switching)
         );
         // Repeat click while switching must be rejected (no duplicate RPC)
-        assert!(!connect_daemon(DEFAULT_HOST_DAEMON_SOCKET, None));
+        assert!(!connect_daemon(&host_sock, None));
         let reqs = drain_settings_rpc_requests();
         let connect_reqs: Vec<_> = reqs.iter().filter(|r| r.method == "daemons.connect").collect();
         assert_eq!(connect_reqs.len(), 1);
-        assert_eq!(connect_reqs[0].params["socketPath"], json!(DEFAULT_HOST_DAEMON_SOCKET));
+        assert_eq!(connect_reqs[0].params["socketPath"], json!(&host_sock));
 
         // Connect failure rolls back status
         on_settings_rpc_response(
-            &format!("daemons.connect:{}", DEFAULT_HOST_DAEMON_SOCKET),
+            &format!("daemons.connect:{}", host_sock),
             false,
             &Value::Null,
             Some("pipe connect timeout".to_string()),
         );
-        let st_after_fail = settings_store_snapshot(|s| s.find_daemon(DEFAULT_HOST_DAEMON_SOCKET).map(|d| (d.status.clone(), d.error.clone())));
+        let st_after_fail = settings_store_snapshot(|s| s.find_daemon(&host_sock).map(|d| (d.status.clone(), d.error.clone())));
         let (status_f, err_f) = st_after_fail.unwrap();
         assert_ne!(status_f, DaemonRowStatus::Switching);
         assert!(err_f.unwrap_or_default().contains("pipe connect timeout"));
 
         // Connect success transitions to Connected
-        assert!(connect_daemon(DEFAULT_HOST_DAEMON_SOCKET, None));
+        assert!(connect_daemon(&host_sock, None));
         on_settings_rpc_response(
-            &format!("daemons.connect:{}", DEFAULT_HOST_DAEMON_SOCKET),
+            &format!("daemons.connect:{}", host_sock),
             true,
-            &json!({ "connected": true, "socketPath": DEFAULT_HOST_DAEMON_SOCKET }),
+            &json!({ "connected": true, "socketPath": host_sock }),
             None,
         );
         assert_eq!(
-            settings_store_snapshot(|s| s.find_daemon(DEFAULT_HOST_DAEMON_SOCKET).map(|d| d.status.clone())),
+            settings_store_snapshot(|s| s.find_daemon(&host_sock).map(|d| d.status.clone())),
             Some(DaemonRowStatus::Connected)
         );
     }
@@ -3404,14 +3400,15 @@ mod settings_center_e2e_tests {
         // Click Connect on Host daemon (index 0): immediate Switching state with no RPC response.
         assert!(click_sel("daemon-connect-btn-0".to_string(), cx), "Connect button on Host row rendered and clicked");
 
+        let host_sock = default_host_daemon_socket();
         // Assert zero-freezing optimistic switch state BEFORE any bridge response:
         assert_eq!(
-            settings_store_snapshot(|s| s.find_daemon(DEFAULT_HOST_DAEMON_SOCKET).map(|d| d.status.clone())),
+            settings_store_snapshot(|s| s.find_daemon(&host_sock).map(|d| d.status.clone())),
             Some(DaemonRowStatus::Switching)
         );
         assert!(settings_store_snapshot(|s| s.is_switching()));
         let reqs = drain_settings_rpc_requests();
-        assert!(reqs.iter().any(|r| r.method == "daemons.connect" && r.tag == format!("daemons.connect:{}", DEFAULT_HOST_DAEMON_SOCKET)));
+        assert!(reqs.iter().any(|r| r.method == "daemons.connect" && r.tag == format!("daemons.connect:{}", host_sock)));
 
         redraw(cx);
         assert!(cx.debug_bounds("daemon-switching-banner").is_some(), "Switching... banner rendered immediately");
@@ -3419,15 +3416,15 @@ mod settings_center_e2e_tests {
 
         // Simulate backend connect success -> status becomes Connected.
         on_settings_rpc_response(
-            &format!("daemons.connect:{}", DEFAULT_HOST_DAEMON_SOCKET),
+            &format!("daemons.connect:{}", host_sock),
             true,
-            &json!({ "connected": true, "socketPath": DEFAULT_HOST_DAEMON_SOCKET }),
+            &json!({ "connected": true, "socketPath": host_sock }),
             None,
         );
         // Keep daemons.list refresh responses consistent when pumped by main loop.
         let _ = drain_settings_rpc_requests();
         assert_eq!(
-            settings_store_snapshot(|s| s.find_daemon(DEFAULT_HOST_DAEMON_SOCKET).map(|d| d.status.clone())),
+            settings_store_snapshot(|s| s.find_daemon(&host_sock).map(|d| d.status.clone())),
             Some(DaemonRowStatus::Connected)
         );
         assert!(!settings_store_snapshot(|s| s.is_switching()), "Switching flag cleared after connect response");
@@ -3552,13 +3549,14 @@ mod settings_center_e2e_tests {
 
         assert!(cx.debug_bounds("daemon-row-0").is_some(), "Daemons tab renders Host row");
         // Click Connect on Host, then inject failure and assert badge returns to Reachable with error label rendered.
+        let host_sock = default_host_daemon_socket();
         assert!(click_sel("daemon-connect-btn-0".to_string(), cx));
         assert_eq!(
-            settings_store_snapshot(|s| s.find_daemon(DEFAULT_HOST_DAEMON_SOCKET).map(|d| d.status.clone())),
+            settings_store_snapshot(|s| s.find_daemon(&host_sock).map(|d| d.status.clone())),
             Some(DaemonRowStatus::Switching)
         );
         on_settings_rpc_response(
-            &format!("daemons.connect:{}", DEFAULT_HOST_DAEMON_SOCKET),
+            &format!("daemons.connect:{}", host_sock),
             false,
             &Value::Null,
             Some("simulated pipe busy".to_string()),
@@ -3566,14 +3564,14 @@ mod settings_center_e2e_tests {
         redraw(cx);
         assert!(cx.debug_bounds("daemon-error-0").is_some(), "Connect failure error text rendered on row");
         assert_eq!(
-            settings_store_snapshot(|s| s.find_daemon(DEFAULT_HOST_DAEMON_SOCKET).map(|d| d.status.clone())),
+            settings_store_snapshot(|s| s.find_daemon(&host_sock).map(|d| d.status.clone())),
             Some(DaemonRowStatus::Reachable)
         );
 
         // Alias setter writes daemonLabels via desktop.prefs.set
-        set_daemon_alias(DEFAULT_HOST_DAEMON_SOCKET, "Host Alias");
+        set_daemon_alias(&host_sock, "Host Alias");
         assert_eq!(
-            settings_store_snapshot(|s| s.find_daemon(DEFAULT_HOST_DAEMON_SOCKET).map(|d| d.display_name())),
+            settings_store_snapshot(|s| s.find_daemon(&host_sock).map(|d| d.display_name())),
             Some("Host Alias".to_string())
         );
         let reqs = drain_settings_rpc_requests();

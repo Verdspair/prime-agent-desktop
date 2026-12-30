@@ -1810,7 +1810,14 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         let is_known_canonical = crate::protocol::CANONICAL_BUILTIN_SLASH_COMMANDS.iter().any(|c| *c == raw_cmd);
         let local_extras = ["layout", "theme", "agent", "agents", "context", "usage", "hotkeys", "py", "steer", "queue"];
         if !is_known_canonical && !local_extras.contains(&raw_cmd) {
-            self.push_slash_notice(format!("Unknown command /{}. Type / or press Ctrl+Shift+P to see available commands.", raw_cmd), cx);
+            self.push_slash_notice(
+                format!(
+                    "Unknown command /{}. Type / or press {} to see available commands.",
+                    raw_cmd,
+                    crate::platform::fmt_shortcut("Ctrl+Shift+P")
+                ),
+                cx,
+            );
             return;
         }
 
@@ -2109,10 +2116,12 @@ fn resolve_initial_theme_idx(themes: &[ThemePalette]) -> usize {
     if let Ok(want) = std::env::var("PA_THEME") {
         if let Some(i) = themes.iter().position(|t| t.name == want) { return i; }
     }
-    if let Ok(s) = std::fs::read_to_string("assets/theme_pref.json") {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
-            if let Some(name) = v.get("theme_name").and_then(|x| x.as_str()) {
-                if let Some(i) = themes.iter().position(|t| t.name == name) { return i; }
+    for pref_path in crate::platform::ui_pref_read_paths("theme_pref.json") {
+        if let Ok(s) = std::fs::read_to_string(&pref_path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&s) {
+                if let Some(name) = v.get("theme_name").and_then(|x| x.as_str()) {
+                    if let Some(i) = themes.iter().position(|t| t.name == name) { return i; }
+                }
             }
         }
     }
@@ -2150,7 +2159,6 @@ mod composer_multi_pane_regression_tests {
     }
 
     struct TestPipeServer {
-        _raw: isize,
         client: std::sync::Arc<crate::bridge_client::BridgeClient>,
         received: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
         stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -2159,66 +2167,28 @@ mod composer_multi_pane_regression_tests {
 
     impl TestPipeServer {
         fn start() -> Self {
-            use std::os::windows::io::FromRawHandle;
-            #[link(name = "kernel32")]
-            extern "system" {
-                fn CreateNamedPipeW(name: *const u16, open_mode: u32, pipe_mode: u32, max_inst: u32, out_buf: u32, in_buf: u32, default_timeout: u32, sa: *const core::ffi::c_void) -> isize;
-                fn ConnectNamedPipe(h: isize, overlapped: *const core::ffi::c_void) -> i32;
-                fn PeekNamedPipe(h: isize, buf: *mut u8, nbuf: u32, bread: *mut u32, avail: *mut u32, bleft: *mut u32) -> i32;
-            }
-            let (raw, path) = {
-                let mut found = (0isize, String::new());
-                for attempt in 0..20u32 {
-                    static PIPE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                    let seq = PIPE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let path = format!(r"\\.\pipe\pa-st-test-{}-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(), seq + attempt as u64);
-                    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-                    let h = unsafe { CreateNamedPipeW(wide.as_ptr(), 0x00000003, 0, 1, 65536, 65536, 0, std::ptr::null()) };
-                    if h > 0 { found = (h, path); break; }
-                }
-                found
-            };
-            assert!(raw > 0, "CreateNamedPipeW failed");
-            let p2 = path.clone();
-            let jt = std::thread::spawn(move || crate::bridge_client::BridgeClient::connect(&p2));
-            let _ = unsafe { ConnectNamedPipe(raw, std::ptr::null()) };
-            let client = jt.join().unwrap().expect("connect to test pipe");
+            let (client, mut conn) = crate::ipc::test_server::TestIpcServer::connect_pair("st");
             let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let rec_c = received.clone();
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let stop_c = stop.clone();
             let handle = std::thread::spawn(move || {
-                use std::io::{Read, Write};
-                let mut f = unsafe { std::fs::File::from_raw_handle(raw as *mut std::ffi::c_void) };
-                let mut buf = Vec::new();
                 while !stop_c.load(std::sync::atomic::Ordering::SeqCst) {
-                    let mut avail: u32 = 0;
-                    unsafe { PeekNamedPipe(raw, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut avail, std::ptr::null_mut()); }
-                    if avail == 0 {
+                    let msgs = conn.try_read_json_lines();
+                    if msgs.is_empty() {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                         continue;
                     }
-                    let mut tmp = vec![0u8; avail.min(65536) as usize];
-                    let n: u32 = match f.read(&mut tmp) {
-                        Ok(0) | Err(_) => break,
-                        Ok(got) => got as u32,
-                    };
-                    buf.extend_from_slice(&tmp[..n as usize]);
-                    while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
-                        let line: Vec<u8> = buf.drain(..=pos).collect();
-                        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&line) {
-                            rec_c.lock().unwrap().push(v.clone());
-                            if v.get("method").and_then(|m| m.as_str()) == Some("prompt.send") {
-                                let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
-                                let resp = format!("{{\"id\":\"{}\",\"ok\":true,\"result\":{{\"sent\":true}}}}\n", id);
-                                let _ = f.write_all(resp.as_bytes());
-                                let _ = f.flush();
-                            }
+                    for v in msgs {
+                        rec_c.lock().unwrap().push(v.clone());
+                        if v.get("method").and_then(|m| m.as_str()) == Some("prompt.send") {
+                            let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                            let _ = conn.send_response(id, true, serde_json::json!({ "sent": true }), None);
                         }
                     }
                 }
             });
-            Self { _raw: raw, client, received, stop, handle: Some(handle) }
+            Self { client, received, stop, handle: Some(handle) }
         }
 
         fn attach(&self, app: &mut PrimeAgentApp) {

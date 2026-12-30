@@ -5,9 +5,9 @@
 //! - Positive existence results are cached for 30s; negative results for 60s so
 //!   non-existent lookalike tokens do not hit the filesystem on every frame.
 //! - Fast prefix filters and a hard per-text stat budget bound cold parse disk IO.
-//! - Left click: file -> reveal in Explorer (`/select`), folder -> open in Explorer.
-//!   Alt+Left on a file opens the file directly.
-//! - Right click: pill context menu (Copy Absolute Path, Copy Relative Path, Open in Explorer).
+//! - Left click: file -> reveal in the OS file manager, folder -> open in the OS file manager.
+//!   Alt+Left (Option+Left on macOS) on a file opens the file directly.
+//! - Right click: pill context menu (Copy Absolute Path, Copy Relative Path, Open in File Explorer / Finder / File Manager).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -66,39 +66,26 @@ struct PillContextMenuState {
     win_h: f32,
 }
 
-fn prefs_file_path() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("PA_DESKTOP_PREFS_PATH") {
-        if !p.trim().is_empty() {
-            return Some(PathBuf::from(p));
+fn read_enabled_from_disk() -> Option<bool> {
+    for path in crate::platform::desktop_prefs_candidates() {
+        let Ok(txt) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) else {
+            continue;
+        };
+        if let Some(v) = val.get("path_pills_enabled").and_then(|v| v.as_bool()) {
+            return Some(v);
+        }
+        if let Some(v) = val
+            .get("prefs")
+            .and_then(|o| o.get("path_pills_enabled"))
+            .and_then(|v| v.as_bool())
+        {
+            return Some(v);
         }
     }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        return Some(
-            PathBuf::from(local)
-                .join("prime-agent-desktop")
-                .join("gui-desktop-prefs.json"),
-        );
-    }
-    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        return Some(
-            PathBuf::from(home)
-                .join(".local/share/prime-agent-desktop")
-                .join("gui-desktop-prefs.json"),
-        );
-    }
     None
-}
-
-fn read_enabled_from_disk() -> Option<bool> {
-    let path = prefs_file_path()?;
-    let txt = std::fs::read_to_string(path).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&txt).ok()?;
-    if let Some(v) = val.get("path_pills_enabled").and_then(|v| v.as_bool()) {
-        return Some(v);
-    }
-    val.get("prefs")
-        .and_then(|o| o.get("path_pills_enabled"))
-        .and_then(|v| v.as_bool())
 }
 
 pub fn path_pills_enabled() -> bool {
@@ -114,28 +101,31 @@ pub fn path_pills_enabled() -> bool {
 
 pub fn set_path_pills_enabled(v: bool, cx: &mut gpui_kit::App) {
     PATH_PILLS_ENABLED.with(|c| c.set(Some(v)));
-    if let Some(path) = prefs_file_path() {
-        let mut root = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
-        if !root.is_object() {
-            root = serde_json::json!({});
+    let path = crate::platform::desktop_prefs_file();
+    let existing_txt = std::fs::read_to_string(&path).ok().or_else(|| {
+        crate::platform::desktop_prefs_candidates()
+            .into_iter()
+            .find_map(|cand| std::fs::read_to_string(cand).ok())
+    });
+    let mut root = existing_txt
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !root.is_object() {
+        root = serde_json::json!({});
+    }
+    root["path_pills_enabled"] = serde_json::json!(v);
+    if root.get("prefs").and_then(|p| p.as_object()).is_some() {
+        if let Some(pm) = root.get_mut("prefs").and_then(|p| p.as_object_mut()) {
+            pm.insert("path_pills_enabled".to_string(), serde_json::json!(v));
         }
-        root["path_pills_enabled"] = serde_json::json!(v);
-        if root.get("prefs").and_then(|p| p.as_object()).is_some() {
-            if let Some(pm) = root.get_mut("prefs").and_then(|p| p.as_object_mut()) {
-                pm.insert("path_pills_enabled".to_string(), serde_json::json!(v));
-            }
-        } else {
-            root["prefs"] = serde_json::json!({ "path_pills_enabled": v });
-        }
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(serialized) = serde_json::to_string_pretty(&root) {
-            let _ = std::fs::write(path, serialized);
-        }
+    } else {
+        root["prefs"] = serde_json::json!({ "path_pills_enabled": v });
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(serialized) = serde_json::to_string_pretty(&root) {
+        let _ = std::fs::write(&path, serialized);
     }
     cx.refresh_windows();
 }
@@ -620,33 +610,144 @@ fn strip_windows_verbatim_prefix(p: &Path) -> PathBuf {
     }
 }
 
-/// Pure lexical relative path between `target` and `base` (Windows drive prefix aware).
-pub fn compute_relative_path(target: &Path, base: &Path) -> Option<String> {
-    let t_comps: Vec<_> = target.components().collect();
-    let b_comps: Vec<_> = base.components().collect();
-    if t_comps.is_empty() || b_comps.is_empty() {
+/// Pure lexical path parser parameterized by separator so Windows and POSIX paths
+/// can be compared identically on every host OS.
+fn split_lexical_path(path: &Path, case_insensitive: bool, sep: char) -> Option<(String, Vec<String>)> {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() {
         return None;
     }
-    // Different prefixes (e.g. C: vs D:, or UNC shares) -> not relative
-    if t_comps[0] != b_comps[0] {
+    if sep == '\\' {
+        let norm = raw.replace('/', "\\");
+        // UNC path: \\server\share\...
+        if let Some(after_unc) = norm.strip_prefix(r"\\") {
+            let mut segs = after_unc.split('\\').filter(|s| !s.is_empty());
+            let server = segs.next()?;
+            let share = segs.next()?;
+            let root = if case_insensitive {
+                format!(r"\\{}\{}", server.to_ascii_lowercase(), share.to_ascii_lowercase())
+            } else {
+                format!(r"\\{}\{}", server, share)
+            };
+            let parts: Vec<String> = segs
+                .filter(|s| *s != ".")
+                .map(|s| s.to_string())
+                .collect();
+            return Some((root, parts));
+        }
+        // Drive prefix: C:\... or C:...
+        let bytes = norm.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let drive = if case_insensitive {
+                (bytes[0] as char).to_ascii_lowercase()
+            } else {
+                bytes[0] as char
+            };
+            let rest = &norm[2..];
+            let (root, tail) = if let Some(after_slash) = rest.strip_prefix('\\') {
+                (format!("{}:\\", drive), after_slash)
+            } else {
+                (format!("{}:", drive), rest)
+            };
+            let parts: Vec<String> = tail
+                .split('\\')
+                .filter(|s| !s.is_empty() && *s != ".")
+                .map(|s| s.to_string())
+                .collect();
+            return Some((root, parts));
+        }
+        // Root-relative: \foo\bar
+        if let Some(after_root) = norm.strip_prefix('\\') {
+            let parts: Vec<String> = after_root
+                .split('\\')
+                .filter(|s| !s.is_empty() && *s != ".")
+                .map(|s| s.to_string())
+                .collect();
+            return Some((r"\".to_string(), parts));
+        }
+        let parts: Vec<String> = norm
+            .split('\\')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .map(|s| s.to_string())
+            .collect();
+        if parts.is_empty() {
+            return None;
+        }
+        Some((String::new(), parts))
+    } else {
+        // POSIX semantics: only `sep` ('/') splits components; backslashes are literal chars.
+        if let Some(after_root) = raw.strip_prefix(sep) {
+            let parts: Vec<String> = after_root
+                .split(sep)
+                .filter(|s| !s.is_empty() && *s != ".")
+                .map(|s| s.to_string())
+                .collect();
+            return Some((sep.to_string(), parts));
+        }
+        let parts: Vec<String> = raw
+            .split(sep)
+            .filter(|s| !s.is_empty() && *s != ".")
+            .map(|s| s.to_string())
+            .collect();
+        if parts.is_empty() {
+            return None;
+        }
+        Some((String::new(), parts))
+    }
+}
+
+/// Pure lexical relative path between `target` and `base`, parameterized by case folding and
+/// output separator so Windows and POSIX semantics work identically on every host OS.
+pub fn compute_relative_path_for(
+    target: &Path,
+    base: &Path,
+    case_insensitive: bool,
+    sep: char,
+) -> Option<String> {
+    let (t_root, t_parts) = split_lexical_path(target, case_insensitive, sep)?;
+    let (b_root, b_parts) = split_lexical_path(base, case_insensitive, sep)?;
+    // Different roots/drives/UNC shares (or absolute vs relative) -> not relative
+    if t_root != b_root {
+        return None;
+    }
+    let eq_part = |a: &str, b: &str| -> bool {
+        if case_insensitive {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    if t_root.is_empty()
+        && (t_parts.is_empty() || b_parts.is_empty() || !eq_part(&t_parts[0], &b_parts[0]))
+    {
         return None;
     }
     let mut common = 0usize;
-    while common < t_comps.len()
-        && common < b_comps.len()
-        && t_comps[common].as_os_str().eq_ignore_ascii_case(b_comps[common].as_os_str())
+    while common < t_parts.len()
+        && common < b_parts.len()
+        && eq_part(&t_parts[common], &b_parts[common])
     {
         common += 1;
     }
-    let mut rel = PathBuf::new();
-    for _ in common..b_comps.len() {
-        rel.push("..");
+    let mut out_parts: Vec<&str> = Vec::with_capacity((b_parts.len() - common) + (t_parts.len() - common));
+    for _ in common..b_parts.len() {
+        out_parts.push("..");
     }
-    for c in &t_comps[common..] {
-        rel.push(c.as_os_str());
+    for p in &t_parts[common..] {
+        out_parts.push(p.as_str());
     }
-    let s = rel.to_string_lossy().replace('/', "\\");
-    Some(if s.is_empty() { ".".to_string() } else { s })
+    if out_parts.is_empty() {
+        Some(".".to_string())
+    } else {
+        let mut sep_buf = [0u8; 4];
+        let sep_str = sep.encode_utf8(&mut sep_buf);
+        Some(out_parts.join(sep_str))
+    }
+}
+
+/// Pure lexical relative path between `target` and `base` (Windows drive prefix & POSIX aware).
+pub fn compute_relative_path(target: &Path, base: &Path) -> Option<String> {
+    compute_relative_path_for(target, base, cfg!(windows), std::path::MAIN_SEPARATOR)
 }
 
 pub fn relative_path_for_display(abs_path: &str, app_cwd: Option<&str>) -> String {
@@ -686,129 +787,56 @@ pub fn relative_path_for_display(abs_path: &str, app_cwd: Option<&str>) -> Strin
     out
 }
 
-#[cfg(target_os = "windows")]
-fn sh_open_folder_and_select(full_path: &str, select_item: bool) {
-    use std::os::windows::ffi::OsStrExt;
-
-    #[link(name = "shell32")]
-    extern "system" {
-        fn ILCreateFromPathW(path: *const u16) -> *mut std::ffi::c_void;
-        fn ILFree(pidl: *mut std::ffi::c_void);
-        fn SHOpenFolderAndSelectItems(
-            pidl_folder: *mut std::ffi::c_void,
-            cidl: u32,
-            apidl: *const *mut std::ffi::c_void,
-            dw_flags: u32,
-        ) -> i32;
-    }
-
-    let p_path = std::path::Path::new(full_path);
-    // Strip trailing separator except for drive roots like C:\
-    let trimmed = if full_path.len() > 3 { full_path.trim_end_matches(['\\', '/']) } else { full_path };
-
-    let to_wide = |s: &str| -> Vec<u16> {
-        std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
-    };
-
-    unsafe {
-        if select_item && !full_path.is_empty() {
-            let parent = p_path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| trimmed.to_string());
-            let parent_w = to_wide(&parent);
-            let item_w = to_wide(trimmed);
-            let pidl_parent = ILCreateFromPathW(parent_w.as_ptr());
-            let pidl_item = ILCreateFromPathW(item_w.as_ptr());
-            if !pidl_parent.is_null() && !pidl_item.is_null() {
-                let arr = [pidl_item];
-                let _ = SHOpenFolderAndSelectItems(pidl_parent, 1, arr.as_ptr(), 0);
-            }
-            if !pidl_item.is_null() { ILFree(pidl_item); }
-            if !pidl_parent.is_null() { ILFree(pidl_parent); }
-        } else {
-            // Directory: open the directory itself via parent + child selection so Explorer
-            // reliably navigates to it (falls back to opening the folder location if root).
-            let parent_opt = if trimmed.len() > 3 {
-                p_path.parent().map(|p| p.to_string_lossy().into_owned())
-            } else { None };
-            if let Some(parent_dir) = parent_opt {
-                let parent_w = to_wide(&parent_dir);
-                let item_w = to_wide(trimmed);
-                let pidl_parent = ILCreateFromPathW(parent_w.as_ptr());
-                let pidl_item = ILCreateFromPathW(item_w.as_ptr());
-                if !pidl_parent.is_null() && !pidl_item.is_null() {
-                    let arr = [pidl_item];
-                    let _ = SHOpenFolderAndSelectItems(pidl_parent, 1, arr.as_ptr(), 0);
-                } else {
-                    // Root drive fallback: use ILCreateFromPathW directly on directory PIDL
-                    let dir_w = to_wide(trimmed);
-                    let pidl_dir = ILCreateFromPathW(dir_w.as_ptr());
-                    if !pidl_dir.is_null() {
-                        let _ = SHOpenFolderAndSelectItems(pidl_dir, 0, std::ptr::null(), 0);
-                        ILFree(pidl_dir);
-                    }
-                }
-                if !pidl_item.is_null() { ILFree(pidl_item); }
-                if !pidl_parent.is_null() { ILFree(pidl_parent); }
-            } else {
-                let dir_w = to_wide(trimmed);
-                let pidl_dir = ILCreateFromPathW(dir_w.as_ptr());
-                if !pidl_dir.is_null() {
-                    let _ = SHOpenFolderAndSelectItems(pidl_dir, 0, std::ptr::null(), 0);
-                    ILFree(pidl_dir);
-                }
-            }
-        }
-    }
-}
-
 pub fn open_path_location(full_path: &str, is_dir: bool, open_file_itself: bool) {
-    #[cfg(target_os = "windows")]
-    {
-        let trimmed = if full_path.len() > 3 { full_path.trim_end_matches(['\\', '/']).to_string() } else { full_path.to_string() };
-        // Re-entrancy safety guard: NEVER call SHOpenFolderAndSelectItems or shell blocking APIs
-        // synchronously on the UI thread. Shell APIs pump a modal Windows message loop internally
-        // which re-enters GPUI's WndProc while App is already mutably borrowed (RefCell panic -> 0xc0000409 abort).
-        // Running Shell calls on a dedicated background thread with a brief per-path click throttle
-        // completely avoids modal message-pump re-entrancy on the GPUI thread.
-        thread_local! {
-            static LAST_OPEN_CALL: std::cell::RefCell<std::collections::HashMap<String, std::time::Instant>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    let trimmed = if full_path.len() > 3 {
+        full_path.trim_end_matches(['\\', '/']).to_string()
+    } else {
+        full_path.to_string()
+    };
+    if trimmed.trim().is_empty() {
+        return;
+    }
+    // Re-entrancy safety guard: NEVER call SHOpenFolderAndSelectItems / ShellExecuteW or
+    // other OS shell APIs synchronously on the UI thread. On Windows, shell APIs pump a
+    // modal message loop internally which re-enters GPUI's WndProc while App is already
+    // mutably borrowed (RefCell panic -> 0xc0000409 abort). Running OS shell calls on a
+    // dedicated background thread with a brief per-path click throttle keeps all platforms
+    // responsive and re-entrancy safe.
+    thread_local! {
+        static LAST_OPEN_CALL: RefCell<HashMap<String, Instant>> = RefCell::new(HashMap::new());
+    }
+    let should_open = LAST_OPEN_CALL.with(|m| {
+        let mut map = m.borrow_mut();
+        let now = Instant::now();
+        if map.len() > 256 {
+            map.clear();
         }
-        let should_open = LAST_OPEN_CALL.with(|m| {
-            let mut map = m.borrow_mut();
-            let now = std::time::Instant::now();
-            if map.len() > 256 { map.clear(); }
-            if let Some(prev) = map.get(&trimmed) {
-                if now.duration_since(*prev) < std::time::Duration::from_millis(1200) {
-                    return false; // ignore accidental double clicks within 1.2s
-                }
+        if let Some(prev) = map.get(&trimmed) {
+            if now.duration_since(*prev) < Duration::from_millis(1200) {
+                return false; // ignore accidental double clicks within 1.2s
             }
-            map.insert(trimmed.clone(), now);
-            true
-        });
-        if !should_open { return; }
+        }
+        map.insert(trimmed.clone(), now);
+        true
+    });
+    if !should_open {
+        return;
+    }
 
-        let full_owned = trimmed;
-        let open_as_dir = is_dir && !open_file_itself;
-        let _ = std::thread::Builder::new()
-            .name("pa-open-path-shell".into())
-            .spawn(move || {
-                // Catch any panic inside this background shell thread so it can never affect the app.
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if open_as_dir {
-                        let mut cmd = std::process::Command::new("explorer.exe");
-                        cmd.arg(&full_owned);
-                        use std::os::windows::process::CommandExt;
-                        cmd.creation_flags(0x0800_0000);
-                        let _ = cmd.spawn();
-                    } else {
-                        sh_open_folder_and_select(&full_owned, true);
-                    }
-                }));
-            });
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (full_path, is_dir, open_file_itself);
-    }
+    let full_owned = trimmed;
+    let _ = std::thread::Builder::new()
+        .name("pa-open-path-shell".into())
+        .spawn(move || {
+            // Catch any panic inside this background shell thread so it can never affect the app.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let target = Path::new(&full_owned);
+                if open_file_itself && !is_dir {
+                    let _ = crate::platform::open_file(target);
+                } else {
+                    let _ = crate::platform::reveal_in_file_manager(target, is_dir);
+                }
+            }));
+        });
 }
 
 fn close_pill_menu_and_refresh(cx: &mut gpui_kit::App) {
@@ -866,7 +894,11 @@ pub fn render_path_pill(
     let tip_text = if is_dir {
         format!("Open folder: {} (Right-click for options)", full_path)
     } else {
-        format!("Open containing folder: {} (Alt+Click to open file; Right-click for options)", full_path)
+        format!(
+            "Open containing folder: {} ({} to open file; Right-click for options)",
+            full_path,
+            crate::platform::fmt_shortcut("Alt+Click")
+        )
     };
     let bg = p.c(&p.bg_card);
     let bg_hover = p.c(&p.bg_hover);
@@ -959,7 +991,12 @@ pub fn render_path_pill_context_menu(p: &ThemePalette) -> Option<AnyElement> {
     let rel_for_copy = menu.rel_path.clone();
     let rel_label = format!("Copy Relative Path ({})", truncate_middle(&menu.rel_path, 48));
     let abs_label = format!("Copy Absolute Path ({})", truncate_middle(&menu.abs_path, 42));
-    let open_label = if menu.is_dir { "Open in Explorer" } else { "Open in Explorer (reveal)" };
+    let fm = crate::platform::file_manager_name();
+    let open_label = if menu.is_dir {
+        format!("Open in {}", fm)
+    } else {
+        format!("Open in {} (reveal)", fm)
+    };
     let abs_for_open = menu.abs_path.clone();
     let is_dir_for_open = menu.is_dir;
 
@@ -1000,7 +1037,7 @@ pub fn render_path_pill_context_menu(p: &ThemePalette) -> Option<AnyElement> {
         ))
         .child(pill_menu_row(
             format!("{}-open", menu.pill_id),
-            open_label.to_string(),
+            open_label,
             &menu.pill_id,
             p,
             move |_cx| {
@@ -1126,7 +1163,7 @@ mod tests {
             "• 调研报告 {} 已生成，IDA 数据库：{}，反编译结果 JSON：{} 目录下。",
             file.to_string_lossy(),
             subdir.join("ntoskrnl.i64").to_string_lossy(), // non-existent file -> stays text
-            format!("{}\\", subdir.display())
+            format!("{}{}", subdir.display(), std::path::MAIN_SEPARATOR)
         );
         let segs = split_inline_text_into_path_segments(&text);
         let joined: String = segs
@@ -1146,7 +1183,8 @@ mod tests {
         let root = temp_test_root("dirtrail");
         let subdir = root.join("decomp");
         std::fs::create_dir_all(&subdir).unwrap();
-        let input = format!("{}\\ 目录下", subdir.to_string_lossy().trim_end_matches('\\'));
+        let sep = std::path::MAIN_SEPARATOR;
+        let input = format!("{}{} 目录下", subdir.to_string_lossy().trim_end_matches(sep), sep);
         let segs = split_inline_text_into_path_segments(&input);
         let found_dir = segs.iter().find_map(|s| match s {
             PathTextSegment::Path { full_path, is_dir, .. } => Some((full_path.clone(), *is_dir)),
@@ -1155,7 +1193,7 @@ mod tests {
         assert!(found_dir.is_some(), "expected directory pill, segs: {:?}", segs);
         let (full, is_dir) = found_dir.unwrap();
         assert!(is_dir);
-        assert!(full.ends_with('\\') || full == subdir.to_string_lossy());
+        assert!(full.ends_with(sep) || full == subdir.to_string_lossy());
         let text_after: String = segs
             .iter()
             .filter_map(|s| match s {
@@ -1208,14 +1246,52 @@ mod tests {
 
     #[test]
     fn relative_path_handles_same_and_cross_drive() {
-        let target = Path::new(r"C:\Users\dev\work\src\main.rs");
-        let base = Path::new(r"C:\Users\dev\work");
+        // Windows semantics (case-insensitive, backslash separator) verified on every host OS.
+        let win_target = Path::new(r"C:\Users\dev\work\src\main.rs");
+        let win_base = Path::new(r"C:\Users\dev\work");
         assert_eq!(
-            compute_relative_path(target, base).as_deref(),
+            compute_relative_path_for(win_target, win_base, true, '\\').as_deref(),
+            Some(r"src\main.rs")
+        );
+        let win_target_case = Path::new(r"c:\USERS\DEV\work\src\main.rs");
+        assert_eq!(
+            compute_relative_path_for(win_target_case, win_base, true, '\\').as_deref(),
             Some(r"src\main.rs")
         );
         let other_drive = Path::new(r"D:\other\file.rs");
-        assert_eq!(compute_relative_path(target, &other_drive), None);
+        assert_eq!(
+            compute_relative_path_for(win_target, other_drive, true, '\\'),
+            None
+        );
+
+        // POSIX semantics (case-sensitive, forward-slash separator) verified on every host OS.
+        let posix_target = Path::new("/Users/foo/project/src/main.rs");
+        let posix_base = Path::new("/Users/foo/project");
+        assert_eq!(
+            compute_relative_path_for(posix_target, posix_base, false, '/').as_deref(),
+            Some("src/main.rs")
+        );
+        let posix_case_diff = Path::new("/Users/Foo/project/src/main.rs");
+        assert_eq!(
+            compute_relative_path_for(posix_case_diff, posix_base, false, '/').as_deref(),
+            Some("../../Foo/project/src/main.rs")
+        );
+        assert_eq!(
+            compute_relative_path_for(posix_base, posix_base, false, '/').as_deref(),
+            Some(".")
+        );
+
+        // Native wrapper matches host OS semantics.
+        if cfg!(windows) {
+            assert_eq!(compute_relative_path(win_target, win_base).as_deref(), Some(r"src\main.rs"));
+            assert_eq!(compute_relative_path(win_target, other_drive), None);
+        } else {
+            assert_eq!(compute_relative_path(posix_target, posix_base).as_deref(), Some("src/main.rs"));
+            assert_eq!(
+                compute_relative_path(posix_case_diff, posix_base).as_deref(),
+                Some("../../Foo/project/src/main.rs")
+            );
+        }
     }
 }
 
@@ -1300,7 +1376,7 @@ mod perf_stress_tests {
 
     #[test]
     fn positive_and_negative_ttl_cache_and_budget() {
-        let root = temp_perf_root();
+        let root = temp_perf_root("ttl_budget");
         let file = root.join("exists.md");
         std::fs::write(&file, b"ok").unwrap();
         let existing = file.to_string_lossy().into_owned();
@@ -1337,8 +1413,8 @@ mod perf_stress_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    fn temp_perf_root() -> PathBuf {
-        let p = std::env::temp_dir().join(format!("pa_pp_perf_{}", std::process::id()));
+    fn temp_perf_root(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("pa_pp_perf_{}_{}", tag, std::process::id()));
         let _ = std::fs::create_dir_all(&p);
         p
     }
@@ -1400,7 +1476,7 @@ mod perf_stress_tests {
 
     #[test]
     fn existing_pills_zero_disk_io_after_cache() {
-        let root = temp_perf_root();
+        let root = temp_perf_root("zero_disk_io");
         let f = root.join("perf_real_file.md");
         std::fs::write(&f, b"data").unwrap();
         let d = root.join("perf_real_dir");

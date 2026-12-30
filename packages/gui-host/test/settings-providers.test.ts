@@ -4,11 +4,13 @@ import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-process.env.PA_DAEMON_SOCKET = "\\.\\pipe\\pa-gui-host-unit-test-inert";
+process.env.PA_DAEMON_SOCKET = process.platform === "win32"
+	? "\\\\.\\pipe\\pa-gui-host-unit-test-inert"
+	: join(tmpdir(), "pa-gui-host-unit-test-inert.sock");
 delete process.env.PA_DESKTOP_AGENT_DIR;
 
 const { DaemonBridge } = await import("../src/daemon-bridge.ts");
-const { resolveDesktopAgentDir, resolveDesktopSessionDir } = await import("../src/desktop-paths.ts");
+const { resolveDesktopAgentDir, resolveDesktopDaemonSocket, resolveDesktopSessionDir } = await import("../src/desktop-paths.ts");
 
 async function makeTempBridge() {
 	const dir = await mkdtemp(join(tmpdir(), "pa-desktop-settings-"));
@@ -50,12 +52,13 @@ test("desktop-paths resolution rules", () => {
 	};
 	try {
 		delete process.env.PA_DESKTOP_AGENT_DIR;
-		process.env.PA_DAEMON_SOCKET = "\\\\.\\pipe\\prime-agent-desktop-daemon";
+		process.env.PA_DAEMON_SOCKET = resolveDesktopDaemonSocket();
 		process.env.PA_DESKTOP_MODE = "1";
 		assert.ok(resolveDesktopAgentDir().includes("prime-agent-desktop"));
 		assert.ok(resolveDesktopSessionDir().includes("sessions"));
-		process.env.PA_DESKTOP_AGENT_DIR = "C:/tmp/custom-agent-home";
-		assert.ok(resolveDesktopAgentDir().replace(/\\/g, "/").endsWith("custom-agent-home"));
+		const customAgentHome = join(tmpdir(), "custom-agent-home");
+		process.env.PA_DESKTOP_AGENT_DIR = customAgentHome;
+		assert.equal(resolveDesktopAgentDir(), customAgentHome);
 	} finally {
 		if (prev.dir === undefined) delete process.env.PA_DESKTOP_AGENT_DIR; else process.env.PA_DESKTOP_AGENT_DIR = prev.dir;
 		if (prev.socket === undefined) delete process.env.PA_DAEMON_SOCKET; else process.env.PA_DAEMON_SOCKET = prev.socket;

@@ -10,7 +10,6 @@
 
 
 
-use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -202,80 +201,25 @@ fn slash_notice_texts(a: &PrimeAgentApp) -> Vec<String> {
 
 
 struct FakeDaemon {
-    server_file: std::fs::File,
-    raw: isize,
+    conn: std::cell::RefCell<crate::ipc::test_server::TestIpcConn>,
     client_opt: Option<Arc<crate::bridge_client::BridgeClient>>,
     received: std::cell::RefCell<Vec<Value>>,
-    partial: std::cell::RefCell<Vec<u8>>,
 }
 
 impl FakeDaemon {
     fn start() -> Self {
-        use std::os::windows::io::FromRawHandle;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows_sys::Win32::System::Pipes::CreateNamedPipeW;
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn ConnectNamedPipe(h: isize, overlapped: *const core::ffi::c_void) -> i32;
-        }
-        static PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
-        let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pipe_path = format!(
-            r"\\.\pipe\pa-qa-sync-{}-{}-{}",
-            std::process::id(),
-            seq,
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
-        );
-        let wide: Vec<u16> = pipe_path.encode_utf16().chain(std::iter::once(0)).collect();
-        let raw = unsafe {
-            CreateNamedPipeW(wide.as_ptr(), 0x00000003, 0, 1, 65536, 65536, 0, std::ptr::null())
-        };
-        assert!(raw != INVALID_HANDLE_VALUE && raw != 0, "CreateNamedPipeW failed");
-        let jt = std::thread::spawn(move || crate::bridge_client::BridgeClient::connect(&pipe_path));
-        let _ = unsafe { ConnectNamedPipe(raw, std::ptr::null()) };
-        let client = jt.join().ok().and_then(|r| r.ok());
-        let f = unsafe { std::fs::File::from_raw_handle(raw as *mut core::ffi::c_void) };
+        let (client, conn) = crate::ipc::test_server::TestIpcServer::connect_pair("qa-sync");
         Self {
-            server_file: f,
-            raw,
-            client_opt: client,
+            conn: std::cell::RefCell::new(conn),
+            client_opt: Some(client),
             received: std::cell::RefCell::new(Vec::new()),
-            partial: std::cell::RefCell::new(Vec::new()),
         }
     }
 
     fn drain_into_received(&self) {
-        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
-        loop {
-            let mut avail: u32 = 0;
-            let peek_ok = unsafe {
-                PeekNamedPipe(
-                    self.raw,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null_mut(),
-                    &mut avail,
-                    std::ptr::null_mut(),
-                )
-            };
-            if peek_ok == 0 || avail == 0 {
-                break;
-            }
-            let mut tmp = vec![0u8; avail.min(65536) as usize];
-            let read_n = match (&self.server_file).read(&mut tmp) {
-                Ok(n) if n > 0 => n,
-                _ => break,
-            };
-            let mut entry = self.partial.borrow_mut();
-            let mut cur = self.received.borrow_mut();
-            entry.extend_from_slice(&tmp[..read_n]);
-            while let Some(p) = entry.iter().position(|b| *b == b'\n') {
-                let line: Vec<u8> = entry.drain(..=p).collect();
-                if let Ok(v) = serde_json::from_slice::<Value>(&line) {
-                    cur.push(v);
-                }
-            }
+        let msgs = self.conn.borrow_mut().try_read_json_lines();
+        if !msgs.is_empty() {
+            self.received.borrow_mut().extend(msgs);
         }
     }
 
@@ -308,15 +252,6 @@ impl FakeDaemon {
                 return reqs;
             }
             std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-}
-
-impl Drop for FakeDaemon {
-    fn drop(&mut self) {
-        use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
-        unsafe {
-            let _ = DisconnectNamedPipe(self.raw);
         }
     }
 }

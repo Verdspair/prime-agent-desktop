@@ -60,29 +60,75 @@ const MAX_PASTE_IMAGE_DIM: u32 = 16_384;
 const MAX_PASTE_DECODED_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CACHED_PASTE_FILES: usize = 200;
 
-pub fn extract_absolute_file_paths(text: &str) -> Option<Vec<PathBuf>> {
+fn extract_absolute_file_paths_with<F>(text: &str, accept_path: F) -> Option<Vec<PathBuf>>
+where
+    F: Fn(&Path) -> bool,
+{
     if text.len() > MAX_TEXT_PATH_SCAN_BYTES || text.contains('\0') {
         return None;
     }
-    let mut out = Vec::new();
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut saw_uri_meta = false;
+    let mut saw_file_uri = false;
+    let mut saw_plain_path = false;
+    let mut saw_any_entry = false;
+    let mut saw_gnome_action = false;
+
     for raw_line in text.lines() {
-        if raw_line.trim().is_empty() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // RFC 2483 `text/uri-list` comment lines (`#...`). Valid only when paired with `file://` URIs.
+        if trimmed.starts_with('#') {
+            saw_uri_meta = true;
+            continue;
+        }
+        // Linux `x-special/gnome-copied-files` leading action header (`copy` / `cut`).
+        // Valid only once, before any URI entry, and when paired with `file://` URIs.
+        if !saw_any_entry && !saw_gnome_action && (trimmed == "copy" || trimmed == "cut") {
+            saw_gnome_action = true;
+            saw_uri_meta = true;
             continue;
         }
         let candidate = unquote_line(raw_line)?;
-        let p = Path::new(candidate);
-        if !p.is_absolute() || !p.exists() {
+        let is_file_uri = candidate
+            .get(..7)
+            .map(|p| p.eq_ignore_ascii_case("file://"))
+            .unwrap_or(false);
+        let path_buf = if is_file_uri {
+            let decoded = crate::components::markdown::link_pills::file_url_to_local_path(candidate);
+            if decoded.is_empty() || decoded.contains('\0') {
+                return None;
+            }
+            saw_file_uri = true;
+            PathBuf::from(decoded)
+        } else {
+            saw_plain_path = true;
+            PathBuf::from(candidate)
+        };
+        saw_any_entry = true;
+        if !accept_path(&path_buf) {
             return None;
         }
-        if !out.iter().any(|existing: &PathBuf| existing == p) {
-            out.push(p.to_path_buf());
+        if !out.iter().any(|existing| existing == &path_buf) {
+            out.push(path_buf);
         }
+    }
+
+    // `#` comments and `copy`/`cut` headers are only valid in URI-list / gnome-copied-files payloads.
+    if saw_uri_meta && (!saw_file_uri || saw_plain_path) {
+        return None;
     }
     if out.is_empty() {
         None
     } else {
         Some(out)
     }
+}
+
+pub fn extract_absolute_file_paths(text: &str) -> Option<Vec<PathBuf>> {
+    extract_absolute_file_paths_with(text, |p| p.is_absolute() && p.exists())
 }
 
 /// Classify clipboard entries. Images take priority over file paths; native
@@ -467,6 +513,162 @@ mod tests {
         };
         assert!(save_image_payload_to_dir(&huge, &dir).is_err());
         assert!(extract_absolute_file_paths("C:\\foo\0bar").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn is_cross_platform_abs_path(p: &Path) -> bool {
+        let s = p.to_string_lossy();
+        let b = s.as_bytes();
+        s.starts_with('/')
+            || s.starts_with(r"\\")
+            || (b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/'))
+    }
+
+    #[test]
+    fn file_uri_and_linux_clipboard_formats_decode_cross_platform() {
+        // POSIX `file:///` and `file://localhost/` URI decoding.
+        assert_eq!(
+            extract_absolute_file_paths_with(
+                "file:///tmp/hello%20world.png",
+                is_cross_platform_abs_path,
+            ),
+            Some(vec![PathBuf::from("/tmp/hello world.png")])
+        );
+        assert_eq!(
+            extract_absolute_file_paths_with(
+                "file://localhost/tmp/hello%20world.png",
+                is_cross_platform_abs_path,
+            ),
+            Some(vec![PathBuf::from("/tmp/hello world.png")])
+        );
+
+        // `x-special/gnome-copied-files` (`copy` and `cut` headers).
+        assert_eq!(
+            extract_absolute_file_paths_with(
+                "copy\nfile:///home/user/a%20b.txt",
+                is_cross_platform_abs_path,
+            ),
+            Some(vec![PathBuf::from("/home/user/a b.txt")])
+        );
+        assert_eq!(
+            extract_absolute_file_paths_with(
+                "cut\nfile:///home/user/a%20b.txt\nfile://localhost/home/user/c.png",
+                is_cross_platform_abs_path,
+            ),
+            Some(vec![
+                PathBuf::from("/home/user/a b.txt"),
+                PathBuf::from("/home/user/c.png"),
+            ])
+        );
+
+        // RFC 2483 `text/uri-list` with `#` comment lines and CRLF endings.
+        assert_eq!(
+            extract_absolute_file_paths_with(
+                "# Copied from file manager\r\nfile:///tmp/hello%20world.png\r\n\r\n# Second item\r\nfile://localhost/home/user/a%20b.txt\r\n",
+                is_cross_platform_abs_path,
+            ),
+            Some(vec![
+                PathBuf::from("/tmp/hello world.png"),
+                PathBuf::from("/home/user/a b.txt"),
+            ])
+        );
+
+        // Windows plain paths and `file:///C:/...` URIs remain 100% supported.
+        assert_eq!(
+            extract_absolute_file_paths_with(
+                "file:///C:/Users/a%20b.txt\nC:\\Users\\c.txt",
+                is_cross_platform_abs_path,
+            ),
+            Some(vec![
+                PathBuf::from(r"C:\Users\a b.txt"),
+                PathBuf::from(r"C:\Users\c.txt"),
+            ])
+        );
+
+        // Safety: reject headers/comments when NOT paired with `file://` URIs, or NUL escapes.
+        assert_eq!(
+            extract_absolute_file_paths_with("copy\n/tmp/a.txt", is_cross_platform_abs_path),
+            None
+        );
+        assert_eq!(
+            extract_absolute_file_paths_with("# comment\n/tmp/a.txt", is_cross_platform_abs_path),
+            None
+        );
+        assert_eq!(
+            extract_absolute_file_paths_with("copy\n", is_cross_platform_abs_path),
+            None
+        );
+        assert_eq!(
+            extract_absolute_file_paths_with("# only a comment\n", is_cross_platform_abs_path),
+            None
+        );
+        assert_eq!(
+            extract_absolute_file_paths_with(
+                "file:///tmp/a.png\ncopy",
+                is_cross_platform_abs_path,
+            ),
+            None
+        );
+        assert_eq!(
+            extract_absolute_file_paths_with(
+                "file:///tmp/hello%00world.png",
+                is_cross_platform_abs_path,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn file_uri_clipboard_lines_resolve_existing_temp_files() {
+        let dir = std::env::temp_dir().join(format!("pa-paste-test-uri-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("hello world.png");
+        let f2 = dir.join("a b.txt");
+        std::fs::write(&f1, b"png").unwrap();
+        std::fs::write(&f2, b"txt").unwrap();
+
+        let to_uri = |p: &Path, localhost: bool| -> String {
+            let norm = p.to_string_lossy().replace('\\', "/").replace(' ', "%20");
+            let slash_prefixed = if norm.starts_with('/') {
+                norm
+            } else {
+                format!("/{}", norm)
+            };
+            if localhost {
+                format!("file://localhost{}", slash_prefixed)
+            } else {
+                format!("file://{}", slash_prefixed)
+            }
+        };
+
+        let uri1 = to_uri(&f1, false);
+        let uri2 = to_uri(&f2, true);
+
+        // Bare `file:///` and `file://localhost/` URI list with `#` comment.
+        let uri_list = format!("# uri-list header\r\n{}\r\n{}\r\n", uri1, uri2);
+        let item = ClipboardItem::new_string(uri_list);
+        assert_eq!(
+            classify_clipboard_entries(&item.entries),
+            PasteClassification::TextFilePaths(vec![f1.clone(), f2.clone()])
+        );
+
+        // `x-special/gnome-copied-files` format (`copy\nfile://...`).
+        let gnome_copied = format!("copy\n{}\n{}", uri1, uri2);
+        assert_eq!(
+            extract_absolute_file_paths(&gnome_copied),
+            Some(vec![f1.clone(), f2.clone()])
+        );
+
+        // Plain OS path still works alongside `file://` URIs.
+        let plain = format!("{}\n{}", f1.display(), f2.display());
+        assert_eq!(
+            extract_absolute_file_paths(&plain),
+            Some(vec![f1.clone(), f2.clone()])
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
