@@ -135,11 +135,11 @@ def copy_tree_long(src: Path, dst: Path, ignore: tuple[str, ...] = ()) -> None:
     """shutil.copytree equivalent that tolerates paths longer than MAX_PATH (260 chars) on Windows."""
     import fnmatch
     os.makedirs(fs_path(dst), exist_ok=True)
-    for entry in os.scandir(src):
+    for entry in os.scandir(fs_path(src)):
         name = entry.name
         if any(fnmatch.fnmatch(name, pat) for pat in ignore):
             continue
-        s = Path(entry.path)
+        s = src / name
         d = dst / name
         if entry.is_dir(follow_symlinks=False):
             copy_tree_long(s, d, ignore)

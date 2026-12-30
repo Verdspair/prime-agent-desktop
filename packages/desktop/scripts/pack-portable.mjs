@@ -55,7 +55,7 @@ function copyPackageDir(srcPkgDir, dstPkgDir) {
 
 			const base = path.basename(s);
 
-			if (base === "node_modules" || base === ".git") return false;
+			if (base === "node_modules" || base === ".git" || base === ".venv" || base === ".pytest_cache" || base === "__pycache__") return false;
 
 			return true;
 
