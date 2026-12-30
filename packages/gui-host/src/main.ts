@@ -92,24 +92,19 @@ export function classifyOutboundEvent(event: RpcEvent): OutboundEventClassificat
 		if (innerType === "user_python_output") {
 			return { priority: "stream", streamKind: "user_python_output" };
 		}
-		if (innerType === "message_update") {
-			const ame = isRecord(inner?.assistantMessageEvent) ? inner.assistantMessageEvent : undefined;
-			const ameType = typeof ame?.type === "string" ? ame.type : undefined;
-			if ((ameType && ameType.endsWith("_delta")) || (!ameType && typeof inner?.delta === "string")) {
-				return { priority: "stream", streamKind: "message_update" };
-			}
-		}
 	}
 	return { priority: "priority" };
 }
 
 /**
  * Bounded per-client outbound frame writer with two priority tiers:
- * - Priority queue: RPC responses, relay commands, and critical lifecycle events.
- *   Always drains ahead of streaming frames so control operations (e.g. agent.abort)
- *   are never starved behind high-volume tool output.
- * - Streaming queue: ephemeral delta frames (`tool_execution_update`, `user_python_output`,
- *   message delta chunks). Capped by frame count and total queued bytes; when full, older
+ * - Priority queue: RPC responses, relay commands, critical lifecycle events, and
+ *   lossless message stream events (`message_start`, `message_update` deltas, `message_end`).
+ *   Keeping all message lifecycle/delta frames in the priority queue guarantees strict
+ *   ordering and prevents deltas from being reordered around `message_end` or evicted
+ *   under backpressure, while draining ahead of high-volume tool output.
+ * - Streaming queue: replaceable/ephemeral progress updates (`tool_execution_update`,
+ *   `user_python_output`). Capped by frame count and total queued bytes; when full, older
  *   ephemeral `tool_execution_update` frames are dropped first.
  */
 export class ClientWriteQueue {

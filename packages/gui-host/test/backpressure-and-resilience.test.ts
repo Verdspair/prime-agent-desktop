@@ -189,18 +189,38 @@ test("classifyOutboundEvent separates critical lifecycle events from droppable s
 		}).priority,
 		"stream",
 	);
-	assert.equal(
-		classifyOutboundEvent({
+	for (const ev of [
+		{
+			event: "session.event",
+			sessionId: "act-1",
+			data: { type: "session_event", event: { type: "message_start" } },
+		},
+		{
 			event: "session.event",
 			sessionId: "act-1",
 			data: {
 				type: "session_event",
 				event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "a" } },
 			},
-		}).priority,
-		"stream",
-	);
-	for (const ev of [
+		},
+		{
+			event: "session.event",
+			sessionId: "act-1",
+			data: {
+				type: "session_event",
+				event: { type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "t" } },
+			},
+		},
+		{
+			event: "session.event",
+			sessionId: "act-1",
+			data: { type: "session_event", event: { type: "message_update", delta: "legacy" } },
+		},
+		{
+			event: "session.event",
+			sessionId: "act-1",
+			data: { type: "session_event", event: { type: "message_end" } },
+		},
 		{ event: "session.event", sessionId: "act-1", data: { type: "session_event", event: { type: "agent_end" } } },
 		{
 			event: "session.event",
@@ -215,9 +235,100 @@ test("classifyOutboundEvent separates critical lifecycle events from droppable s
 		{ event: "daemon.disconnected", data: {} },
 		{ event: "sessions.updated", data: {} },
 		{ event: "roster.update", data: {} },
+		{ event: "python.kernel_status", sessionId: "act-1", data: { state: "executing", busy: true } },
 	]) {
 		assert.equal(classifyOutboundEvent(ev).priority, "priority", `expected priority for ${JSON.stringify(ev)}`);
 	}
+});
+
+test("ClientWriteQueue preserves strict message_start -> delta -> message_end order and never evicts deltas under tool floods", () => {
+	const sock = new MockBackpressureSocket();
+	const q = new ClientWriteQueue(sock, { maxStreamFrames: 4, maxStreamBytes: 4096, streamBatchLimit: 2 });
+
+	sock.backpressure = true;
+	const enqueueEvent = (ev: { event: string; sessionId?: string; data: unknown }) => {
+		const text = `${JSON.stringify(ev)}\n`;
+		const cls = classifyOutboundEvent(ev);
+		if (cls.priority === "stream") {
+			q.enqueueStream(text, { streamKind: cls.streamKind, coalesceKey: cls.coalesceKey });
+		} else {
+			q.enqueuePriority(text);
+		}
+	};
+
+	// Seed socket backpressure with an initial tool update frame.
+	enqueueEvent({
+		event: "session.event",
+		sessionId: "act-1",
+		data: { type: "session_event", event: { type: "tool_execution_update", toolCallId: "tc-1", chunk: "seed" } },
+	});
+	assert.equal(q.getStats().waitingForDrain, true);
+
+	// Interleave message_start, deltas, message_end with a heavy flood of tool_execution_update frames.
+	enqueueEvent({
+		event: "session.event",
+		sessionId: "act-1",
+		data: { type: "session_event", event: { type: "message_start", id: "m1" } },
+	});
+	for (let i = 0; i < 20; i++) {
+		enqueueEvent({
+			event: "session.event",
+			sessionId: "act-1",
+			data: { type: "session_event", event: { type: "tool_execution_update", toolCallId: "tc-1", idx: i } },
+		});
+	}
+	enqueueEvent({
+		event: "session.event",
+		sessionId: "act-1",
+		data: {
+			type: "session_event",
+			event: { type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "plan " } },
+		},
+	});
+	enqueueEvent({
+		event: "session.event",
+		sessionId: "act-1",
+		data: {
+			type: "session_event",
+			event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "hello " } },
+		},
+	});
+	enqueueEvent({
+		event: "session.event",
+		sessionId: "act-1",
+		data: {
+			type: "session_event",
+			event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "world" } },
+		},
+	});
+	for (let i = 20; i < 40; i++) {
+		enqueueEvent({
+			event: "session.event",
+			sessionId: "act-1",
+			data: { type: "session_event", event: { type: "tool_execution_update", toolCallId: "tc-1", idx: i } },
+		});
+	}
+	enqueueEvent({
+		event: "session.event",
+		sessionId: "act-1",
+		data: { type: "session_event", event: { type: "message_end", id: "m1" } },
+	});
+
+	assert.ok(q.getStats().droppedStreamFrames > 0, "tool flood should evict only streamQueue frames");
+	assert.equal(q.getStats().priorityFrames, 5, "all 5 message frames must remain in priorityQueue");
+
+	sock.releaseDrain();
+	const messageFrames = sock.written
+		.map((line) => JSON.parse(line))
+		.map((frame) => frame.data?.event)
+		.filter((ev) => ev && ev.type !== "tool_execution_update");
+	assert.deepEqual(
+		messageFrames.map((ev) =>
+			ev.type === "message_update" ? `${ev.assistantMessageEvent.type}:${ev.assistantMessageEvent.delta}` : ev.type,
+		),
+		["message_start", "thinking_delta:plan ", "text_delta:hello ", "text_delta:world", "message_end"],
+	);
+	q.close();
 });
 
 // ---------------------------------------------------------------------------
@@ -537,7 +648,8 @@ test("inspect.list NEVER falls back to inspectListPagedViaStdout on timeout, ker
 		await bridge.dispose();
 	}
 
-	// Local busy-cell guard: when agent turn or tool is active, fail fast WITHOUT calling daemon execute_python!
+	// Local busy-cell guard: LLM thinking (agent_start) and non-Python tools must NOT block inspect,
+	// while Python tool calls (ipython) and user_python_start MUST fail fast locally and emit python.kernel_status!
 	{
 		let execCalls = 0;
 		const fakeClient = {
@@ -547,6 +659,17 @@ test("inspect.list NEVER falls back to inspectListPagedViaStdout on timeout, ker
 			request: async (cmd: any) => {
 				if (cmd.type === "execute_python") {
 					execCalls++;
+					const code = String(cmd.code ?? "");
+					if (code.includes("def _pa_var_detail") || code.includes('"x"')) {
+						return {
+							success: true,
+							data: {
+								stdout:
+									'__PA_JSON_BEGIN__{"name":"x","type":"int","reprPreview":"42","value":42}__PA_JSON_END__',
+								status: "ok",
+							},
+						};
+					}
 					return { success: true, data: { stdout: "__PA_JSON_BEGIN__[]__PA_JSON_END__", status: "ok" } };
 				}
 				return { success: true, data: {} };
@@ -560,24 +683,113 @@ test("inspect.list NEVER falls back to inspectListPagedViaStdout on timeout, ker
 			ensureDaemon: async () => {},
 			attach: async () => primaryConn as any,
 		});
+		const statusEvents: any[] = [];
+		bridge.setEventSink((ev) => {
+			if (ev.event === "python.kernel_status") statusEvents.push(ev);
+		});
 		const b = bridge as any;
 		b.client = fakeClient;
 		b.clientSocketPath = b.socketPath;
 		b.daemonReady = true;
 		b.primary = b.registerSessionEntry(primaryConn, "act-busy", fakeClient);
 
+		// 1) LLM thinking/streaming (agent_start) MUST NOT block inspect.list or inspect.detail
 		primaryConn.emit({ type: "session_event", event: { type: "agent_start" } });
+		const duringThinkingList = (await bridge.handleRequest("inspect.list", { sessionId: "act-busy" })) as any;
+		assert.deepEqual(duringThinkingList.variables, []);
+		const duringThinkingDetail = (await bridge.handleRequest("inspect.detail", {
+			sessionId: "act-busy",
+			name: "x",
+		})) as any;
+		assert.equal(duringThinkingDetail.name, "x");
+		assert.equal(execCalls, 2);
+
+		// 2) Non-Python tool (websearch) MUST NOT block inspect.list or inspect.detail or emit python.kernel_status
+		primaryConn.emit({
+			type: "session_event",
+			event: { type: "tool_execution_start", toolCallId: "tc-web", toolName: "websearch", args: { query: "test" } },
+		});
+		const duringWebList = (await bridge.handleRequest("inspect.list", { sessionId: "act-busy" })) as any;
+		assert.deepEqual(duringWebList.variables, []);
+		const duringWebDetail = (await bridge.handleRequest("inspect.detail", {
+			sessionId: "act-busy",
+			name: "x",
+		})) as any;
+		assert.equal(duringWebDetail.name, "x");
+		assert.equal(execCalls, 4);
+		assert.equal(statusEvents.length, 0);
+		primaryConn.emit({
+			type: "session_event",
+			event: { type: "tool_execution_end", toolCallId: "tc-web", toolName: "websearch" },
+		});
+		assert.equal(statusEvents.length, 0);
+
+		// 3) Python tool (ipython) MUST fail fast locally with 0 daemon calls and push executing -> idle status
+		const callsBeforeIpython = execCalls;
+		primaryConn.emit({
+			type: "session_event",
+			event: {
+				type: "tool_execution_start",
+				toolCallId: "tc-py",
+				toolName: "ipython",
+				args: { code: "x = 1\nprint(x)" },
+			},
+		});
+		assert.equal(statusEvents.length, 1);
+		assert.equal(statusEvents[0].data.state, "executing");
+		assert.equal(statusEvents[0].data.busy, true);
+		assert.equal(statusEvents[0].data.source, "tool");
+		assert.equal(statusEvents[0].data.toolName, "ipython");
+		assert.equal(statusEvents[0].data.codePreview, "x = 1 print(x)");
+		assert.equal(statusEvents[0].data.agentBusy, true);
 		await assert.rejects(
 			() => bridge.handleRequest("inspect.list", { sessionId: "act-busy" }),
+			(err: any) =>
+				err instanceof BridgeError &&
+				err.code === "kernel_busy" &&
+				err.message === "Kernel is busy executing another Python cell",
+		);
+		assert.equal(execCalls, callsBeforeIpython, "ipython busy guard must fail fast before hitting daemon");
+
+		primaryConn.emit({
+			type: "session_event",
+			event: { type: "tool_execution_end", toolCallId: "tc-py", toolName: "ipython" },
+		});
+		assert.equal(statusEvents.length, 2);
+		assert.equal(statusEvents[1].data.state, "idle");
+		assert.equal(statusEvents[1].data.busy, false);
+
+		const afterIpython = (await bridge.handleRequest("inspect.list", { sessionId: "act-busy" })) as any;
+		assert.deepEqual(afterIpython.variables, []);
+		assert.equal(execCalls, callsBeforeIpython + 1);
+
+		// 4) user_python_start MUST fail fast locally with 0 daemon calls and push executing -> idle status
+		const callsBeforeUserPy = execCalls;
+		primaryConn.emit({
+			type: "session_event",
+			event: { type: "user_python_start", code: "sum(range(100))", runId: "r-py-1" },
+		});
+		assert.equal(statusEvents.length, 3);
+		assert.equal(statusEvents[2].data.state, "executing");
+		assert.equal(statusEvents[2].data.busy, true);
+		assert.equal(statusEvents[2].data.source, "user_python");
+		assert.equal(statusEvents[2].data.codePreview, "sum(range(100))");
+		await assert.rejects(
+			() => bridge.handleRequest("inspect.detail", { sessionId: "act-busy", name: "x" }),
 			(err: any) => err instanceof BridgeError && err.code === "kernel_busy",
 		);
-		assert.equal(execCalls, 0, "busy guard must fail fast before hitting daemon");
+		assert.equal(execCalls, callsBeforeUserPy, "user_python busy guard must fail fast before hitting daemon");
+
+		primaryConn.emit({ type: "session_event", event: { type: "user_python_end", runId: "r-py-1", result: {} } });
+		assert.equal(statusEvents.length, 4);
+		assert.equal(statusEvents[3].data.state, "idle");
+		assert.equal(statusEvents[3].data.busy, false);
+
+		const afterUserPy = (await bridge.handleRequest("inspect.list", { sessionId: "act-busy" })) as any;
+		assert.deepEqual(afterUserPy.variables, []);
+		assert.equal(execCalls, callsBeforeUserPy + 1);
 
 		primaryConn.emit({ type: "session_event", event: { type: "agent_end", messages: [] } });
-		const res = (await bridge.handleRequest("inspect.list", { sessionId: "act-busy" })) as any;
-		assert.deepEqual(res.variables, []);
-		assert.equal(execCalls, 1);
-
 		await bridge.dispose();
 	}
 });
@@ -1019,12 +1231,21 @@ test("DaemonBridge coalesces user_python_output chunks, preserves stdout/stderr 
 	});
 	primaryConn.emit({ type: "session_event", event: { type: "user_python_end", runId: "r1", result: {} } });
 
-	const types = pushed.map((p) => p.data.event.type);
+	const sessionEvents = pushed.filter((p) => p.event === "session.event");
+	const kernelStatuses = pushed.filter((p) => p.event === "python.kernel_status");
+	const types = sessionEvents.map((p) => p.data.event.type);
 	assert.deepEqual(types, ["user_python_start", "user_python_output", "user_python_output", "user_python_end"]);
-	assert.equal(pushed[1].data.event.name, "stdout");
-	assert.equal(pushed[1].data.event.chunk, "a\nb\n");
-	assert.equal(pushed[2].data.event.name, "stderr");
-	assert.equal(pushed[2].data.event.chunk, "err1\nerr2\n");
+	assert.equal(sessionEvents[1].data.event.name, "stdout");
+	assert.equal(sessionEvents[1].data.event.chunk, "a\nb\n");
+	assert.equal(sessionEvents[2].data.event.name, "stderr");
+	assert.equal(sessionEvents[2].data.event.chunk, "err1\nerr2\n");
+	assert.deepEqual(
+		kernelStatuses.map((p) => ({ state: p.data.state, busy: p.data.busy })),
+		[
+			{ state: "executing", busy: true },
+			{ state: "idle", busy: false },
+		],
+	);
 
 	await bridge.dispose();
 });
@@ -1201,6 +1422,497 @@ test("DaemonBridge.connect and sessionOpen never attach to failed workers, creat
 		),
 		"sessions.open must revive a failed worker via create { sessionPath }",
 	);
+
+	await bridge.dispose();
+});
+
+test("kernel.status returns live daemon get_kernel_status snapshot and degrades cleanly on older daemons", async () => {
+	let daemonStatusMode: "live" | "unknown_command" | "throw_unsupported" = "live";
+	const receivedCommands: any[] = [];
+	const fakeClient = {
+		isConnected: true,
+		connect: async () => {},
+		close: () => {},
+		request: async (cmd: any) => {
+			receivedCommands.push(cmd);
+			if (cmd.type === "get_kernel_status") {
+				if (daemonStatusMode === "unknown_command") {
+					return { success: false, error: "Unknown command: get_kernel_status" };
+				}
+				if (daemonStatusMode === "throw_unsupported") {
+					throw new Error("Daemon does not support get_kernel_status");
+				}
+				return {
+					success: true,
+					data: {
+						state: "idle",
+						pid: 4242,
+						busy: false,
+						queuedCount: 0,
+						backgroundBashCount: 1,
+						completedExecutions: 7,
+					},
+				};
+			}
+			return { success: true, data: {} };
+		},
+		waitForHello: async () => ({}),
+		onClose: () => () => {},
+	};
+	const primaryConn = makeFakeConn("act-kstat");
+	const bridge = new DaemonBridge({
+		createClient: () => fakeClient as any,
+		ensureDaemon: async () => {},
+		attach: async () => primaryConn as any,
+	});
+	const b = bridge as any;
+	b.client = fakeClient;
+	b.clientSocketPath = b.socketPath;
+	b.daemonReady = true;
+	b.primary = b.registerSessionEntry(primaryConn, "act-kstat", fakeClient);
+
+	// 1) Live daemon snapshot merged with local agent/tool state (LLM thinking while kernel is idle)
+	primaryConn.emit({ type: "session_event", event: { type: "agent_start" } });
+	primaryConn.emit({
+		type: "session_event",
+		event: { type: "tool_execution_start", toolCallId: "tc-web", toolName: "websearch" },
+	});
+	const liveStatus = (await bridge.handleRequest("kernel.status", { sessionId: "act-kstat" })) as any;
+	assert.equal(liveStatus.state, "idle");
+	assert.equal(liveStatus.pid, 4242);
+	assert.equal(liveStatus.busy, false);
+	assert.equal(liveStatus.backgroundBashCount, 1);
+	assert.equal(liveStatus.completedExecutions, 7);
+	assert.equal(liveStatus.kernelSource, "daemon");
+	assert.equal(liveStatus.daemonStatusSupported, true);
+	assert.equal(liveStatus.agentBusy, true);
+	assert.equal(liveStatus.pythonBusy, false);
+	assert.equal(liveStatus.activePythonToolCount, 0);
+	assert.equal(liveStatus.activeToolCount, 1);
+	assert.equal(liveStatus.activeSessionId, "act-kstat");
+	assert.ok(receivedCommands.some((c) => c.type === "get_kernel_status" && c.activeSessionId === "act-kstat"));
+
+	// 2) Older daemon returning unknown command degrades cleanly without throwing or disabling daemon execute_python
+	daemonStatusMode = "unknown_command";
+	primaryConn.emit({
+		type: "session_event",
+		event: { type: "tool_execution_start", toolCallId: "tc-py", toolName: "ipython", args: { code: "df.head()" } },
+	});
+	const degradedUnknown = (await bridge.handleRequest("kernel.status", { sessionId: "act-kstat" })) as any;
+	assert.equal(degradedUnknown.daemonStatusSupported, false);
+	assert.equal(degradedUnknown.kernelSource, "daemon");
+	assert.equal(degradedUnknown.state, "executing");
+	assert.equal(degradedUnknown.busy, true);
+	assert.equal(degradedUnknown.activePythonToolCount, 1);
+	assert.equal(degradedUnknown.activeExecution?.codePreview, "df.head()");
+	assert.notEqual(b.primary.daemonPythonSupported, false, "unknown get_kernel_status must not disable execute_python");
+
+	// 3) Thrown unsupported error also degrades cleanly
+	daemonStatusMode = "throw_unsupported";
+	primaryConn.emit({
+		type: "session_event",
+		event: { type: "tool_execution_end", toolCallId: "tc-py", toolName: "ipython" },
+	});
+	const degradedThrown = (await bridge.handleRequest("kernel.status", { sessionId: "act-kstat" })) as any;
+	assert.equal(degradedThrown.daemonStatusSupported, false);
+	assert.equal(degradedThrown.state, "idle");
+	assert.equal(degradedThrown.busy, false);
+
+	// 4) Fallback-isolated kernel reports entry.kernel running state without querying daemon
+	b.primary.daemonPythonSupported = false;
+	b.primary.kernel = { isRunning: true, shutdown: async () => {} };
+	const countBeforeFallback = receivedCommands.length;
+	const fallbackStatus = (await bridge.handleRequest("kernel.status", { sessionId: "act-kstat" })) as any;
+	assert.equal(fallbackStatus.kernelSource, "fallback-isolated");
+	assert.equal(fallbackStatus.state, "idle");
+	assert.equal(fallbackStatus.busy, false);
+	assert.equal(receivedCommands.length, countBeforeFallback);
+
+	await bridge.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// 3. Streaming metadata forwarding, bridge-wide dedup, single-flight attach/watch,
+//    and daemonRaw persistent UUID resolution
+// ---------------------------------------------------------------------------
+
+test("sessionWatch and attached connections forward activeSessionId, sequence, cursor, and meta on session.event", async () => {
+	const primaryConn = makeFakeConn("act-root", { sessionId: "uuid-root" });
+	let watchedHandle: { emit: (ev: any) => void } | undefined;
+	(primaryConn as any).watchSession = async (_targetId: string) => {
+		const wListeners = new Set<(ev: any) => void>();
+		const handle = {
+			emit(ev: any) {
+				for (const fn of [...wListeners]) fn(ev);
+			},
+			subscribe(fn: (ev: any) => void) {
+				wListeners.add(fn);
+				return () => wListeners.delete(fn);
+			},
+			async close() {
+				wListeners.clear();
+			},
+		};
+		watchedHandle = handle;
+		return handle;
+	};
+
+	const fakeClient = {
+		isConnected: true,
+		connect: async () => {},
+		close: () => {},
+		request: async (cmd: { type: string }) => {
+			if (cmd.type === "list") {
+				return {
+					success: true,
+					data: {
+						sessions: [
+							{ id: "uuid-root", sessionId: "uuid-root", activeSessionId: "act-root", cwd: process.cwd() },
+							{ id: "uuid-child", sessionId: "uuid-child", activeSessionId: "act-child", cwd: process.cwd() },
+						],
+					},
+				};
+			}
+			return { success: true, data: {} };
+		},
+		waitForHello: async () => ({}),
+		onClose: () => () => {},
+	};
+
+	const bridge = new DaemonBridge({
+		toolUpdateCoalesceMs: 0,
+		createClient: () => fakeClient as any,
+		ensureDaemon: async () => {},
+		attach: async () => primaryConn as any,
+	});
+	const pushed: Array<{ event: string; sessionId?: string; data: any }> = [];
+	bridge.setEventSink((ev) => pushed.push(ev));
+
+	const b = bridge as any;
+	b.client = fakeClient;
+	b.daemonReady = true;
+	b.primary = b.registerSessionEntry(primaryConn, "act-root", fakeClient);
+
+	// Watch using persistent UUID; bridge must resolve canonical activeSessionId = "act-child".
+	const watchRes: any = await bridge.handleRequest("session.watch", { sessionId: "uuid-child" });
+	assert.equal(watchRes.watching, true);
+	assert.ok(watchedHandle, "expected watchSession handle");
+
+	// Watched event with sequence + cursor must carry activeSessionId: canonicalId, sequence, cursor, meta, watched: true.
+	watchedHandle!.emit({
+		type: "session_event",
+		event: { type: "session_action_update", action: "running" },
+		sequence: 42,
+		cursor: { generation: "gen-child", sequence: 42 },
+	});
+	// Attached event with sequence + cursor must also preserve sequence, cursor, meta, activeSessionId.
+	primaryConn.emit({
+		type: "session_event",
+		event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "hi" } },
+		sequence: 7,
+		cursor: { generation: "gen-root", sequence: 7 },
+	});
+
+	const watchedEv = pushed.find((p) => p.event === "session.event" && p.sessionId === "act-child");
+	assert.ok(watchedEv, "expected watched session.event");
+	assert.equal(watchedEv!.data.activeSessionId, "act-child");
+	assert.equal(watchedEv!.data.watched, true);
+	assert.equal(watchedEv!.data.sequence, 42);
+	assert.deepEqual(watchedEv!.data.cursor, { generation: "gen-child", sequence: 42 });
+	assert.deepEqual(watchedEv!.data.meta, { sequence: 42, cursor: { generation: "gen-child", sequence: 42 } });
+
+	const primaryEv = pushed.find((p) => p.event === "session.event" && p.sessionId === "act-root");
+	assert.ok(primaryEv, "expected primary session.event");
+	assert.equal(primaryEv!.data.activeSessionId, "act-root");
+	assert.equal(primaryEv!.data.sequence, 7);
+	assert.deepEqual(primaryEv!.data.cursor, { generation: "gen-root", sequence: 7 });
+	assert.deepEqual(primaryEv!.data.meta, { sequence: 7, cursor: { generation: "gen-root", sequence: 7 } });
+
+	await bridge.dispose();
+});
+
+test("bridge-wide per-session dedup drops cross-path (generation, sequence) duplicates and interleaved lifecycle duplicates", async () => {
+	const primaryConn = makeFakeConn("act-root", { sessionId: "uuid-root" });
+	const secondConn = makeFakeConn("act-child", { sessionId: "uuid-child" });
+	let watchedHandle: { emit: (ev: any) => void } | undefined;
+	(primaryConn as any).watchSession = async (_targetId: string) => {
+		const wListeners = new Set<(ev: any) => void>();
+		const handle = {
+			emit(ev: any) {
+				for (const fn of [...wListeners]) fn(ev);
+			},
+			subscribe(fn: (ev: any) => void) {
+				wListeners.add(fn);
+				return () => wListeners.delete(fn);
+			},
+			async close() {
+				wListeners.clear();
+			},
+		};
+		watchedHandle = handle;
+		return handle;
+	};
+
+	const fakeClient = {
+		isConnected: true,
+		connect: async () => {},
+		close: () => {},
+		request: async (cmd: { type: string }) => {
+			if (cmd.type === "list") {
+				return {
+					success: true,
+					data: {
+						sessions: [
+							{ id: "uuid-root", sessionId: "uuid-root", activeSessionId: "act-root", cwd: process.cwd() },
+							{ id: "uuid-child", sessionId: "uuid-child", activeSessionId: "act-child", cwd: process.cwd() },
+						],
+					},
+				};
+			}
+			return { success: true, data: {} };
+		},
+		waitForHello: async () => ({}),
+		onClose: () => () => {},
+	};
+
+	const bridge = new DaemonBridge({
+		toolUpdateCoalesceMs: 0,
+		createClient: () => fakeClient as any,
+		ensureDaemon: async () => {},
+		attach: async (_client, id) => (id === "act-child" ? secondConn : primaryConn) as any,
+	});
+	const pushed: Array<{ event: string; sessionId?: string; data: any }> = [];
+	bridge.setEventSink((ev) => pushed.push(ev));
+
+	const b = bridge as any;
+	b.client = fakeClient;
+	b.daemonReady = true;
+	b.primary = b.registerSessionEntry(primaryConn, "act-root", fakeClient);
+
+	// 1) Watch child first and deliver seq 10 (gen-1) over watcher path.
+	await bridge.handleRequest("session.watch", { sessionId: "act-child" });
+	watchedHandle!.emit({
+		type: "session_event",
+		event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "hello" } },
+		sequence: 10,
+		cursor: { generation: "gen-1", sequence: 10 },
+	});
+
+	// 2) Attach child entry and replay the same (gen-1, seq 10) over the attached entry -> MUST DROP!
+	await bridge.handleRequest("session.open", { activeSessionId: "act-child", setPrimary: false });
+	secondConn.emit({
+		type: "session_event",
+		event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "hello" } },
+		sequence: 10,
+		cursor: { generation: "gen-1", sequence: 10 },
+	});
+	// Same sequence in a NEW generation ("gen-2") -> MUST PASS!
+	secondConn.emit({
+		type: "session_event",
+		event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "new-gen" } },
+		sequence: 10,
+		cursor: { generation: "gen-2", sequence: 10 },
+	});
+
+	const childDeltas = pushed
+		.filter((p) => p.event === "session.event" && p.sessionId === "act-child")
+		.map((p) => p.data.event?.assistantMessageEvent?.delta);
+	assert.deepEqual(childDeltas, ["hello", "new-gen"]);
+
+	// 3) Bounded recentLifecycleSigs drops duplicate message_end even when tool_execution_start interleaves.
+	const msgEnd = { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done" }] } };
+	const toolStart = { type: "tool_execution_start", toolCallId: "tc-interleave", toolName: "bash" };
+	primaryConn.emit({ type: "session_event", event: msgEnd });
+	primaryConn.emit({ type: "session_event", event: toolStart });
+	primaryConn.emit({ type: "session_event", event: msgEnd }); // duplicate after interleaved event -> MUST DROP!
+	// Repeated unsequenced text_delta tokens are legitimate and MUST NOT be dropped.
+	primaryConn.emit({
+		type: "session_event",
+		event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "la" } },
+	});
+	primaryConn.emit({
+		type: "session_event",
+		event: { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "la" } },
+	});
+
+	const rootEvents = pushed.filter((p) => p.event === "session.event" && p.sessionId === "act-root");
+	assert.equal(rootEvents.filter((p) => p.data.event?.type === "message_end").length, 1);
+	assert.equal(rootEvents.filter((p) => p.data.event?.type === "tool_execution_start").length, 1);
+	assert.equal(rootEvents.filter((p) => p.data.event?.type === "message_update").length, 2);
+
+	await bridge.dispose();
+});
+
+test("single-flight attachInFlight shares attach across concurrent opens and blocks parallel sessionWatch; watchInFlight deduplicates concurrent watches", async () => {
+	const primaryConn = makeFakeConn("act-root", { sessionId: "uuid-root" });
+	const childConn = makeFakeConn("act-child", { sessionId: "uuid-child" });
+	const watchCalls: string[] = [];
+	let releaseWatch: (() => void) | undefined;
+	(primaryConn as any).watchSession = async (targetId: string) => {
+		watchCalls.push(targetId);
+		if (targetId === "act-watch-only") {
+			await new Promise<void>((resolve) => {
+				releaseWatch = resolve;
+			});
+		}
+		return {
+			subscribe: () => () => {},
+			close: async () => {},
+		};
+	};
+
+	let attachCount = 0;
+	let releaseChildAttach!: () => void;
+	const childAttachStarted = new Promise<void>((resolve) => {
+		const origResolve = resolve;
+		(primaryConn as any)._notifyAttachStarted = origResolve;
+	});
+
+	const fakeClient = {
+		isConnected: true,
+		connect: async () => {},
+		close: () => {},
+		request: async (cmd: { type: string }) => {
+			if (cmd.type === "list") {
+				return {
+					success: true,
+					data: {
+						sessions: [
+							{ id: "uuid-root", sessionId: "uuid-root", activeSessionId: "act-root", cwd: process.cwd() },
+							{ id: "uuid-child", sessionId: "uuid-child", activeSessionId: "act-child", cwd: process.cwd() },
+							{
+								id: "uuid-watch",
+								sessionId: "uuid-watch",
+								activeSessionId: "act-watch-only",
+								cwd: process.cwd(),
+							},
+						],
+					},
+				};
+			}
+			return { success: true, data: {} };
+		},
+		waitForHello: async () => ({}),
+		onClose: () => () => {},
+	};
+
+	const bridge = new DaemonBridge({
+		createClient: () => fakeClient as any,
+		ensureDaemon: async () => {},
+		attach: async (_client, id) => {
+			if (id === "act-child") {
+				attachCount++;
+				(primaryConn as any)._notifyAttachStarted();
+				await new Promise<void>((resolve) => {
+					releaseChildAttach = resolve;
+				});
+				return childConn as any;
+			}
+			return primaryConn as any;
+		},
+	});
+
+	const b = bridge as any;
+	b.client = fakeClient;
+	b.daemonReady = true;
+	b.primary = b.registerSessionEntry(primaryConn, "act-root", fakeClient);
+
+	// Start two concurrent session.open calls for act-child.
+	const open1 = bridge.handleRequest("session.open", { activeSessionId: "act-child", setPrimary: false });
+	await childAttachStarted;
+	const open2 = bridge.handleRequest("session.open", { activeSessionId: "act-child", setPrimary: false });
+
+	// While attach is in flight, session.watch (by activeSessionId AND by persistent UUID) must NOT open a watcher.
+	const watchByActive: any = await bridge.handleRequest("session.watch", { sessionId: "act-child" });
+	const watchByUuid: any = await bridge.handleRequest("session.watch", { sessionId: "uuid-child" });
+	assert.deepEqual(watchByActive, { watching: true, sessionId: "act-child", reusedPrimary: true });
+	assert.deepEqual(watchByUuid, { watching: true, sessionId: "uuid-child", reusedPrimary: true });
+	assert.equal(watchCalls.length, 0, "must not call watchSession while attachInFlight covers target session");
+
+	releaseChildAttach();
+	await Promise.all([open1, open2]);
+	assert.equal(attachCount, 1, "concurrent session.open calls must share a single deps.attach");
+
+	// Concurrent session.watch calls for an unattached session share watchInFlight -> only one watchSession call.
+	const w1 = bridge.handleRequest("session.watch", { sessionId: "act-watch-only" });
+	const w2 = bridge.handleRequest("session.watch", { sessionId: "uuid-watch" });
+	// Yield microtasks so both list calls settle and enter watchInFlight.
+	for (let i = 0; i < 10 && !releaseWatch; i++) {
+		await Promise.resolve();
+	}
+	releaseWatch?.();
+	const [w1Res, w2Res]: any[] = await Promise.all([w1, w2]);
+	assert.equal(w1Res.watching, true);
+	assert.equal(w2Res.watching, true);
+	assert.deepEqual(watchCalls, ["act-watch-only"]);
+
+	await bridge.dispose();
+});
+
+test("daemonRaw rewrites persistent UUID activeSessionId to canonical runtime activeSessionId", async () => {
+	const sentCommands: Array<Record<string, unknown>> = [];
+	const primaryConn = makeFakeConn("act-root-99", { sessionId: "01a2c670-1111-2222-3333-444444444444" });
+	const fakeClient = {
+		isConnected: true,
+		connect: async () => {},
+		close: () => {},
+		request: async (cmd: Record<string, unknown> & { type: string }) => {
+			sentCommands.push({ ...cmd });
+			if (cmd.type === "list") {
+				return {
+					success: true,
+					data: {
+						sessions: [
+							{
+								id: "01a2c670-1111-2222-3333-444444444444",
+								sessionId: "01a2c670-1111-2222-3333-444444444444",
+								activeSessionId: "act-root-99",
+								cwd: process.cwd(),
+							},
+							{
+								id: "01a2c670-aaaa-bbbb-cccc-dddddddddddd",
+								sessionId: "01a2c670-aaaa-bbbb-cccc-dddddddddddd",
+								activeSessionId: "act-bg-77",
+								cwd: process.cwd(),
+							},
+						],
+					},
+				};
+			}
+			if (cmd.type === "get_queue") {
+				return { success: true, data: { activeSessionId: cmd.activeSessionId, queued: [] } };
+			}
+			return { success: true, data: {} };
+		},
+		waitForHello: async () => ({}),
+		onClose: () => () => {},
+	};
+
+	const bridge = new DaemonBridge({
+		createClient: () => fakeClient as any,
+		ensureDaemon: async () => {},
+		attach: async () => primaryConn as any,
+	});
+	const b = bridge as any;
+	b.client = fakeClient;
+	b.daemonReady = true;
+	b.primary = b.registerSessionEntry(primaryConn, "act-root-99", fakeClient);
+	await b.initialSync(b.primary);
+
+	// 1) Attached session referenced by persistent UUID -> resolves directly via findEntryByAnySessionId (no list call).
+	const resAttached: any = await bridge.handleRequest("daemon.get_queue", {
+		activeSessionId: "01a2c670-1111-2222-3333-444444444444",
+	});
+	assert.equal(resAttached.activeSessionId, "act-root-99");
+	assert.equal(sentCommands.filter((c) => c.type === "get_queue")[0]?.activeSessionId, "act-root-99");
+	assert.equal(sentCommands.filter((c) => c.type === "list").length, 0);
+
+	// 2) Unattached active session referenced by persistent UUID -> resolves via active summaries to act-bg-77.
+	const resUnattached: any = await bridge.handleRequest("daemon.get_queue", {
+		activeSessionId: "01a2c670-aaaa-bbbb-cccc-dddddddddddd",
+	});
+	assert.equal(resUnattached.activeSessionId, "act-bg-77");
+	assert.equal(sentCommands.filter((c) => c.type === "get_queue")[1]?.activeSessionId, "act-bg-77");
 
 	await bridge.dispose();
 });

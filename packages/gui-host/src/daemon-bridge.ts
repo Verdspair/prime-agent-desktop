@@ -203,11 +203,6 @@ interface SessionEntry {
 	active: boolean;
 	/** Monotonic id of the currently active subscription; stale callbacks bail out. */
 	subscriptionId: number;
-	/** Event sequences already forwarded for this session (cross-stream dedup). */
-	seenEventSequences: Set<number>;
-	/** Last exact event signature forwarded recently (fallback when sequence missing). */
-	lastEventSignature?: string;
-	lastEventSignatureAtMs?: number;
 	activeSessionId?: string;
 	sessionId?: string;
 	cwd?: string;
@@ -219,10 +214,39 @@ interface SessionEntry {
 	agentBusy?: boolean;
 	pythonBusy?: boolean;
 	activeToolCalls?: Set<string>;
+	activePythonToolCalls?: Set<string>;
+	activePythonCodePreview?: string;
+	activePythonStartedAt?: number;
+	lastKernelStatus?: Record<string, unknown>;
 	busyStateVersion?: number;
 }
 
 const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+const MAX_CODE_PREVIEW_CHARS = 160;
+
+function isPythonToolName(name: string | undefined): boolean {
+	if (typeof name !== "string") return false;
+	const normalized = name.trim().toLowerCase();
+	return normalized === "ipython" || normalized === "python" || normalized === "run_python";
+}
+
+function compactCodePreview(raw: unknown): string | undefined {
+	let text: string | undefined;
+	if (typeof raw === "string") {
+		text = raw;
+	} else if (isRecord(raw)) {
+		if (typeof raw.code === "string") {
+			text = raw.code;
+		} else if (typeof raw.script === "string") {
+			text = raw.script;
+		}
+	}
+	if (text === undefined) return undefined;
+	const collapsed = text.replace(/\s+/g, " ").trim();
+	if (!collapsed) return undefined;
+	if (collapsed.length <= MAX_CODE_PREVIEW_CHARS) return collapsed;
+	return `${collapsed.slice(0, MAX_CODE_PREVIEW_CHARS - 1)}…`;
+}
 
 export function resolveStreamingBehavior(params: Record<string, unknown>): "steer" | "followUp" {
 	if (params.streamingBehavior === "steer" || params.streamingBehavior === "followUp") {
@@ -253,32 +277,113 @@ function unwrapDaemonData(response: { success: boolean; data?: unknown; error?: 
 	return response.data;
 }
 
+const MAX_SEEN_SEQUENCE_KEYS = 4096;
+const MAX_RECENT_LIFECYCLE_SIGS = 32;
+const LIFECYCLE_DEDUP_TTL_MS = 1500;
+
+interface ExtractedSessionEventMeta {
+	sequence?: number;
+	cursor?: { generation: string; sequence: number };
+}
+
+function readEventCursor(value: unknown): { generation: string; sequence: number } | undefined {
+	if (!isRecord(value)) return undefined;
+	const generation = typeof value.generation === "string" ? value.generation : undefined;
+	const sequence =
+		typeof value.sequence === "number" && Number.isFinite(value.sequence) && value.sequence >= 0
+			? value.sequence
+			: undefined;
+	if (generation === undefined || sequence === undefined) return undefined;
+	return { generation, sequence };
+}
+
+function readEventSequence(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function extractSessionEventMeta(event: AgentConnectionEvent): ExtractedSessionEventMeta {
+	const rec = event as unknown as Record<string, unknown>;
+	const recMeta = isRecord(rec.meta) ? rec.meta : undefined;
+	const inner =
+		event.type === "session_event" && isRecord(event.event)
+			? (event.event as unknown as Record<string, unknown>)
+			: undefined;
+	const innerMeta = inner && isRecord(inner.meta) ? inner.meta : undefined;
+
+	const cursor =
+		readEventCursor(rec.cursor) ??
+		readEventCursor(recMeta?.cursor) ??
+		readEventCursor(inner?.cursor) ??
+		readEventCursor(innerMeta?.cursor);
+
+	const sequence =
+		readEventSequence(rec.sequence) ??
+		readEventSequence(recMeta?.sequence) ??
+		(cursor ? cursor.sequence : undefined) ??
+		readEventSequence(inner?.sequence) ??
+		readEventSequence(innerMeta?.sequence);
+
+	return {
+		...(sequence !== undefined ? { sequence } : {}),
+		...(cursor ? { cursor } : {}),
+	};
+}
+
+function buildSessionEventMetaFields(event: AgentConnectionEvent): Record<string, unknown> {
+	const { sequence: seq, cursor } = extractSessionEventMeta(event);
+	const existingMeta = isRecord((event as unknown as Record<string, unknown>).meta)
+		? ((event as unknown as Record<string, unknown>).meta as Record<string, unknown>)
+		: undefined;
+	return {
+		...(seq !== undefined ? { sequence: seq } : {}),
+		...(cursor
+			? {
+					cursor,
+					meta: {
+						...existingMeta,
+						sequence: seq ?? cursor.sequence,
+						cursor,
+					},
+				}
+			: {}),
+	};
+}
+
 interface EventDedupState {
-	seenEventSequences: Set<number>;
-	lastEventSignature?: string;
-	lastEventSignatureAtMs?: number;
+	seenSequenceKeys: Set<string>;
+	recentLifecycleSigs: Map<string, number>;
+}
+
+function createEventDedupState(): EventDedupState {
+	return {
+		seenSequenceKeys: new Set<string>(),
+		recentLifecycleSigs: new Map<string, number>(),
+	};
 }
 
 function isDuplicateSessionEvent(state: EventDedupState, event: AgentConnectionEvent): boolean {
-	const inner = event.type === "session_event" && event.event ? event.event : undefined;
-	const rawSeq = inner ? (inner as unknown as Record<string, unknown>).sequence : undefined;
-	if (typeof rawSeq === "number" && Number.isFinite(rawSeq) && rawSeq > 0) {
-		if (state.seenEventSequences.has(rawSeq)) return true;
-		state.seenEventSequences.add(rawSeq);
-		if (state.seenEventSequences.size > 4096) {
-			const oldest = state.seenEventSequences.values().next().value;
-			if (oldest !== undefined) state.seenEventSequences.delete(oldest);
+	const { sequence, cursor } = extractSessionEventMeta(event);
+	const seqNum = cursor ? cursor.sequence : sequence;
+	if (seqNum !== undefined && (cursor ? seqNum >= 0 : seqNum > 0)) {
+		const seqKey = `${cursor?.generation ?? ""}:${seqNum}`;
+		if (state.seenSequenceKeys.has(seqKey)) return true;
+		state.seenSequenceKeys.add(seqKey);
+		if (state.seenSequenceKeys.size > MAX_SEEN_SEQUENCE_KEYS) {
+			const oldest = state.seenSequenceKeys.values().next().value;
+			if (oldest !== undefined) state.seenSequenceKeys.delete(oldest);
 		}
 		return false;
 	}
+	const inner = event.type === "session_event" && event.event ? event.event : undefined;
 	if (
 		inner &&
 		inner.type !== "rlm_child_update" &&
 		inner.type !== "message_update" &&
-		inner.type !== "tool_execution_update"
+		inner.type !== "tool_execution_update" &&
+		inner.type !== "user_python_output"
 	) {
 		// Fallback dedup for non-delta lifecycle events without sequence metadata.
-		// Never dedup text_delta/thinking_delta by content: repeated tokens are legitimate.
+		// Never dedup text_delta/thinking_delta/user_python_output by content: repeated chunks are legitimate.
 		let sig: string;
 		try {
 			sig = JSON.stringify(inner);
@@ -286,9 +391,22 @@ function isDuplicateSessionEvent(state: EventDedupState, event: AgentConnectionE
 			return false;
 		}
 		const now = Date.now();
-		if (state.lastEventSignature === sig && now - (state.lastEventSignatureAtMs ?? 0) < 1500) return true;
-		state.lastEventSignature = sig;
-		state.lastEventSignatureAtMs = now;
+		const prevTs = state.recentLifecycleSigs.get(sig);
+		if (prevTs !== undefined && now - prevTs < LIFECYCLE_DEDUP_TTL_MS) return true;
+		state.recentLifecycleSigs.delete(sig);
+		state.recentLifecycleSigs.set(sig, now);
+		if (state.recentLifecycleSigs.size > MAX_RECENT_LIFECYCLE_SIGS) {
+			for (const [k, ts] of state.recentLifecycleSigs) {
+				if (now - ts >= LIFECYCLE_DEDUP_TTL_MS) {
+					state.recentLifecycleSigs.delete(k);
+				}
+			}
+			while (state.recentLifecycleSigs.size > MAX_RECENT_LIFECYCLE_SIGS) {
+				const oldest = state.recentLifecycleSigs.keys().next().value;
+				if (oldest === undefined) break;
+				state.recentLifecycleSigs.delete(oldest);
+			}
+		}
 	}
 	return false;
 }
@@ -331,6 +449,10 @@ export class DaemonBridge {
 	private readonly sessions = new Map<string, SessionEntry>();
 	private readonly sessionAliases = new Map<string, SessionEntry>();
 	private readonly watchers = new Map<string, WatchedSession>();
+	private readonly sessionDedup = new Map<string, EventDedupState>();
+	private readonly attachInFlight = new Map<string, Promise<SessionEntry>>();
+	private readonly watchInFlight = new Map<string, Promise<unknown>>();
+	private lastActiveSummaries: SessionSummary[] = [];
 	private nextSubscriptionId = 1;
 	private primaryCwd = process.cwd();
 	private connectPromise: Promise<unknown> | undefined;
@@ -458,11 +580,24 @@ export class DaemonBridge {
 		if (watcher.close) void watcher.close().catch(() => undefined);
 	}
 
+	private getSessionDedupState(canonicalActiveSessionId: string): EventDedupState {
+		let state = this.sessionDedup.get(canonicalActiveSessionId);
+		if (!state) {
+			state = createEventDedupState();
+			this.sessionDedup.set(canonicalActiveSessionId, state);
+		}
+		return state;
+	}
+
 	private closeAllConnectionsForSwitch(): void {
 		this.clearRosterSubscription();
 		this.clearAllCoalescedUpdates();
 		this.inspectListInFlight.clear();
 		this.inspectDetailInFlight.clear();
+		this.attachInFlight.clear();
+		this.watchInFlight.clear();
+		this.sessionDedup.clear();
+		this.lastActiveSummaries = [];
 		for (const [k, w] of [...this.watchers.entries()]) {
 			this.closeWatcherRecord(k, w);
 		}
@@ -641,6 +776,8 @@ export class DaemonBridge {
 				return this.slashExecute(params);
 			case "python.exec":
 				return this.pythonExec(params);
+			case "kernel.status":
+				return this.handleKernelStatus(params);
 			case "inspect.list":
 				return this.inspectList(params);
 			case "inspect.eval":
@@ -728,6 +865,10 @@ export class DaemonBridge {
 				if (this.client !== client) return;
 				this.daemonReady = false;
 				this.clearAllCoalescedUpdates();
+				this.attachInFlight.clear();
+				this.watchInFlight.clear();
+				this.sessionDedup.clear();
+				this.lastActiveSummaries = [];
 				for (const [k, w] of [...this.watchers.entries()]) {
 					this.closeWatcherRecord(k, w);
 				}
@@ -738,6 +879,10 @@ export class DaemonBridge {
 					this.primary.agentBusy = false;
 					this.primary.pythonBusy = false;
 					this.primary.activeToolCalls?.clear();
+					this.primary.activePythonToolCalls?.clear();
+					this.primary.activePythonCodePreview = undefined;
+					this.primary.activePythonStartedAt = undefined;
+					this.primary.lastKernelStatus = undefined;
 				}
 				this.push("daemon.disconnected", { socketPath: targetSocket });
 			});
@@ -996,20 +1141,72 @@ export class DaemonBridge {
 			return { state, reused: true };
 		}
 
-		if (this.primary) {
+		if (
+			this.primary &&
+			this.primary.activeSessionId !== targetActiveSessionId &&
+			this.primary.key !== targetActiveSessionId
+		) {
 			const oldPrimary = this.primary;
 			this.primary = undefined;
 			this.retirePrimaryBinding(oldPrimary);
 		}
 
-		const connection = await this.deps.attach(client, targetActiveSessionId);
-		const entry = this.registerSessionEntry(connection, targetActiveSessionId, client);
-		this.primary = entry;
+		const { entry, reused } = await this.attachAndRegisterSingleFlight(client, targetActiveSessionId);
+		if (this.primary && this.primary !== entry) {
+			const oldPrimary = this.primary;
+			this.primary = entry;
+			this.retirePrimaryBinding(oldPrimary);
+		} else {
+			this.primary = entry;
+		}
 		await this.initialSync(entry);
 		this.daemonReady = true;
 		const state = await entry.connection.getState();
 		this.updateEntryMetadata(entry, state);
-		return { state, reused: false };
+		return { state, reused };
+	}
+
+	private async attachAndRegisterSingleFlight(
+		client: BridgeDaemonClient,
+		activeSessionId: string,
+	): Promise<{ entry: SessionEntry; reused: boolean }> {
+		const existing = this.findEntryByAnySessionId(activeSessionId);
+		if (existing && existing.active && (!existing.client || existing.client === client)) {
+			return { entry: existing, reused: true };
+		}
+		const inFlight = this.attachInFlight.get(activeSessionId);
+		if (inFlight) {
+			const entry = await inFlight;
+			if (entry.active && (!entry.client || entry.client === client)) {
+				return { entry, reused: true };
+			}
+		}
+		let attachPromise: Promise<SessionEntry> | undefined;
+		const createdPromise = (async (): Promise<SessionEntry> => {
+			const connection = await this.deps.attach(client, activeSessionId);
+			if (this.attachInFlight.get(activeSessionId) !== attachPromise || (this.client && this.client !== client)) {
+				void connection.dispose().catch(() => undefined);
+				throw new BridgeError("not_connected", "Daemon connection changed while attaching session");
+			}
+			const concurrent = this.findEntryByAnySessionId(activeSessionId);
+			if (concurrent && concurrent.active && (!concurrent.client || concurrent.client === client)) {
+				if (concurrent.connection !== connection) {
+					void connection.dispose().catch(() => undefined);
+				}
+				return concurrent;
+			}
+			return this.registerSessionEntry(connection, activeSessionId, client);
+		})();
+		attachPromise = createdPromise;
+		this.attachInFlight.set(activeSessionId, createdPromise);
+		try {
+			const entry = await createdPromise;
+			return { entry, reused: false };
+		} finally {
+			if (this.attachInFlight.get(activeSessionId) === createdPromise) {
+				this.attachInFlight.delete(activeSessionId);
+			}
+		}
 	}
 
 	private async attachPrimaryAfterSwitch(options: {
@@ -1064,6 +1261,11 @@ export class DaemonBridge {
 			entry.agentBusy = state.isStreaming;
 			if (!state.isStreaming) {
 				entry.activeToolCalls?.clear();
+				entry.activePythonToolCalls?.clear();
+				if (!entry.pythonBusy) {
+					entry.activePythonCodePreview = undefined;
+					entry.activePythonStartedAt = undefined;
+				}
 			}
 		}
 		if (entry === this.primary) {
@@ -1106,8 +1308,8 @@ export class DaemonBridge {
 			unsubscribe: () => {},
 			active: true,
 			subscriptionId: 0,
-			seenEventSequences: new Set<number>(),
 			activeToolCalls: new Set<string>(),
+			activePythonToolCalls: new Set<string>(),
 		};
 		entry.key = key;
 		entry.connection = connection;
@@ -1115,6 +1317,7 @@ export class DaemonBridge {
 		entry.active = true;
 		entry.activeSessionId = activeSessionId;
 		if (!entry.activeToolCalls) entry.activeToolCalls = new Set<string>();
+		if (!entry.activePythonToolCalls) entry.activePythonToolCalls = new Set<string>();
 		const subscriptionId = ++this.nextSubscriptionId;
 		entry.subscriptionId = subscriptionId;
 		const unsubscribe = connection.subscribe((event) => {
@@ -1212,9 +1415,10 @@ export class DaemonBridge {
 			...pending.innerEvent,
 			partialResult: nextPartial,
 		};
+		const metaFields = buildSessionEventMetaFields(pending.baseEvent as unknown as AgentConnectionEvent);
 		const envelope = pending.watched
-			? { ...pending.baseEvent, event: nextInner, watched: true }
-			: { activeSessionId: pending.sid, ...pending.baseEvent, event: nextInner };
+			? { activeSessionId: pending.sid, ...pending.baseEvent, ...metaFields, event: nextInner, watched: true }
+			: { activeSessionId: pending.sid, ...pending.baseEvent, ...metaFields, event: nextInner };
 		this.push("session.event", envelope, pending.sid);
 	}
 
@@ -1232,9 +1436,10 @@ export class DaemonBridge {
 			...pending.innerEvent,
 			chunk: finalChunk,
 		};
+		const metaFields = buildSessionEventMetaFields(pending.baseEvent as unknown as AgentConnectionEvent);
 		const envelope = pending.watched
-			? { ...pending.baseEvent, event: nextInner, watched: true }
-			: { activeSessionId: pending.sid, ...pending.baseEvent, event: nextInner };
+			? { activeSessionId: pending.sid, ...pending.baseEvent, ...metaFields, event: nextInner, watched: true }
+			: { activeSessionId: pending.sid, ...pending.baseEvent, ...metaFields, event: nextInner };
 		this.push("session.event", envelope, pending.sid);
 	}
 
@@ -1443,11 +1648,15 @@ export class DaemonBridge {
 
 	private onSessionConnectionEvent(entry: SessionEntry, event: AgentConnectionEvent, fallbackSessionId: string): void {
 		if (!entry.active) return;
-		if (isDuplicateSessionEvent(entry, event)) return;
 		const sid = entry.activeSessionId ?? fallbackSessionId;
+		if (isDuplicateSessionEvent(this.getSessionDedupState(sid), event)) return;
 		if (event.type === "session_replaced" || event.type === "session_resynced") {
 			this.flushCoalescedUpdatesForSession(sid);
 			entry.pythonBusy = false;
+			entry.activePythonToolCalls?.clear();
+			entry.activePythonCodePreview = undefined;
+			entry.activePythonStartedAt = undefined;
+			entry.lastKernelStatus = undefined;
 			// Keep both activeSessionId and persistent sessionId mappings in sync.
 			const st = event.type === "session_replaced" ? event.state : event.snapshot.state;
 			if (st) this.updateEntryMetadata(entry, st);
@@ -1464,7 +1673,12 @@ export class DaemonBridge {
 			entry.agentBusy = false;
 			entry.pythonBusy = false;
 			entry.activeToolCalls?.clear();
+			entry.activePythonToolCalls?.clear();
+			entry.activePythonCodePreview = undefined;
+			entry.activePythonStartedAt = undefined;
+			entry.lastKernelStatus = undefined;
 			this.clearCoalescedUpdatesForSession(sid);
+			this.sessionDedup.delete(sid);
 			this.push("session.closed", { error: event.error, activeSessionId: sid }, sid);
 			if (entry !== this.primary) {
 				this.retirePrimaryBinding(entry);
@@ -1474,6 +1688,7 @@ export class DaemonBridge {
 		if (event.type === "session_event" && isRecord(event.event)) {
 			const inner = event.event as unknown as Record<string, unknown>;
 			const innerType = typeof inner.type === "string" ? inner.type : "";
+			const kernelSource = entry.daemonPythonSupported === false ? "fallback-isolated" : "daemon";
 			if (innerType === "agent_start") {
 				entry.agentBusy = true;
 				entry.busyStateVersion = (entry.busyStateVersion ?? 0) + 1;
@@ -1481,24 +1696,109 @@ export class DaemonBridge {
 				if (!entry.activeToolCalls) entry.activeToolCalls = new Set<string>();
 				const tcId = typeof inner.toolCallId === "string" && inner.toolCallId ? inner.toolCallId : "__tool__";
 				entry.activeToolCalls.add(tcId);
+				const toolName = typeof inner.toolName === "string" ? inner.toolName : undefined;
+				if (isPythonToolName(toolName)) {
+					if (!entry.activePythonToolCalls) entry.activePythonToolCalls = new Set<string>();
+					entry.activePythonToolCalls.add(tcId);
+					entry.activePythonCodePreview = compactCodePreview(inner.args) ?? entry.activePythonCodePreview;
+					entry.activePythonStartedAt = Date.now();
+					const statusPayload = {
+						activeSessionId: sid,
+						state: "executing",
+						busy: true,
+						source: "tool",
+						toolName,
+						...(entry.activePythonCodePreview !== undefined
+							? { codePreview: entry.activePythonCodePreview }
+							: {}),
+						startedAt: entry.activePythonStartedAt,
+						agentBusy: Boolean(entry.agentBusy),
+						kernelSource,
+					};
+					entry.lastKernelStatus = statusPayload;
+					this.push("python.kernel_status", statusPayload, sid);
+				}
 				entry.busyStateVersion = (entry.busyStateVersion ?? 0) + 1;
 			} else if (innerType === "tool_execution_end") {
 				const tcId = typeof inner.toolCallId === "string" && inner.toolCallId ? inner.toolCallId : undefined;
 				this.flushToolUpdateForCall(sid, tcId);
 				entry.activeToolCalls?.delete(tcId ?? "__tool__");
+				const toolName = typeof inner.toolName === "string" ? inner.toolName : undefined;
+				let removedPythonTool = entry.activePythonToolCalls?.delete(tcId ?? "__tool__") ?? false;
+				if (!removedPythonTool && isPythonToolName(toolName) && (entry.activePythonToolCalls?.size ?? 0) > 0) {
+					entry.activePythonToolCalls?.clear();
+					removedPythonTool = true;
+				}
+				if (removedPythonTool && (entry.activePythonToolCalls?.size ?? 0) === 0 && !entry.pythonBusy) {
+					entry.activePythonCodePreview = undefined;
+					entry.activePythonStartedAt = undefined;
+					const statusPayload = {
+						activeSessionId: sid,
+						state: "idle",
+						busy: false,
+						agentBusy: Boolean(entry.agentBusy),
+						kernelSource,
+					};
+					entry.lastKernelStatus = statusPayload;
+					this.push("python.kernel_status", statusPayload, sid);
+				}
 				entry.busyStateVersion = (entry.busyStateVersion ?? 0) + 1;
 			} else if (innerType === "user_python_start") {
 				entry.pythonBusy = true;
+				entry.activePythonCodePreview = compactCodePreview(inner.code);
+				entry.activePythonStartedAt = Date.now();
+				const statusPayload = {
+					activeSessionId: sid,
+					state: "executing",
+					busy: true,
+					source: "user_python",
+					...(entry.activePythonCodePreview !== undefined ? { codePreview: entry.activePythonCodePreview } : {}),
+					startedAt: entry.activePythonStartedAt,
+					agentBusy: Boolean(entry.agentBusy),
+					kernelSource,
+				};
+				entry.lastKernelStatus = statusPayload;
+				this.push("python.kernel_status", statusPayload, sid);
 				entry.busyStateVersion = (entry.busyStateVersion ?? 0) + 1;
 			} else if (innerType === "user_python_end") {
 				this.flushUserPythonOutputsForSession(sid);
 				entry.pythonBusy = false;
+				if (!entry.activePythonToolCalls?.size) {
+					entry.activePythonCodePreview = undefined;
+					entry.activePythonStartedAt = undefined;
+					const statusPayload = {
+						activeSessionId: sid,
+						state: "idle",
+						busy: false,
+						agentBusy: Boolean(entry.agentBusy),
+						kernelSource,
+					};
+					entry.lastKernelStatus = statusPayload;
+					this.push("python.kernel_status", statusPayload, sid);
+				}
 				entry.busyStateVersion = (entry.busyStateVersion ?? 0) + 1;
 			} else if (innerType === "agent_end" || innerType === "turn_end") {
 				this.flushCoalescedUpdatesForSession(sid);
 				if (innerType === "agent_end") {
+					const hadActivePythonTools = (entry.activePythonToolCalls?.size ?? 0) > 0;
 					entry.agentBusy = false;
 					entry.activeToolCalls?.clear();
+					entry.activePythonToolCalls?.clear();
+					if (!entry.pythonBusy) {
+						entry.activePythonCodePreview = undefined;
+						entry.activePythonStartedAt = undefined;
+						if (hadActivePythonTools) {
+							const statusPayload = {
+								activeSessionId: sid,
+								state: "idle",
+								busy: false,
+								agentBusy: false,
+								kernelSource,
+							};
+							entry.lastKernelStatus = statusPayload;
+							this.push("python.kernel_status", statusPayload, sid);
+						}
+					}
 					entry.busyStateVersion = (entry.busyStateVersion ?? 0) + 1;
 				}
 			}
@@ -1506,7 +1806,8 @@ export class DaemonBridge {
 				return;
 			}
 		}
-		this.push("session.event", { activeSessionId: sid, ...event }, sid);
+		const metaFields = buildSessionEventMetaFields(event);
+		this.push("session.event", { activeSessionId: sid, ...event, ...metaFields }, sid);
 	}
 
 	private indexSessionEntryAliases(entry: SessionEntry): void {
@@ -1606,8 +1907,7 @@ export class DaemonBridge {
 				if (match?.rlmChildId) this.sessionAliases.set(match.rlmChildId, already);
 				return this.ensureEntryStreaming(already);
 			}
-			const connection = await this.deps.attach(client, targetActiveId);
-			const entry = this.registerSessionEntry(connection, targetActiveId);
+			const { entry } = await this.attachAndRegisterSingleFlight(client, targetActiveId);
 			if (match?.sessionId) entry.sessionId = match.sessionId;
 			this.indexSessionEntryAliases(entry);
 			if (match?.rlmChildId) this.sessionAliases.set(match.rlmChildId, entry);
@@ -1645,6 +1945,10 @@ export class DaemonBridge {
 		entry.agentBusy = false;
 		entry.pythonBusy = false;
 		entry.activeToolCalls?.clear();
+		entry.activePythonToolCalls?.clear();
+		entry.activePythonCodePreview = undefined;
+		entry.activePythonStartedAt = undefined;
+		entry.lastKernelStatus = undefined;
 		entry.subscriptionId = 0;
 		if (sid) this.clearCoalescedUpdatesForSession(sid);
 		try {
@@ -1722,13 +2026,20 @@ export class DaemonBridge {
 			"prepare_update_restart",
 			"list_agent_peers",
 		]);
-		if (!globalCommands.has(commandType) && command.activeSessionId === undefined) {
-			if (typeof command.sessionId === "string" && command.sessionId) {
-				const known = this.findEntryByAnySessionId(command.sessionId);
-				if (known?.activeSessionId) command.activeSessionId = known.activeSessionId;
-			}
-			if (command.activeSessionId === undefined && this.primary?.activeSessionId) {
-				command.activeSessionId = this.primary.activeSessionId;
+		if (!globalCommands.has(commandType)) {
+			if (typeof command.activeSessionId === "string" && command.activeSessionId.trim()) {
+				const resolvedActiveId = await this.resolveCanonicalActiveSessionId(command.activeSessionId, client);
+				if (resolvedActiveId) {
+					command.activeSessionId = resolvedActiveId;
+				}
+			} else if (command.activeSessionId === undefined) {
+				if (typeof command.sessionId === "string" && command.sessionId.trim()) {
+					const resolvedActiveId = await this.resolveCanonicalActiveSessionId(command.sessionId, client);
+					if (resolvedActiveId) command.activeSessionId = resolvedActiveId;
+				}
+				if (command.activeSessionId === undefined && this.primary?.activeSessionId) {
+					command.activeSessionId = this.primary.activeSessionId;
+				}
 			}
 		}
 		if (commandType === "prompt" || commandType === "prompt_and_wait") {
@@ -1847,9 +2158,43 @@ export class DaemonBridge {
 	private async listActiveSummaries(client: BridgeDaemonClient): Promise<SessionSummary[]> {
 		const data = unwrapDaemonData(await client.request({ type: "list" }, 30_000));
 		if (isRecord(data) && Array.isArray(data.sessions)) {
-			return data.sessions.filter(isRecord).map((s) => s as unknown as SessionSummary);
+			const summaries = data.sessions.filter(isRecord).map((s) => s as unknown as SessionSummary);
+			if (client === this.client || !this.client) {
+				this.lastActiveSummaries = summaries;
+			}
+			return summaries;
 		}
 		return [];
+	}
+
+	private async resolveCanonicalActiveSessionId(id: string, client: BridgeDaemonClient): Promise<string | undefined> {
+		const trimmed = id.trim();
+		if (!trimmed) return undefined;
+		const known = this.findEntryByAnySessionId(trimmed) ?? this.findInactiveEntryByAnySessionId(trimmed);
+		if (known?.activeSessionId) return known.activeSessionId;
+		for (const w of this.watchers.values()) {
+			if (w.sessionId === trimmed || w.targetSessionId === trimmed) {
+				return w.sessionId;
+			}
+		}
+		const matchSummary = (summaries: SessionSummary[]): string | undefined => {
+			const match = summaries.find((s) => {
+				const rec = s as unknown as Record<string, unknown>;
+				return (
+					s.activeSessionId === trimmed ||
+					s.sessionId === trimmed ||
+					s.id === trimmed ||
+					s.rlmChildId === trimmed ||
+					(typeof rec.childId === "string" && rec.childId === trimmed) ||
+					(typeof rec.agentId === "string" && rec.agentId === trimmed)
+				);
+			});
+			return match?.activeSessionId;
+		};
+		const cached = matchSummary(this.lastActiveSummaries);
+		if (cached) return cached;
+		const summaries = await this.listActiveSummaries(client).catch(() => [] as SessionSummary[]);
+		return matchSummary(summaries);
 	}
 
 	private findInactiveEntryByAnySessionId(id: string): SessionEntry | undefined {
@@ -2063,14 +2408,17 @@ export class DaemonBridge {
 				}
 				return { state: await existing.connection.getState(), activeSessionId: targetActiveId, reused: true };
 			}
-			const connection = await this.deps.attach(client, targetActiveId);
-			const entry = this.registerSessionEntry(connection, targetActiveId);
+			const { entry, reused } = await this.attachAndRegisterSingleFlight(client, targetActiveId);
 			if (summary.rlmChildId) this.sessionAliases.set(summary.rlmChildId, entry);
 			await this.initialSync(entry);
 			if (params.setPrimary !== false) {
 				this.primary = entry;
 			}
-			return { state: await entry.connection.getState(), activeSessionId: targetActiveId, attached: true };
+			return {
+				state: await entry.connection.getState(),
+				activeSessionId: targetActiveId,
+				...(reused ? { reused: true } : { attached: true }),
+			};
 		}
 		const summaryFailed = Boolean(summary && (summary.workerState === "failed" || summary.statusLabel === "failed"));
 		const summaryActiveId = summaryFailed && resolvedSessionPath ? undefined : summary?.activeSessionId;
@@ -2125,8 +2473,7 @@ export class DaemonBridge {
 			this.closeWatchersForSession(state.activeSessionId, state.sessionId, targetActiveId);
 			return { state, activeSessionId: state.activeSessionId ?? targetActiveId, reused: true };
 		}
-		const connection = await this.deps.attach(client, targetActiveId);
-		const entry = this.registerSessionEntry(connection, targetActiveId);
+		const { entry, reused } = await this.attachAndRegisterSingleFlight(client, targetActiveId);
 		if (summary?.rlmChildId) this.sessionAliases.set(summary.rlmChildId, entry);
 		await this.initialSync(entry);
 		if (params.setPrimary !== false) {
@@ -2134,7 +2481,11 @@ export class DaemonBridge {
 		}
 		const state = await entry.connection.getState();
 		this.updateEntryMetadata(entry, state);
-		return { state, activeSessionId: state.activeSessionId ?? targetActiveId };
+		return {
+			state,
+			activeSessionId: state.activeSessionId ?? targetActiveId,
+			...(reused ? { reused: true } : {}),
+		};
 	}
 
 	private async sessionNew(params: Record<string, unknown>): Promise<unknown> {
@@ -2175,8 +2526,7 @@ export class DaemonBridge {
 			this.closeWatchersForSession(created.activeSessionId, existing.sessionId);
 			return { state: await existing.connection.getState(), activeSessionId: created.activeSessionId, reused: true };
 		}
-		const connection = await this.deps.attach(client, created.activeSessionId);
-		const entry = this.registerSessionEntry(connection, created.activeSessionId);
+		const { entry } = await this.attachAndRegisterSingleFlight(client, created.activeSessionId);
 		await this.initialSync(entry);
 		if (modelRef && !params.modelApplied) {
 			// Ensure model set if daemon create did not resolve model spec string.
@@ -2302,7 +2652,7 @@ export class DaemonBridge {
 		// Reuse an attached entry if it matches by activeSessionId, persistent sessionId,
 		// map key, or shared alias (e.g. entry.sessionId === sessionId).
 		const existingEntry = this.findEntryByAnySessionId(sessionId);
-		if (existingEntry) {
+		if (existingEntry || this.attachInFlight.has(sessionId)) {
 			this.closeWatchersForSession(sessionId);
 			return { watching: true, sessionId, reusedPrimary: true };
 		}
@@ -2324,83 +2674,127 @@ export class DaemonBridge {
 		} catch {
 			/* keep raw sessionId */
 		}
-		// Re-check after async lookup in case an entry or watcher was attached concurrently.
+		// Re-check after async lookup in case an entry, in-flight attach, or watcher appeared concurrently.
 		const attachedNow = this.findEntryByAnySessionId(sessionId) ?? this.findEntryByAnySessionId(targetActiveId);
-		if (attachedNow) {
+		if (attachedNow || this.attachInFlight.has(sessionId) || this.attachInFlight.has(targetActiveId)) {
+			this.closeWatchersForSession(sessionId, targetActiveId);
 			return { watching: true, sessionId, reusedPrimary: true };
 		}
 		if (this.watchers.has(key) || [...this.watchers.values()].some((w) => w.sessionId === targetActiveId)) {
 			return { watching: true, sessionId, alreadyWatching: true };
 		}
-		const primary = this.primary;
-		if (!primary) throw new BridgeError("not_connected", "Connect to daemon before watching sessions");
-		const watcher = await primary.connection.watchSession(targetActiveId);
-		if (!watcher) throw new BridgeError("session_not_found", `Cannot watch session ${sessionId}`);
-		const canonicalId = targetActiveId;
-		// Re-check after watchSession await so concurrent watch/attach calls never leak a duplicate watcher.
-		if (this.findEntryByAnySessionId(sessionId) ?? this.findEntryByAnySessionId(canonicalId)) {
-			if (watcher.close) void watcher.close().catch(() => undefined);
-			return { watching: true, sessionId, reusedPrimary: true };
-		}
-		if (this.watchers.has(key) || [...this.watchers.values()].some((w) => w.sessionId === canonicalId)) {
-			if (watcher.close) void watcher.close().catch(() => undefined);
+		const existingWatch = this.watchInFlight.get(targetActiveId);
+		if (existingWatch) {
+			await existingWatch;
+			if (
+				this.findEntryByAnySessionId(sessionId) ||
+				this.findEntryByAnySessionId(targetActiveId) ||
+				this.attachInFlight.has(sessionId) ||
+				this.attachInFlight.has(targetActiveId)
+			) {
+				return { watching: true, sessionId, reusedPrimary: true };
+			}
 			return { watching: true, sessionId, alreadyWatching: true };
 		}
-		// Give the watcher its own seen-sequence tracker so cross-connection duplicates drop.
-		const dedupState: EventDedupState = { seenEventSequences: new Set<number>() };
-		const unsubscribe = watcher.subscribe((event: AgentConnectionEvent) => {
-			// If any attached entry now covers this session, skip watcher streaming events
-			// and close the watcher so it cannot resume delivering later.
-			const hasPrimarySub =
-				this.findEntryByAnySessionId(sessionId) ??
-				this.findEntryByAnySessionId(canonicalId) ??
-				Array.from(new Set(this.sessions.values())).some(
-					(e) =>
-						e.active && (e.activeSessionId === sessionId || e.sessionId === sessionId || e.key === canonicalId),
-				);
-			if (hasPrimarySub && event.type !== "extension_ui_request") {
-				const rec = this.watchers.get(key);
-				if (rec) this.closeWatcherRecord(key, rec);
-				return;
+		let watchPromise: Promise<unknown> | undefined;
+		const createdWatch = (async (): Promise<unknown> => {
+			const primary = this.primary;
+			if (!primary) throw new BridgeError("not_connected", "Connect to daemon before watching sessions");
+			const watcher = await primary.connection.watchSession(targetActiveId);
+			if (!watcher) throw new BridgeError("session_not_found", `Cannot watch session ${sessionId}`);
+			const canonicalId = targetActiveId;
+			// Re-check after watchSession await so concurrent watch/attach calls never leak a duplicate watcher.
+			if (this.watchInFlight.get(targetActiveId) !== watchPromise) {
+				if (watcher.close) void watcher.close().catch(() => undefined);
+				return { watching: false, sessionId };
 			}
-			if (isDuplicateSessionEvent(dedupState, event)) return;
-			if (event.type === "extension_ui_request") {
-				this.push("extension_ui_request", { ...event.request, sessionId: canonicalId, watched: true }, canonicalId);
-			} else if (event.type !== "session_resynced" && event.type !== "session_replaced") {
-				if (event.type === "session_event" && isRecord(event.event)) {
-					const inner = event.event as unknown as Record<string, unknown>;
-					const innerType = typeof inner.type === "string" ? inner.type : "";
-					if (innerType === "tool_execution_end") {
-						const tcId = typeof inner.toolCallId === "string" && inner.toolCallId ? inner.toolCallId : undefined;
-						this.flushToolUpdateForCall(canonicalId, tcId);
-					} else if (innerType === "user_python_end") {
-						this.flushUserPythonOutputsForSession(canonicalId);
-					} else if (innerType === "agent_end" || innerType === "turn_end") {
-						this.flushCoalescedUpdatesForSession(canonicalId);
-					}
-					if (this.tryCoalesceSessionEvent(canonicalId, event, true)) {
-						return;
-					}
-				}
-				// Never emit watched events under a persistent sessionId that differs from activeSessionId:
-				// Rust routes by sessionId, and mismatched ids drop or misroute deltas.
-				this.push("session.event", { ...event, watched: true }, canonicalId);
+			if (
+				this.findEntryByAnySessionId(sessionId) ||
+				this.findEntryByAnySessionId(canonicalId) ||
+				this.attachInFlight.has(sessionId) ||
+				this.attachInFlight.has(canonicalId)
+			) {
+				if (watcher.close) void watcher.close().catch(() => undefined);
+				return { watching: true, sessionId, reusedPrimary: true };
 			}
-		});
-		this.watchers.set(key, {
-			connectionId: key,
-			sessionId: canonicalId,
-			targetSessionId: sessionId,
-			unsubscribe: () => {
-				try {
-					unsubscribe();
-				} catch {
-					/* ignore */
+			if (this.watchers.has(key) || [...this.watchers.values()].some((w) => w.sessionId === canonicalId)) {
+				if (watcher.close) void watcher.close().catch(() => undefined);
+				return { watching: true, sessionId, alreadyWatching: true };
+			}
+			const unsubscribe = watcher.subscribe((event: AgentConnectionEvent) => {
+				// If any attached entry now covers this session, skip watcher streaming events
+				// and close the watcher so it cannot resume delivering later.
+				const hasPrimarySub =
+					this.findEntryByAnySessionId(sessionId) ??
+					this.findEntryByAnySessionId(canonicalId) ??
+					Array.from(new Set(this.sessions.values())).some(
+						(e) =>
+							e.active &&
+							(e.activeSessionId === sessionId || e.sessionId === sessionId || e.key === canonicalId),
+					);
+				if (hasPrimarySub && event.type !== "extension_ui_request") {
+					const rec = this.watchers.get(key);
+					if (rec) this.closeWatcherRecord(key, rec);
+					return;
 				}
-			},
-			close: watcher.close,
-		});
-		return { watching: true, sessionId };
+				if (isDuplicateSessionEvent(this.getSessionDedupState(canonicalId), event)) return;
+				if (event.type === "extension_ui_request") {
+					this.push(
+						"extension_ui_request",
+						{ ...event.request, sessionId: canonicalId, watched: true },
+						canonicalId,
+					);
+				} else if (event.type !== "session_resynced" && event.type !== "session_replaced") {
+					if (event.type === "session_event" && isRecord(event.event)) {
+						const inner = event.event as unknown as Record<string, unknown>;
+						const innerType = typeof inner.type === "string" ? inner.type : "";
+						if (innerType === "tool_execution_end") {
+							const tcId =
+								typeof inner.toolCallId === "string" && inner.toolCallId ? inner.toolCallId : undefined;
+							this.flushToolUpdateForCall(canonicalId, tcId);
+						} else if (innerType === "user_python_end") {
+							this.flushUserPythonOutputsForSession(canonicalId);
+						} else if (innerType === "agent_end" || innerType === "turn_end") {
+							this.flushCoalescedUpdatesForSession(canonicalId);
+						}
+						if (this.tryCoalesceSessionEvent(canonicalId, event, true)) {
+							return;
+						}
+					}
+					const metaFields = buildSessionEventMetaFields(event);
+					// Never emit watched events under a persistent sessionId that differs from activeSessionId:
+					// Rust routes by sessionId, and mismatched ids drop or misroute deltas.
+					this.push(
+						"session.event",
+						{ activeSessionId: canonicalId, ...event, ...metaFields, watched: true },
+						canonicalId,
+					);
+				}
+			});
+			this.watchers.set(key, {
+				connectionId: key,
+				sessionId: canonicalId,
+				targetSessionId: sessionId,
+				unsubscribe: () => {
+					try {
+						unsubscribe();
+					} catch {
+						/* ignore */
+					}
+				},
+				close: watcher.close,
+			});
+			return { watching: true, sessionId };
+		})();
+		watchPromise = createdWatch;
+		this.watchInFlight.set(targetActiveId, createdWatch);
+		try {
+			return await createdWatch;
+		} finally {
+			if (this.watchInFlight.get(targetActiveId) === createdWatch) {
+				this.watchInFlight.delete(targetActiveId);
+			}
+		}
 	}
 
 	private async sessionUnwatch(params: Record<string, unknown>): Promise<unknown> {
@@ -2497,8 +2891,7 @@ export class DaemonBridge {
 						this.sessionAliases.set(sid, already);
 						return this.ensureEntryStreaming(already);
 					}
-					const connection = await this.deps.attach(client, targetActiveId);
-					const entry = this.registerSessionEntry(connection, targetActiveId);
+					const { entry } = await this.attachAndRegisterSingleFlight(client, targetActiveId);
 					if (match?.sessionId) entry.sessionId = match.sessionId;
 					this.indexSessionEntryAliases(entry);
 					this.sessionAliases.set(sid, entry);
@@ -2977,7 +3370,7 @@ export class DaemonBridge {
 	}
 
 	private isEntryBusyForSilentInspect(entry: SessionEntry): boolean {
-		return Boolean(entry.agentBusy || entry.pythonBusy || (entry.activeToolCalls && entry.activeToolCalls.size > 0));
+		return Boolean(entry.pythonBusy || (entry.activePythonToolCalls && entry.activePythonToolCalls.size > 0));
 	}
 
 	private isInspectOutputTruncationError(err: unknown, run: RawCodeRun): boolean {
@@ -3016,7 +3409,7 @@ export class DaemonBridge {
 	): Promise<RawCodeRun> {
 		const failIfBusy = options?.failIfBusy === true;
 		if (failIfBusy && this.isEntryBusyForSilentInspect(entry)) {
-			throw new BridgeError("kernel_busy", "Kernel is busy executing an active turn or tool");
+			throw new BridgeError("kernel_busy", "Kernel is busy executing another Python cell");
 		}
 		if (entry.daemonPythonSupported !== false) {
 			const client = await this.ensureClient();
@@ -3184,6 +3577,106 @@ export class DaemonBridge {
 			...(run.error ? { error: run.error } : {}),
 			kernelSource: run.kernelSource,
 		};
+	}
+
+	private async handleKernelStatus(params: Record<string, unknown>): Promise<unknown> {
+		const entry = await this.resolveEntryForInspect(params);
+		const activePythonToolCount = entry.activePythonToolCalls?.size ?? 0;
+		const activeToolCount = entry.activeToolCalls?.size ?? 0;
+		const localBusy = Boolean(entry.pythonBusy || activePythonToolCount > 0);
+		const localActiveExecution = localBusy
+			? {
+					startedAt: entry.activePythonStartedAt ?? Date.now(),
+					elapsedMs:
+						entry.activePythonStartedAt !== undefined ? Math.max(0, Date.now() - entry.activePythonStartedAt) : 0,
+					codePreview: entry.activePythonCodePreview ?? "",
+					internal: false,
+				}
+			: undefined;
+
+		if (entry.daemonPythonSupported === false) {
+			const fallbackIsolated: Record<string, unknown> = {
+				state: localBusy ? "executing" : entry.kernel?.isRunning ? "idle" : "not_started",
+				busy: localBusy,
+				queuedCount: 0,
+				backgroundBashCount: 0,
+				completedExecutions: 0,
+				...(localActiveExecution ? { activeExecution: localActiveExecution } : {}),
+				kernelSource: "fallback-isolated",
+				agentBusy: Boolean(entry.agentBusy),
+				pythonBusy: Boolean(entry.pythonBusy),
+				activePythonToolCount,
+				activeToolCount,
+				...(entry.activeSessionId ? { activeSessionId: entry.activeSessionId } : {}),
+			};
+			entry.lastKernelStatus = fallbackIsolated;
+			return fallbackIsolated;
+		}
+
+		const localFallback: Record<string, unknown> = {
+			state: localBusy ? "executing" : "idle",
+			busy: localBusy,
+			queuedCount: 0,
+			backgroundBashCount: 0,
+			completedExecutions: 0,
+			...(localActiveExecution ? { activeExecution: localActiveExecution } : {}),
+			kernelSource: "daemon",
+			agentBusy: Boolean(entry.agentBusy),
+			pythonBusy: Boolean(entry.pythonBusy),
+			activePythonToolCount,
+			activeToolCount,
+			...(entry.activeSessionId ? { activeSessionId: entry.activeSessionId } : {}),
+		};
+
+		if (!entry.activeSessionId) {
+			const status = { ...localFallback, daemonStatusSupported: false };
+			entry.lastKernelStatus = status;
+			return status;
+		}
+
+		try {
+			const client = await this.ensureClient();
+			const response = await client.request(
+				{ type: "get_kernel_status", activeSessionId: entry.activeSessionId },
+				5_000,
+			);
+			if (response.success && isRecord(response.data)) {
+				const merged: Record<string, unknown> = {
+					...response.data,
+					kernelSource: "daemon",
+					daemonStatusSupported: true,
+					agentBusy: Boolean(entry.agentBusy),
+					pythonBusy: Boolean(entry.pythonBusy),
+					activePythonToolCount,
+					activeToolCount,
+					activeSessionId: entry.activeSessionId,
+				};
+				entry.lastKernelStatus = merged;
+				return merged;
+			}
+			const errMsg = typeof response.error === "string" ? response.error : "";
+			const isUnsupported = this.isUnknownCommandFailure(response) || /not\s+support|unsupported/i.test(errMsg);
+			const degraded: Record<string, unknown> = {
+				...localFallback,
+				daemonStatusSupported: false,
+				...(!isUnsupported && errMsg ? { lastError: errMsg } : {}),
+			};
+			entry.lastKernelStatus = degraded;
+			return degraded;
+		} catch (error) {
+			const msg = error instanceof Error ? error.message : String(error);
+			const isUnsupported =
+				(isRecord(error) && typeof error.name === "string" && /CapabilityUnavailable/.test(error.name)) ||
+				DaemonBridge.isUnsupportedDaemonCommandMessage(msg) ||
+				/not\s+support|unsupported/i.test(msg);
+			const degraded: Record<string, unknown> = {
+				...localFallback,
+				daemonStatusSupported: false,
+				...(!isUnsupported && msg ? { lastError: msg } : {}),
+			};
+			entry.lastKernelStatus = degraded;
+			return degraded;
+		}
 	}
 
 	private async inspectList(params: Record<string, unknown>): Promise<unknown> {
@@ -3955,6 +4448,10 @@ export class DaemonBridge {
 		this.clearAllCoalescedUpdates();
 		this.inspectListInFlight.clear();
 		this.inspectDetailInFlight.clear();
+		this.attachInFlight.clear();
+		this.watchInFlight.clear();
+		this.sessionDedup.clear();
+		this.lastActiveSummaries = [];
 		for (const [k, w] of [...this.watchers.entries()]) {
 			this.watchers.delete(k);
 			try {
