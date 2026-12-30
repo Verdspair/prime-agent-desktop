@@ -222,19 +222,20 @@ def _generate_fallback_art(work: Path) -> tuple[Path, Path]:
     return side_path, header_path
 
 
-def validate_bmp24(path: Path, expected_w: int, expected_h: int) -> None:
+def validate_bmp24(path: Path, base_w: int, base_h: int) -> None:
     if not path.is_file():
         raise FileNotFoundError(f"Brand art BMP not found: {path}")
     with path.open("rb") as f:
         hdr = f.read(54)
     if len(hdr) < 54 or hdr[:2] != b"BM":
         raise ValueError(f"Not a BMP file: {path}")
-    off = struct.unpack_from("<I", hdr, 10)[0]
-    dib_size, w, h, planes, bpp, comp = struct.unpack_from("<IiiHHI", hdr, 14)
-    if dib_size < 40 or (abs(w), abs(h)) != (expected_w, expected_h) or bpp != 24 or comp != 0:
+    dib_size, w, h, _planes, bpp, comp = struct.unpack_from("<IiiHHI", hdr, 14)
+    aw, ah = abs(w), abs(h)
+    valid_sizes = {(base_w * s, base_h * s) for s in (1, 2, 3, 4)}
+    if dib_size < 40 or (aw, ah) not in valid_sizes or bpp != 24 or comp != 0:
         raise ValueError(
             f"Invalid BMP format for {path}: size={w}x{h}, bpp={bpp}, compression={comp}; "
-            f"expected {expected_w}x{expected_h} 24-bit uncompressed BMP"
+            f"expected {base_w}x{base_h} (or 2x/3x/4x HiDPI multiple) 24-bit uncompressed BMP"
         )
 
 

@@ -9,6 +9,8 @@ SetCompressor @COMPRESSOR@
 SetDatablockOptimize on
 SetOverwrite on
 XPStyle on
+ManifestDPIAware true
+ManifestSupportedOS all
 
 !define APP_NAME "Prime Agent Desktop"
 !define APP_EXE "prime-agent-desktop.exe"
@@ -54,9 +56,11 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) Prime Agent contributors"
 !define MUI_ICON "${APP_ICON}"
 !define MUI_UNICON "${APP_ICON}"
 !define MUI_HEADERIMAGE
+!define MUI_HEADERIMAGE_RIGHT
 !define MUI_HEADERIMAGE_BITMAP "${HEADER_BITMAP}"
-!define MUI_UNHEADERIMAGE_BITMAP "${HEADER_BITMAP}"
-!define MUI_HEADERIMAGE_STRETCH FitControl
+!define MUI_HEADERIMAGE_UNBITMAP "${HEADER_BITMAP}"
+!define MUI_HEADERIMAGE_BITMAP_STRETCH FitControl
+!define MUI_HEADERIMAGE_UNBITMAP_STRETCH FitControl
 !define MUI_WELCOMEFINISHPAGE_BITMAP "${WELCOME_BITMAP}"
 !define MUI_UNWELCOMEFINISHPAGE_BITMAP "${WELCOME_BITMAP}"
 !define MUI_WELCOMEFINISHPAGE_BITMAP_STRETCH FitControl
@@ -77,8 +81,11 @@ Var FinishPageText
 Var UnFinishPageText
 
 Page custom SetupPage SetupPageLeave
+!define MUI_PAGE_HEADER_TEXT "$(L_InstHeaderTitle)"
+!define MUI_PAGE_HEADER_SUBTEXT "$(L_InstHeaderSub)"
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW InstFilesShow
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW FinishPageShow
 !define MUI_FINISHPAGE_TEXT "$FinishPageText"
 !define MUI_FINISHPAGE_TITLE "$(L_FinishTitle)"
 !insertmacro MUI_PAGE_FINISH
@@ -86,8 +93,11 @@ Page custom SetupPage SetupPageLeave
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW un.ConfirmShow
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE un.ConfirmLeave
 !insertmacro MUI_UNPAGE_CONFIRM
+!define MUI_PAGE_HEADER_TEXT "$(L_UnInstHeaderTitle)"
+!define MUI_PAGE_HEADER_SUBTEXT "$(L_UnInstHeaderSub)"
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW un.InstFilesShow
 !insertmacro MUI_UNPAGE_INSTFILES
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW un.FinishPageShow
 !define MUI_UNFINISHPAGE_TEXT "$UnFinishPageText"
 !define MUI_UNFINISHPAGE_TITLE "$(L_UnTitle)"
 !insertmacro MUI_UNPAGE_FINISH
@@ -100,8 +110,8 @@ LangString ^Branding ${LANG_SIMPCHINESE} "Prime Agent Desktop"
 
 LangString L_SetupTitle ${LANG_ENGLISH} "Install Prime Agent Desktop"
 LangString L_SetupTitle ${LANG_SIMPCHINESE} "安装 Prime Agent Desktop"
-LangString L_SetupSubtitle ${LANG_ENGLISH} "Version ${APP_VERSION}  |  Local per-user install, no admin prompt"
-LangString L_SetupSubtitle ${LANG_SIMPCHINESE} "版本 ${APP_VERSION}  |  本地用户目录安装，无需管理员权限"
+LangString L_SetupSubtitle ${LANG_ENGLISH} "Version ${APP_VERSION} · Per-user, no admin"
+LangString L_SetupSubtitle ${LANG_SIMPCHINESE} "版本 ${APP_VERSION} · 当前用户安装，无需管理员"
 LangString L_QuickRadio ${LANG_ENGLISH} "Quick install (recommended)"
 LangString L_QuickRadio ${LANG_SIMPCHINESE} "一键快速安装（推荐）"
 LangString L_CustomRadio ${LANG_ENGLISH} "Custom install location"
@@ -110,18 +120,31 @@ LangString L_BrowseButton ${LANG_ENGLISH} "Browse..."
 LangString L_BrowseButton ${LANG_SIMPCHINESE} "浏览..."
 LangString L_DesktopCheck ${LANG_ENGLISH} "Create desktop shortcut"
 LangString L_DesktopCheck ${LANG_SIMPCHINESE} "创建桌面快捷方式"
-LangString L_KeepDataNote ${LANG_ENGLISH} "Upgrade or repair keeps your sessions and settings."
-LangString L_KeepDataNote ${LANG_SIMPCHINESE} "升级或修复重装均保留您的会话记录和设置。"
-LangString L_FreshNote ${LANG_ENGLISH} "One click to install. No PATH changes, no background services."
-LangString L_FreshNote ${LANG_SIMPCHINESE} "一键完成安装，不修改 PATH，不添加系统服务。"
-LangString L_ExistingNote ${LANG_ENGLISH} "Version $ExistingVersion detected. Continue to repair or upgrade in place."
-LangString L_ExistingNote ${LANG_SIMPCHINESE} "检测到已安装版本 $ExistingVersion。点击继续将修复或升级安装，所有设置保持不变。"
-LangString L_RepairRun ${LANG_ENGLISH} "Repair / Install"
-LangString L_RepairRun ${LANG_SIMPCHINESE} "立即修复 / 安装"
-LangString L_InstallNow ${LANG_ENGLISH} "Install now"
+LangString L_KeepDataNote ${LANG_ENGLISH} "Upgrade or reinstall keeps your sessions and settings."
+LangString L_KeepDataNote ${LANG_SIMPCHINESE} "升级或重装均保留您的会话记录与设置。"
+LangString L_FreshNote ${LANG_ENGLISH} "Installs for your user account only. No PATH changes or background services."
+LangString L_FreshNote ${LANG_SIMPCHINESE} "仅安装在当前用户目录，不修改 PATH，不添加系统服务。"
+LangString L_ExistingSameNote ${LANG_ENGLISH} "Version $ExistingVersion is already installed. Reinstalling keeps your sessions and settings."
+LangString L_ExistingSameNote ${LANG_SIMPCHINESE} "检测到已安装相同版本 $ExistingVersion。重新安装将保留您的所有会话记录与设置。"
+LangString L_ExistingUpgradeNote ${LANG_ENGLISH} "Version $ExistingVersion detected. Upgrading in place keeps your sessions and settings."
+LangString L_ExistingUpgradeNote ${LANG_SIMPCHINESE} "检测到已安装版本 $ExistingVersion。就地升级将保留您的所有会话记录与设置。"
+LangString L_ReinstallNow ${LANG_ENGLISH} "Reinstall"
+LangString L_ReinstallNow ${LANG_SIMPCHINESE} "重新安装"
+LangString L_UpgradeNow ${LANG_ENGLISH} "Upgrade"
+LangString L_UpgradeNow ${LANG_SIMPCHINESE} "立即升级"
+LangString L_InstallNow ${LANG_ENGLISH} "Install"
 LangString L_InstallNow ${LANG_SIMPCHINESE} "立即安装"
 LangString L_BrowseTitle ${LANG_ENGLISH} "Choose Prime Agent Desktop install folder"
 LangString L_BrowseTitle ${LANG_SIMPCHINESE} "选择 Prime Agent Desktop 安装文件夹"
+
+LangString L_InstHeaderTitle ${LANG_ENGLISH} "Installing Prime Agent Desktop"
+LangString L_InstHeaderTitle ${LANG_SIMPCHINESE} "正在安装 Prime Agent Desktop"
+LangString L_InstHeaderSub ${LANG_ENGLISH} "Extracting files and configuring shortcuts..."
+LangString L_InstHeaderSub ${LANG_SIMPCHINESE} "正在写入应用程序文件并创建快捷方式..."
+LangString L_UnInstHeaderTitle ${LANG_ENGLISH} "Uninstalling Prime Agent Desktop"
+LangString L_UnInstHeaderTitle ${LANG_SIMPCHINESE} "正在卸载 Prime Agent Desktop"
+LangString L_UnInstHeaderSub ${LANG_ENGLISH} "Removing application files and shortcuts..."
+LangString L_UnInstHeaderSub ${LANG_SIMPCHINESE} "正在移除应用程序文件与快捷方式..."
 
 LangString L_FinishTitle ${LANG_ENGLISH} "Installation complete"
 LangString L_FinishTitle ${LANG_SIMPCHINESE} "安装完成"
@@ -342,23 +365,226 @@ Function ReleaseMutex
     ${EndIf}
 FunctionEnd
 
-Function OnGuiInitCustom
-    ; Microsoft YaHei UI on outer header controls (set in all modes)
-    CreateFont $R1 "Microsoft YaHei UI" 13 700
+!macro DEFINE_UI_HELPERS UN
+; Resize a child control on $HWNDPARENT using dialog units (ctrlId, x, y, w, h)
+Function ${UN}ResizeDlgItemDU
+    System::Store "S"
+    Pop $4 ; h
+    Pop $3 ; w
+    Pop $2 ; y
+    Pop $1 ; x
+    Pop $0 ; ctrlId
+    IntOp $3 $1 + $3
+    IntOp $4 $2 + $4
+    System::Call '*(i r1, i r2, i r3, i r4) p.r5'
+    System::Call 'USER32::MapDialogRect(p $HWNDPARENT, p r5)'
+    System::Call '*$5(i.r1, i.r2, i.r3, i.r4)'
+    System::Free $5
+    IntOp $3 $3 - $1
+    IntOp $4 $4 - $2
+    GetDlgItem $6 $HWNDPARENT $0
+    ${If} $6 P<> 0
+        System::Call 'USER32::SetWindowPos(p r6, p 0, i r1, i r2, i r3, i r4, i 0x14)'
+    ${EndIf}
+    System::Store "L"
+FunctionEnd
+
+; Load a high-res BMP into a Static control with HALFTONE scaling and 1:1 aspect ratio.
+; Stack args: Push hwnd, Push bmpPath, Push mode (0 = cover crop, 1 = right-aligned fit-height on white)
+; Returns: new HBITMAP handle on stack (0 on failure).
+Function ${UN}LoadSmoothBitmap
+    System::Store "S"
+    Pop $2 ; mode
+    Pop $1 ; path
+    Pop $0 ; hwnd
+    StrCpy $R3 0
+
+    ${If} $0 P= 0
+        Goto done
+    ${EndIf}
+
+    ; Measure control client size in physical pixels
+    System::Call '*(i 0, i 0, i 0, i 0) p.r9'
+    System::Call 'USER32::GetClientRect(p r0, p r9)'
+    System::Call '*$9(i, i, i.r3, i.r4)'
+    System::Free $9
+    ${If} $3 <= 0
+    ${OrIf} $4 <= 0
+        Goto done
+    ${EndIf}
+
+    ; Load full-res source BMP from disk (IMAGE_BITMAP=0, LR_LOADFROMFILE=0x10)
+    System::Call 'USER32::LoadImage(p 0, t r1, i 0, i 0, i 0, i 0x10) p.r5'
+    ${If} $5 P= 0
+        Goto done
+    ${EndIf}
+
+    ; Read BITMAP width/height
+    System::Call '*(i 0, i 0, i 0, i 0, i 0, p 0) p.r9'
+    System::Call 'GDI32::GetObject(p r5, i 24, p r9)'
+    System::Call '*$9(i, i.r6, i.r7)'
+    System::Free $9
+    ${If} $6 <= 0
+    ${OrIf} $7 <= 0
+        System::Call 'GDI32::DeleteObject(p r5)'
+        Goto done
+    ${EndIf}
+
+    System::Call 'USER32::GetDC(p 0) p.R0'
+    System::Call 'GDI32::CreateCompatibleDC(p R0) p.R1'
+    System::Call 'GDI32::CreateCompatibleDC(p R0) p.R2'
+    System::Call 'GDI32::CreateCompatibleBitmap(p R0, i r3, i r4) p.R3'
+    System::Call 'USER32::ReleaseDC(p 0, p R0)'
+    System::Call 'GDI32::SelectObject(p R1, p r5) p.R4'
+    System::Call 'GDI32::SelectObject(p R2, p R3) p.R5'
+    ; HALFTONE = 4
+    System::Call 'GDI32::SetStretchBltMode(p R2, i 4)'
+    System::Call 'GDI32::SetBrushOrgEx(p R2, i 0, i 0, p 0)'
+
+    ${If} $2 == "1"
+        ; Mode 1: right-aligned aspect-fit on pure white background (header bar)
+        System::Call 'GDI32::GetStockObject(i 0) p.R8'
+        System::Call '*(i 0, i 0, i r3, i r4) p.R9'
+        System::Call 'USER32::FillRect(p R2, p R9, p R8)'
+        System::Free $R9
+
+        IntOp $8 $6 * $4
+        IntOp $8 $8 / $7
+        StrCpy $9 $4
+        ${If} $8 > $3
+            StrCpy $8 $3
+            IntOp $9 $7 * $3
+            IntOp $9 $9 / $6
+        ${EndIf}
+        IntOp $R8 $3 - $8
+        IntOp $R9 $4 - $9
+        IntOp $R9 $R9 / 2
+        System::Call 'GDI32::StretchBlt(p R2, i R8, i R9, i r8, i r9, p R1, i 0, i 0, i r6, i r7, i 0x00CC0020)'
+    ${Else}
+        ; Mode 0: aspect-preserving cover-crop (fills entire sidebar with zero stretching)
+        IntOp $R6 $6 * $4
+        IntOp $R7 $3 * $7
+        ${If} $R6 > $R7
+            IntOp $8 $7 * $3
+            IntOp $8 $8 / $4
+            StrCpy $9 $7
+            IntOp $R8 $6 - $8
+            IntOp $R8 $R8 / 2
+            StrCpy $R9 0
+        ${Else}
+            StrCpy $8 $6
+            IntOp $9 $6 * $4
+            IntOp $9 $9 / $3
+            StrCpy $R8 0
+            IntOp $R9 $7 - $9
+            IntOp $R9 $R9 / 2
+        ${EndIf}
+        System::Call 'GDI32::StretchBlt(p R2, i 0, i 0, i r3, i r4, p R1, i R8, i R9, i r8, i r9, i 0x00CC0020)'
+    ${EndIf}
+
+    System::Call 'GDI32::SelectObject(p R1, p R4)'
+    System::Call 'GDI32::SelectObject(p R2, p R5)'
+    System::Call 'GDI32::DeleteDC(p R1)'
+    System::Call 'GDI32::DeleteDC(p R2)'
+    System::Call 'GDI32::DeleteObject(p r5)'
+
+    SendMessage $0 ${STM_SETIMAGE} ${IMAGE_BITMAP} $R3 $R6
+    ${If} $R6 P<> 0
+        System::Call 'GDI32::DeleteObject(p R6)'
+    ${EndIf}
+
+    done:
+    Push $R3
+    System::Store "L"
+FunctionEnd
+
+Function ${UN}ApplyChromeLayout
+    ; Widen primary action button (Next/Install/Finish) and give all bottom buttons crisp 16u height
+    Push 3
+    Push 133
+    Push 200
+    Push 52
+    Push 16
+    Call ${UN}ResizeDlgItemDU
+
+    Push 1
+    Push 191
+    Push 200
+    Push 74
+    Push 16
+    Call ${UN}ResizeDlgItemDU
+
+    Push 2
+    Push 271
+    Push 200
+    Push 52
+    Push 16
+    Call ${UN}ResizeDlgItemDU
+
+    ; Clean, unclipped header title & subtitle on InstFiles / Confirm pages
+    Push 1037
+    Push 12
+    Push 5
+    Push 250
+    Push 13
+    Call ${UN}ResizeDlgItemDU
+
+    Push 1038
+    Push 12
+    Push 19
+    Push 250
+    Push 14
+    Call ${UN}ResizeDlgItemDU
+
+    CreateFont $R1 "Microsoft YaHei UI" 10 700
     GetDlgItem $R2 $HWNDPARENT 1037
     SendMessage $R2 ${WM_SETFONT} $R1 1
     SetCtlColors $R2 "1E1B4B" "FFFFFF"
     GetDlgItem $R2 $HWNDPARENT 1038
     SetCtlColors $R2 "64748B" "FFFFFF"
+
+    ; Re-render top-right header bitmap smoothly with HALFTONE aspect-fit
+    GetDlgItem $R2 $HWNDPARENT 1046
+    ${If} $R2 P<> 0
+        Push $R2
+        Push "$PLUGINSDIR\modern-header.bmp"
+        Push "1"
+        Call ${UN}LoadSmoothBitmap
+        Pop $R0
+    ${EndIf}
+FunctionEnd
+!macroend
+
+!insertmacro DEFINE_UI_HELPERS ""
+!insertmacro DEFINE_UI_HELPERS "un."
+
+Function OnGuiInitCustom
+    Call ApplyChromeLayout
 FunctionEnd
 
 Function un.OnGuiInitCustom
-    CreateFont $R1 "Microsoft YaHei UI" 13 700
-    GetDlgItem $R2 $HWNDPARENT 1037
-    SendMessage $R2 ${WM_SETFONT} $R1 1
-    SetCtlColors $R2 "1E1B4B" "FFFFFF"
-    GetDlgItem $R2 $HWNDPARENT 1038
-    SetCtlColors $R2 "64748B" "FFFFFF"
+    Call un.ApplyChromeLayout
+FunctionEnd
+
+Function FinishPageShow
+    Push $mui.FinishPage.Image
+    Push "$PLUGINSDIR\modern-wizard.bmp"
+    Push "0"
+    Call LoadSmoothBitmap
+    Pop $mui.FinishPage.Image.Bitmap
+    SetCtlColors $mui.FinishPage.Title "1E1B4B" "FFFFFF"
+    SetCtlColors $mui.FinishPage.Text "475569" "FFFFFF"
+    SetCtlColors $mui.FinishPage.Run "1E1B4B" "FFFFFF"
+FunctionEnd
+
+Function un.FinishPageShow
+    Push $mui.FinishPage.Image
+    Push "$PLUGINSDIR\modern-wizard.bmp"
+    Push "0"
+    Call un.LoadSmoothBitmap
+    Pop $mui.FinishPage.Image.Bitmap
+    SetCtlColors $mui.FinishPage.Title "1E1B4B" "FFFFFF"
+    SetCtlColors $mui.FinishPage.Text "475569" "FFFFFF"
 FunctionEnd
 
 Function .onGUIEnd
@@ -481,30 +707,35 @@ Function SetupPage
     ${EndIf}
     SetCtlColors $R0 "" "FFFFFF"
 
-    ; Purple brand side image (modern-wizard.bmp copied by MUI2 from MUI_WELCOMEFINISHPAGE_BITMAP)
+    ; Brand side panel (HALFTONE aspect-preserving cover fit from 3x BMP)
     ${NSD_CreateBitmap} 0u 0u 109u 193u ""
     Pop $R1
     StrCpy $WizardImgCtl $R1
-    !insertmacro MUI_INTERNAL_FULLWINDOW_LOADWIZARDIMAGE "" $WizardImgCtl "$PLUGINSDIR\modern-wizard.bmp" $WizardImgHandle
+    Push $WizardImgCtl
+    Push "$PLUGINSDIR\modern-wizard.bmp"
+    Push "0"
+    Call LoadSmoothBitmap
+    Pop $WizardImgHandle
 
-    CreateFont $FontTitle "Microsoft YaHei UI" 15 700
-    CreateFont $FontBody "Microsoft YaHei UI" 11 400
-    CreateFont $FontSmall "Microsoft YaHei UI" 10 400
+    ; Typography aligned to 9pt dialog unit grid so controls never clip on any font or DPI
+    CreateFont $FontTitle "Microsoft YaHei UI" 13 700
+    CreateFont $FontBody "Microsoft YaHei UI" 9 400
+    CreateFont $FontSmall "Microsoft YaHei UI" 9 400
 
     ; Title
-    ${NSD_CreateLabel} 120u 9u 195u 22u "$(L_SetupTitle)"
+    ${NSD_CreateLabel} 120u 14u 200u 20u "$(L_SetupTitle)"
     Pop $R1
     SendMessage $R1 ${WM_SETFONT} $FontTitle 1
     SetCtlColors $R1 "1E1B4B" "FFFFFF"
 
-    ; Subtitle
-    ${NSD_CreateLabel} 120u 33u 195u 14u "$(L_SetupSubtitle)"
+    ; Subtitle (generous 20u height so even a 2-line wrap never clips)
+    ${NSD_CreateLabel} 120u 36u 200u 20u "$(L_SetupSubtitle)"
     Pop $R1
     SendMessage $R1 ${WM_SETFONT} $FontSmall 1
     SetCtlColors $R1 "64748B" "FFFFFF"
 
     ; Radio: Quick install
-    ${NSD_CreateFirstRadioButton} 120u 52u 195u 12u "$(L_QuickRadio)"
+    ${NSD_CreateFirstRadioButton} 120u 62u 200u 14u "$(L_QuickRadio)"
     Pop $RadioQuick
     SendMessage $RadioQuick ${WM_SETFONT} $FontBody 1
     SetCtlColors $RadioQuick "1E1B4B" "FFFFFF"
@@ -512,26 +743,26 @@ Function SetupPage
     ${NSD_OnClick} $RadioQuick OnRadioToggle
 
     ; Radio: Custom location
-    ${NSD_CreateRadioButton} 120u 68u 195u 12u "$(L_CustomRadio)"
+    ${NSD_CreateRadioButton} 120u 80u 200u 14u "$(L_CustomRadio)"
     Pop $RadioCustom
     SendMessage $RadioCustom ${WM_SETFONT} $FontBody 1
     SetCtlColors $RadioCustom "1E1B4B" "FFFFFF"
     ${NSD_OnClick} $RadioCustom OnRadioToggle
 
-    ; Directory input + Browse button
-    ${NSD_CreateText} 120u 83u 160u 14u "$INSTDIR"
+    ; Directory input + Browse button (aligned top/bottom at 98u, 16u tall, right edge flush at 320u)
+    ${NSD_CreateText} 132u 98u 132u 16u "$INSTDIR"
     Pop $DirEditBox
     SendMessage $DirEditBox ${WM_SETFONT} $FontBody 1
     EnableWindow $DirEditBox 0
 
-    ${NSD_CreateBrowseButton} 283u 82u 32u 15u "$(L_BrowseButton)"
+    ${NSD_CreateBrowseButton} 268u 98u 52u 16u "$(L_BrowseButton)"
     Pop $BrowseButton
-    SendMessage $BrowseButton ${WM_SETFONT} $FontSmall 1
+    SendMessage $BrowseButton ${WM_SETFONT} $FontBody 1
     EnableWindow $BrowseButton 0
     ${NSD_OnClick} $BrowseButton OnBrowseDir
 
     ; Desktop shortcut checkbox
-    ${NSD_CreateCheckBox} 120u 104u 195u 12u "$(L_DesktopCheck)"
+    ${NSD_CreateCheckBox} 120u 124u 200u 14u "$(L_DesktopCheck)"
     Pop $DesktopCheckBox
     SendMessage $DesktopCheckBox ${WM_SETFONT} $FontBody 1
     SetCtlColors $DesktopCheckBox "1E1B4B" "FFFFFF"
@@ -540,18 +771,22 @@ Function SetupPage
         ${NSD_SetState} $DesktopCheckBox ${BST_CHECKED}
     ${EndIf}
 
-    ; Status note label (existing version repair hint or clean install hint)
-    ${NSD_CreateLabel} 120u 122u 195u 40u "$(L_FreshNote)"
+    ; Status note label (generous 36u height for multi-line clarity)
+    ${NSD_CreateLabel} 120u 146u 200u 36u "$(L_FreshNote)"
     Pop $NoteLabel
     SendMessage $NoteLabel ${WM_SETFONT} $FontSmall 1
     SetCtlColors $NoteLabel "64748B" "FFFFFF"
+    GetDlgItem $R1 $HWNDPARENT 1
     ${If} $ExistingVersion != ""
-        ${NSD_SetText} $NoteLabel "$(L_ExistingNote)"
         SetCtlColors $NoteLabel "6D28D9" "FFFFFF"
-        GetDlgItem $R1 $HWNDPARENT 1
-        SendMessage $R1 ${WM_SETTEXT} 0 "STR:$(L_RepairRun)"
+        ${If} $ExistingVersion == "${APP_VERSION}"
+            ${NSD_SetText} $NoteLabel "$(L_ExistingSameNote)"
+            SendMessage $R1 ${WM_SETTEXT} 0 "STR:$(L_ReinstallNow)"
+        ${Else}
+            ${NSD_SetText} $NoteLabel "$(L_ExistingUpgradeNote)"
+            SendMessage $R1 ${WM_SETTEXT} 0 "STR:$(L_UpgradeNow)"
+        ${EndIf}
     ${Else}
-        GetDlgItem $R1 $HWNDPARENT 1
         SendMessage $R1 ${WM_SETTEXT} 0 "STR:$(L_InstallNow)"
     ${EndIf}
 
@@ -565,8 +800,11 @@ FunctionEnd
 Function SetupPageLeave
     ${NSD_GetState} $RadioQuick $R0
     ${If} $R0 == ${BST_CHECKED}
-        StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Prime Agent Desktop"
-        ; If an existing version was installed in a different custom location, switching to Quick install changes target intentionally.
+        ${If} $ExistingInstallDir != ""
+            StrCpy $INSTDIR $ExistingInstallDir
+        ${Else}
+            StrCpy $INSTDIR "$LOCALAPPDATA\Programs\Prime Agent Desktop"
+        ${EndIf}
     ${Else}
         ${NSD_GetText} $DirEditBox $INSTDIR
     ${EndIf}
@@ -599,7 +837,7 @@ Function SetupPageLeave
 FunctionEnd
 
 Function InstFilesShow
-    SetCtlColors $mui.InstFilesPage.Text "1E1B4B" "FFFFFF"
+    SetCtlColors $mui.InstFilesPage.Text "1E1B4B" ""
 FunctionEnd
 
 Function OnUserAbortCustom
