@@ -1313,9 +1313,15 @@ mod tests {
             app_bundle_root(Path::new("/Applications/Prime Agent Desktop.app/Contents/MacOS/prime-agent-desktop")),
             PathBuf::from("/Applications/Prime Agent Desktop.app")
         );
+        #[cfg(windows)]
         assert_eq!(
             app_bundle_root(Path::new(r"C:\Apps\PrimeAgent\prime-agent-desktop.exe")),
             PathBuf::from(r"C:\Apps\PrimeAgent")
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            app_bundle_root(Path::new("/opt/prime-agent/prime-agent-desktop")),
+            PathBuf::from("/opt/prime-agent")
         );
         assert!(parse_semver_dir_name("v22.12.0") > parse_semver_dir_name("v22.9.0"));
         assert!(parse_semver_dir_name("v20.1.0") > parse_semver_dir_name("v9.11.2"));
