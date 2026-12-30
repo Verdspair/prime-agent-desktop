@@ -9,11 +9,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::Context;
 
-use crate::layout::{count_leaves, split_leaf_with_node};
+use crate::layout::split_leaf_with_node;
 use crate::state::{PrimeAgentApp, TileNode};
 
-/// Maximum total leaf count allowed by a quick split (same hard cap as `split_focus_pane`).
-pub const MAX_QUICK_SPLIT_LEAVES: usize = 6;
+/// Maximum total leaf count allowed by a quick split (unbounded; retained for API compatibility).
+#[allow(dead_code)]
+pub const MAX_QUICK_SPLIT_LEAVES: usize = usize::MAX;
 
 thread_local! {
     static QUICK_SPLIT_SERIAL: Cell<u64> = const { Cell::new(1) };
@@ -37,9 +38,6 @@ pub fn split_leaf_local_model(app: &mut PrimeAgentApp, target_leaf_id: &str, hor
     let Some(tree) = app.bundle.trees.get_mut(app.preset_idx) else {
         return false;
     };
-    if count_leaves(tree) >= MAX_QUICK_SPLIT_LEAVES {
-        return false;
-    }
 
     // Pick a session index for the new pane. Prefer a different real session than the one the
     // target pane currently uses; fall back to that session (or 0 when sessions are still loading).
@@ -139,20 +137,18 @@ impl PrimeAgentApp {
             }
             None => {
                 // No Inspect pane yet: split to the right of this conversation leaf
-                if crate::layout::count_leaves(&tree) < 6 {
-                    let new_id = format!("inspect-pane-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
-                    let new_leaf = TileNode::Leaf { id: new_id.clone(), pane_type: PaneType::Inspect, agent_idx: target_agent };
-                    let mut tree_mut = tree.clone();
-                    if crate::tile_ops::split_leaf_with(&mut tree_mut, leaf_id, true, new_leaf) {
-                        if let Some(slot) = self.bundle.trees.get_mut(preset) {
-                            *slot = tree_mut;
-                        }
-                        self.zoomed_leaf = None;
-                        self.bindings.insert(new_id.clone(), target_agent);
-                        self.leaf_tool_tabs.insert(new_id.clone(), 0);
-                        set_link_mode(&new_id, ToolLinkMode::LinkedLeaf { leaf_id: leaf_id.to_string() });
-                        self.inspect_state.target_agent_idx = Some(target_agent);
+                let new_id = format!("inspect-pane-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
+                let new_leaf = TileNode::Leaf { id: new_id.clone(), pane_type: PaneType::Inspect, agent_idx: target_agent };
+                let mut tree_mut = tree.clone();
+                if crate::tile_ops::split_leaf_with(&mut tree_mut, leaf_id, true, new_leaf) {
+                    if let Some(slot) = self.bundle.trees.get_mut(preset) {
+                        *slot = tree_mut;
                     }
+                    self.zoomed_leaf = None;
+                    self.bindings.insert(new_id.clone(), target_agent);
+                    self.leaf_tool_tabs.insert(new_id.clone(), 0);
+                    set_link_mode(&new_id, ToolLinkMode::LinkedLeaf { leaf_id: leaf_id.to_string() });
+                    self.inspect_state.target_agent_idx = Some(target_agent);
                 }
             }
         }

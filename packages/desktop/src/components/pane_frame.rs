@@ -12,6 +12,8 @@
 //! - 图标只使用 `crate::icons::icon(name, size, color)` 外置细线 SVG；文案不使用 ` | ` 分隔符。
 //! - 所有尺寸、软/硬分屏上限、拖拽阈值、快捷键外置在 `assets/layouts/pane-defaults.json`。
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use gpui_kit::{
@@ -176,8 +178,8 @@ impl Default for PaneDefaults {
         Self {
             visual: PaneVisualDefaults::default(),
             limits: PaneLimits {
-                max_tiled_panes_soft: 4,
-                max_tiled_panes_hard: 6,
+                max_tiled_panes_soft: usize::MAX,
+                max_tiled_panes_hard: usize::MAX,
                 max_tool_tabs_per_slot: 8,
                 max_floating_panes: 3,
                 min_pane_width_px: 360.0,
@@ -213,15 +215,17 @@ impl Default for PaneDefaults {
 pub fn pane_defaults() -> &'static PaneDefaults {
     static DEFAULTS: OnceLock<PaneDefaults> = OnceLock::new();
     DEFAULTS.get_or_init(|| {
-        if let Ok(d) = serde_json::from_str::<PaneDefaults>(DEFAULTS_JSON) {
-            return d;
-        }
-        if let Ok(s) = std::fs::read_to_string("assets/layouts/pane-defaults.json") {
-            if let Ok(d) = serde_json::from_str::<PaneDefaults>(&s) {
-                return d;
-            }
-        }
-        PaneDefaults::default()
+        let mut defaults = if let Ok(d) = serde_json::from_str::<PaneDefaults>(DEFAULTS_JSON) {
+            d
+        } else if let Ok(s) = std::fs::read_to_string("assets/layouts/pane-defaults.json") {
+            serde_json::from_str::<PaneDefaults>(&s).unwrap_or_default()
+        } else {
+            PaneDefaults::default()
+        };
+        // Tiled panes are unbounded; override legacy 4/6 cap values from pane-defaults.json.
+        defaults.limits.max_tiled_panes_soft = usize::MAX;
+        defaults.limits.max_tiled_panes_hard = usize::MAX;
+        defaults
     })
 }
 
@@ -827,8 +831,226 @@ fn render_agent_dropdown(
 }
 
 // ---------------------------------------------------------------------------
-// Tool slot: compact Tab strip + follow-focus lock + window actions
+// Tool slot: compact Tab strip + tab switcher menu + follow-focus lock + window actions
 // ---------------------------------------------------------------------------
+
+thread_local! {
+    static OPEN_TAB_MENU_FOR_LEAF: RefCell<Option<String>> = RefCell::new(None);
+    static LAST_TAB_PICKER_POS: RefCell<HashMap<String, (f32, f32)>> = RefCell::new(HashMap::new());
+}
+
+/// Close any open tool tab switcher dropdown menu.
+pub fn close_tab_menu() {
+    OPEN_TAB_MENU_FOR_LEAF.with(|o| *o.borrow_mut() = None);
+}
+
+fn is_tab_menu_open_for_leaf(leaf_id: &str) -> bool {
+    OPEN_TAB_MENU_FOR_LEAF.with(|o| o.borrow().as_deref() == Some(leaf_id))
+}
+
+fn toggle_tab_menu_for_leaf(leaf_id: &str) -> bool {
+    OPEN_TAB_MENU_FOR_LEAF.with(|o| {
+        let mut b = o.borrow_mut();
+        if b.as_deref() == Some(leaf_id) {
+            *b = None;
+            false
+        } else {
+            *b = Some(leaf_id.to_string());
+            true
+        }
+    })
+}
+
+fn tab_menu_anchor_pos(leaf_id: &str) -> (f32, f32) {
+    LAST_TAB_PICKER_POS.with(|m| {
+        m.borrow()
+            .get(leaf_id)
+            .copied()
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .map(|(x, y)| (x.max(4.0), (y + 24.0).max(4.0)))
+            .unwrap_or((40.0, 80.0))
+    })
+}
+
+fn render_tool_tab_picker(
+    props: &PaneFrameProps,
+    p: &ThemePalette,
+    cx: &mut Context<PrimeAgentApp>,
+) -> AnyElement {
+    let leaf_id = props.leaf_id.clone();
+    let is_open = is_tab_menu_open_for_leaf(&leaf_id);
+    let hover_bg = p.c(&p.bg_hover);
+    let btn_bg = if is_open {
+        p.c(&p.bg_active)
+    } else {
+        p.c(&p.bg_card).alpha(0.0)
+    };
+    let icon_col = if is_open {
+        p.c(&p.accent)
+    } else {
+        p.c(&p.text_muted)
+    };
+    let leaf_toggle = leaf_id.clone();
+
+    let picker_btn = div()
+        .id(SharedString::from(format!("pane-tab-picker-{}", leaf_id)))
+        .w(px(18.))
+        .h(px(22.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .bg(btn_bg)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .tooltip(|w, cx| {
+            gpui_kit::component::tooltip::Tooltip::new("Switch tool tab").build(w, cx)
+        })
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(cx.listener(move |_this, _ev, _w, cx| {
+            crate::components::tool_link_badge::close_open_menu();
+            toggle_tab_menu_for_leaf(&leaf_toggle);
+            cx.stop_propagation();
+            cx.notify();
+        }))
+        .child(icon("chevron-down", 10., icon_col));
+
+    let anchor_leaf = leaf_id.clone();
+    let picker_wrap = div()
+        .relative()
+        .flex_shrink_0()
+        .child(
+            div()
+                .absolute()
+                .left(px(0.))
+                .top(px(0.))
+                .w(px(1.))
+                .h(px(1.))
+                .child(
+                    gpui_kit::canvas(
+                        |b: gpui_kit::Bounds<gpui_kit::Pixels>, _w, _cx| {
+                            (f32::from(b.origin.x), f32::from(b.origin.y))
+                        },
+                        move |_, (bx, by), _w, _cx| {
+                            if bx.is_finite() && by.is_finite() {
+                                LAST_TAB_PICKER_POS.with(|m| {
+                                    m.borrow_mut().insert(anchor_leaf, (bx, by));
+                                });
+                            }
+                        },
+                    )
+                    .w_full()
+                    .h_full(),
+                ),
+        )
+        .child(picker_btn);
+
+    if !is_open {
+        return picker_wrap.into_any_element();
+    }
+
+    let menu_pos = tab_menu_anchor_pos(&leaf_id);
+    let mut menu = div()
+        .id(SharedString::from(format!("pane-tab-menu-{}", leaf_id)))
+        .w(px(156.))
+        .rounded(px(6.))
+        .bg(p.c(&p.bg_elevated))
+        .border_1()
+        .border_color(p.c(&p.border_strong))
+        .p_1()
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+        .on_click(|_, _w, cx| cx.stop_propagation());
+
+    for (i, tab) in props.tool_tabs.iter().enumerate() {
+        let active = i == props.active_tool_tab;
+        let label = if tab.label.trim().is_empty() {
+            default_tool_label(&tab.pane_type)
+        } else {
+            tab.label.clone()
+        };
+        let row_hover = p.c(&p.bg_hover);
+        let row_bg = if active {
+            p.c(&p.bg_active)
+        } else {
+            p.c(&p.bg_elevated)
+        };
+        let ic_col = if active {
+            p.c(&p.accent)
+        } else {
+            p.c(&p.text_secondary)
+        };
+        let txt_col = if active {
+            p.c(&p.text_primary)
+        } else {
+            p.c(&p.text_secondary)
+        };
+        let lid = leaf_id.clone();
+
+        menu = menu.child(
+            div()
+                .id(SharedString::from(format!("pane-tab-menu-item-{}-{}", leaf_id, i)))
+                .cursor_pointer()
+                .w_full()
+                .h(px(26.))
+                .px_2()
+                .rounded(px(4.))
+                .bg(row_bg)
+                .hover(move |s| s.bg(row_hover))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .child(icon(tool_icon_name(&tab.pane_type), 11., ic_col))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .truncate()
+                                .min_w_0()
+                                .text_color(txt_col)
+                                .child(label),
+                        ),
+                )
+                .when(active, |d| d.child(icon("check", 10., p.c(&p.accent))))
+                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    this.select_tool_tab(&lid, i, cx);
+                    close_tab_menu();
+                    cx.stop_propagation();
+                    cx.notify();
+                })),
+        );
+    }
+
+    let overlay = div()
+        .w(px(0.))
+        .h(px(0.))
+        .child(
+            div()
+                .absolute()
+                .left(px(menu_pos.0))
+                .top(px(menu_pos.1))
+                .child(menu),
+        );
+
+    div()
+        .flex_shrink_0()
+        .child(picker_wrap)
+        .child(gpui_kit::deferred(overlay).with_priority(36))
+        .into_any_element()
+}
 
 fn render_tool_header(
     app: &PrimeAgentApp,
@@ -843,7 +1065,7 @@ fn render_tool_header(
     let strip_border = if props.is_focused { p.c(&p.border_strong) } else { p.c(&p.border_subtle) };
 
     let mut strip = div()
-        .flex_1()
+        .flex_shrink(1.0)
         .min_w_0()
         .h_full()
         .flex()
@@ -876,7 +1098,8 @@ fn render_tool_header(
         .flex_row()
         .items_center()
         .gap(px(2.))
-        .flex_shrink_0()
+        .flex_shrink(1.0)
+        .min_w(px(v.icon_button_size_px * 2.0 + 44.0))
         .pl(px(4.))
         .child(crate::components::tool_link_badge::render_tool_link_badge(app, &props.leaf_id, p, cx));
     let tool_zoom_icon = if app.zoomed_leaf.as_deref() == Some(props.leaf_id.as_str()) { "minimize" } else { "maximize" };
@@ -953,6 +1176,9 @@ fn render_tool_header(
         .border_color(strip_border)
         .flex_shrink_0()
         .child(strip)
+        .when(props.tool_tabs.len() > 1, |d| {
+            d.child(render_tool_tab_picker(props, p, cx))
+        })
         .child(drag_spacer)
         .child(drag_grip)
         .child(right_actions)
@@ -1000,10 +1226,14 @@ fn tool_tab_item(
     div()
         .id(SharedString::from(format!("pane-tab-{}-{}", props.leaf_id, tab_idx)))
         .h(px(v.header_height_px - 6.))
-        .px(px(8.))
         .max_w(px(160.))
-        .min_w_0()
-        .flex_shrink(1.0)
+        .when(active, |d| {
+            d.flex_shrink(1.0)
+                .min_w(px(26.))
+                .px(px(7.))
+                .overflow_hidden()
+        })
+        .when(!active, |d| d.flex_shrink_0().px(px(5.)))
         .flex()
         .flex_row()
         .items_center()
@@ -1023,16 +1253,17 @@ fn tool_tab_item(
         })
         .on_click(cx.listener(move |this, _ev, _window, cx| {
             cx.stop_propagation();
+            close_tab_menu();
+            crate::components::tool_link_badge::close_open_menu();
             this.select_tool_tab(&leaf_id, tab_idx, cx);
         }))
-        .px(px(if active { 7. } else { 5. }))
-        .flex_shrink_0()
         .child(icon(tool_icon_name(pane_type), v.icon_size_px, icon_col))
         .when(active, |d| {
             let short_label = if label_str == "Widgets" { "UI".to_string() } else { label_str.clone() };
             d.child(
                 div()
                     .min_w_0()
+                    .flex_shrink(1.0)
                     .truncate()
                     .text_size(px(10.5))
                     .font_weight(FontWeight::MEDIUM)
@@ -1116,8 +1347,8 @@ mod tests {
         let d = pane_defaults();
         assert!((d.visual.radius_px - 6.0).abs() < f32::EPSILON);
         assert!((d.visual.header_height_px - 32.0).abs() < f32::EPSILON);
-        assert_eq!(d.limits.max_tiled_panes_soft, 4);
-        assert_eq!(d.limits.max_tiled_panes_hard, 6);
+        assert_eq!(d.limits.max_tiled_panes_soft, usize::MAX);
+        assert_eq!(d.limits.max_tiled_panes_hard, usize::MAX);
         assert_eq!(d.limits.max_tool_tabs_per_slot, 8);
         assert!((d.drag.start_threshold_px - 8.0).abs() < f32::EPSILON);
         assert!(d.keybindings.zoom_toggle.is_empty());
@@ -1138,5 +1369,40 @@ mod tests {
         let formatted: PaneKeybindings = serde_json::from_str(r#"{"close_pane":"Cmd+Shift+W","zoom_toggle":"Ctrl+P"}"#).unwrap();
         assert_eq!(formatted.close_pane, "Cmd+Shift+W");
         assert!(formatted.zoom_toggle.is_empty());
+    }
+
+    #[test]
+    fn tool_tab_menu_toggle_and_close_helpers() {
+        close_tab_menu();
+        assert!(!is_tab_menu_open_for_leaf("tool-a"));
+
+        assert!(toggle_tab_menu_for_leaf("tool-a"));
+        assert!(is_tab_menu_open_for_leaf("tool-a"));
+        assert!(!is_tab_menu_open_for_leaf("tool-b"));
+
+        // Switching to another leaf moves the open menu cleanly.
+        assert!(toggle_tab_menu_for_leaf("tool-b"));
+        assert!(!is_tab_menu_open_for_leaf("tool-a"));
+        assert!(is_tab_menu_open_for_leaf("tool-b"));
+
+        // Toggling the same leaf closes it.
+        assert!(!toggle_tab_menu_for_leaf("tool-b"));
+        assert!(!is_tab_menu_open_for_leaf("tool-b"));
+
+        // Explicit close clears open menu.
+        assert!(toggle_tab_menu_for_leaf("tool-a"));
+        close_tab_menu();
+        assert!(!is_tab_menu_open_for_leaf("tool-a"));
+
+        // Anchor position clamps negative/non-finite coords cleanly.
+        LAST_TAB_PICKER_POS.with(|m| {
+            let mut map = m.borrow_mut();
+            map.insert("tool-neg".to_string(), (-12.0, 10.0));
+            map.insert("tool-nan".to_string(), (f32::NAN, 10.0));
+            map.insert("tool-ok".to_string(), (920.0, 36.0));
+        });
+        assert_eq!(tab_menu_anchor_pos("tool-neg"), (4.0, 34.0));
+        assert_eq!(tab_menu_anchor_pos("tool-nan"), (40.0, 80.0));
+        assert_eq!(tab_menu_anchor_pos("tool-ok"), (920.0, 60.0));
     }
 }

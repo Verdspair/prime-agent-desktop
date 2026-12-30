@@ -144,6 +144,21 @@ fn is_python_tool_name(name: &str) -> bool {
     matches!(name.trim(), "ipython" | "python" | "repl")
 }
 
+/// Collapse whitespace to a compact single-line preview (UTF-8 safe, <= 160 chars) for Kernel Status.
+fn compact_kernel_code_preview(raw: Option<&str>) -> Option<String> {
+    let text = raw?;
+    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return None;
+    }
+    if compact.chars().count() <= 160 {
+        return Some(compact);
+    }
+    let mut out: String = compact.chars().take(157).collect();
+    out.push_str("...");
+    Some(out)
+}
+
 impl BridgeController {
     pub fn new() -> Self {
         Self {
@@ -1154,6 +1169,9 @@ thread_local! {
     /// Tracks non-cell generic tool cards by (canonical_session_key, tool_call_id) -> (block_index, signature).
     static LIVE_TOOL_CARD_MAP: std::cell::RefCell<HashMap<(String, String), (usize, String)>> = std::cell::RefCell::new(HashMap::new());
     static STREAM_OPEN_BLOCKS: std::cell::RefCell<HashMap<String, StreamOpenBlock>> = std::cell::RefCell::new(HashMap::new());
+    /// Starting block index in `session.blocks` for the currently streaming assistant message,
+    /// used by `ReconcileAssistantMessage` so reconciliation never touches earlier turns.
+    static STREAM_TURN_START_IDX: std::cell::RefCell<HashMap<String, usize>> = std::cell::RefCell::new(HashMap::new());
 }
 
 /// Tracks which trailing block the live stream is currently appending to, keyed by
@@ -1167,8 +1185,35 @@ struct StreamOpenBlock {
     expected_len: usize,
 }
 
+fn set_stream_turn_start_idx(session_key: &str, idx: usize) {
+    STREAM_TURN_START_IDX.with(|m| {
+        let mut g = m.borrow_mut();
+        if g.len() > 1024 && !g.contains_key(session_key) {
+            g.clear();
+        }
+        g.insert(session_key.to_string(), idx);
+    });
+}
+
+fn ensure_stream_turn_start_idx(session_key: &str, idx: usize) {
+    STREAM_TURN_START_IDX.with(|m| {
+        let mut g = m.borrow_mut();
+        if g.len() > 1024 && !g.contains_key(session_key) {
+            g.clear();
+        }
+        g.entry(session_key.to_string()).or_insert(idx);
+    });
+}
+
+fn clear_stream_turn_start_idx(session_key: &str) {
+    STREAM_TURN_START_IDX.with(|m| {
+        m.borrow_mut().remove(session_key);
+    });
+}
+
 fn reset_stream_open_block(session_key: &str) {
     STREAM_OPEN_BLOCKS.with(|m| { m.borrow_mut().remove(session_key); });
+    clear_stream_turn_start_idx(session_key);
 }
 
 /// Convert one raw AgentMessage from `session.history` / `session.getMessages` into display Blocks.
@@ -1890,6 +1935,10 @@ fn clear_tool_code_cache_for_slot(app: &PrimeAgentApp, slot_idx: usize) {
         let mut g = m.borrow_mut();
         for s in &sids { g.remove(s); }
     });
+    STREAM_TURN_START_IDX.with(|m| {
+        let mut g = m.borrow_mut();
+        for s in &sids { g.remove(s); }
+    });
 }
 
 fn backfill_history_tool_codes(msgs: &[&Value], slot_key: Option<&str>) {
@@ -2049,7 +2098,15 @@ fn apply_protocol_updates(
     let mut last_tool_idx: Option<usize> = None;
     for u in updates {
         match u {
-            ProtocolUpdate::AssistantMessageStart | ProtocolUpdate::AssistantMessageEnd => {
+            ProtocolUpdate::AssistantMessageStart => {
+                // Close any open streaming block; record start index of this assistant turn.
+                reset_stream_open_block(session_key);
+                set_stream_turn_start_idx(session_key, session.blocks.len());
+            }
+            ProtocolUpdate::ReconcileAssistantMessage { texts, thinkings } => {
+                reconcile_assistant_message_blocks(session_key, &mut session.blocks, &texts, &thinkings);
+            }
+            ProtocolUpdate::AssistantMessageEnd => {
                 // Close any open streaming block; never append onto prior message content.
                 reset_stream_open_block(session_key);
             }
@@ -2267,6 +2324,7 @@ fn apply_protocol_updates(
             }
             ProtocolUpdate::ClearStreaming => {
                 session.status = AgentStatus::Idle;
+                clear_stream_turn_start_idx(session_key);
             }
             ProtocolUpdate::SessionInfo { info } => {
                 if !info.model.is_empty() { session.model = info.model; }
@@ -2299,6 +2357,145 @@ fn apply_protocol_updates(
 }
 
 
+fn reconcile_assistant_message_blocks(
+    session_key: &str,
+    blocks: &mut Vec<Block>,
+    texts: &[String],
+    thinkings: &[String],
+) {
+    let clean_texts: Vec<&str> = texts
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !t.is_empty() && !is_internal_harness_note_text(t))
+        .collect();
+    let clean_thinkings: Vec<&str> = thinkings
+        .iter()
+        .map(String::as_str)
+        .filter(|t| !t.trim().is_empty())
+        .collect();
+    if clean_texts.is_empty() && clean_thinkings.is_empty() {
+        return;
+    }
+
+    let open_idx_opt = STREAM_OPEN_BLOCKS.with(|m| {
+        m.borrow()
+            .get(session_key)
+            .map(|o| o.block_idx)
+            .filter(|&ix| ix < blocks.len())
+    });
+
+    let start_idx = match STREAM_TURN_START_IDX
+        .with(|m| m.borrow().get(session_key).copied())
+        .filter(|&ix| ix <= blocks.len())
+    {
+        Some(ix) => ix,
+        None => {
+            let Some(mut ix) = open_idx_opt else {
+                return;
+            };
+            while ix > 0
+                && matches!(
+                    blocks[ix - 1],
+                    Block::AssistantText { .. } | Block::Thinking { .. }
+                )
+            {
+                ix -= 1;
+            }
+            ix
+        }
+    };
+
+    if start_idx >= blocks.len() {
+        return;
+    }
+
+    // Reconcile only the latest contiguous Thinking/AssistantText run inside
+    // `start_idx..blocks.len()`, never crossing or touching tool/code/user blocks.
+    let mut run_end = blocks.len();
+    while run_end > start_idx
+        && !matches!(
+            blocks[run_end - 1],
+            Block::AssistantText { .. } | Block::Thinking { .. }
+        )
+    {
+        run_end -= 1;
+    }
+    if run_end <= start_idx {
+        return;
+    }
+    let mut run_start = run_end;
+    while run_start > start_idx
+        && matches!(
+            blocks[run_start - 1],
+            Block::AssistantText { .. } | Block::Thinking { .. }
+        )
+    {
+        run_start -= 1;
+    }
+
+    let mut text_indices: Vec<usize> = Vec::new();
+    let mut thinking_indices: Vec<usize> = Vec::new();
+    for ix in run_start..run_end {
+        match &blocks[ix] {
+            Block::AssistantText { .. } => text_indices.push(ix),
+            Block::Thinking { .. } => thinking_indices.push(ix),
+            _ => {}
+        }
+    }
+
+    // Only collapse duplicate split blocks when this run is at the tail of `blocks`
+    // so existing LIVE_TOOL_CELL_MAP / LIVE_TOOL_CARD_MAP indices after the run are never shifted.
+    let can_collapse_tail = run_end == blocks.len();
+    let mut to_remove: Vec<usize> = Vec::new();
+    let mut mutated = false;
+
+    if !clean_texts.is_empty() && !text_indices.is_empty() {
+        let final_text = clean_texts.join("\n\n");
+        let first_ix = text_indices[0];
+        if let Block::AssistantText { text } = &mut blocks[first_ix] {
+            if *text != final_text {
+                *text = final_text;
+                mutated = true;
+            }
+        }
+        if can_collapse_tail && text_indices.len() > 1 {
+            to_remove.extend_from_slice(&text_indices[1..]);
+            mutated = true;
+        }
+    }
+
+    if !clean_thinkings.is_empty() && !thinking_indices.is_empty() {
+        let final_thinking = clean_thinkings.join("\n\n");
+        let first_ix = thinking_indices[0];
+        if let Block::Thinking { text } = &mut blocks[first_ix] {
+            if *text != final_thinking {
+                *text = final_thinking;
+                mutated = true;
+            }
+        }
+        if can_collapse_tail && thinking_indices.len() > 1 {
+            to_remove.extend_from_slice(&thinking_indices[1..]);
+            mutated = true;
+        }
+    }
+
+    if !to_remove.is_empty() {
+        to_remove.sort_unstable_by(|a, b| b.cmp(a));
+        to_remove.dedup();
+        for ix in to_remove {
+            if ix < blocks.len() {
+                blocks.remove(ix);
+            }
+        }
+    }
+
+    if mutated {
+        STREAM_OPEN_BLOCKS.with(|m| {
+            m.borrow_mut().remove(session_key);
+        });
+    }
+}
+
 fn append_stream_block(
     session_key: &str,
     blocks: &mut Vec<Block>,
@@ -2306,6 +2503,7 @@ fn append_stream_block(
     is_thinking: bool,
     content_index: usize,
 ) {
+    let mut created_idx: Option<usize> = None;
     STREAM_OPEN_BLOCKS.with(|m| {
         let Ok(mut map) = m.try_borrow_mut() else { return; };
         let open = map.get(session_key);
@@ -2337,7 +2535,9 @@ fn append_stream_block(
                 } else {
                     Block::AssistantText { text: text.to_string() }
                 });
-                blocks.len() - 1
+                let idx = blocks.len() - 1;
+                created_idx = Some(idx);
+                idx
             }
         };
         let new_len = match &blocks[block_idx] {
@@ -2351,6 +2551,9 @@ fn append_stream_block(
             expected_len: new_len,
         });
     });
+    if let Some(ix) = created_idx {
+        ensure_stream_turn_start_idx(session_key, ix);
+    }
 }
 
 #[derive(Clone)]
@@ -3312,7 +3515,11 @@ fn is_realtime_stream_event(ev: &BridgeEvent) -> bool {
             // Session state / turn / python lifecycle must never wait behind backlog
             if matches!(
                 event.as_str(),
-                "session.closed" | "session.replaced" | "daemon.ready" | "daemon.disconnected"
+                "session.closed"
+                    | "session.replaced"
+                    | "daemon.ready"
+                    | "daemon.disconnected"
+                    | "python.kernel_status"
             ) {
                 return true;
             }
@@ -3327,6 +3534,7 @@ fn is_realtime_stream_event(ev: &BridgeEvent) -> bool {
                     | "turn_start" | "turn_end"
                     | "tool_execution_start" | "tool_execution_end"
                     | "user_python_start" | "user_python_output" | "user_python_end"
+                    | "session_action_update"
             )
         }
     }
@@ -3549,15 +3757,17 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                 if let Some(d_idx) = target_idx.filter(|i| *i < app.sessions.len()) {
                     if let Some((d_ci, d_think, d_txt)) = borrow_delta_info(data) {
                         let inner_ref = borrow_inner_session_event(data);
-                        // Activity strip must still see every delta so phase updates Thinking -> Writing immediately.
-                        crate::components::activity_status::on_session_activity_event(d_idx, "message_update", inner_ref);
                         let conv_key = resolve_delta_conv_key(app, data, session_id.as_deref(), Some(d_idx));
-                        // Deduplicate by `sequence` BEFORE merging so replayed deltas never enter the merged string.
+                        // Deduplicate by `(generation, sequence)` on the outer `data` envelope BEFORE merging
+                        // so replayed deltas (whose cursor/sequence live on `data.meta.cursor` / `data.cursor` /
+                        // `data.sequence`) never enter the merged string or flip activity status.
                         // (flush_delta_group calls convert_session_event_for on a synthetic sequence-less event which
                         // skips sequence check and only updates delta_flag_set, so sequence is checked exactly once here.)
-                        if crate::protocol::is_duplicate_event_sequence(&conv_key, inner_ref) {
+                        if crate::protocol::is_duplicate_event_sequence(&conv_key, data) {
                             continue;
                         }
+                        // Activity strip must still see every non-duplicate delta so phase updates Thinking -> Writing immediately.
+                        crate::components::activity_status::on_session_activity_event(d_idx, "message_update", inner_ref);
                         coalescer.push(d_idx, conv_key, d_ci, d_think, d_txt);
                         stats.deltas_coalesced += 1;
                         stats.processed += 1;
@@ -4230,7 +4440,15 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                     let raw_inner = unwrap_inner_session_event(&data);
                     let raw_t = raw_inner.get("type").and_then(Value::as_str).unwrap_or("").to_string();
                     if raw_t == "session_action_update" {
-                        if crate::components::queue_panel::on_session_action_event(&data, &raw_inner) {
+                        let action_sid = event_session_id(session_id.as_deref(), &data)
+                            .map(|s| canonical_session_id(app, &s));
+                        let action_slot = resolve_slot_index_for_event(app, &data, session_id.as_deref());
+                        if crate::components::queue_panel::on_session_action_event_resolved(
+                            action_sid.as_deref(),
+                            action_slot,
+                            &data,
+                            &raw_inner,
+                        ) {
                             __ev_changed = true;
                         }
                     }
@@ -4306,6 +4524,60 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                             request_stats_for_sid(app, sid);
                         }
                     }
+                    if let Some(sid) = canonical_sid.as_deref() {
+                        match raw_t.as_str() {
+                            "tool_execution_start" => {
+                                let tname = raw_inner
+                                    .get("toolName")
+                                    .or_else(|| raw_inner.get("name"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let preview = raw_inner
+                                    .get("args")
+                                    .and_then(|a| {
+                                        a.get("code")
+                                            .or_else(|| a.get("script"))
+                                            .and_then(Value::as_str)
+                                    })
+                                    .and_then(|s| compact_kernel_code_preview(Some(s)));
+                                crate::components::inspect::record_kernel_tool_start(sid, tname, preview.as_deref());
+                            }
+                            "tool_execution_end" => {
+                                let tname = raw_inner
+                                    .get("toolName")
+                                    .or_else(|| raw_inner.get("name"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                crate::components::inspect::record_kernel_tool_end(sid, tname);
+                            }
+                            "user_python_start" => {
+                                let preview = compact_kernel_code_preview(
+                                    raw_inner.get("code").and_then(Value::as_str),
+                                );
+                                crate::components::inspect::record_user_python_start(sid, preview.as_deref());
+                            }
+                            "user_python_end" => {
+                                crate::components::inspect::record_user_python_end(sid);
+                            }
+                            _ => {}
+                        }
+                        let should_reconcile_queue = finished_turn
+                            || raw_t == "agent_start"
+                            || raw_t == "turn_start"
+                            || (raw_t == "message_end"
+                                && matches!(
+                                    raw_inner
+                                        .get("message")
+                                        .and_then(|m| m.get("role"))
+                                        .and_then(Value::as_str),
+                                    Some("user" | "custom")
+                                ));
+                        if should_reconcile_queue
+                            && crate::components::queue_panel::has_pending_items_for_sid(sid)
+                        {
+                            crate::components::queue_panel::request_queue_list_reconcile(app, sid);
+                        }
+                    }
                     // If daemon emitted `agent_end` inside a `session_event` wrapper or custom event type ended turn,
                     // finished_turn already matched ev_type above via inner_ev extraction.
 
@@ -4317,6 +4589,10 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                         let canonical_rs = canonical_session_id(app, &rs);
                         reset_stream_open_block(&canonical_rs);
                         reset_stream_open_block(&rs);
+                        crate::protocol::clear_session_protocol_state(&canonical_rs);
+                        crate::protocol::clear_session_protocol_state(&rs);
+                        crate::components::inspect::clear_kernel_status_for(&rs);
+                        crate::components::inspect::clear_kernel_status_for(&canonical_rs);
                         if let Some(si) = session_index_by_sid(app, &rs).or_else(|| session_index_by_sid(app, &canonical_rs)) {
                             clear_tool_code_cache_for_slot(app, si);
                         }
@@ -4347,6 +4623,13 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                 } else if event == "roster.update" {
                     request_sessions_refresh(app, false);
                     __ev_changed = true;
+                } else if event == "python.kernel_status" {
+                    let sid = event_session_id(session_id.as_deref(), &data)
+                        .map(|s| canonical_session_id(app, &s));
+                    if let Some(sid) = sid {
+                        crate::components::inspect::apply_kernel_status_payload(&sid, &data);
+                        __ev_changed = true;
+                    }
                 } else if event == "gui.command" {
                     let (req_id, res_val) = crate::agent_gui::handle_remote_gui_command(app, &data, cx);
                     let is_ok = res_val.get("ok").and_then(Value::as_bool).unwrap_or(true);
@@ -4856,6 +5139,7 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
             }
         }
     }
+    crate::components::queue_panel::sync_slot_session_ids(&new_ids);
 
     app.sessions = new_sessions;
     app.focus_agent_idx = focus_idx;
@@ -5454,13 +5738,6 @@ fn backfill_existing_cells_from_cache(
 
 fn apply_session_stream_event_inner(app: &mut PrimeAgentApp, data: &Value, session_id: Option<&str>) -> (bool, Option<String>, String) {
     let mut inner_ev = unwrap_inner_session_event(data);
-    if inner_ev.get("sequence").is_none() {
-        if let Some(seq) = data.get("sequence").or_else(|| data.get("meta").and_then(|m| m.get("sequence"))) {
-            if let Some(obj) = inner_ev.as_object_mut() {
-                obj.insert("sequence".to_string(), seq.clone());
-            }
-        }
-    }
     if let Some(obj) = inner_ev.as_object_mut() {
         obj.remove("activeSessionId");
         obj.remove("sessionId");
@@ -5486,6 +5763,13 @@ fn apply_session_stream_event_inner(app: &mut PrimeAgentApp, data: &Value, sessi
     let conv_key = stream_key.as_deref().unwrap_or("__default__");
     let ev_type = inner_ev.get("type").and_then(Value::as_str).unwrap_or("").to_string();
 
+    // Check generation-scoped `(generation, sequence)` deduplication against the outer `data`
+    // envelope BEFORE unwrapping/converting so non-delta events (`message_end`, `tool_execution_start`,
+    // `user_python_*`, etc.) are deduplicated accurately without losing `meta.cursor` / `cursor`.
+    if crate::protocol::is_duplicate_event_sequence(conv_key, data) {
+        return (false, None, String::new());
+    }
+
     // Learn toolCallId -> code from assistant toolCall parts / toolcall_* events before any early return.
     // This covers missed tool_execution_start (watching mid-turn / reconnect) and supplies code before tools run.
     if matches!(ev_type.as_str(), "message_start" | "message_end" | "message_update" | "tool_execution_start" | "tool_execution_end") {
@@ -5504,7 +5788,7 @@ fn apply_session_stream_event_inner(app: &mut PrimeAgentApp, data: &Value, sessi
         let subtype = ame.get("type").and_then(Value::as_str).unwrap_or("");
         if matches!(subtype, "text_delta" | "thinking_delta") {
             if let Some(idx) = target_idx.filter(|i| *i < app.sessions.len()) {
-                let updates = convert_session_event_for(&inner_ev, Some(conv_key));
+                let updates = crate::protocol::convert_session_event_for_unchecked(&inner_ev, Some(conv_key));
                 apply_delta_updates_only(conv_key, &mut app.sessions[idx].blocks, &updates);
                 return (true, Some(conv_key.to_string()), ev_type);
             }
@@ -5606,7 +5890,7 @@ fn apply_session_stream_event_inner(app: &mut PrimeAgentApp, data: &Value, sessi
         remember_session_tool_code(conv_key, tc_id, tname, args);
     }
 
-    let mut updates = convert_session_event_for(&inner_ev, Some(conv_key));
+    let mut updates = crate::protocol::convert_session_event_for_unchecked(&inner_ev, Some(conv_key));
     supplement_tool_result_updates_ex(&inner_ev, &mut updates, conv_key, Some(app));
     // Ensure bash & ipython cells carry cached code from persistent cache even if args were consumed earlier.
     backfill_updates_code(&mut updates, conv_key, app);
@@ -5904,11 +6188,13 @@ mod stream_dedup_tests {
             apply_session_stream_event(app, &ev("act-A", "text_delta", 1, "Answer A"), None);
             // B has no text_delta: fallback must fire even though A already set delta flag true
             apply_session_stream_event(app, &end_msg("act-B", "B fallback answer"), None);
+            // A already streamed text_delta: message_end reconciles the streamed AssistantText
+            // in place with the authoritative text without appending a duplicate block.
             apply_session_stream_event(app, &end_msg("act-A", "Answer A duplicate fallback"), None);
 
             assert_eq!(th(&app.sessions[0].blocks), vec!["TheThe user".to_string()]);
             assert_eq!(th(&app.sessions[1].blocks), vec!["user asks after".to_string()]);
-            assert_eq!(tx(&app.sessions[0].blocks), vec!["Answer A".to_string()]);
+            assert_eq!(tx(&app.sessions[0].blocks), vec!["Answer A duplicate fallback".to_string()]);
             assert_eq!(tx(&app.sessions[1].blocks), vec!["B fallback answer".to_string()]);
         });
     }
@@ -6203,6 +6489,90 @@ mod stream_dedup_tests {
             assert_eq!(cells[1].0, "second()");
         });
     }
+
+    #[gpui_kit::test]
+    fn reconcile_heals_garbled_stream_and_generation_cursor_dedups_non_delta_events(cx: &mut TestAppContext) {
+        let (entity, _ctrl) = make_app_with_two_sessions(cx);
+        entity.update(cx, |app, _| {
+            crate::protocol::clear_session_protocol_state("act-A");
+            reset_stream_open_block("act-A");
+
+            // Turn 1 with a tool call that must remain untouched by Turn 2 reconciliation.
+            apply_session_stream_event(app, &start_msg("act-A"), None);
+            apply_session_stream_event(app, &ev("act-A", "text_delta", 0, "Turn 1 text"), None);
+            apply_session_stream_event(app, &end_msg("act-A", "Turn 1 text"), None);
+            apply_session_stream_event(
+                app,
+                &json!({
+                    "activeSessionId": "act-A",
+                    "meta": { "cursor": { "generation": "gen-1", "sequence": 1 } },
+                    "type": "tool_execution_start",
+                    "toolCallId": "tc-gen-1",
+                    "toolName": "ipython",
+                    "args": { "code": "x = 1" }
+                }),
+                None,
+            );
+            // Duplicate (gen-1, seq=1) tool_execution_start must be dropped by outer meta.cursor dedup.
+            assert!(!apply_session_stream_event(
+                app,
+                &json!({
+                    "activeSessionId": "act-A",
+                    "meta": { "cursor": { "generation": "gen-1", "sequence": 1 } },
+                    "type": "tool_execution_start",
+                    "toolCallId": "tc-gen-1",
+                    "toolName": "ipython",
+                    "args": { "code": "x = 1" }
+                }),
+                None,
+            ));
+
+            // Turn 2 under a NEW generation starting back at sequence 1: must NOT be dropped!
+            assert!(apply_session_stream_event(
+                app,
+                &json!({
+                    "activeSessionId": "act-A",
+                    "meta": { "cursor": { "generation": "gen-2", "sequence": 1 } },
+                    "type": "message_start",
+                    "message": { "role": "assistant", "content": [] }
+                }),
+                None,
+            ));
+            apply_session_stream_event(app, &ev("act-A", "thinking_delta", 0, "garb led th"), None);
+            apply_session_stream_event(app, &ev("act-A", "text_delta", 1, "Hel Hel wor"), None);
+            let clean_end = json!({
+                "activeSessionId": "act-A",
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "timestamp": 1700000099u64,
+                    "stopReason": "stop",
+                    "content": [
+                        { "type": "thinking", "thinking": "Clean thinking" },
+                        { "type": "text", "text": "Hello world" }
+                    ]
+                }
+            });
+            apply_session_stream_event(app, &clean_end, None);
+            // Replaying the same message_end must NOT duplicate AssistantText.
+            apply_session_stream_event(app, &clean_end, None);
+
+            assert_eq!(th(&app.sessions[0].blocks), vec!["Clean thinking".to_string()]);
+            assert_eq!(
+                tx(&app.sessions[0].blocks),
+                vec!["Turn 1 text".to_string(), "Hello world".to_string()]
+            );
+            let cells = app.sessions[0]
+                .blocks
+                .iter()
+                .filter(|b| matches!(b, Block::CodeCell { .. }))
+                .count();
+            assert_eq!(cells, 1);
+
+            crate::protocol::clear_session_protocol_state("act-A");
+            reset_stream_open_block("act-A");
+        });
+    }
 }
 
 /// Apply protocol updates to a standalone block list using the same streaming block
@@ -6214,7 +6584,14 @@ pub fn apply_stream_updates_to_blocks(
 ) {
     for u in updates {
         match u {
-            ProtocolUpdate::AssistantMessageStart | ProtocolUpdate::AssistantMessageEnd => {
+            ProtocolUpdate::AssistantMessageStart => {
+                reset_stream_open_block(session_key);
+                set_stream_turn_start_idx(session_key, blocks.len());
+            }
+            ProtocolUpdate::ReconcileAssistantMessage { texts, thinkings } => {
+                reconcile_assistant_message_blocks(session_key, blocks, &texts, &thinkings);
+            }
+            ProtocolUpdate::AssistantMessageEnd => {
                 reset_stream_open_block(session_key);
             }
             ProtocolUpdate::AppendText { text } => {
@@ -6878,6 +7255,20 @@ mod priority_lane_stream_tests {
             data: serde_json::json!({ "type": "message_start", "message": { "role": "assistant" } }),
         };
         assert!(is_realtime_stream_event(&msg_start));
+
+        let queue_upd = BridgeEvent::Notification {
+            event: "session.event".into(),
+            session_id: Some("act-wake".into()),
+            data: serde_json::json!({ "type": "session_action_update", "actions": { "queuedCount": 1 } }),
+        };
+        assert!(is_realtime_stream_event(&queue_upd));
+
+        let kernel_status = BridgeEvent::Notification {
+            event: "python.kernel_status".into(),
+            session_id: Some("act-wake".into()),
+            data: serde_json::json!({ "state": "executing", "busy": true }),
+        };
+        assert!(is_realtime_stream_event(&kernel_status));
     }
 }
 
@@ -7503,6 +7894,149 @@ mod regression_unit_tests {
             assert!(handle_agent_abort_rpc_response(app, true, &json!({ "error": "abort rejected" }), None));
             assert!(app.gui_toasts.iter().any(|t| t.level == "error" && t.message.contains("abort rejected")));
         });
+    }
+
+    #[test]
+    fn reconcile_assistant_message_replaces_garbled_blocks_and_duplicate_end_keeps_one_block() {
+        let skey = "sess-reconcile-pure-1";
+        crate::protocol::clear_session_protocol_state(skey);
+        reset_stream_open_block(skey);
+
+        let mut session = AgentSessionData::new_pending("reconcile-pure", "C:/tmp");
+        let lookup = SessionLookup::default();
+
+        // Seed an earlier turn + CodeCell that must never be modified.
+        session.blocks.push(Block::UserText {
+            text: "Question 1".into(),
+            time: "10:00".into(),
+        });
+        session.blocks.push(Block::AssistantText {
+            text: "Earlier clean answer".into(),
+        });
+        session.blocks.push(Block::CodeCell {
+            code: "print(1)".into(),
+            status: "ok".into(),
+            duration: "0.1s".into(),
+            stdout: "1\n".into(),
+            result: String::new(),
+            stderr: String::new(),
+            internal_tools: Vec::new(),
+            persistent_vars: Vec::new(),
+        });
+
+        // Start a new assistant turn with garbled thinking + split/garbled text blocks.
+        let u_start = convert_session_event_for(
+            &json!({ "type": "message_start", "message": { "role": "assistant", "content": [] } }),
+            Some(skey),
+        );
+        apply_protocol_updates(skey, &mut session, u_start, &lookup);
+
+        let u_th = convert_session_event_for(
+            &json!({
+                "type": "message_update",
+                "assistantMessageEvent": { "type": "thinking_delta", "contentIndex": 0, "delta": "garb garb thinking" }
+            }),
+            Some(skey),
+        );
+        apply_protocol_updates(skey, &mut session, u_th, &lookup);
+
+        let u_t1 = convert_session_event_for(
+            &json!({
+                "type": "message_update",
+                "assistantMessageEvent": { "type": "text_delta", "contentIndex": 1, "delta": "Hel Hel " }
+            }),
+            Some(skey),
+        );
+        apply_protocol_updates(skey, &mut session, u_t1, &lookup);
+
+        // Simulate split AssistantText block inside the same turn (e.g. contentIndex jump).
+        let u_t2 = convert_session_event_for(
+            &json!({
+                "type": "message_update",
+                "assistantMessageEvent": { "type": "text_delta", "contentIndex": 2, "delta": "worl" }
+            }),
+            Some(skey),
+        );
+        apply_protocol_updates(skey, &mut session, u_t2, &lookup);
+
+        let end_ev = json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "timestamp": 1700000123u64,
+                "stopReason": "stop",
+                "content": [
+                    { "type": "thinking", "thinking": "Clean final thinking" },
+                    { "type": "text", "text": "Hello world!" }
+                ]
+            }
+        });
+        let u_end = convert_session_event_for(&end_ev, Some(skey));
+        apply_protocol_updates(skey, &mut session, u_end, &lookup);
+
+        // Duplicate message_end right after must emit nothing and leave exact 1 clean block for Turn 2.
+        let u_end_dup = convert_session_event_for(&end_ev, Some(skey));
+        assert!(u_end_dup.is_empty(), "duplicate message_end must return empty vec");
+        apply_protocol_updates(skey, &mut session, u_end_dup, &lookup);
+
+        let thinkings: Vec<&str> = session
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Thinking { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let texts: Vec<&str> = session
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::AssistantText { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let cells: Vec<&str> = session
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::CodeCell { code, .. } => Some(code.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(thinkings, vec!["Clean final thinking"]);
+        assert_eq!(texts, vec!["Earlier clean answer", "Hello world!"]);
+        assert_eq!(cells, vec!["print(1)"]);
+
+        crate::protocol::clear_session_protocol_state(skey);
+        reset_stream_open_block(skey);
+    }
+
+    #[test]
+    fn realtime_lane_and_kernel_code_preview_helpers() {
+        let queue_ev = BridgeEvent::Notification {
+            event: "session.event".into(),
+            session_id: Some("act-q".into()),
+            data: json!({ "type": "session_action_update", "actions": { "queuedCount": 2 } }),
+        };
+        assert!(is_realtime_stream_event(&queue_ev));
+
+        let kernel_ev = BridgeEvent::Notification {
+            event: "python.kernel_status".into(),
+            session_id: Some("act-q".into()),
+            data: json!({ "state": "executing", "busy": true }),
+        };
+        assert!(is_realtime_stream_event(&kernel_ev));
+
+        assert_eq!(
+            compact_kernel_code_preview(Some("  x = 1\n\tprint(x)  ")),
+            Some("x = 1 print(x)".to_string())
+        );
+        assert_eq!(compact_kernel_code_preview(Some("   \n\t  ")), None);
+        let long_utf8 = "中".repeat(200);
+        let preview = compact_kernel_code_preview(Some(&long_utf8)).unwrap();
+        assert!(preview.chars().count() <= 160);
+        assert!(preview.ends_with("..."));
     }
 }
 

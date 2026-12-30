@@ -195,15 +195,16 @@ fn quick_split_buttons_render_and_split_clicked_leaf_only(cx: &mut TestAppContex
         }
     });
 
-    // Hard cap at 6 leaves: repeated clicks never exceed 6 and never panic.
+    // Unbounded quick split: repeated splits past 6 leaves succeed cleanly without panicking.
     for _ in 0..5 {
-        app_ent.update(wcx, |app, cx| {
-            app.split_leaf_local("conv-a", true, cx);
+        let changed = app_ent.update(wcx, |app, cx| {
+            app.split_leaf_local("conv-a", true, cx)
         });
+        assert!(changed, "quick split should keep succeeding past 6 leaves");
     }
     pump(wcx);
     let count = app_ent.read_with(wcx, |a, _| crate::layout::count_leaves(&a.bundle.trees[0]));
-    assert_eq!(count, 6, "quick split must cap total leaves at 6");
+    assert_eq!(count, 9, "quick split must not cap total leaves at 6 (4 + 5 = 9)");
 
     // Splitting while zoomed clears zoomed_leaf so both new panes are shown.
     app_ent.update(wcx, |app, cx| {

@@ -1085,9 +1085,9 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         };
         for sid in candidates.iter().take(2) {
             self.session_id_to_index.insert(sid.clone(), idx);
-            b.register_session_index(idx, sid);
-            let _ = client.send_request("session.watch", serde_json::json!({ "sessionId": sid }));
         }
+        b.register_session_index(idx, &first_sid);
+        let _ = client.send_request("session.watch", serde_json::json!({ "sessionId": first_sid }));
         match client.send_request_with_channel("prompt.send", build_params(&first_sid)) {
             Ok((_req_id, rx)) => {
                 let block_label = raw_text.clone();
@@ -1160,12 +1160,20 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
 
                         let resp_sids: Vec<String> = [result.get("activeSessionId"), result.get("sessionId")].into_iter().flatten()
                             .filter_map(|v| v.as_str().map(|s| s.to_string())).filter(|s| !s.is_empty()).collect();
+                        let canonical_resp_sid: Option<String> = result
+                            .get("activeSessionId")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .or_else(|| resp_sids.first().cloned());
                         let _ = this.update(async_cx, |app, cx| {
                             for rs in &resp_sids {
                                 app.session_id_to_index.insert(rs.clone(), idx);
                             }
                             if let Some(ctrl) = app.bridge.as_ref() {
-                                for rs in &resp_sids { ctrl.register_session_index(idx, rs); }
+                                if let Some(ref csid) = canonical_resp_sid {
+                                    ctrl.register_session_index(idx, csid);
+                                }
                             }
                             if accepted {
                                 app.clear_session_loading_for_agent(idx);

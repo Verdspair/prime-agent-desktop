@@ -35,6 +35,7 @@ pub struct SessionQueueState {
 }
 
 const QUEUE_LIST_IN_FLIGHT_STALE_SECS: u64 = 15;
+const QUEUE_RECONCILE_COOLDOWN_MS: u64 = 1500;
 
 thread_local! {
     static QUEUE_STORE: RefCell<HashMap<String, SessionQueueState>> = RefCell::new(HashMap::new());
@@ -45,6 +46,8 @@ thread_local! {
     static LOCAL_ECHO: RefCell<HashMap<String, Vec<(String, String)>>> = RefCell::new(HashMap::new());
     /// In-flight guard for `daemon.get_queue` requests keyed by session id (prevents duplicate pileup).
     static QUEUE_LIST_IN_FLIGHT: RefCell<HashMap<String, std::time::Instant>> = RefCell::new(HashMap::new());
+    /// Cooldown timestamps for passive queue reconciliation fetches keyed by session id.
+    static QUEUE_RECONCILE_LAST_AT: RefCell<HashMap<String, std::time::Instant>> = RefCell::new(HashMap::new());
 }
 
 fn try_acquire_queue_list_in_flight(sid: &str) -> bool {
@@ -67,9 +70,12 @@ fn release_queue_list_in_flight(sid: &str) {
     });
 }
 
-/// Clear all in-flight queue list guards (e.g. on bridge disconnect).
+/// Clear all in-flight queue list guards and reconcile cooldowns (e.g. on bridge disconnect).
 pub(crate) fn clear_in_flight_queue_requests() {
     QUEUE_LIST_IN_FLIGHT.with(|m| {
+        m.borrow_mut().clear();
+    });
+    QUEUE_RECONCILE_LAST_AT.with(|m| {
         m.borrow_mut().clear();
     });
     QUEUE_STORE.with(|m| {
@@ -102,6 +108,57 @@ pub(crate) fn note_slot_session_id(slot_idx: usize, sid: &str) {
 
 pub fn sid_for_slot(slot_idx: usize) -> Option<String> {
     SLOT_SID.with(|m| m.borrow().get(&slot_idx).cloned())
+}
+
+/// Rebuild `SLOT_SID` and `SID_TO_SLOT` from the authoritative slot -> canonical activeSessionId map
+/// so session list reorders never leave a slot pointing at a different or stale session id.
+pub(crate) fn sync_slot_session_ids(slot_to_sid: &std::collections::HashMap<usize, String>) {
+    SLOT_SID.with(|m| {
+        let mut map = m.borrow_mut();
+        map.clear();
+        for (&slot, sid) in slot_to_sid {
+            if !sid.trim().is_empty() {
+                map.insert(slot, sid.clone());
+            }
+        }
+    });
+    SID_TO_SLOT.with(|m| {
+        let mut map = m.borrow_mut();
+        map.clear();
+        let mut entries: Vec<(usize, &str)> = slot_to_sid
+            .iter()
+            .filter_map(|(&slot, sid)| {
+                if sid.trim().is_empty() { None } else { Some((slot, sid.as_str())) }
+            })
+            .collect();
+        entries.sort_by_key(|(slot, _)| *slot);
+        for (slot, sid) in entries {
+            map.entry(sid.to_string()).or_insert(slot);
+        }
+    });
+}
+
+/// Return true if either authoritative `QUEUE_STORE` or optimistic `LOCAL_ECHO` currently holds
+/// pending queued/steering items for `sid`.
+pub(crate) fn has_pending_items_for_sid(sid: &str) -> bool {
+    if sid.trim().is_empty() {
+        return false;
+    }
+    let in_store = QUEUE_STORE.with(|m| {
+        m.borrow()
+            .get(sid)
+            .map(|st| !st.items.is_empty())
+            .unwrap_or(false)
+    });
+    if in_store {
+        return true;
+    }
+    LOCAL_ECHO.with(|m| {
+        m.borrow()
+            .get(sid)
+            .map(|list| !list.is_empty())
+            .unwrap_or(false)
+    })
 }
 
 /// Register a just-submitted prompt in local echo if delivery mode is queue or steer while busy.
@@ -157,39 +214,116 @@ fn apply_snapshot_lists(key: &str, steering: Vec<String>, follow_up: Vec<String>
     });
 }
 
-/// Handle `session_action_update` from `session.event`. Returns true if handled (caller should cx.notify()).
-pub(crate) fn on_session_action_event(data: &Value, inner: &Value) -> bool {
+/// Handle `session_action_update` from `session.event` with optional pre-resolved canonical
+/// `activeSessionId` and `slot_idx`. Returns true if handled (caller should cx.notify()).
+pub(crate) fn on_session_action_event_resolved(
+    canonical_sid: Option<&str>,
+    slot_idx: Option<usize>,
+    data: &Value,
+    inner: &Value,
+) -> bool {
     let t = inner.get("type").and_then(Value::as_str).unwrap_or("");
     if t != "session_action_update" {
         return false;
     }
-    let Some(actions) = inner.get("actions").or_else(|| data.get("actions")) else {
+    let Some(actions) = inner
+        .get("actions")
+        .or_else(|| data.get("actions"))
+        .or_else(|| data.get("event").and_then(|e| e.get("actions")))
+    else {
         return false;
     };
     let steering = string_vec_from_value(actions.get("steering"));
     let follow_up = string_vec_from_value(actions.get("followUps").or_else(|| actions.get("followUp")));
-    let sid = data.get("activeSessionId").and_then(Value::as_str)
-        .or_else(|| data.get("sessionId").and_then(Value::as_str))
-        .or_else(|| inner.get("activeSessionId").and_then(Value::as_str))
-        .or_else(|| data.get("event").and_then(|e| e.get("activeSessionId")).and_then(Value::as_str))
-        .map(str::to_string);
-    if let Some(s) = sid.filter(|s| !s.trim().is_empty()) {
-        // Keep SID_TO_SLOT linkage warm (copy slot out of RefCell borrow before re-borrowing)
-        let known_slot: Option<usize> = SID_TO_SLOT.with(|m| m.borrow().get(&s).copied());
-        if let Some(slot) = known_slot {
+
+    let non_empty = |opt: Option<&str>| -> Option<String> {
+        opt.filter(|s| !s.trim().is_empty()).map(str::to_string)
+    };
+
+    let resolved_sid = non_empty(canonical_sid)
+        .or_else(|| non_empty(data.get("activeSessionId").and_then(Value::as_str)))
+        .or_else(|| non_empty(data.get("sessionId").and_then(Value::as_str)))
+        .or_else(|| non_empty(inner.get("activeSessionId").and_then(Value::as_str)))
+        .or_else(|| {
+            non_empty(
+                data.get("event")
+                    .and_then(|e| e.get("activeSessionId"))
+                    .and_then(Value::as_str),
+            )
+        })
+        .or_else(|| slot_idx.and_then(sid_for_slot).filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            // Fallback: if only one session key exists, apply there (rare)
+            QUEUE_STORE.with(|m| {
+                let store = m.borrow();
+                if store.len() == 1 {
+                    store.keys().next().cloned()
+                } else {
+                    None
+                }
+            })
+        })
+        .or_else(|| {
+            let store_empty = QUEUE_STORE.with(|m| m.borrow().is_empty());
+            if store_empty {
+                LOCAL_ECHO.with(|m| {
+                    let echo = m.borrow();
+                    if echo.len() == 1 {
+                        echo.keys().next().cloned()
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            }
+        });
+
+    if let Some(s) = resolved_sid {
+        // Clear any shadowed alias key (e.g. persistent UUID) that previously occupied this slot
+        // or was carried alongside the canonical activeSessionId on this event envelope.
+        let mut stale_aliases: Vec<String> = Vec::new();
+        if let Some(slot) = slot_idx {
+            if let Some(prev) = sid_for_slot(slot) {
+                if prev != s {
+                    stale_aliases.push(prev);
+                }
+            }
             note_slot_session_id(slot, &s);
+        } else {
+            // Keep SID_TO_SLOT linkage warm (copy slot out of RefCell borrow before re-borrowing)
+            let known_slot: Option<usize> = SID_TO_SLOT.with(|m| m.borrow().get(&s).copied());
+            if let Some(slot) = known_slot {
+                note_slot_session_id(slot, &s);
+            }
+        }
+        for alias_opt in [
+            data.get("sessionId").and_then(Value::as_str),
+            inner.get("sessionId").and_then(Value::as_str),
+        ] {
+            if let Some(alias) = alias_opt.filter(|a| !a.trim().is_empty() && *a != s.as_str()) {
+                if !stale_aliases.iter().any(|x| x.as_str() == alias) {
+                    stale_aliases.push(alias.to_string());
+                }
+            }
+        }
+        for alias in &stale_aliases {
+            LOCAL_ECHO.with(|m| {
+                m.borrow_mut().remove(alias);
+            });
+            QUEUE_STORE.with(|m| {
+                m.borrow_mut().remove(alias);
+            });
         }
         apply_snapshot_lists(&s, steering, follow_up);
-    } else {
-        // Fallback: if only one session key exists, apply there (rare)
-        let single_key = QUEUE_STORE.with(|m| {
-            if m.borrow().len() == 1 { m.borrow().keys().next().cloned() } else { None }
-        });
-        if let Some(k) = single_key {
-            apply_snapshot_lists(&k, steering, follow_up);
-        }
     }
     true
+}
+
+/// Handle `session_action_update` from `session.event`. Returns true if handled (caller should cx.notify()).
+#[allow(dead_code)]
+pub(crate) fn on_session_action_event(data: &Value, inner: &Value) -> bool {
+    on_session_action_event_resolved(None, None, data, inner)
 }
 
 /// Queue RPC response handler for tracked `op_tag` values `queue.list:<sid>` and `queue.mutate:<sid>`.
@@ -238,39 +372,48 @@ pub(crate) fn on_queue_rpc_response(tag: &str, ok: bool, result: &Value, error: 
     None
 }
 
-pub(crate) fn queue_items_for_slot(slot_idx: usize) -> (Vec<QueuedPromptItem>, Option<String>) {
-    if let Some(sid) = sid_for_slot(slot_idx) {
-        let st_opt = QUEUE_STORE.with(|m| m.borrow().get(&sid).cloned());
-        if let Some(st) = st_opt {
-            if !st.items.is_empty() || st.loaded_at_ms > 0 || st.last_error.is_some() {
-                let mut out = st.items.clone();
-                // Merge optimistic local echo if daemon list doesn't yet contain it
-                LOCAL_ECHO.with(|m| {
-                    if let Some(echo) = m.borrow().get(&sid) {
-                        for (lane_str, txt) in echo {
-                            let lane: &'static str = if lane_str == "followUp" { "followUp" } else { "steering" };
-                            if !out.iter().any(|it| it.lane == lane && it.text == *txt) {
-                                out.push(QueuedPromptItem { lane, index: usize::MAX, text: txt.clone() });
-                            }
+fn queue_items_for_sid(sid: &str) -> (Vec<QueuedPromptItem>, Option<String>) {
+    if sid.trim().is_empty() {
+        return (Vec::new(), None);
+    }
+    let st_opt = QUEUE_STORE.with(|m| m.borrow().get(sid).cloned());
+    if let Some(st) = st_opt {
+        if !st.items.is_empty() || st.loaded_at_ms > 0 || st.last_error.is_some() {
+            let mut out = st.items.clone();
+            // Merge optimistic local echo if daemon list doesn't yet contain it
+            LOCAL_ECHO.with(|m| {
+                if let Some(echo) = m.borrow().get(sid) {
+                    for (lane_str, txt) in echo {
+                        let lane: &'static str = if lane_str == "followUp" { "followUp" } else { "steering" };
+                        if !out.iter().any(|it| it.lane == lane && it.text == *txt) {
+                            out.push(QueuedPromptItem { lane, index: usize::MAX, text: txt.clone() });
                         }
                     }
-                });
-                return (out, st.last_error);
-            }
-        }
-        // Local echo fallback even if store not initialized yet
-        let mut out = Vec::new();
-        LOCAL_ECHO.with(|m| {
-            if let Some(echo) = m.borrow().get(&sid) {
-                for (lane_str, txt) in echo {
-                    let lane: &'static str = if lane_str == "followUp" { "followUp" } else { "steering" };
-                    out.push(QueuedPromptItem { lane, index: usize::MAX, text: txt.clone() });
                 }
-            }
-        });
-        if !out.is_empty() {
-            return (out, None);
+            });
+            return (out, st.last_error);
         }
+    }
+    // Local echo fallback even if store not initialized yet
+    let mut out = Vec::new();
+    LOCAL_ECHO.with(|m| {
+        if let Some(echo) = m.borrow().get(sid) {
+            for (lane_str, txt) in echo {
+                let lane: &'static str = if lane_str == "followUp" { "followUp" } else { "steering" };
+                out.push(QueuedPromptItem { lane, index: usize::MAX, text: txt.clone() });
+            }
+        }
+    });
+    if !out.is_empty() {
+        return (out, None);
+    }
+    (Vec::new(), None)
+}
+
+#[allow(dead_code)]
+pub(crate) fn queue_items_for_slot(slot_idx: usize) -> (Vec<QueuedPromptItem>, Option<String>) {
+    if let Some(sid) = sid_for_slot(slot_idx) {
+        return queue_items_for_sid(&sid);
     }
     (Vec::new(), None)
 }
@@ -298,6 +441,28 @@ pub(crate) fn request_queue_list(app: &crate::state::PrimeAgentApp, sid: &str) {
         QUEUE_STORE.with(|m| {
             if let Some(st) = m.borrow_mut().get_mut(sid) { st.loading = false; }
         });
+    }
+}
+
+/// Trigger a cooldown-throttled (1500ms per sid) daemon `get_queue` reconcile fetch,
+/// delegating to `request_queue_list` (which is also guarded by the per-sid in-flight lease).
+pub(crate) fn request_queue_list_reconcile(app: &crate::state::PrimeAgentApp, sid: &str) {
+    if sid.trim().is_empty() || app.bridge.is_none() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let allowed = QUEUE_RECONCILE_LAST_AT.with(|m| {
+        let mut map = m.borrow_mut();
+        if let Some(last) = map.get(sid) {
+            if now.duration_since(*last) < std::time::Duration::from_millis(QUEUE_RECONCILE_COOLDOWN_MS) {
+                return false;
+            }
+        }
+        map.insert(sid.to_string(), now);
+        true
+    });
+    if allowed {
+        request_queue_list(app, sid);
     }
 }
 
@@ -400,11 +565,38 @@ pub(crate) fn render_queue_panel(
     p: &ThemePalette,
     cx: &mut Context<crate::state::PrimeAgentApp>,
 ) -> Option<AnyElement> {
-    if let Some(ref s) = agent_fallback_sid {
-        note_slot_session_id(slot_idx, s);
+    let hint_sid = agent_fallback_sid.filter(|s| !s.trim().is_empty());
+    if let Some(ref s) = hint_sid {
+        let existing = sid_for_slot(slot_idx);
+        let should_update = match existing.as_deref() {
+            None => true,
+            Some(cur) if cur == s.as_str() => false,
+            Some(cur) => s.starts_with("act-") || !cur.starts_with("act-"),
+        };
+        if should_update {
+            note_slot_session_id(slot_idx, s);
+        }
     }
-    let sid = sid_for_slot(slot_idx);
-    let (items, err) = queue_items_for_slot(slot_idx);
+    let slot_sid = sid_for_slot(slot_idx);
+    let (sid, items, err) = if let Some(ref h) = hint_sid {
+        let (h_items, h_err) = queue_items_for_sid(h);
+        let h_known = !h_items.is_empty()
+            || h_err.is_some()
+            || QUEUE_STORE.with(|m| m.borrow().contains_key(h));
+        if h_known || slot_sid.as_deref() == Some(h.as_str()) || slot_sid.is_none() {
+            (Some(h.clone()), h_items, h_err)
+        } else if let Some(ref s) = slot_sid {
+            let (s_items, s_err) = queue_items_for_sid(s);
+            (Some(s.clone()), s_items, s_err)
+        } else {
+            (Some(h.clone()), h_items, h_err)
+        }
+    } else if let Some(ref s) = slot_sid {
+        let (s_items, s_err) = queue_items_for_sid(s);
+        (Some(s.clone()), s_items, s_err)
+    } else {
+        (None, Vec::new(), None)
+    };
     if items.is_empty() {
         // Nothing pending: also no stale error display when nothing is queued
         return None;
@@ -983,5 +1175,141 @@ mod tests {
         assert_eq!(sid_for_slot(77).as_deref(), Some("sid-new-77"));
         let old_slot = SID_TO_SLOT.with(|m| m.borrow().get("sid-old-77").copied());
         assert_eq!(old_slot, None);
+    }
+
+    #[test]
+    fn watched_session_action_update_without_payload_sid_clears_target_among_multiple_sessions() {
+        // Seed 3 distinct sessions in QUEUE_STORE so single-key fallback cannot apply.
+        let s1 = "act-multi-clear-1";
+        let s2 = "act-multi-clear-2";
+        let s3 = "act-multi-clear-3";
+        note_slot_session_id(8101, s1);
+        note_slot_session_id(8102, s2);
+        note_slot_session_id(8103, s3);
+        apply_snapshot_lists(s1, vec!["steer 1".into()], vec![]);
+        apply_snapshot_lists(s2, vec!["steer 2".into()], vec!["queue 2".into()]);
+        note_local_submission(8102, Some(s2), "local echo steer 2", "steer");
+        apply_snapshot_lists(s3, vec![], vec!["queue 3".into()]);
+
+        let store_len = QUEUE_STORE.with(|m| m.borrow().len());
+        assert!(store_len >= 3, "expected at least 3 sessions in QUEUE_STORE");
+
+        // Watched event has NO activeSessionId and NO sessionId in either `data` or `inner`.
+        let inner = json!({
+            "type": "session_action_update",
+            "actions": {
+                "queuedCount": 0,
+                "steering": [],
+                "followUps": []
+            }
+        });
+        let data = json!({
+            "type": "session_event",
+            "event": inner.clone()
+        });
+
+        assert!(on_session_action_event_resolved(Some(s2), Some(8102), &data, &inner));
+        assert!(queue_items_for_slot(8102).0.is_empty(), "target session cleared");
+        assert!(!has_pending_items_for_sid(s2), "target session has no pending items");
+
+        // Other sessions remain untouched.
+        assert_eq!(queue_items_for_slot(8101).0.len(), 1);
+        assert_eq!(queue_items_for_slot(8103).0.len(), 1);
+        assert!(has_pending_items_for_sid(s1));
+        assert!(has_pending_items_for_sid(s3));
+
+        // Resolving via slot_idx alone (canonical_sid = None) also clears the right session.
+        assert!(on_session_action_event_resolved(None, Some(8101), &data, &inner));
+        assert!(queue_items_for_slot(8101).0.is_empty());
+        assert!(!has_pending_items_for_sid(s1));
+        assert!(has_pending_items_for_sid(s3));
+    }
+
+    #[test]
+    fn alias_migration_clears_stale_persistent_uuid_items_on_canonical_update() {
+        let slot = 8201;
+        let persistent_uuid = "pers-uuid-8201";
+        let canonical_sid = "act-canonical-8201";
+
+        // Simulate stale state where SLOT_SID[slot] held persistent UUID with pending store + echo items.
+        note_slot_session_id(slot, persistent_uuid);
+        apply_snapshot_lists(persistent_uuid, vec!["stale steer".into()], vec![]);
+        note_local_submission(slot, Some(persistent_uuid), "optimistic steer", "steer");
+        assert!(has_pending_items_for_sid(persistent_uuid));
+        assert_eq!(queue_items_for_slot(slot).0.len(), 2);
+
+        let inner = json!({
+            "type": "session_action_update",
+            "actions": {
+                "queuedCount": 0,
+                "steering": [],
+                "followUps": []
+            }
+        });
+        let data = json!({
+            "type": "session_event",
+            "event": inner.clone()
+        });
+
+        assert!(on_session_action_event_resolved(Some(canonical_sid), Some(slot), &data, &inner));
+
+        // Slot now maps to canonical activeSessionId and both canonical + old persistent alias are clean.
+        assert_eq!(sid_for_slot(slot).as_deref(), Some(canonical_sid));
+        assert!(queue_items_for_slot(slot).0.is_empty());
+        assert!(!has_pending_items_for_sid(canonical_sid));
+        assert!(!has_pending_items_for_sid(persistent_uuid));
+        assert_eq!(SID_TO_SLOT.with(|m| m.borrow().get(persistent_uuid).copied()), None);
+        assert_eq!(SID_TO_SLOT.with(|m| m.borrow().get(canonical_sid).copied()), Some(slot));
+    }
+
+    #[test]
+    fn sync_slot_session_ids_rebuilds_mappings_across_reorders() {
+        note_slot_session_id(0, "act-sync-a");
+        note_slot_session_id(1, "act-sync-b");
+        note_slot_session_id(2, "act-sync-c");
+        apply_snapshot_lists("act-sync-a", vec!["item A".into()], vec![]);
+        apply_snapshot_lists("act-sync-b", vec!["item B".into()], vec![]);
+
+        let mut reordered: HashMap<usize, String> = HashMap::new();
+        reordered.insert(0, "act-sync-b".to_string());
+        reordered.insert(1, "act-sync-a".to_string());
+        reordered.insert(2, "   ".to_string()); // empty/whitespace entries must be ignored
+
+        sync_slot_session_ids(&reordered);
+
+        assert_eq!(sid_for_slot(0).as_deref(), Some("act-sync-b"));
+        assert_eq!(sid_for_slot(1).as_deref(), Some("act-sync-a"));
+        assert_eq!(sid_for_slot(2), None);
+        assert_eq!(SID_TO_SLOT.with(|m| m.borrow().get("act-sync-b").copied()), Some(0));
+        assert_eq!(SID_TO_SLOT.with(|m| m.borrow().get("act-sync-a").copied()), Some(1));
+        assert_eq!(SID_TO_SLOT.with(|m| m.borrow().get("act-sync-c").copied()), None);
+
+        let (items_0, _) = queue_items_for_slot(0);
+        let (items_1, _) = queue_items_for_slot(1);
+        assert_eq!(items_0.len(), 1);
+        assert_eq!(items_0[0].text, "item B");
+        assert_eq!(items_1.len(), 1);
+        assert_eq!(items_1[0].text, "item A");
+        assert!(queue_items_for_slot(2).0.is_empty());
+    }
+
+    #[test]
+    fn has_pending_items_for_sid_tracks_store_and_local_echo_lifecycle() {
+        let sid = "act-pending-lifecycle-8301";
+        assert!(!has_pending_items_for_sid(""));
+        assert!(!has_pending_items_for_sid("   "));
+        assert!(!has_pending_items_for_sid(sid));
+
+        // Optimistic LOCAL_ECHO only -> true
+        note_local_submission(8301, Some(sid), "queued echo", "followUp");
+        assert!(has_pending_items_for_sid(sid));
+
+        // Authoritative non-empty snapshot supersedes LOCAL_ECHO -> still true
+        apply_snapshot_lists(sid, vec!["steer live".into()], vec![]);
+        assert!(has_pending_items_for_sid(sid));
+
+        // Empty authoritative snapshot clears store and echo -> false
+        apply_snapshot_lists(sid, vec![], vec![]);
+        assert!(!has_pending_items_for_sid(sid));
     }
 }

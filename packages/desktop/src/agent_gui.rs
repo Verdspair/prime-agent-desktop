@@ -28,8 +28,8 @@ use crate::theme::ThemePalette;
 use crate::tile_ops::{all_leaf_ids, find_leaf};
 
 pub const LAYOUT_HISTORY_DEPTH: usize = 50;
-pub const SOFT_PANE_CAP: usize = 4;
-pub const HARD_PANE_CAP: usize = 6;
+pub const SOFT_PANE_CAP: usize = usize::MAX;
+pub const HARD_PANE_CAP: usize = usize::MAX;
 pub const WIDGET_TAB_INDEX: usize = 3;
 pub const MAX_TOOL_TABS: usize = 8;
 
@@ -623,8 +623,9 @@ fn run_command(app: &mut PrimeAgentApp, cmd: GuiCommand, params: &Value, actor: 
                 "panes": panes,
                 "active_tiled_panes": panes.len(),
                 "focused_pane_id": focused,
-                "soft_cap": SOFT_PANE_CAP,
-                "hard_cap": HARD_PANE_CAP,
+                "soft_cap": Value::Null,
+                "hard_cap": Value::Null,
+                "unbounded": true,
                 "layout_tree": app.bundle.trees.get(app.preset_idx).map(|t| node_to_json(t, app, focused.as_deref())),
             }))
         }
@@ -781,15 +782,11 @@ fn run_command(app: &mut PrimeAgentApp, cmd: GuiCommand, params: &Value, actor: 
                 "up" | "top" => (false, true),
                 other => return Err(GuiCommandError::new("invalid_params", format!("Invalid split direction {other:?}"))),
             };
-            let tree = app.bundle.trees.get(app.preset_idx).ok_or_else(|| GuiCommandError::new("no_tree", "Current preset tree missing"))?;
-            let count_before = leaf_count(tree);
-            if count_before >= HARD_PANE_CAP {
-                return Err(GuiCommandError::new("hard_cap_reached", "Tiled pane hard cap 6 reached"));
+            if app.bundle.trees.get(app.preset_idx).is_none() {
+                return Err(GuiCommandError::new("no_tree", "Current preset tree missing"));
             }
-            let allow_exceed = params.get("allow_soft_cap_exceed").and_then(Value::as_bool).unwrap_or(false);
-            if count_before >= SOFT_PANE_CAP && !allow_exceed {
-                return Err(GuiCommandError::new("soft_cap_reached", "Soft cap 4 reached; pass allow_soft_cap_exceed=true or focus an existing pane"));
-            }
+            // Tiled panes are unbounded; accept `allow_soft_cap_exceed` for backward compatibility.
+            let _ = params.get("allow_soft_cap_exceed").and_then(Value::as_bool);
 
             let anchor = params.get("target_pane").or_else(|| params.get("anchor")).and_then(Value::as_str)
                 .filter(|s| !s.is_empty() && *s != "focused")
@@ -1132,7 +1129,7 @@ fn render_widget_command(app: &mut PrimeAgentApp, params: &Value, _cx: &mut Cont
             let spec = params.get("card").or_else(|| params.get("widget")).or_else(|| params.get("spec")).cloned().unwrap_or_else(|| {
                 let mut c = params.clone();
                 if let Some(o) = c.as_object_mut() {
-                    for k in ["action", "background", "placement"] { o.remove(k); }
+                    for k in ["action", "background", "placement", "focus", "reveal"] { o.remove(k); }
                 }
                 c
             });
@@ -1153,6 +1150,7 @@ fn render_widget_command(app: &mut PrimeAgentApp, params: &Value, _cx: &mut Cont
                 .to_string();
             let pinned = params.get("pinned").and_then(Value::as_bool).unwrap_or(false);
 
+            let existed = app.gui_cards.iter().any(|c| c.id == id);
             if let Some(existing) = app.gui_cards.iter_mut().find(|c| c.id == id) {
                 existing.title = title;
                 existing.node = node;
@@ -1164,7 +1162,18 @@ fn render_widget_command(app: &mut PrimeAgentApp, params: &Value, _cx: &mut Cont
             }
 
             let background = params.get("background").and_then(Value::as_bool).unwrap_or(false);
-            if placement == "tool_tab" && !background {
+            let explicit_focus = params
+                .get("focus")
+                .or_else(|| params.get("reveal"))
+                .and_then(Value::as_bool);
+            // Only auto-reveal/switch to the Widgets tab on FIRST mount (when not background),
+            // or if the caller explicitly passes `focus: true` / `reveal: true`.
+            // Periodic refreshes of an existing card MUST NOT yank the user away from Inspect/Trace/Graph!
+            let should_reveal_tab = match explicit_focus {
+                Some(f) => f && !background,
+                None => !existed && !background,
+            };
+            if placement == "tool_tab" && should_reveal_tab {
                 // Open Widgets tab in existing tool pane (never disrupt conversation slots), or open it in current tool slot.
                 let target_tool = params.get("pane_id").and_then(Value::as_str).filter(|pid| *pid != "focused").map(str::to_string).or_else(|| tool_leaf_id(app));
                 if let Some(tlid) = target_tool {
@@ -1172,26 +1181,24 @@ fn render_widget_command(app: &mut PrimeAgentApp, params: &Value, _cx: &mut Cont
                 } else {
                     // No tool slot in current layout (e.g. pure conversation preset): split a non-conversation pane on the right (undoable).
                     if let Some(tree) = app.bundle.trees.get(app.preset_idx).cloned() {
-                        if leaf_count(&tree) < HARD_PANE_CAP {
-                            if let Some(focus_id) = focused_pane_id(app) {
-                                app.undo_close_tree_stack.push(tree.clone());
-                                let new_tid = format!("widget-slot-{}", new_id("t").replace('-', ""));
-                                let w_leaf = TileNode::Leaf { id: new_tid.clone(), pane_type: PaneType::Widget, agent_idx: app.focus_agent_idx };
-                                let before_bindings = app.bindings.clone();
-                                let before_tabs = app.leaf_tool_tabs.clone();
-                                if let Some(tm) = app.bundle.trees.get_mut(app.preset_idx) {
-                                    if crate::tile_ops::split_leaf_with(tm, &focus_id, true, w_leaf) {
-                                        app.bindings.insert(new_tid.clone(), app.focus_agent_idx);
-                                        app.leaf_tool_tabs.insert(new_tid.clone(), WIDGET_TAB_INDEX);
-                                        push_layout_entry(app, "render_widget:split_tool_slot", "system:widget", LayoutSnapshot { preset_idx: app.preset_idx, tree, bindings: before_bindings, leaf_tool_tabs: before_tabs, zoomed_leaf: app.zoomed_leaf.clone() });
-                                    }
+                        if let Some(focus_id) = focused_pane_id(app) {
+                            app.undo_close_tree_stack.push(tree.clone());
+                            let new_tid = format!("widget-slot-{}", new_id("t").replace('-', ""));
+                            let w_leaf = TileNode::Leaf { id: new_tid.clone(), pane_type: PaneType::Widget, agent_idx: app.focus_agent_idx };
+                            let before_bindings = app.bindings.clone();
+                            let before_tabs = app.leaf_tool_tabs.clone();
+                            if let Some(tm) = app.bundle.trees.get_mut(app.preset_idx) {
+                                if crate::tile_ops::split_leaf_with(tm, &focus_id, true, w_leaf) {
+                                    app.bindings.insert(new_tid.clone(), app.focus_agent_idx);
+                                    app.leaf_tool_tabs.insert(new_tid.clone(), WIDGET_TAB_INDEX);
+                                    push_layout_entry(app, "render_widget:split_tool_slot", "system:widget", LayoutSnapshot { preset_idx: app.preset_idx, tree, bindings: before_bindings, leaf_tool_tabs: before_tabs, zoomed_leaf: app.zoomed_leaf.clone() });
                                 }
                             }
                         }
                     }
                 }
             }
-            Ok(json!({ "card_id": id, "placement": placement, "mounted": true }))
+            Ok(json!({ "card_id": id, "placement": placement, "mounted": true, "updated": existed }))
         }
     }
 }
@@ -1662,4 +1669,213 @@ mod tests {
         assert_eq!(converted[1]["type"], "table");
     }
 
+    #[test]
+    fn pane_cap_constants_are_unbounded() {
+        assert_eq!(SOFT_PANE_CAP, usize::MAX);
+        assert_eq!(HARD_PANE_CAP, usize::MAX);
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod pane_and_widget_gpui_tests {
+    use super::*;
+    use gpui_kit::{App, TestAppContext};
+    use crate::mock::AgentSessionData;
+
+    fn fixture_session(name: &str) -> AgentSessionData {
+        let mut s = AgentSessionData::new_pending(name, "C:/test-work");
+        s.role = AgentRole::Root;
+        s.status = AgentStatus::Idle;
+        s.model = "test/model".to_string();
+        s
+    }
+
+    fn setup_app<'a>(
+        cx: &'a mut TestAppContext,
+        tree: TileNode,
+    ) -> (gpui_kit::Entity<PrimeAgentApp>, &'a mut gpui_kit::VisualTestContext) {
+        cx.update(|cx: &mut App| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+            crate::bind_global_keys(cx);
+        });
+        let (app_ent, wcx) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+        app_ent.update(wcx, |app, _| {
+            app.sessions = vec![fixture_session("root-a"), fixture_session("child-b")];
+            app.settings.allow_agent_gui_commands = true;
+            app.preset_idx = 0;
+            app.bundle.trees[0] = tree;
+            app.zoomed_leaf = None;
+            app.bindings.clear();
+            app.bindings.insert("conv-0".to_string(), 0);
+            app.leaf_tool_tabs.clear();
+            app.gui_cards.clear();
+        });
+        (app_ent, wcx)
+    }
+
+    #[gpui_kit::test]
+    fn split_pane_succeeds_past_six_panes_and_widget_splits_without_cap(cx: &mut TestAppContext) {
+        let initial_tree = TileNode::Leaf {
+            id: "conv-0".to_string(),
+            pane_type: PaneType::Conversation,
+            agent_idx: 0,
+        };
+        let (app_ent, wcx) = setup_app(cx, initial_tree);
+
+        app_ent.update(wcx, |app, cx| {
+            // Split 7 times to reach 8 panes (past both legacy soft cap 4 and hard cap 6),
+            // even while passing legacy `allow_soft_cap_exceed: false`.
+            for i in 0..7 {
+                let res = execute_gui_command(
+                    app,
+                    "split_pane",
+                    &json!({ "direction": "right", "allow_soft_cap_exceed": false }),
+                    "model:test",
+                    cx,
+                );
+                assert_eq!(
+                    res.get("ok").and_then(Value::as_bool),
+                    Some(true),
+                    "split_pane #{i} must succeed past 6 panes: {res}"
+                );
+                assert_eq!(res.get("created_pane").and_then(Value::as_bool), Some(true));
+            }
+            assert_eq!(leaf_count(&app.bundle.trees[0]), 8);
+
+            let listed = execute_gui_command(app, "list_panes", &json!({}), "model:test", cx);
+            assert_eq!(listed.get("ok").and_then(Value::as_bool), Some(true));
+            assert_eq!(listed.get("active_tiled_panes").and_then(Value::as_u64), Some(8));
+            assert_eq!(listed.get("soft_cap"), Some(&Value::Null));
+            assert_eq!(listed.get("hard_cap"), Some(&Value::Null));
+            assert_eq!(listed.get("unbounded").and_then(Value::as_bool), Some(true));
+            assert_eq!(listed.get("panes").and_then(Value::as_array).map(Vec::len), Some(8));
+
+            // Mounting a widget when 8 conversation panes are open (no tool pane yet) splits a 9th pane.
+            let wres = execute_gui_command(
+                app,
+                "render_widget",
+                &json!({ "card": { "id": "live-9th", "title": "Live 9th", "body": ["metrics ok"] } }),
+                "model:test",
+                cx,
+            );
+            assert_eq!(wres.get("ok").and_then(Value::as_bool), Some(true), "render_widget result: {wres}");
+            assert_eq!(wres.get("mounted").and_then(Value::as_bool), Some(true));
+            assert_eq!(wres.get("updated").and_then(Value::as_bool), Some(false));
+            assert_eq!(leaf_count(&app.bundle.trees[0]), 9, "widget must split in past 6 panes");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn render_widget_refresh_does_not_steal_tool_tab_unless_focus_explicit(cx: &mut TestAppContext) {
+        let tree = TileNode::Split {
+            horizontal: true,
+            ratio: 0.6,
+            first: Box::new(TileNode::Leaf {
+                id: "conv-0".to_string(),
+                pane_type: PaneType::Conversation,
+                agent_idx: 0,
+            }),
+            second: Box::new(TileNode::Leaf {
+                id: "tool-0".to_string(),
+                pane_type: PaneType::Inspect,
+                agent_idx: 0,
+            }),
+        };
+        let (app_ent, wcx) = setup_app(cx, tree);
+
+        app_ent.update(wcx, |app, cx| {
+            app.leaf_tool_tabs.insert("tool-0".to_string(), 0);
+
+            // 1. First mount switches tool pane to Widgets tab.
+            let r1 = execute_gui_command(
+                app,
+                "render_widget",
+                &json!({ "card": { "id": "live-card", "title": "Monitor", "body": ["tick 1"] } }),
+                "model:test",
+                cx,
+            );
+            assert_eq!(r1.get("ok").and_then(Value::as_bool), Some(true));
+            assert_eq!(r1.get("mounted").and_then(Value::as_bool), Some(true));
+            assert_eq!(r1.get("updated").and_then(Value::as_bool), Some(false));
+            assert_eq!(app.leaf_tool_tabs.get("tool-0"), Some(&WIDGET_TAB_INDEX));
+
+            // 2. User switches tool pane to Inspect (tab 0); periodic refresh must NOT steal tab.
+            app.leaf_tool_tabs.insert("tool-0".to_string(), 0);
+            let r2 = execute_gui_command(
+                app,
+                "render_widget",
+                &json!({ "card": { "id": "live-card", "title": "Monitor", "body": ["tick 2"] } }),
+                "model:test",
+                cx,
+            );
+            assert_eq!(r2.get("ok").and_then(Value::as_bool), Some(true));
+            assert_eq!(r2.get("mounted").and_then(Value::as_bool), Some(true));
+            assert_eq!(r2.get("updated").and_then(Value::as_bool), Some(true));
+            assert_eq!(app.leaf_tool_tabs.get("tool-0"), Some(&0), "refresh must not steal Inspect tab");
+            assert_eq!(app.gui_cards.len(), 1);
+            assert_eq!(app.gui_cards[0].node["children"][0]["text"], json!("tick 2"));
+
+            // 3. User switches tool pane to Graph (tab 2); periodic refresh still preserves tab 2.
+            app.leaf_tool_tabs.insert("tool-0".to_string(), 2);
+            let r3 = execute_gui_command(
+                app,
+                "render_widget",
+                &json!({ "card": { "id": "live-card", "title": "Monitor", "body": ["tick 3"] } }),
+                "model:test",
+                cx,
+            );
+            assert_eq!(r3.get("ok").and_then(Value::as_bool), Some(true));
+            assert_eq!(r3.get("updated").and_then(Value::as_bool), Some(true));
+            assert_eq!(app.leaf_tool_tabs.get("tool-0"), Some(&2), "refresh must not steal Graph tab");
+            assert_eq!(app.gui_cards[0].node["children"][0]["text"], json!("tick 3"));
+
+            // 4. Explicit `focus: true` switches tool pane back to Widgets tab.
+            let r4 = execute_gui_command(
+                app,
+                "render_widget",
+                &json!({
+                    "card": { "id": "live-card", "title": "Monitor", "body": ["tick 4"] },
+                    "focus": true
+                }),
+                "model:test",
+                cx,
+            );
+            assert_eq!(r4.get("ok").and_then(Value::as_bool), Some(true));
+            assert_eq!(r4.get("updated").and_then(Value::as_bool), Some(true));
+            assert_eq!(app.leaf_tool_tabs.get("tool-0"), Some(&WIDGET_TAB_INDEX));
+            assert_eq!(app.gui_cards[0].node["children"][0]["text"], json!("tick 4"));
+
+            // 5. Explicit `reveal: true` also switches back, while `background: true` suppresses focus.
+            app.leaf_tool_tabs.insert("tool-0".to_string(), 0);
+            let r5 = execute_gui_command(
+                app,
+                "render_widget",
+                &json!({
+                    "card": { "id": "live-card", "title": "Monitor", "body": ["tick 5"] },
+                    "reveal": true
+                }),
+                "model:test",
+                cx,
+            );
+            assert_eq!(r5.get("ok").and_then(Value::as_bool), Some(true));
+            assert_eq!(app.leaf_tool_tabs.get("tool-0"), Some(&WIDGET_TAB_INDEX));
+
+            app.leaf_tool_tabs.insert("tool-0".to_string(), 0);
+            let r6 = execute_gui_command(
+                app,
+                "render_widget",
+                &json!({
+                    "card": { "id": "live-card", "title": "Monitor", "body": ["tick 6"] },
+                    "focus": true,
+                    "background": true
+                }),
+                "model:test",
+                cx,
+            );
+            assert_eq!(r6.get("ok").and_then(Value::as_bool), Some(true));
+            assert_eq!(app.leaf_tool_tabs.get("tool-0"), Some(&0), "background:true suppresses focus");
+        });
+    }
 }

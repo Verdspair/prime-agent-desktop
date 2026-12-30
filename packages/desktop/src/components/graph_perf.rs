@@ -507,8 +507,9 @@ pub fn compute_advanced_layout(
         ab.partial_cmp(&aa).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b))
     });
     let total_area: f32 = comp_results.iter().map(|r| r.width * r.height).sum();
-    let target_w = ((total_area.sqrt() * 1.6).max(1800.0)).min(3600.0);
     let pack_gap = 96.0_f32;
+    let min_pack_w = (node_w * 2.0 + pack_gap).max(520.0);
+    let target_w = ((total_area.sqrt() * 1.4).max(min_pack_w)).min(3600.0);
     let mut out = vec![(0.0_f32, 0.0_f32); n];
     let mut cur_x = 0.0_f32;
     let mut cur_y = 0.0_f32;
@@ -1018,11 +1019,14 @@ pub const MAX_FULL_CARDS: usize = 96;
 pub const MAX_SIMPLE_CARDS: usize = 240;
 
 pub fn choose_lod(zoom: f32, visible_count: usize) -> RenderLod {
-    if !zoom.is_finite() || zoom < ZOOM_CLUSTER_MAX || visible_count > 1400 {
+    if !zoom.is_finite()
+        || visible_count > 1400
+        || (zoom < ZOOM_CLUSTER_MAX && (visible_count > 24 || zoom < 0.12))
+    {
         RenderLod::Clusters
     } else if visible_count <= MAX_FULL_CARDS && zoom >= ZOOM_SIMPLE_MAX {
         RenderLod::FullCards
-    } else if visible_count <= MAX_SIMPLE_CARDS && zoom >= ZOOM_CLUSTER_MAX {
+    } else if visible_count <= MAX_SIMPLE_CARDS && (zoom >= ZOOM_CLUSTER_MAX || visible_count <= 24) {
         RenderLod::SimpleCards
     } else {
         RenderLod::BatchRects
@@ -1370,6 +1374,32 @@ mod tests {
 
         // Extreme coordinates and NaN zoom/cell_px must not overflow or panic.
         let _ = compute_clusters(&[0, 1, 2, 3], &pos, f32::NAN, DEFAULT_NODE_W, DEFAULT_NODE_H, f32::NAN);
+        assert_eq!(choose_lod(f32::NAN, 10), RenderLod::Clusters);
+    }
+
+    #[test]
+    fn test_small_disconnected_graph_packs_compactly_and_choose_lod() {
+        let parents = vec![None; 6];
+        let (positions, _, _, comps) = compute_advanced_layout(
+            6,
+            &parents,
+            &[],
+            None,
+            DEFAULT_NODE_W,
+            DEFAULT_NODE_H,
+            DEFAULT_COL_GAP,
+            DEFAULT_ROW_GAP,
+        );
+        assert_eq!(comps, 6);
+        assert_eq!(positions.len(), 6);
+        let min_x = positions.iter().map(|p| p.0).fold(f32::MAX, f32::min);
+        let max_x = positions.iter().map(|p| p.0 + DEFAULT_NODE_W).fold(f32::MIN, f32::max);
+        let width = max_x - min_x;
+        assert!(width <= 700.0, "6 disconnected sessions should pack compactly (<= 700), got {}", width);
+
+        assert_eq!(choose_lod(0.23, 6), RenderLod::SimpleCards);
+        assert_eq!(choose_lod(0.23, 100), RenderLod::Clusters);
+        assert_eq!(choose_lod(0.10, 6), RenderLod::Clusters);
         assert_eq!(choose_lod(f32::NAN, 10), RenderLod::Clusters);
     }
 }

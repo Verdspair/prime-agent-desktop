@@ -79,6 +79,7 @@ struct InspectUi {
     edit_input: Option<Entity<InputState>>,
     filter_query: String,
     target_menu_open: bool,
+    kernel_status_open: bool,
     session_section_open: bool,
     internal_section_open: bool,
     pinned_section_open: bool,
@@ -95,6 +96,7 @@ thread_local! {
         edit_input: None,
         filter_query: String::new(),
         target_menu_open: false,
+        kernel_status_open: false,
         session_section_open: true,
         internal_section_open: false,
         pinned_section_open: true,
@@ -109,6 +111,365 @@ fn with_ui<R>(f: impl FnOnce(&mut InspectUi) -> R) -> R {
 
 fn read_ui<R>(f: impl FnOnce(&InspectUi) -> R) -> R {
     INSPECT_UI.with(|u| f(&u.borrow()))
+}
+
+// ---------------------------------------------------------------------------
+// Per-session Python Kernel runtime status (separate from LLM turn status)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub struct KernelRuntimeStatus {
+    pub state: String, // "not_started" | "starting" | "idle" | "executing" | "repairing" | "shutdown" | ""
+    pub busy: bool,
+    pub pid: Option<u64>,
+    pub queued_count: u64,
+    pub background_bash_count: u64,
+    pub completed_executions: u64,
+    pub active_code_preview: Option<String>,
+    pub active_started_at: Option<std::time::Instant>,
+    pub active_elapsed_ms: Option<u64>,
+    pub kernel_source: Option<String>,
+    pub python_version: Option<String>,
+    pub last_error: Option<String>,
+    pub fetched_at: Option<std::time::Instant>,
+}
+
+thread_local! {
+    static KERNEL_STATUS_BY_SID: RefCell<HashMap<String, KernelRuntimeStatus>> =
+        RefCell::new(HashMap::new());
+    static KERNEL_STATUS_SEQ_BY_SID: RefCell<HashMap<String, u64>> =
+        RefCell::new(HashMap::new());
+    static KERNEL_STATUS_LAST_FETCH_AT: RefCell<HashMap<String, std::time::Instant>> =
+        RefCell::new(HashMap::new());
+    static INSPECT_LAST_RENDERED: RefCell<Option<(std::time::Instant, usize)>> =
+        RefCell::new(None);
+}
+
+fn next_kernel_status_seq() -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn clean_code_preview(code_preview: Option<&str>) -> Option<String> {
+    let raw = code_preview?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let one_line: String = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ; ");
+    if one_line.is_empty() {
+        return None;
+    }
+    const MAX_CHARS: usize = 160;
+    let mut chars = one_line.chars();
+    let truncated: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        Some(format!("{}...", truncated))
+    } else {
+        Some(truncated)
+    }
+}
+
+pub fn is_python_tool_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "ipython" | "python" | "run_python"
+    )
+}
+
+fn mark_kernel_executing_for_sid(sid: &str, code_preview: Option<&str>) {
+    let key = sid.trim();
+    if key.is_empty() {
+        return;
+    }
+    let seq = next_kernel_status_seq();
+    let preview = clean_code_preview(code_preview);
+    let now = std::time::Instant::now();
+    KERNEL_STATUS_BY_SID.with(|m| {
+        let mut map = m.borrow_mut();
+        if map.len() > 512 && !map.contains_key(key) {
+            map.clear();
+        }
+        let entry = map.entry(key.to_string()).or_default();
+        entry.state = "executing".to_string();
+        entry.busy = true;
+        entry.active_started_at = Some(now);
+        entry.active_code_preview = preview;
+        entry.active_elapsed_ms = Some(0);
+    });
+    KERNEL_STATUS_SEQ_BY_SID.with(|m| {
+        let mut map = m.borrow_mut();
+        if map.len() > 512 && !map.contains_key(key) {
+            map.clear();
+        }
+        map.insert(key.to_string(), seq);
+    });
+}
+
+fn mark_kernel_idle_for_sid(sid: &str) {
+    let key = sid.trim();
+    if key.is_empty() {
+        return;
+    }
+    let seq = next_kernel_status_seq();
+    KERNEL_STATUS_BY_SID.with(|m| {
+        let mut map = m.borrow_mut();
+        if map.len() > 512 && !map.contains_key(key) {
+            map.clear();
+        }
+        let entry = map.entry(key.to_string()).or_default();
+        entry.state = "idle".to_string();
+        entry.busy = false;
+        entry.active_started_at = None;
+        entry.active_code_preview = None;
+        entry.active_elapsed_ms = None;
+    });
+    KERNEL_STATUS_SEQ_BY_SID.with(|m| {
+        let mut map = m.borrow_mut();
+        if map.len() > 512 && !map.contains_key(key) {
+            map.clear();
+        }
+        map.insert(key.to_string(), seq);
+    });
+}
+
+pub fn record_kernel_tool_start(sid: &str, tool_name: &str, code_preview: Option<&str>) {
+    if !is_python_tool_name(tool_name) {
+        return;
+    }
+    mark_kernel_executing_for_sid(sid, code_preview);
+}
+
+pub fn record_kernel_tool_end(sid: &str, tool_name: &str) {
+    if !is_python_tool_name(tool_name) {
+        return;
+    }
+    mark_kernel_idle_for_sid(sid);
+}
+
+pub fn record_user_python_start(sid: &str, code_preview: Option<&str>) {
+    mark_kernel_executing_for_sid(sid, code_preview);
+}
+
+pub fn record_user_python_end(sid: &str) {
+    mark_kernel_idle_for_sid(sid);
+}
+
+pub fn apply_kernel_status_payload(sid: &str, payload: &serde_json::Value) {
+    let key = sid.trim();
+    let fallback_sid = payload
+        .get("activeSessionId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let effective_key = if !key.is_empty() { key } else { fallback_sid };
+    if effective_key.is_empty() {
+        return;
+    }
+    let seq = next_kernel_status_seq();
+    let now = std::time::Instant::now();
+    KERNEL_STATUS_BY_SID.with(|m| {
+        let mut map = m.borrow_mut();
+        if map.len() > 512 && !map.contains_key(effective_key) {
+            map.clear();
+        }
+        let entry = map.entry(effective_key.to_string()).or_default();
+        let was_executing = entry.busy || entry.state == "executing";
+
+        if let Some(s) = payload
+            .get("state")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            entry.state = s.to_ascii_lowercase();
+        }
+
+        if let Some(b) = payload.get("busy").and_then(|v| v.as_bool()) {
+            entry.busy = b;
+        } else if let Some(pb) = payload.get("pythonBusy").and_then(|v| v.as_bool()) {
+            entry.busy = pb;
+        } else if !entry.state.is_empty() {
+            entry.busy = matches!(entry.state.as_str(), "executing" | "repairing");
+        }
+
+        if let Some(v) = payload.get("pid") {
+            if v.is_null() {
+                entry.pid = None;
+            } else if let Some(n) = v.as_u64() {
+                entry.pid = Some(n);
+            }
+        }
+
+        if let Some(n) = payload.get("queuedCount").and_then(|v| v.as_u64()) {
+            entry.queued_count = n;
+        }
+        if let Some(n) = payload.get("backgroundBashCount").and_then(|v| v.as_u64()) {
+            entry.background_bash_count = n;
+        }
+        if let Some(n) = payload.get("completedExecutions").and_then(|v| v.as_u64()) {
+            entry.completed_executions = n;
+        }
+
+        if let Some(active) = payload.get("activeExecution") {
+            if active.is_null() {
+                entry.active_code_preview = None;
+                entry.active_elapsed_ms = None;
+                entry.active_started_at = None;
+            } else if active.is_object() {
+                if let Some(cp) = active.get("codePreview").and_then(|v| v.as_str()) {
+                    entry.active_code_preview = clean_code_preview(Some(cp));
+                }
+                if let Some(ms) = active.get("elapsedMs").and_then(|v| v.as_u64()) {
+                    entry.active_elapsed_ms = Some(ms);
+                    entry.active_started_at = now
+                        .checked_sub(std::time::Duration::from_millis(ms))
+                        .or(Some(now));
+                } else if !was_executing || entry.active_started_at.is_none() {
+                    entry.active_started_at = Some(now);
+                }
+            }
+        } else {
+            if let Some(cp) = payload.get("codePreview").and_then(|v| v.as_str()) {
+                entry.active_code_preview = clean_code_preview(Some(cp));
+            }
+            if let Some(ms) = payload.get("elapsedMs").and_then(|v| v.as_u64()) {
+                entry.active_elapsed_ms = Some(ms);
+                entry.active_started_at = now
+                    .checked_sub(std::time::Duration::from_millis(ms))
+                    .or(Some(now));
+            }
+            let now_executing = entry.busy || entry.state == "executing";
+            if now_executing {
+                if !was_executing || entry.active_started_at.is_none() {
+                    entry.active_started_at = Some(now);
+                }
+            } else {
+                entry.active_code_preview = None;
+                entry.active_elapsed_ms = None;
+                entry.active_started_at = None;
+            }
+        }
+
+        if let Some(v) = payload.get("kernelSource") {
+            if v.is_null() {
+                entry.kernel_source = None;
+            } else if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                entry.kernel_source = Some(s.to_string());
+            }
+        }
+
+        if let Some(v) = payload.get("pythonVersion") {
+            if v.is_null() {
+                entry.python_version = None;
+            } else if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                entry.python_version = Some(s.to_string());
+            }
+        }
+
+        if let Some(v) = payload.get("lastError") {
+            if v.is_null() {
+                entry.last_error = None;
+            } else if let Some(s) = v.as_str() {
+                let t = s.trim();
+                entry.last_error = if t.is_empty() { None } else { Some(t.to_string()) };
+            }
+        }
+
+        entry.fetched_at = Some(now);
+    });
+    KERNEL_STATUS_SEQ_BY_SID.with(|m| {
+        let mut map = m.borrow_mut();
+        if map.len() > 512 && !map.contains_key(effective_key) {
+            map.clear();
+        }
+        map.insert(effective_key.to_string(), seq);
+    });
+}
+
+pub fn clear_kernel_status_for(sid: &str) {
+    let key = sid.trim();
+    if key.is_empty() {
+        return;
+    }
+    KERNEL_STATUS_BY_SID.with(|m| {
+        m.borrow_mut().remove(key);
+    });
+    KERNEL_STATUS_SEQ_BY_SID.with(|m| {
+        m.borrow_mut().remove(key);
+    });
+    KERNEL_STATUS_LAST_FETCH_AT.with(|m| {
+        m.borrow_mut().remove(key);
+    });
+    release_kernel_status_in_flight(key);
+}
+
+fn lookup_kernel_status_for_sid(sid: &str) -> Option<KernelRuntimeStatus> {
+    let key = sid.trim();
+    if key.is_empty() {
+        return None;
+    }
+    KERNEL_STATUS_BY_SID.with(|m| m.borrow().get(key).cloned())
+}
+
+fn lookup_kernel_status(app: &PrimeAgentApp, agent_idx: usize) -> Option<KernelRuntimeStatus> {
+    if agent_idx >= app.sessions.len() {
+        return None;
+    }
+    let aliases = app.session_id_aliases_for(agent_idx);
+    if aliases.is_empty() {
+        return None;
+    }
+    KERNEL_STATUS_BY_SID.with(|m| {
+        let map = m.borrow();
+        KERNEL_STATUS_SEQ_BY_SID.with(|sm| {
+            let seqs = sm.borrow();
+            let mut best: Option<(u64, KernelRuntimeStatus)> = None;
+            let mut fallback_pid: Option<u64> = None;
+            let mut fallback_source: Option<String> = None;
+            let mut fallback_pyver: Option<String> = None;
+            for alias in &aliases {
+                if let Some(st) = map.get(alias) {
+                    if fallback_pid.is_none() {
+                        fallback_pid = st.pid;
+                    }
+                    if fallback_source.is_none() {
+                        fallback_source = st.kernel_source.clone();
+                    }
+                    if fallback_pyver.is_none() {
+                        fallback_pyver = st.python_version.clone();
+                    }
+                    let s = seqs.get(alias).copied().unwrap_or(0);
+                    if best.as_ref().map(|(bs, _)| s >= *bs).unwrap_or(true) {
+                        best = Some((s, st.clone()));
+                    }
+                }
+            }
+            best.map(|(_, mut st)| {
+                if st.pid.is_none() {
+                    st.pid = fallback_pid;
+                }
+                if st.kernel_source.is_none() {
+                    st.kernel_source = fallback_source;
+                }
+                if st.python_version.is_none() {
+                    st.python_version = fallback_pyver;
+                }
+                st
+            })
+        })
+    })
+}
+
+pub fn is_session_kernel_busy(app: &PrimeAgentApp, agent_idx: usize) -> bool {
+    let Some(st) = lookup_kernel_status(app, agent_idx) else {
+        return false;
+    };
+    st.busy || matches!(st.state.as_str(), "executing" | "repairing")
 }
 
 
@@ -655,12 +1016,452 @@ fn status_color(p: &ThemePalette, status: &AgentStatus) -> Hsla {
     }
 }
 
+#[allow(dead_code)]
 fn status_label(status: &AgentStatus) -> &'static str {
     match status {
         AgentStatus::Running => "busy",
         AgentStatus::Idle => "idle",
         AgentStatus::Inactive => "offline",
     }
+}
+
+fn format_elapsed_compact(secs: u64) -> String {
+    if secs < 60 {
+        format!("{}s", secs)
+    } else if secs < 3600 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+fn kernel_elapsed_secs(k: &KernelRuntimeStatus) -> Option<u64> {
+    let from_ms = k.active_elapsed_ms.map(|ms| ms / 1000);
+    match k.active_started_at {
+        Some(started) => Some(started.elapsed().as_secs().max(from_ms.unwrap_or(0))),
+        None => from_ms,
+    }
+}
+
+struct KernelDisplay {
+    dot_color: Hsla,
+    text_color: Hsla,
+    header_state: String,
+    status_bar_label: String,
+    pill_label: &'static str,
+    pill_color: Hsla,
+    kernel_label: String,
+    tooltip: String,
+    is_executing: bool,
+    agent_running: bool,
+    elapsed_secs: Option<u64>,
+}
+
+fn compute_kernel_display(
+    app: &PrimeAgentApp,
+    p: &ThemePalette,
+    agent_idx: usize,
+    k_opt: Option<&KernelRuntimeStatus>,
+) -> KernelDisplay {
+    let connected = app
+        .bridge
+        .as_ref()
+        .map(|b| b.current_state().is_connected())
+        .unwrap_or(false);
+    let session = app.sessions.get(agent_idx).or_else(|| app.sessions.first());
+    let agent_running = session
+        .map(|s| matches!(s.status, AgentStatus::Running))
+        .unwrap_or(false);
+    let in_flight = is_inspect_fetch_in_flight(app, agent_idx);
+    let k_state = k_opt.map(|k| k.state.as_str()).unwrap_or("");
+    let k_busy = k_opt.map(|k| k.busy).unwrap_or(false);
+    let elapsed_secs = k_opt.and_then(kernel_elapsed_secs);
+
+    let kernel_source = k_opt
+        .and_then(|k| k.kernel_source.as_deref())
+        .or_else(|| {
+            app.inspect_detail
+                .as_ref()
+                .and_then(|d| d.get("kernelSource"))
+                .and_then(|v| v.as_str())
+        });
+    let python_version = k_opt
+        .and_then(|k| k.python_version.as_deref())
+        .or_else(|| {
+            app.inspect_detail
+                .as_ref()
+                .and_then(|d| d.get("pythonVersion"))
+                .and_then(|v| v.as_str())
+        });
+    let pid = k_opt.and_then(|k| k.pid);
+
+    let kernel_label = if !connected {
+        "Python".to_string()
+    } else {
+        let base = match (kernel_source, python_version) {
+            (Some("fallback-isolated"), Some(v)) if !v.trim().is_empty() => {
+                format!("Python {} (fallback)", v.trim())
+            }
+            (Some("fallback-isolated"), _) => "Python (fallback-isolated)".to_string(),
+            (_, Some(v)) if !v.trim().is_empty() => format!("Python {} (daemon)", v.trim()),
+            _ => "Python (daemon)".to_string(),
+        };
+        if let Some(pid_val) = pid {
+            format!("{} · PID {}", base, pid_val)
+        } else {
+            base
+        }
+    };
+
+    let (dot_color, text_color, header_state, status_bar_label, pill_label, pill_color, is_executing) =
+        if !connected {
+            (
+                p.c(&p.text_faint),
+                p.c(&p.text_muted),
+                "Disconnected".to_string(),
+                "Disconnected".to_string(),
+                "Disconnected",
+                p.c(&p.text_muted),
+                false,
+            )
+        } else if k_state == "executing" || k_busy {
+            let hdr = match elapsed_secs {
+                Some(s) => format!("Executing {}", format_elapsed_compact(s)),
+                None => "Executing cell".to_string(),
+            };
+            let bar_lbl = match elapsed_secs {
+                Some(s) => format!("Running cell {}", format_elapsed_compact(s)),
+                None => "Running cell".to_string(),
+            };
+            (
+                p.c(&p.warning),
+                p.c(&p.warning),
+                hdr,
+                bar_lbl,
+                "Executing Python",
+                p.c(&p.warning),
+                true,
+            )
+        } else if k_state == "starting" {
+            (
+                p.c(&p.accent),
+                p.c(&p.accent),
+                "Starting kernel...".to_string(),
+                "Starting kernel...".to_string(),
+                "Starting",
+                p.c(&p.accent),
+                false,
+            )
+        } else if k_state == "repairing" {
+            (
+                p.c(&p.warning),
+                p.c(&p.warning),
+                "Repairing kernel...".to_string(),
+                "Repairing kernel...".to_string(),
+                "Repairing",
+                p.c(&p.warning),
+                false,
+            )
+        } else if k_state == "not_started" {
+            (
+                p.c(&p.text_muted),
+                p.c(&p.text_muted),
+                "Not started".to_string(),
+                "Not started".to_string(),
+                "Not started",
+                p.c(&p.text_muted),
+                false,
+            )
+        } else if k_state == "shutdown" {
+            (
+                p.c(&p.error),
+                p.c(&p.error),
+                "Stopped".to_string(),
+                "Stopped".to_string(),
+                "Stopped",
+                p.c(&p.error),
+                false,
+            )
+        } else if in_flight {
+            (
+                p.c(&p.accent),
+                p.c(&p.accent),
+                "Refreshing vars...".to_string(),
+                "Refreshing vars...".to_string(),
+                "Idle",
+                p.c(&p.success),
+                false,
+            )
+        } else {
+            let hdr = if agent_running {
+                "Kernel idle · LLM thinking".to_string()
+            } else {
+                "Kernel idle".to_string()
+            };
+            (
+                p.c(&p.success),
+                if agent_running {
+                    p.c(&p.text_secondary)
+                } else {
+                    p.c(&p.text_muted)
+                },
+                hdr,
+                "Kernel idle".to_string(),
+                "Idle",
+                p.c(&p.success),
+                false,
+            )
+        };
+
+    let turn_txt = if agent_running { "LLM active" } else { "Agent idle" };
+    let tooltip = if !connected {
+        "Disconnected from daemon bridge. Click to view Kernel status details.".to_string()
+    } else {
+        format!(
+            "Kernel: {} ({}) · {} — Click to toggle Kernel status details",
+            header_state, kernel_label, turn_txt
+        )
+    };
+
+    KernelDisplay {
+        dot_color,
+        text_color,
+        header_state,
+        status_bar_label,
+        pill_label,
+        pill_color,
+        kernel_label,
+        tooltip,
+        is_executing,
+        agent_running,
+        elapsed_secs,
+    }
+}
+
+fn render_kernel_status_card(
+    p: &ThemePalette,
+    agent_idx: usize,
+    k_disp: &KernelDisplay,
+    k_opt: Option<&KernelRuntimeStatus>,
+    connected: bool,
+    status_in_flight: bool,
+    cx: &mut Context<PrimeAgentApp>,
+) -> AnyElement {
+    let bg_card = p.c(&p.bg_card);
+    let bg_hover = p.c(&p.bg_hover);
+    let border_strong = p.c(&p.border_strong);
+    let text_primary = p.c(&p.text_primary);
+    let text_secondary = p.c(&p.text_secondary);
+    let text_muted = p.c(&p.text_muted);
+    let accent = p.c(&p.accent);
+    let warning = p.c(&p.warning);
+    let error = p.c(&p.error);
+
+    let kernel_pill = div()
+        .px(px(5.))
+        .py(px(1.5))
+        .rounded(px(4.))
+        .bg(alpha_color(k_disp.pill_color, 0.14))
+        .border_1()
+        .border_color(alpha_color(k_disp.pill_color, 0.35))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .text_size(px(9.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(k_disp.pill_color)
+        .child(
+            div()
+                .w(px(5.))
+                .h(px(5.))
+                .rounded(px(2.5))
+                .flex_shrink_0()
+                .bg(k_disp.pill_color),
+        )
+        .child(k_disp.pill_label);
+
+    let (turn_label, turn_color) = if k_disp.agent_running {
+        ("LLM active", accent)
+    } else {
+        ("Agent idle", text_muted)
+    };
+    let turn_pill = div()
+        .px(px(5.))
+        .py(px(1.5))
+        .rounded(px(4.))
+        .bg(alpha_color(turn_color, 0.12))
+        .border_1()
+        .border_color(alpha_color(turn_color, 0.28))
+        .text_size(px(9.5))
+        .text_color(turn_color)
+        .child(turn_label);
+
+    let check_btn = icon_btn(
+        "insp-kernel-status-refresh".to_string(),
+        "refresh",
+        if status_in_flight { accent } else { text_secondary },
+        bg_hover,
+        20.,
+        11.,
+        if status_in_flight {
+            "Checking kernel status...".to_string()
+        } else {
+            "Check status".to_string()
+        },
+        cx,
+        move |this, cx| {
+            let _ = request_kernel_status_fetch(this, agent_idx, true);
+            cx.notify();
+        },
+    );
+
+    let row1 = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_1()
+        .child(
+            div()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .child(kernel_pill)
+                .child(turn_pill),
+        )
+        .child(check_btn);
+
+    let source_txt = if !connected {
+        "--".to_string()
+    } else {
+        match k_opt.and_then(|k| k.kernel_source.as_deref()) {
+            Some("fallback-isolated") => "fallback-isolated".to_string(),
+            Some("daemon") | None => "daemon kernel".to_string(),
+            Some(other) => other.to_string(),
+        }
+    };
+    let pid_txt = k_opt
+        .and_then(|k| k.pid)
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "--".to_string());
+    let cells = k_opt.map(|k| k.completed_executions).unwrap_or(0);
+    let queued = k_opt.map(|k| k.queued_count).unwrap_or(0);
+    let bg_bash = k_opt.map(|k| k.background_bash_count).unwrap_or(0);
+
+    let row2 = div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(8.))
+        .gap_y(px(2.))
+        .font_family(FONT_MONO)
+        .text_size(px(9.5))
+        .text_color(text_muted)
+        .child(format!("Source: {}", source_txt))
+        .child(format!("PID: {}", pid_txt))
+        .child(format!("Cells: {}", cells))
+        .child(
+            div()
+                .text_color(if queued > 0 { warning } else { text_muted })
+                .child(format!("Queued: {}", queued)),
+        )
+        .child(
+            div()
+                .text_color(if bg_bash > 0 { accent } else { text_muted })
+                .child(format!("Bg bash: {}", bg_bash)),
+        );
+
+    let mut card = div()
+        .id("inspect-kernel-status-card")
+        .debug_selector(|| "inspect-kernel-status-card".to_string())
+        .w_full()
+        .px(px(7.))
+        .py(px(6.))
+        .rounded(px(5.))
+        .bg(bg_card)
+        .border_1()
+        .border_color(border_strong)
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .child(row1)
+        .child(row2);
+
+    if k_disp.is_executing {
+        let elapsed_lbl = match k_disp.elapsed_secs {
+            Some(s) => format!("Elapsed: {}", format_elapsed_compact(s)),
+            None => "Executing cell...".to_string(),
+        };
+        let preview = k_opt
+            .and_then(|k| k.active_code_preview.as_deref())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(running Python cell)");
+        let row3 = div()
+            .w_full()
+            .px(px(6.))
+            .py(px(4.))
+            .rounded(px(4.))
+            .bg(alpha_color(warning, 0.10))
+            .border_1()
+            .border_color(alpha_color(warning, 0.30))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .font_family(FONT_MONO)
+                    .text_size(px(9.5))
+                    .text_color(warning)
+                    .child(icon("clock", 10., warning))
+                    .child(elapsed_lbl),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(FONT_MONO)
+                    .text_size(px(9.5))
+                    .text_color(text_primary)
+                    .child(preview.to_string()),
+            );
+        card = card.child(row3);
+    }
+
+    if let Some(err) = k_opt.and_then(|k| k.last_error.as_deref()).filter(|s| !s.is_empty()) {
+        let mut chars = err.chars();
+        let truncated: String = chars.by_ref().take(240).collect();
+        let err_display = if chars.next().is_some() {
+            format!("{}...", truncated)
+        } else {
+            truncated
+        };
+        let row4 = div()
+            .w_full()
+            .px(px(6.))
+            .py(px(4.))
+            .rounded(px(4.))
+            .bg(alpha_color(error, 0.10))
+            .border_1()
+            .border_color(alpha_color(error, 0.35))
+            .text_size(px(9.5))
+            .text_color(error)
+            .child(err_display);
+        card = card.child(row4);
+    }
+
+    card.into_any_element()
 }
 
 fn short_agent_name(name: &str) -> String {
@@ -680,10 +1481,12 @@ fn render_target_bar(
 ) -> AnyElement {
     let session = app.sessions.get(agent_idx).or_else(|| app.sessions.first());
     let agent_name = session.map(|s| short_agent_name(&s.name)).unwrap_or_else(|| "kernel".into());
-    let s_color = session.map(|s| status_color(p, &s.status)).unwrap_or_else(|| p.c(&p.idle));
-    let s_label = session.map(|s| status_label(&s.status)).unwrap_or("idle");
     let locked = state.target_agent_idx.is_some();
-    let menu_open = read_ui(|u| u.target_menu_open);
+    let (menu_open, kernel_status_open) = read_ui(|u| (u.target_menu_open, u.kernel_status_open));
+    let connected = app.bridge.as_ref().map(|b| b.current_state().is_connected()).unwrap_or(false);
+    let k_opt = lookup_kernel_status(app, agent_idx);
+    let k_disp = compute_kernel_display(app, p, agent_idx, k_opt.as_ref());
+    let status_in_flight = is_kernel_status_fetch_in_flight(app, agent_idx);
 
     let (bg_card, bg_input, bg_hover, border_sub, border_strong) = (
         p.c(&p.bg_card), p.c(&p.bg_input), p.c(&p.bg_hover),
@@ -750,8 +1553,8 @@ fn render_target_bar(
                 .h(px(6.))
                 .rounded(px(3.))
                 .flex_shrink_0()
-                .bg(s_color)
-                .tooltip(tip(format!("Kernel status: {} (Python IPython)", s_label))),
+                .bg(k_disp.dot_color)
+                .tooltip(tip(k_disp.tooltip.clone())),
         )
         .child(
             div()
@@ -797,32 +1600,31 @@ fn render_target_bar(
 
     pill_row = pill_row.child(capsule).child(lock_toggle);
 
-    let connected = app.bridge.as_ref().map(|b| b.current_state().is_connected()).unwrap_or(false);
-    let is_busy = session.map(|s| matches!(s.status, AgentStatus::Running)).unwrap_or(false);
-    let in_flight = is_inspect_fetch_in_flight(app, agent_idx);
-    let kernel_label = if connected {
-        let src = app.inspect_detail.as_ref().and_then(|d| d.get("kernelSource")).and_then(|v| v.as_str());
-        let ver = app.inspect_detail.as_ref().and_then(|d| d.get("pythonVersion")).and_then(|v| v.as_str());
-        match (src, ver) {
-            (Some("fallback-isolated"), _) => "Python (fallback-isolated)".to_string(),
-            (_, Some(v)) if !v.trim().is_empty() => format!("Python {} (daemon kernel)", v.trim()),
-            _ => "Python (daemon kernel)".to_string(),
-        }
-    } else {
-        "Pending".to_string()
-    };
-    let state_label = if !connected {
-        "Pending"
-    } else if in_flight {
-        "refreshing..."
-    } else if is_busy {
-        "running"
-    } else {
-        "kernel ready"
-    };
-
-    let mut info_row = div()
+    let info_row = div()
+        .id("inspect-kernel-status-bar")
+        .debug_selector(|| "inspect-kernel-status-bar".to_string())
         .w_full()
+        .px(px(4.))
+        .py(px(2.5))
+        .rounded(px(4.))
+        .bg(if kernel_status_open {
+            alpha_color(accent, 0.08)
+        } else {
+            alpha_color(bg_hover, 0.)
+        })
+        .cursor_pointer()
+        .hover(move |s| s.bg(bg_hover))
+        .tooltip(tip("Click to view Kernel status details".to_string()))
+        .on_click(cx.listener(move |this, _ev, _window, cx| {
+            let now_open = with_ui(|u| {
+                u.kernel_status_open = !u.kernel_status_open;
+                u.kernel_status_open
+            });
+            if now_open {
+                let _ = request_kernel_status_fetch(this, agent_idx, true);
+            }
+            cx.notify();
+        }))
         .flex()
         .flex_row()
         .items_center()
@@ -836,28 +1638,54 @@ fn render_target_bar(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_1()
-                .child(icon("activity", 10., s_color))
-                .child(div().min_w_0().truncate().child(kernel_label)),
+                .gap_1p5()
+                .child(
+                    div()
+                        .w(px(6.))
+                        .h(px(6.))
+                        .rounded(px(3.))
+                        .flex_shrink_0()
+                        .bg(k_disp.dot_color),
+                )
+                .child(div().min_w_0().truncate().child(k_disp.kernel_label.clone())),
         )
         .child(
             div()
                 .flex_shrink_0()
-                .font_family(FONT_MONO)
-                .text_color(if in_flight { accent } else if is_busy { p.c(&p.warning) } else { text_muted })
-                .child(state_label),
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .text_color(k_disp.text_color)
+                        .child(k_disp.header_state.clone()),
+                )
+                .child(icon(
+                    if kernel_status_open {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    10.,
+                    text_muted,
+                )),
         );
-
-    if is_busy {
-        info_row = info_row.child(
-            div()
-                .flex_shrink_0()
-                .text_color(p.c(&p.warning))
-                .child(icon("clock", 9., p.c(&p.warning))),
-        );
-    }
 
     bar = bar.child(pill_row).child(info_row);
+
+    if kernel_status_open {
+        bar = bar.child(render_kernel_status_card(
+            p,
+            agent_idx,
+            &k_disp,
+            k_opt.as_ref(),
+            connected,
+            status_in_flight,
+            cx,
+        ));
+    }
 
     if menu_open {
         let mut menu = div()
@@ -2063,6 +2891,12 @@ pub(crate) fn clear_all_inspect_in_flight_and_backoff() {
     if let Ok(mut map) = inspect_backoff_map().lock() {
         map.clear();
     }
+    if let Ok(mut k_inflight) = kernel_status_in_flight().lock() {
+        k_inflight.clear();
+    }
+    KERNEL_STATUS_BY_SID.with(|m| m.borrow_mut().clear());
+    KERNEL_STATUS_SEQ_BY_SID.with(|m| m.borrow_mut().clear());
+    KERNEL_STATUS_LAST_FETCH_AT.with(|m| m.borrow_mut().clear());
 }
 
 fn is_inspect_fetch_in_flight(app: &PrimeAgentApp, agent_idx: usize) -> bool {
@@ -2272,6 +3106,274 @@ fn fetch_namespace_blocking(client: std::sync::Arc<crate::bridge_client::BridgeC
     Ok(out)
 }
 
+const KERNEL_STATUS_FETCH_TIMEOUT_SECS: u64 = 5;
+const KERNEL_STATUS_AUTO_THROTTLE_SECS: u64 = 3;
+const KERNEL_STATUS_STALE_SECS: u64 = 10;
+const KERNEL_STATUS_IN_FLIGHT_STALE_SECS: u64 = KERNEL_STATUS_FETCH_TIMEOUT_SECS + 10;
+
+struct KernelStatusFetchResult {
+    sid: String,
+    slots: Vec<usize>,
+    payload: Option<serde_json::Value>,
+    error: Option<String>,
+}
+
+static KERNEL_STATUS_IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
+    std::sync::OnceLock::new();
+static KERNEL_STATUS_RESULT_RX: std::sync::OnceLock<(
+    std::sync::mpsc::Sender<KernelStatusFetchResult>,
+    std::sync::Mutex<std::sync::mpsc::Receiver<KernelStatusFetchResult>>,
+)> = std::sync::OnceLock::new();
+
+fn kernel_status_in_flight() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
+    KERNEL_STATUS_IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn kernel_status_result_channel() -> &'static (
+    std::sync::mpsc::Sender<KernelStatusFetchResult>,
+    std::sync::Mutex<std::sync::mpsc::Receiver<KernelStatusFetchResult>>,
+) {
+    KERNEL_STATUS_RESULT_RX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (tx, std::sync::Mutex::new(rx))
+    })
+}
+
+fn is_kernel_status_in_flight_for_sid(sid: &str) -> bool {
+    let key = sid.trim();
+    if key.is_empty() {
+        return false;
+    }
+    kernel_status_in_flight()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(key).copied())
+        .map(|started| started.elapsed() < std::time::Duration::from_secs(KERNEL_STATUS_IN_FLIGHT_STALE_SECS))
+        .unwrap_or(false)
+}
+
+fn try_acquire_kernel_status_in_flight(sid: &str) -> bool {
+    let key = sid.trim();
+    if key.is_empty() {
+        return false;
+    }
+    let mut map = match kernel_status_in_flight().lock() {
+        Ok(g) => g,
+        Err(_) => return false,
+    };
+    if let Some(started) = map.get(key).copied() {
+        if started.elapsed() < std::time::Duration::from_secs(KERNEL_STATUS_IN_FLIGHT_STALE_SECS) {
+            return false;
+        }
+    }
+    map.insert(key.to_string(), std::time::Instant::now());
+    true
+}
+
+fn release_kernel_status_in_flight(sid: &str) {
+    let key = sid.trim();
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = kernel_status_in_flight().lock() {
+        map.remove(key);
+    }
+}
+
+fn is_kernel_status_fetch_in_flight(app: &PrimeAgentApp, agent_idx: usize) -> bool {
+    if agent_idx >= app.sessions.len() {
+        return false;
+    }
+    let aliases = app.session_id_aliases_for(agent_idx);
+    aliases.iter().any(|a| is_kernel_status_in_flight_for_sid(a))
+}
+
+/// Lightweight, non-Python `kernel.status` RPC call executed on a background worker thread.
+/// Works even while a long-running Python cell is actively executing.
+fn fetch_kernel_status_blocking(
+    client: std::sync::Arc<crate::bridge_client::BridgeClient>,
+    sid: &str,
+) -> Result<serde_json::Value, String> {
+    if sid.trim().is_empty() {
+        return Err("empty session id".into());
+    }
+    let params = serde_json::json!({ "sessionId": sid });
+    client.call_blocking(
+        "kernel.status",
+        params,
+        std::time::Duration::from_secs(KERNEL_STATUS_FETCH_TIMEOUT_SECS),
+    )
+}
+
+fn kernel_status_visual_sig(
+    k: &KernelRuntimeStatus,
+) -> (
+    String,
+    bool,
+    Option<u64>,
+    u64,
+    u64,
+    u64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
+    (
+        k.state.clone(),
+        k.busy,
+        k.pid,
+        k.queued_count,
+        k.background_bash_count,
+        k.completed_executions,
+        k.active_code_preview.clone(),
+        k.kernel_source.clone(),
+        k.python_version.clone(),
+        k.last_error.clone(),
+    )
+}
+
+fn drain_kernel_status_results(app: &mut PrimeAgentApp) -> bool {
+    let mut batch: Vec<KernelStatusFetchResult> = Vec::new();
+    if let Some((_tx, rx)) = KERNEL_STATUS_RESULT_RX.get() {
+        if let Ok(rx) = rx.lock() {
+            while let Ok(item) = rx.try_recv() {
+                batch.push(item);
+            }
+        }
+    }
+    if batch.is_empty() {
+        return false;
+    }
+    let panel_open = read_ui(|u| u.kernel_status_open);
+    let mut changed = false;
+    for res in batch {
+        release_kernel_status_in_flight(&res.sid);
+        let Some(payload) = res.payload else {
+            let _ = res.error;
+            continue;
+        };
+        let prev_sig = lookup_kernel_status_for_sid(&res.sid).map(|k| kernel_status_visual_sig(&k));
+        apply_kernel_status_payload(&res.sid, &payload);
+        for idx in res.slots {
+            if idx < app.sessions.len()
+                && inspect_result_belongs_to_slot(&app.session_id_aliases_for(idx), &res.sid)
+            {
+                for alias in app.session_id_aliases_for(idx) {
+                    if alias != res.sid {
+                        apply_kernel_status_payload(&alias, &payload);
+                    }
+                }
+            }
+        }
+        let next_sig = lookup_kernel_status_for_sid(&res.sid).map(|k| kernel_status_visual_sig(&k));
+        if prev_sig != next_sig || panel_open {
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub(crate) fn request_kernel_status_fetch(app: &PrimeAgentApp, agent_idx: usize, force: bool) -> bool {
+    if app.sessions.is_empty() || agent_idx >= app.sessions.len() {
+        return false;
+    }
+    let Some(ctrl) = app.bridge.as_ref().filter(|b| b.current_state().is_connected()) else {
+        return false;
+    };
+    let Some(client) = ctrl.get_client() else {
+        return false;
+    };
+    let aliases = app.session_id_aliases_for(agent_idx);
+    let sid = app
+        .session_id_for_agent(agent_idx)
+        .or_else(|| aliases.first().cloned());
+    let Some(sid) = sid.filter(|s| !s.trim().is_empty()) else {
+        return false;
+    };
+
+    let now = std::time::Instant::now();
+    if !force {
+        let throttled = KERNEL_STATUS_LAST_FETCH_AT.with(|m| {
+            let map = m.borrow();
+            std::iter::once(&sid).chain(aliases.iter()).any(|k| {
+                map.get(k)
+                    .map(|prev| now.saturating_duration_since(*prev) < std::time::Duration::from_secs(KERNEL_STATUS_AUTO_THROTTLE_SECS))
+                    .unwrap_or(false)
+            })
+        });
+        if throttled {
+            return false;
+        }
+        let panel_open = read_ui(|u| u.kernel_status_open);
+        let cur = lookup_kernel_status(app, agent_idx);
+        let active_or_transitioning = cur
+            .as_ref()
+            .map(|k| {
+                k.busy
+                    || matches!(
+                        k.state.as_str(),
+                        "executing" | "starting" | "repairing"
+                    )
+            })
+            .unwrap_or(false);
+        let stale_or_missing = cur
+            .as_ref()
+            .and_then(|k| k.fetched_at)
+            .map(|t| now.saturating_duration_since(t) >= std::time::Duration::from_secs(KERNEL_STATUS_STALE_SECS))
+            .unwrap_or(true);
+        if !(panel_open || active_or_transitioning || stale_or_missing) {
+            return false;
+        }
+    }
+
+    if aliases.iter().any(|a| is_kernel_status_in_flight_for_sid(a)) {
+        return false;
+    }
+    if !try_acquire_kernel_status_in_flight(&sid) {
+        return false;
+    }
+
+    KERNEL_STATUS_LAST_FETCH_AT.with(|m| {
+        let mut map = m.borrow_mut();
+        if map.len() > 512 {
+            map.clear();
+        }
+        for k in std::iter::once(&sid).chain(aliases.iter()) {
+            map.insert(k.clone(), now);
+        }
+    });
+
+    let slots: Vec<usize> = (0..app.sessions.len())
+        .filter(|&i| {
+            let ia = app.session_id_aliases_for(i);
+            ia.iter().any(|a| a == &sid || aliases.contains(a))
+        })
+        .collect();
+    let tx = kernel_status_result_channel().0.clone();
+    let sid_bg = sid.clone();
+    let spawned = std::thread::Builder::new()
+        .name("pa-kernel-status-fetch".into())
+        .spawn(move || {
+            let (payload, error) = match fetch_kernel_status_blocking(client, &sid_bg) {
+                Ok(v) => (Some(v), None),
+                Err(e) => (None, Some(e)),
+            };
+            let _ = tx.send(KernelStatusFetchResult {
+                sid: sid_bg,
+                slots,
+                payload,
+                error,
+            });
+        })
+        .is_ok();
+    if !spawned {
+        release_kernel_status_in_flight(&sid);
+        return false;
+    }
+    true
+}
+
 fn mark_inspect_dirty_clear(app: &mut PrimeAgentApp, keys: &[String]) {
     for k in keys {
         app.vars_dirty_sids.remove(k);
@@ -2429,6 +3531,8 @@ fn apply_inspect_vars_for_slot_inner(
 }
 
 fn drain_inspect_results(app: &mut PrimeAgentApp) -> bool {
+    let mut changed = drain_kernel_status_results(app);
+
     // Drain into a local batch and release the receiver lock BEFORE merging into app state.
     let mut batch: Vec<InspectFetchResult> = Vec::new();
     if let Some((_tx, rx)) = INSPECT_RESULT_RX.get() {
@@ -2439,7 +3543,7 @@ fn drain_inspect_results(app: &mut PrimeAgentApp) -> bool {
         }
     }
     if batch.is_empty() {
-        return false;
+        return changed;
     }
 
     // Release in-flight markers and update per-session backoff for EVERY drained result
@@ -2456,7 +3560,6 @@ fn drain_inspect_results(app: &mut PrimeAgentApp) -> bool {
     let applicable = select_applicable_fetch_results(batch, |idx| {
         app.session_id_aliases_for(idx)
     });
-    let mut changed = false;
     for res in applicable {
         let Some(vars) = res.vars else { continue };
         for idx in res.slots {
@@ -2506,9 +3609,9 @@ pub(crate) fn request_namespace_fetch(app: &PrimeAgentApp, agent_idx: usize, for
             reset_inspect_backoff(a);
         }
     } else {
-        // Skip automatic inspect refreshes while the agent is actively running (kernel likely busy)
-        // or while cooling down after a recent error / `"Kernel is busy"` response.
-        if app.sessions[agent_idx].status == crate::mock::AgentStatus::Running {
+        // Skip automatic inspect refreshes ONLY while the Python kernel itself is executing/repairing
+        // (never merely because the LLM turn is thinking/streaming!) or while cooling down after an error.
+        if is_session_kernel_busy(app, agent_idx) {
             return false;
         }
         if is_inspect_in_backoff(&sid) || aliases.iter().any(|a| is_inspect_in_backoff(a)) {
@@ -2594,10 +3697,51 @@ fn ensure_inspect_fetch_poller(cx: &mut Context<PrimeAgentApp>) {
                 .timer(std::time::Duration::from_millis(1000))
                 .await;
             // `weak.update` returns Err once the owning view is dropped (window closed / app exiting).
-            // Drain ONLY; never auto-request from this timer, so idle sessions do not trigger background
-            // RPCs every second and do not redraw when nothing new arrived.
+            // Drain results; only trigger throttled `kernel.status` checks or elapsed ticks when
+            // Inspect was recently rendered AND either the Kernel Status card is open or a cell is executing.
             let alive = weak.update(async_cx, |app, cx| {
-                if drain_inspect_results(app) {
+                let mut need_notify = drain_inspect_results(app);
+                let connected = app
+                    .bridge
+                    .as_ref()
+                    .map(|b| b.current_state().is_connected())
+                    .unwrap_or(false);
+                if connected && !app.sessions.is_empty() {
+                    let recent_target = INSPECT_LAST_RENDERED.with(|r| {
+                        r.borrow().and_then(|(at, idx)| {
+                            if at.elapsed() <= std::time::Duration::from_secs(15) {
+                                Some(idx)
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                    if let Some(target_idx) = recent_target.filter(|&i| i < app.sessions.len()) {
+                        let panel_open = read_ui(|u| u.kernel_status_open);
+                        let k_opt = lookup_kernel_status(app, target_idx);
+                        let active_transition = k_opt
+                            .as_ref()
+                            .map(|k| {
+                                k.busy
+                                    || matches!(
+                                        k.state.as_str(),
+                                        "executing" | "starting" | "repairing"
+                                    )
+                            })
+                            .unwrap_or(false);
+                        if panel_open || active_transition {
+                            let _ = request_kernel_status_fetch(app, target_idx, false);
+                            if k_opt
+                                .as_ref()
+                                .map(|k| k.busy || k.state == "executing")
+                                .unwrap_or(false)
+                            {
+                                need_notify = true;
+                            }
+                        }
+                    }
+                }
+                if need_notify {
                     cx.notify();
                 }
             });
@@ -2754,6 +3898,7 @@ fn render_detail_drawer(
     let text_secondary = p.c(&p.text_secondary);
     let text_muted = p.c(&p.text_muted);
     let accent = p.c(&p.accent);
+    let warning = p.c(&p.warning);
     let error = p.c(&p.error);
 
     let detail_agent_ok = INSPECT_DETAIL_AGENT_IDX.with(|s| s.borrow().map(|i| i == target_agent_idx).unwrap_or(true));
@@ -2951,23 +4096,71 @@ fn render_detail_drawer(
 
     if let Some(err_txt) = state.eval_result.as_deref().filter(|s| s.starts_with("Error:")) {
         let bk = format!("insp:err-banner:{}", target_agent_idx);
-        body = body.child(
-            div()
-                .w_full()
-                .px_2()
-                .py_1()
-                .rounded(px(4.))
-                .bg(alpha_color(error, 0.12))
-                .border_1()
-                .border_color(alpha_color(error, 0.4))
-                .text_size(px(10.5))
-                .text_color(error)
-                .id("insp-op-error")
-                .debug_selector(|| "insp-op-error".to_string())
-                .child(crate::components::chat_interaction::selectable_text_block(
-                    err_txt, &bk, target_agent_idx, true, 10.5, 15., error, alpha_color(accent, 0.38), 500,
-                )),
-        );
+        let is_busy_err = err_txt.to_ascii_lowercase().contains("kernel is busy");
+        if is_busy_err {
+            let status_btn = small_btn(
+                "insp-op-busy-status".to_string(),
+                "Kernel status".to_string(),
+                warning,
+                alpha_color(warning, 0.14),
+                alpha_color(warning, 0.24),
+                alpha_color(warning, 0.42),
+                "Open Kernel Status Inspector and refresh live status".to_string(),
+                cx,
+                move |this, cx| {
+                    with_ui(|u| u.kernel_status_open = true);
+                    let _ = request_kernel_status_fetch(this, target_agent_idx, true);
+                    cx.notify();
+                },
+            );
+            body = body.child(
+                div()
+                    .w_full()
+                    .px_2()
+                    .py_1p5()
+                    .rounded(px(4.))
+                    .bg(alpha_color(warning, 0.12))
+                    .border_1()
+                    .border_color(alpha_color(warning, 0.4))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .id("insp-op-error")
+                    .debug_selector(|| "insp-op-error".to_string())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap_1p5()
+                            .child(icon("clock", 11., warning))
+                            .child(div().flex_1().min_w_0().child(
+                                crate::components::chat_interaction::selectable_text_block(
+                                    err_txt, &bk, target_agent_idx, true, 10.5, 15., warning, alpha_color(accent, 0.38), 500,
+                                ),
+                            )),
+                    )
+                    .child(div().flex().flex_row().items_center().gap_1().child(status_btn)),
+            );
+        } else {
+            body = body.child(
+                div()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded(px(4.))
+                    .bg(alpha_color(error, 0.12))
+                    .border_1()
+                    .border_color(alpha_color(error, 0.4))
+                    .text_size(px(10.5))
+                    .text_color(error)
+                    .id("insp-op-error")
+                    .debug_selector(|| "insp-op-error".to_string())
+                    .child(crate::components::chat_interaction::selectable_text_block(
+                        err_txt, &bk, target_agent_idx, true, 10.5, 15., error, alpha_color(accent, 0.38), 500,
+                    )),
+            );
+        }
     }
 
     // Minimal repr toggle icon button (code icon) when detail has rich content.
@@ -3234,9 +4427,79 @@ fn render_detail_drawer(
             } else {
                 if let Some(err) = detail_str(d, "error") {
                     let bk = format!("insp:derr:{}", sel_path);
-                    body = body.child(div().id("insp-detail-error").debug_selector(|| "insp-detail-error".to_string()).text_size(px(10.)).text_color(error).child(
-                        crate::components::chat_interaction::selectable_text_block(err, &bk, target_agent_idx, false, 10., 14., error, alpha_color(accent, 0.38), 500)
-                    ));
+                    if err.to_ascii_lowercase().contains("kernel is busy") {
+                        let retry_name = sel_path.clone();
+                        let retry_btn = small_btn(
+                            "insp-detail-busy-retry".to_string(),
+                            "Retry".to_string(),
+                            warning,
+                            alpha_color(warning, 0.16),
+                            alpha_color(warning, 0.26),
+                            alpha_color(warning, 0.45),
+                            "Retry inspecting this variable".to_string(),
+                            cx,
+                            move |this, cx| {
+                                request_inspect_detail_for(this, target_agent_idx, &retry_name, cx);
+                            },
+                        );
+                        let status_btn = small_btn(
+                            "insp-detail-busy-status".to_string(),
+                            "Kernel status".to_string(),
+                            text_secondary,
+                            bg_input,
+                            bg_hover,
+                            border_sub,
+                            "Open Kernel Status Inspector and check live status".to_string(),
+                            cx,
+                            move |this, cx| {
+                                with_ui(|u| u.kernel_status_open = true);
+                                let _ = request_kernel_status_fetch(this, target_agent_idx, true);
+                                cx.notify();
+                            },
+                        );
+                        body = body.child(
+                            div()
+                                .id("insp-detail-error")
+                                .debug_selector(|| "insp-detail-error".to_string())
+                                .w_full()
+                                .px_2()
+                                .py_1p5()
+                                .rounded(px(5.))
+                                .bg(alpha_color(warning, 0.12))
+                                .border_1()
+                                .border_color(alpha_color(warning, 0.42))
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_row()
+                                        .items_start()
+                                        .gap_1p5()
+                                        .child(icon("clock", 11., warning))
+                                        .child(div().flex_1().min_w_0().child(
+                                            crate::components::chat_interaction::selectable_text_block(
+                                                err, &bk, target_agent_idx, false, 10., 14., warning, alpha_color(accent, 0.38), 500,
+                                            ),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(retry_btn)
+                                        .child(status_btn),
+                                ),
+                        );
+                    } else {
+                        body = body.child(div().id("insp-detail-error").debug_selector(|| "insp-detail-error".to_string()).text_size(px(10.)).text_color(error).child(
+                            crate::components::chat_interaction::selectable_text_block(err, &bk, target_agent_idx, false, 10., 14., error, alpha_color(accent, 0.38), 500)
+                        ));
+                    }
                 } else {
                     let rv = cached_detail_rich_value(&sel_path, &type_label, &repr, d.get("children"));
                     if rv.is_structured() {
@@ -3501,11 +4764,12 @@ fn render_status_bar(
     agent_idx: usize,
     cx: &mut Context<PrimeAgentApp>,
 ) -> AnyElement {
-    let connected = app.bridge.as_ref().map(|b| b.current_state().is_connected()).unwrap_or(false);
-    let is_busy = app.sessions.get(agent_idx).map(|s| matches!(s.status, AgentStatus::Running)).unwrap_or(false);
     let in_flight = is_inspect_fetch_in_flight(app, agent_idx);
-    let dot_color = if !connected { p.c(&p.text_faint) } else if in_flight { p.c(&p.accent) } else if is_busy { p.c(&p.warning) } else { p.c(&p.success) };
-    let status_tip = if !connected { "Pending connection..." } else if in_flight { "Refreshing namespace variables..." } else if is_busy { "Python kernel busy" } else { "Python (daemon kernel)" };
+    let k_opt = lookup_kernel_status(app, agent_idx);
+    let k_disp = compute_kernel_display(app, p, agent_idx, k_opt.as_ref());
+    let dot_color = k_disp.dot_color;
+    let status_tip = k_disp.tooltip.clone();
+    let status_label = k_disp.status_bar_label.clone();
     let target_label = state.target_agent_idx
         .and_then(|i| app.sessions.get(i))
         .or_else(|| app.sessions.get(agent_idx))
@@ -3513,43 +4777,72 @@ fn render_status_bar(
         .unwrap_or_else(|| "--".to_string());
     let bg_hover = p.c(&p.bg_hover);
 
-    let mut left_group = div()
+    let status_toggle = div()
         .id("insp-status-dot-group")
+        .debug_selector(|| "insp-status-dot-group".to_string())
+        .min_w_0()
+        .px(px(4.))
+        .py(px(1.5))
+        .rounded(px(4.))
         .flex()
         .flex_row()
         .items_center()
         .gap_1p5()
-        .tooltip(tip(status_tip.to_string()))
+        .cursor_pointer()
+        .hover(move |s| s.bg(bg_hover))
+        .tooltip(tip(status_tip))
+        .on_click(cx.listener(move |this, _ev, _window, cx| {
+            let now_open = with_ui(|u| {
+                u.kernel_status_open = !u.kernel_status_open;
+                u.kernel_status_open
+            });
+            if now_open {
+                let _ = request_kernel_status_fetch(this, agent_idx, true);
+            }
+            cx.notify();
+        }))
         .child(
             div()
                 .w(px(6.))
                 .h(px(6.))
                 .rounded(px(3.))
+                .flex_shrink_0()
                 .bg(dot_color),
         )
-        .child(icon_btn(
-            "insp-refresh-btn".to_string(),
-            "refresh",
-            if in_flight { p.c(&p.accent) } else { p.c(&p.text_secondary) },
-            bg_hover,
-            20.,
-            11.,
-            if in_flight { "Refreshing variables..." } else { "Refresh variables" }.to_string(),
-            cx,
-            move |this, cx| {
-                refresh_namespace_for(this, agent_idx, cx);
-                cx.notify();
-            },
-        ));
-    if in_flight {
-        left_group = left_group.child(
+        .child(
             div()
+                .min_w_0()
+                .truncate()
                 .font_family(FONT_MONO)
                 .text_size(px(9.5))
-                .text_color(p.c(&p.accent))
-                .child("Refreshing..."),
+                .text_color(k_disp.text_color)
+                .child(status_label),
         );
-    }
+
+    let refresh_btn = icon_btn(
+        "insp-refresh-btn".to_string(),
+        "refresh",
+        if in_flight { p.c(&p.accent) } else { p.c(&p.text_secondary) },
+        bg_hover,
+        20.,
+        11.,
+        if in_flight { "Refreshing variables..." } else { "Refresh variables" }.to_string(),
+        cx,
+        move |this, cx| {
+            refresh_namespace_for(this, agent_idx, cx);
+            let _ = request_kernel_status_fetch(this, agent_idx, true);
+            cx.notify();
+        },
+    );
+
+    let left_group = div()
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(status_toggle)
+        .child(refresh_btn);
 
     div()
         .w_full()
@@ -3560,12 +4853,14 @@ fn render_status_bar(
         .flex_row()
         .items_center()
         .justify_between()
+        .gap_1()
         .border_t_1()
         .border_color(p.c(&p.border_subtle))
         .bg(p.c(&p.bg_sidebar))
         .child(left_group)
         .child(
             div()
+                .flex_shrink_0()
                 .font_family(FONT_MONO)
                 .text_size(px(9.5))
                 .text_color(p.c(&p.text_muted))
@@ -3591,10 +4886,11 @@ pub fn render_inspect_for_agent(
     if target_agent_idx >= app.sessions.len() {
         target_agent_idx = if app.sessions.is_empty() { 0 } else { agent_idx.min(app.sessions.len() - 1) };
     }
-    // Non-blocking, per-session throttled namespace auto-fetch: guarantees variables load even
-    // when the periodic bridge pump is idle and the kernel stdout exceeds 64 KiB.
+    // Non-blocking, per-session throttled namespace auto-fetch + lightweight kernel status check.
     if !app.sessions.is_empty() {
+        INSPECT_LAST_RENDERED.with(|r| *r.borrow_mut() = Some((std::time::Instant::now(), target_agent_idx)));
         let _ = request_namespace_fetch(app, target_agent_idx, false);
+        let _ = request_kernel_status_fetch(app, target_agent_idx, false);
     }
     // Locked target (state.target_agent_idx = Some(t)) never falls back to another pane/agent.
 
@@ -4206,6 +5502,183 @@ mod kernel_stress_tests {
             let latest = app.dirty_gen_for_keys(&[sid.to_string()]);
             let _ = apply_inspect_vars_for_slot_background(app, 0, sid, vec![stress_var("x", "int", "3")], latest);
             assert!(!app.vars_dirty_sids.contains(sid));
+        });
+    }
+
+    #[test]
+    fn apply_kernel_status_payload_parses_all_fields_and_clears_active_on_idle() {
+        let sid = "test-kernel-status-parse-all";
+        clear_kernel_status_for(sid);
+        assert!(lookup_kernel_status_for_sid(sid).is_none());
+
+        let payload = serde_json::json!({
+            "state": "executing",
+            "pid": 32448,
+            "busy": true,
+            "queuedCount": 2,
+            "backgroundBashCount": 3,
+            "completedExecutions": 17,
+            "activeExecution": {
+                "startedAt": 1700000000000_u64,
+                "elapsedMs": 12450,
+                "codePreview": "df.groupby('x').sum()",
+                "internal": false
+            },
+            "lastError": "Transient warning",
+            "kernelSource": "daemon",
+            "pythonVersion": "3.11.9",
+            "agentBusy": true,
+            "pythonBusy": true,
+            "activePythonToolCount": 1,
+            "activeToolCount": 1,
+            "activeSessionId": sid
+        });
+        apply_kernel_status_payload(sid, &payload);
+
+        let st = lookup_kernel_status_for_sid(sid).expect("kernel status should be stored");
+        assert_eq!(st.state, "executing");
+        assert!(st.busy);
+        assert_eq!(st.pid, Some(32448));
+        assert_eq!(st.queued_count, 2);
+        assert_eq!(st.background_bash_count, 3);
+        assert_eq!(st.completed_executions, 17);
+        assert_eq!(st.active_code_preview.as_deref(), Some("df.groupby('x').sum()"));
+        assert_eq!(st.active_elapsed_ms, Some(12450));
+        assert!(st.active_started_at.is_some());
+        assert_eq!(st.kernel_source.as_deref(), Some("daemon"));
+        assert_eq!(st.python_version.as_deref(), Some("3.11.9"));
+        assert_eq!(st.last_error.as_deref(), Some("Transient warning"));
+        assert!(st.fetched_at.is_some());
+
+        // Partial idle push event preserves known pid/pythonVersion while clearing active execution + error.
+        let idle_push = serde_json::json!({
+            "activeSessionId": sid,
+            "state": "idle",
+            "busy": false,
+            "lastError": null
+        });
+        apply_kernel_status_payload(sid, &idle_push);
+
+        let st2 = lookup_kernel_status_for_sid(sid).expect("kernel status should remain stored");
+        assert_eq!(st2.state, "idle");
+        assert!(!st2.busy);
+        assert_eq!(st2.pid, Some(32448));
+        assert_eq!(st2.python_version.as_deref(), Some("3.11.9"));
+        assert!(st2.active_code_preview.is_none());
+        assert!(st2.active_elapsed_ms.is_none());
+        assert!(st2.active_started_at.is_none());
+        assert!(st2.last_error.is_none());
+
+        clear_kernel_status_for(sid);
+        assert!(lookup_kernel_status_for_sid(sid).is_none());
+    }
+
+    #[test]
+    fn record_kernel_tool_start_ignores_non_python_tools_and_tracks_python_tools() {
+        assert!(is_python_tool_name("ipython"));
+        assert!(is_python_tool_name("IPython"));
+        assert!(is_python_tool_name(" python "));
+        assert!(is_python_tool_name("run_python"));
+        assert!(!is_python_tool_name("websearch"));
+        assert!(!is_python_tool_name("read"));
+        assert!(!is_python_tool_name("bash"));
+        assert!(!is_python_tool_name(""));
+
+        let sid = "test-kernel-tool-filter";
+        clear_kernel_status_for(sid);
+
+        record_kernel_tool_start(sid, "websearch", Some("rust gpui"));
+        record_kernel_tool_start(sid, "read", Some("src/main.rs"));
+        assert!(
+            lookup_kernel_status_for_sid(sid).is_none(),
+            "non-Python tools must not mark kernel busy or create status"
+        );
+
+        record_kernel_tool_start(sid, "ipython", Some("x = 42"));
+        let st = lookup_kernel_status_for_sid(sid).expect("ipython start must record status");
+        assert_eq!(st.state, "executing");
+        assert!(st.busy);
+        assert_eq!(st.active_code_preview.as_deref(), Some("x = 42"));
+        assert_eq!(st.active_elapsed_ms, Some(0));
+        assert!(st.active_started_at.is_some());
+
+        // Non-Python tool end must not clear busy kernel state.
+        record_kernel_tool_end(sid, "websearch");
+        assert!(lookup_kernel_status_for_sid(sid).unwrap().busy);
+
+        record_kernel_tool_end(sid, "ipython");
+        let st_done = lookup_kernel_status_for_sid(sid).unwrap();
+        assert_eq!(st_done.state, "idle");
+        assert!(!st_done.busy);
+        assert!(st_done.active_code_preview.is_none());
+        assert!(st_done.active_started_at.is_none());
+        assert!(st_done.active_elapsed_ms.is_none());
+
+        record_kernel_tool_start(sid, "python", Some("y = 99"));
+        assert!(lookup_kernel_status_for_sid(sid).unwrap().busy);
+        record_kernel_tool_end(sid, "python");
+        assert!(!lookup_kernel_status_for_sid(sid).unwrap().busy);
+
+        record_user_python_start(sid, Some("1 + 1"));
+        assert!(lookup_kernel_status_for_sid(sid).unwrap().busy);
+        record_user_python_end(sid);
+        assert!(!lookup_kernel_status_for_sid(sid).unwrap().busy);
+
+        clear_kernel_status_for(sid);
+    }
+
+    #[gpui_kit::test]
+    fn is_session_kernel_busy_returns_false_during_llm_thinking_and_true_when_executing(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+        });
+        let (app_ent, cx) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+        app_ent.update(cx, |app, _| {
+            let sid = "act-kernel-busy-llm-vs-python";
+            clear_kernel_status_for(sid);
+
+            let mut s = crate::mock::AgentSessionData::new_pending("s0", "C:/work");
+            s.status = AgentStatus::Running; // LLM thinking / streaming
+            app.sessions = vec![s];
+            app.session_id_to_index.insert(sid.to_string(), 0);
+
+            // AgentStatus::Running alone MUST NOT report kernel busy.
+            assert!(
+                !is_session_kernel_busy(app, 0),
+                "LLM thinking without active Python execution must not mark kernel busy"
+            );
+
+            // Explicitly idle kernel while AgentStatus::Running -> still false.
+            apply_kernel_status_payload(
+                sid,
+                &serde_json::json!({ "state": "idle", "busy": false }),
+            );
+            assert!(!is_session_kernel_busy(app, 0));
+
+            // Python cell starts executing -> true.
+            record_kernel_tool_start(sid, "ipython", Some("heavy_compute()"));
+            assert!(is_session_kernel_busy(app, 0));
+
+            // Python cell finishes while LLM continues thinking (AgentStatus::Running) -> false again!
+            record_kernel_tool_end(sid, "ipython");
+            assert_eq!(app.sessions[0].status, AgentStatus::Running);
+            assert!(
+                !is_session_kernel_busy(app, 0),
+                "after Python cell finishes, kernel must be idle even while LLM is still running"
+            );
+
+            // Repairing kernel state -> true.
+            apply_kernel_status_payload(
+                sid,
+                &serde_json::json!({ "state": "repairing", "busy": false }),
+            );
+            assert!(is_session_kernel_busy(app, 0));
+
+            clear_kernel_status_for(sid);
         });
     }
 }

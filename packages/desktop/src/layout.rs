@@ -1584,8 +1584,6 @@ impl PrimeAgentApp {
 
     pub fn split_focus_pane(&mut self, horizontal: bool, cx: &mut Context<Self>) {
         if !self.sessions.is_empty() {
-            let tree = self.bundle.trees[self.preset_idx].clone();
-            if count_leaves(&tree) >= 6 { return; }
             let target = self.focused_leaf_id_real();
             let focus_idx = self.focus_agent_idx.min(self.sessions.len() - 1);
             // Prefer opening another real session beside the focused one when one exists.

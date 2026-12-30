@@ -122,7 +122,7 @@ pub fn pane_header_drag_spacer(
         .debug_selector(move || key.clone())
         .flex_1()
         .h_full()
-        .min_w(px(12.))
+        .min_w(px(0.))
         .cursor(CursorStyle::OpenHand)
         .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, _w: &mut Window, cx: &mut App| {
             let mp = Point2::new(f32::from(ev.position.x), f32::from(ev.position.y));

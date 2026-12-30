@@ -254,17 +254,25 @@ pub fn submit_leaf_input(
             }
         }
     }
+    // Capture running state BEFORE submit_composer_text_for_leaf synchronously marks the session Running,
+    // so prompts sent to an idle session do not fabricate a phantom `Pending prompts [Steer 1]` local echo.
+    let was_running_before_submit = target_agent < this.sessions.len()
+        && matches!(this.sessions[target_agent].status, crate::mock::AgentStatus::Running);
     this.submit_composer_text_for_leaf(&text, leaf_id, target_agent, w, cx);
     if this.last_prompt_send_accepted {
         emitter.update(cx, |s, cx| s.set_value("", w, cx));
         crate::components::composer_history::clear_history_browse(leaf_id);
-        // If target session is running or queue/steer was active, a prompt may sit in daemon queues:
-        // refresh queue shortly after submit so the Queue / Steer panel appears immediately.
+        // If target session was already running before submit, the prompt may sit in daemon queues:
+        // show optimistic local echo immediately and refresh queue shortly after submit.
         let mode = current_delivery_mode();
-        let sid_hint = this.bridge.as_ref().and_then(|b| b.active_session_id_for_slot(target_agent).or_else(|| b.session_id_for(target_agent)));
+        let sid_hint = this
+            .bridge
+            .as_ref()
+            .and_then(|b| b.active_session_id_for_slot(target_agent).or_else(|| b.session_id_for(target_agent)))
+            .or_else(|| this.session_id_for_agent(target_agent));
         if let Some(ref sid) = sid_hint {
             crate::components::queue_panel::note_slot_session_id(target_agent, sid);
-            if target_agent < this.sessions.len() && matches!(this.sessions[target_agent].status, crate::mock::AgentStatus::Running) {
+            if was_running_before_submit && !text.trim().starts_with('/') {
                 let preview = if text.trim().is_empty() { "[Attachment]" } else { text.as_str() };
                 crate::components::queue_panel::note_local_submission(target_agent, Some(sid), preview, mode);
             }
@@ -1270,7 +1278,8 @@ pub fn render_composer(
         .child(input_row);
 
     // ---- Pending Queue / Steer prompts panel (above input row) ----
-    let queue_panel_el = crate::components::queue_panel::render_queue_panel(props.agent_idx, None, p, cx);
+    let queue_sid_hint = crate::components::queue_panel::sid_for_slot(props.agent_idx);
+    let queue_panel_el = crate::components::queue_panel::render_queue_panel(props.agent_idx, queue_sid_hint, p, cx);
 
     // ---- Slash completion menu (float above the composer card) ----
     let outer_agent_idx = props.agent_idx;

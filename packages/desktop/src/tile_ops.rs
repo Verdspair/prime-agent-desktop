@@ -13,7 +13,7 @@
 //!   drop defaults to position swap; tab merging is left to explicit Ctrl+drop on tool
 //!   slots handled by the caller.
 //! - Close only detaches the leaf view (`close_leaf_node`); it never touches agents or kernels.
-//! - Caps: soft cap 4 visible panes, hard cap 6 (`SOFT_PANE_CAP`, `HARD_PANE_CAP`).
+//! - Caps: unbounded tiled panes (`SOFT_PANE_CAP = usize::MAX`, `HARD_PANE_CAP = usize::MAX`; retained for API compatibility).
 
 use crate::state::{PaneType, TileNode};
 
@@ -655,19 +655,19 @@ mod tests {
         assert_eq!(all_leaf_ids(&t), vec!["x"]);
     }
 
-/// Soft cap for visible tiled panes (spec: `soft_cap = 4`).
-pub const SOFT_PANE_CAP: usize = 4;
-/// Hard cap for visible tiled panes (spec: `hard_cap = 6`).
-pub const HARD_PANE_CAP: usize = 6;
+/// Soft cap for visible tiled panes (unbounded; retained for API compatibility).
+pub const SOFT_PANE_CAP: usize = usize::MAX;
+/// Hard cap for visible tiled panes (unbounded; retained for API compatibility).
+pub const HARD_PANE_CAP: usize = usize::MAX;
 
-/// Returns whether adding one more pane is allowed under the hard cap.
-pub fn can_add_split(tree: &TileNode) -> bool {
-    leaf_count(tree) < HARD_PANE_CAP
+/// Returns whether adding one more pane is allowed (tiled panes are unbounded).
+pub fn can_add_split(_tree: &TileNode) -> bool {
+    true
 }
 
-/// Whether a new split would exceed the soft cap (callers may downgrade placement).
-pub fn exceeds_soft_cap(tree: &TileNode) -> bool {
-    leaf_count(tree) >= SOFT_PANE_CAP
+/// Whether a new split would exceed the soft cap (always `false`; tiled panes are unbounded).
+pub fn exceeds_soft_cap(_tree: &TileNode) -> bool {
+    false
 }
 
 /// Double-click on a divider resets ONLY that split to an equal 50/50 ratio.
@@ -870,17 +870,24 @@ impl LayoutHistory {
 
     #[test]
     fn caps_and_equalize_helpers() {
+        assert_eq!(SOFT_PANE_CAP, usize::MAX);
+        assert_eq!(HARD_PANE_CAP, usize::MAX);
         let mut t = leaf("a", 0);
         assert!(!exceeds_soft_cap(&t));
-        for i in 1..6 {
+        assert!(can_add_split(&t));
+        for i in 1..12 {
             let target = format!("a{}", i);
             let prev = all_leaf_ids(&t).last().unwrap().clone();
             split_leaf_with(&mut t, &prev, true, leaf(&target, i));
-            let _ = target;
+            let count = all_leaf_ids(&t).len();
+            if matches!(count, 6 | 8 | 12) {
+                assert!(!exceeds_soft_cap(&t), "soft cap removed at {count} leaves");
+                assert!(can_add_split(&t), "hard cap removed at {count} leaves");
+            }
         }
-        assert_eq!(all_leaf_ids(&t).len(), 6);
-        assert!(exceeds_soft_cap(&t));
-        assert!(!can_add_split(&t));
+        assert_eq!(all_leaf_ids(&t).len(), 12);
+        assert!(!exceeds_soft_cap(&t));
+        assert!(can_add_split(&t));
         assert!(equalize_split_at_path(&mut t, &[]));
         match &t {
             TileNode::Split { ratio, .. } => assert!((*ratio - 0.5).abs() < 1e-6),

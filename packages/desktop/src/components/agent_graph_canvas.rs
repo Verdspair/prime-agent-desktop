@@ -2211,6 +2211,28 @@ struct BatchPaintItem {
     cluster: bool,
 }
 
+fn batch_quad_origin(
+    canvas_origin_x: f32,
+    canvas_origin_y: f32,
+    local_x: f32,
+    local_y: f32,
+) -> Option<(f32, f32)> {
+    if !canvas_origin_x.is_finite()
+        || !canvas_origin_y.is_finite()
+        || !local_x.is_finite()
+        || !local_y.is_finite()
+    {
+        return None;
+    }
+    let x = canvas_origin_x + local_x;
+    let y = canvas_origin_y + local_y;
+    if x.is_finite() && y.is_finite() {
+        Some((x, y))
+    } else {
+        None
+    }
+}
+
 fn render_batch_nodes_layer(
     items: Vec<BatchPaintItem>,
     card_bg: Hsla,
@@ -2219,10 +2241,21 @@ fn render_batch_nodes_layer(
 ) -> AnyElement {
     canvas(
         move |_, _, _| (),
-        move |_b: Bounds<Pixels>, _, window: &mut gpui_kit::Window, _cx| {
+        move |b: Bounds<Pixels>, _, window: &mut gpui_kit::Window, _cx| {
+            let ox = f32::from(b.origin.x);
+            let oy = f32::from(b.origin.y);
+            if !ox.is_finite() || !oy.is_finite() {
+                return;
+            }
             for it in &items {
+                if !it.w.is_finite() || !it.h.is_finite() {
+                    continue;
+                }
+                let Some((qx, qy)) = batch_quad_origin(ox, oy, it.x, it.y) else {
+                    continue;
+                };
                 let bounds = Bounds {
-                    origin: point(px(it.x), px(it.y)),
+                    origin: point(px(qx), px(qy)),
                     size: size(px(it.w.max(2.0)), px(it.h.max(2.0))),
                 };
                 let bcol = if it.focused { accent_col } else { border_col };
@@ -2238,40 +2271,54 @@ fn render_batch_nodes_layer(
                 if it.cluster {
                     // Draw a subtle inner cluster header band so clusters read as group containers.
                     let band_h = (it.h * 0.25).clamp(3.0, 14.0);
-                    let bb = Bounds {
-                        origin: point(px(it.x + 2.0), px(it.y + 2.0)),
-                        size: size(px((it.w - 4.0).max(2.0)), px(band_h)),
-                    };
-                    window.paint_quad(quad(
-                        bb,
-                        Corners::all(px(2.0)),
-                        accent_col.alpha(0.25),
-                        Edges::all(px(0.0)),
-                        accent_col,
-                        BorderStyle::Solid,
-                    ));
+                    if let Some((bx, by)) = batch_quad_origin(ox, oy, it.x + 2.0, it.y + 2.0) {
+                        let bb = Bounds {
+                            origin: point(px(bx), px(by)),
+                            size: size(px((it.w - 4.0).max(2.0)), px(band_h)),
+                        };
+                        window.paint_quad(quad(
+                            bb,
+                            Corners::all(px(2.0)),
+                            accent_col.alpha(0.25),
+                            Edges::all(px(0.0)),
+                            accent_col,
+                            BorderStyle::Solid,
+                        ));
+                    }
                     continue;
                 }
                 let dot = (it.w.min(it.h) * 0.28).clamp(3.0, 9.0);
-                let db = Bounds {
-                    origin: point(px(it.x + (3.0_f32).max(dot * 0.6)), px(it.y + (3.0_f32).max(dot * 0.6))),
-                    size: size(px(dot), px(dot)),
-                };
-                window.paint_quad(quad(db, Corners::all(px(dot * 0.5)), it.status_c, Edges::all(px(0.0)), it.status_c, BorderStyle::Solid));
-                if it.w >= 44.0 {
-                    let strip_h = ((it.h - dot * 2.0 - 8.0).max(2.0)).min(8.0);
-                    let tb = Bounds {
-                        origin: point(px(it.x + 4.0), px(it.y + dot + 7.0)),
-                        size: size(px((it.w - 12.0).max(8.0)), px(strip_h)),
+                let dot_off = (3.0_f32).max(dot * 0.6);
+                if let Some((dx, dy)) = batch_quad_origin(ox, oy, it.x + dot_off, it.y + dot_off) {
+                    let db = Bounds {
+                        origin: point(px(dx), px(dy)),
+                        size: size(px(dot), px(dot)),
                     };
                     window.paint_quad(quad(
-                        tb,
-                        Corners::all(px(1.0)),
-                        border_col.alpha(0.45),
+                        db,
+                        Corners::all(px(dot * 0.5)),
+                        it.status_c,
                         Edges::all(px(0.0)),
-                        border_col,
+                        it.status_c,
                         BorderStyle::Solid,
                     ));
+                }
+                if it.w >= 44.0 {
+                    let strip_h = ((it.h - dot * 2.0 - 8.0).max(2.0)).min(8.0);
+                    if let Some((tx, ty)) = batch_quad_origin(ox, oy, it.x + 4.0, it.y + dot + 7.0) {
+                        let tb = Bounds {
+                            origin: point(px(tx), px(ty)),
+                            size: size(px((it.w - 12.0).max(8.0)), px(strip_h)),
+                        };
+                        window.paint_quad(quad(
+                            tb,
+                            Corners::all(px(1.0)),
+                            border_col.alpha(0.45),
+                            Edges::all(px(0.0)),
+                            border_col,
+                            BorderStyle::Solid,
+                        ));
+                    }
                 }
             }
         },
@@ -2844,7 +2891,7 @@ pub fn render_agent_graph_canvas(
                         h: side_px,
                         status_c,
                         focused: cl.members.contains(&focus_idx) || selected_local.map(|s| cl.members.contains(&s)).unwrap_or(false),
-                        cluster: true,
+                        cluster: count > 1,
                     });
                     // Lightweight interactive cluster badge with count label. Click zooms into the cluster
                     // and expands it into real nodes, or selects the representative if double-clicked.
@@ -3434,5 +3481,33 @@ mod tests {
         assert!(screen_to_world_point(f32::NAN, 100.0, 0.0, 0.0, 0.0, 0.0, 1.0).is_none());
         let rect = world_viewport_rect(f32::NAN, 0.0, 800.0, 600.0, 0.0);
         assert!(rect.x.is_finite() && rect.y.is_finite() && rect.w.is_finite() && rect.h.is_finite());
+    }
+
+    #[test]
+    fn test_batch_quad_origin_offsets_and_guards_non_finite() {
+        assert_eq!(
+            batch_quad_origin(920.0, 72.0, 15.0, 28.0),
+            Some((935.0, 100.0))
+        );
+        assert_eq!(batch_quad_origin(f32::NAN, 72.0, 15.0, 28.0), None);
+        assert_eq!(batch_quad_origin(920.0, f32::INFINITY, 15.0, 28.0), None);
+        assert_eq!(batch_quad_origin(920.0, 72.0, f32::NEG_INFINITY, 28.0), None);
+        assert_eq!(batch_quad_origin(920.0, 72.0, 15.0, f32::NAN), None);
+        assert_eq!(batch_quad_origin(f32::MAX, 0.0, f32::MAX, 0.0), None);
+    }
+
+    #[test]
+    fn test_six_disconnected_sessions_fit_compactly_in_side_pane() {
+        let parents = vec![None; 6];
+        let positions = compute_layout(&parents);
+        assert_eq!(positions.len(), 6);
+        let min_x = positions.iter().map(|p| p.0).fold(f32::MAX, f32::min);
+        let max_x = positions.iter().map(|p| p.0 + NODE_W).fold(f32::MIN, f32::max);
+        let width = max_x - min_x;
+        assert!(width <= 700.0, "expected compact width <= 700, got {}", width);
+
+        let (pan_x, pan_y, zoom) = compute_fit(&positions, 420.0, 650.0);
+        assert!(pan_x.is_finite() && pan_y.is_finite() && zoom.is_finite());
+        assert!(zoom >= 0.45, "expected readable zoom >= 0.45 for 6 sessions in 420x650 pane, got {}", zoom);
     }
 }

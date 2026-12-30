@@ -24,7 +24,7 @@ Commands execute through the same desktop command registry and `layout_history` 
 
 ## Rules
 
-- Call `gui.list_panes()` before splitting or closing panes; do not create pane spam (soft cap 4, hard cap 6).
+- Call `gui.list_panes()` before splitting or closing panes; tiled pane count is unbounded, so match the layout to the user's screen and task without unnecessary pane spam.
 - Prefer `gui.focus_agent` over opening a new pane when the agent is already visible.
 - `gui.show_card` takes a declarative JSON card (title + body items such as `metric`, `text`, `markdown`, `progress`, `table`, `button`). Never pass raw code to execute in the GUI process.
 - If a call raises `GuiError` with `code == "method_not_found"`, the running `gui-host` has not enabled the `gui.command` bridge handler yet. Tell the user instead of retrying in a loop.

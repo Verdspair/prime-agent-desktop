@@ -28,6 +28,11 @@ thread_local! {
     static OPEN_MENU_FOR_LEAF: RefCell<Option<String>> = RefCell::new(None);
 }
 
+/// Close any open tool link badge menu.
+pub fn close_open_menu() {
+    OPEN_MENU_FOR_LEAF.with(|o| *o.borrow_mut() = None);
+}
+
 pub fn current_link_mode(leaf_id: &str) -> ToolLinkMode {
     LINK_MODES.with(|m| m.borrow().get(leaf_id).cloned()).unwrap_or(ToolLinkMode::FollowFocus)
 }
@@ -105,12 +110,18 @@ pub fn render_tool_link_badge(
     let hover_bg = p.c(&p.bg_hover);
     let leaf_c = tool_leaf_id.to_string();
     let menu_pos = LAST_BADGE_POS.with(|m| {
-        m.borrow().get(tool_leaf_id).copied().map(|(x, y)| (x, y + 24.0)).unwrap_or((40.0, 80.0))
+        m.borrow()
+            .get(tool_leaf_id)
+            .copied()
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .map(|(x, y)| (x.max(4.0), (y + 24.0).max(4.0)))
+            .unwrap_or((40.0, 80.0))
     });
     let badge = div()
         .id(SharedString::from(format!("link-badge-{}", tool_leaf_id)))
         .cursor_pointer()
         .h(px(22.))
+        .min_w(px(36.))
         .max_w(px(92.))
         .px_1p5()
         .rounded(px(4.))
@@ -118,10 +129,12 @@ pub fn render_tool_link_badge(
         .border_1().border_color(if is_open || !matches!(mode, ToolLinkMode::FollowFocus) { p.c(&p.accent).alpha(0.45) } else { p.c(&p.border_subtle).alpha(0.4) })
         .hover(move |s| s.bg(hover_bg))
         .flex().flex_row().items_center().gap_1()
-        .flex_shrink_0().min_w_0()
+        .flex_shrink(1.0)
+        .overflow_hidden()
         .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Link target for this tool pane (choose which conversation/agent it follows)").build(w, cx))
         .on_mouse_down(gpui_kit::MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
         .on_click(cx.listener(move |_this, _ev, _w, cx| {
+            crate::components::pane_frame::close_tab_menu();
             OPEN_MENU_FOR_LEAF.with(|o| {
                 let mut b = o.borrow_mut();
                 *b = if b.as_deref() == Some(&leaf_c) { None } else { Some(leaf_c.clone()) };
@@ -132,12 +145,35 @@ pub fn render_tool_link_badge(
         .child(icon(icon_name, 11., fg_col))
         .child(
             div().text_size(px(10.)).font_family("Maple Mono NF CN").text_color(fg_col)
+                .flex_shrink(1.0)
                 .whitespace_nowrap().truncate().min_w_0()
                 .child(label_final)
         )
         .child(icon("chevron-down", 9., p.c(&p.text_muted)));
 
-    if !is_open { return badge.into_any_element(); }
+    let anchor_leaf = tool_leaf_id.to_string();
+    let badge_wrap = div()
+        .relative()
+        .flex()
+        .flex_row()
+        .items_center()
+        .min_w(px(36.))
+        .max_w(px(92.))
+        .flex_shrink(1.0)
+        .child(
+            div().absolute().left(px(0.)).top(px(0.)).w(px(1.)).h(px(1.))
+                .child(gpui_kit::canvas(
+                    |b: gpui_kit::Bounds<gpui_kit::Pixels>, _w, _cx| (f32::from(b.origin.x), f32::from(b.origin.y)),
+                    move |_, (bx, by), _w, _cx| {
+                        if bx.is_finite() && by.is_finite() {
+                            LAST_BADGE_POS.with(|m| { m.borrow_mut().insert(anchor_leaf, (bx, by)); });
+                        }
+                    },
+                ).w_full().h_full())
+        )
+        .child(badge);
+
+    if !is_open { return badge_wrap.into_any_element(); }
 
     // Menu: Follow focus | Link to specific conversation pane | Pin to specific agent
     let mut menu = div()
@@ -215,26 +251,19 @@ pub fn render_tool_link_badge(
         ));
     }
 
-    let anchor_leaf = tool_leaf_id.to_string();
     let overlay = div()
         .w(px(0.)).h(px(0.))
         .child(
             div().absolute().left(px(menu_pos.0)).top(px(menu_pos.1)).child(menu)
         );
-    let badge_wrap = div()
-        .relative()
-        .flex_shrink_0()
-        .child(
-            div().absolute().left(px(0.)).top(px(0.)).w(px(1.)).h(px(1.))
-                .child(gpui_kit::canvas(
-                    |b: gpui_kit::Bounds<gpui_kit::Pixels>, _w, _cx| (f32::from(b.origin.x), f32::from(b.origin.y)),
-                    |_, (bx, by), _w, _cx| {
-                        LAST_BADGE_POS.with(|m| { m.borrow_mut().insert(anchor_leaf, (bx, by)); });
-                    },
-                ).w_full().h_full())
-        )
-        .child(badge);
-    div().flex_shrink_0().child(badge_wrap)
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .min_w(px(36.))
+        .max_w(px(92.))
+        .flex_shrink(1.0)
+        .child(badge_wrap)
         .child(gpui_kit::deferred(overlay).with_priority(35))
         .into_any_element()
 }
