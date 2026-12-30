@@ -578,8 +578,8 @@ fn qa_ctrl_alt_z_restores_exact_pre_close_layout_not_preset_reset(cx: &mut TestA
     assert_ne!(closed_tree, before_tree, "close_leaf removed a leaf");
     assert!(!app.read_with(wcx, |a, _| format!("{:?}", &a.bundle.trees[a.preset_idx])).contains("custom-right-top"), "closed leaf gone from tree");
 
-    // Simulate Ctrl+Alt+Z to trigger UndoCloseGlobal.
-    wcx.simulate_keystrokes("ctrl-alt-z");
+    // Simulate Cmd/Ctrl+Alt+Z to trigger UndoCloseGlobal.
+    wcx.simulate_keystrokes("secondary-alt-z");
     redraw(wcx);
     let restored_tree = app.read_with(wcx, |a, _| format!("{:?}", a.bundle.trees[a.preset_idx]));
     assert_eq!(restored_tree, before_tree, "Ctrl+Alt+Z restored exact pre-close layout tree (with 0.31/0.44 ratios) rather than resetting preset");
@@ -593,23 +593,23 @@ fn qa_ctrl_n_new_session_ctrl_f_chat_search_ctrl_shift_f_sidebar_search_no_confl
     let daemon = FakePipeDaemon::start();
     app.update(wcx, |a, _| { daemon.attach(a); });
 
-    // Ctrl+F opens chat search (not sidebar search).
-    wcx.simulate_keystrokes("ctrl-f");
+    // Cmd/Ctrl+F opens chat search (not sidebar search).
+    wcx.simulate_keystrokes("secondary-f");
     redraw(wcx);
-    assert!(crate::components::chat_search::chat_search_is_open("conv-main"), "Ctrl+F opens chat search on conversation leaf");
-    assert!(!crate::components::sidebar::sidebar_filter_open_for_test(), "Ctrl+F did NOT open sidebar search filter");
+    assert!(crate::components::chat_search::chat_search_is_open("conv-main"), "Cmd/Ctrl+F opens chat search on conversation leaf");
+    assert!(!crate::components::sidebar::sidebar_filter_open_for_test(), "Cmd/Ctrl+F did NOT open sidebar search filter");
 
-    // Ctrl+Shift+F opens sidebar search and does not create a session.
-    wcx.simulate_keystrokes("ctrl-shift-f");
+    // Cmd/Ctrl+Shift+F opens sidebar search and does not create a session.
+    wcx.simulate_keystrokes("secondary-shift-f");
     redraw(wcx);
-    assert!(crate::components::sidebar::sidebar_filter_open_for_test(), "Ctrl+Shift+F opens sidebar search filter");
+    assert!(crate::components::sidebar::sidebar_filter_open_for_test(), "Cmd/Ctrl+Shift+F opens sidebar search filter");
     assert_eq!(daemon.by_method("session.new").len(), 0, "search shortcuts never trigger new session");
 
-    // Ctrl+N while sidebar filter is open vs after closing overlay: Ctrl+N must request a real new session.
-    // Blur sidebar filter by focusing root so overlay guard doesn't block Ctrl+N (any_overlay_open? sidebar filter is not overlay).
+    // Cmd/Ctrl+N while sidebar filter is open vs after closing overlay: must request a real new session.
+    // Blur sidebar filter by focusing root so overlay guard doesn't block it.
     wcx.simulate_keystrokes("escape");
     redraw(wcx);
-    wcx.simulate_keystrokes("ctrl-n");
+    wcx.simulate_keystrokes("secondary-n");
     redraw(wcx);
     assert!(daemon.pump_until(&app, wcx, |wcx: &mut gpui_kit::VisualTestContext| !daemon.by_method("session.new").is_empty() || !app.read_with(wcx, |a, _| a.pending_workspaces.items.is_empty())), "Ctrl+N requested a new session (session.new RPC or pending workspace placeholder)");
     assert!(daemon.by_method("session.new").len() >= 1 || !app.read_with(wcx, |a, _| a.pending_workspaces.items.is_empty()), "Ctrl+N triggered session.new request");

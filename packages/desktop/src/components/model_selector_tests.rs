@@ -209,7 +209,7 @@ fn e2e_search_query_global_across_providers(cx: &mut TestAppContext) {
     assert!(ids.iter().any(|id| id.starts_with("openai/")), "matches come from openai even though left filter was anthropic: {:?}", ids);
 
     // Also verify entering text via InputState set_value triggers live filter (simulate_input path).
-    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_keystrokes("secondary-a");
     cx.run_until_parked();
     cx.simulate_input("deepseek");
     cx.run_until_parked();

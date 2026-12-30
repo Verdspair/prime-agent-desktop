@@ -295,8 +295,8 @@ fn virtualized_real_window_wheel_bottom_and_search_jump(cx: &mut TestAppContext)
     assert!(crate::components::pane_local_state::scroll_follow_bottom(leaf), "follow bottom restored after Bottom click");
     assert!(!cx_has_debug_bounds(wcx, "jump-bottom-virt-e2e-leaf"), "Bottom button hidden again");
 
-    // Ctrl+F search for a block near the very start (index 3) -> must jump scroll offset up near top and instantiate it.
-    wcx.simulate_keystrokes("ctrl-f");
+    // Cmd/Ctrl+F search for a block near the very start (index 3) -> must jump scroll offset up near top and instantiate it.
+    wcx.simulate_keystrokes("secondary-f");
     wcx.run_until_parked();
     redraw(wcx);
     wcx.simulate_input("message number 3 with");

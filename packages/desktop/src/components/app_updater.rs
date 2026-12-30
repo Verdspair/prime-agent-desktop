@@ -751,6 +751,7 @@ fn updater_prefs_path() -> PathBuf {
 }
 
 fn updater_prefs_read_candidates() -> Vec<PathBuf> {
+    #[allow(unused_mut)]
     let mut candidates = vec![updater_prefs_path()];
     #[cfg(windows)]
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {

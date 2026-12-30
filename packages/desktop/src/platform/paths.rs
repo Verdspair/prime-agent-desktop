@@ -61,19 +61,32 @@ fn is_posix_abs(p: &str) -> bool {
 fn join_os(base: &Path, parts: &[&str], os: TargetOs) -> PathBuf {
     match os {
         TargetOs::Windows => {
-            let mut p = base.to_path_buf();
+            let mut s = base.to_string_lossy().replace('/', "\\");
             for part in parts {
-                p.push(part);
+                let cleaned = part.replace('/', "\\");
+                let trimmed = cleaned.trim_start_matches('\\');
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !s.is_empty() && !s.ends_with('\\') {
+                    s.push('\\');
+                }
+                s.push_str(trimmed);
             }
-            p
+            PathBuf::from(s)
         }
         TargetOs::MacOs | TargetOs::Linux => {
             let mut s = base.to_string_lossy().replace('\\', "/");
             for part in parts {
-                if !s.ends_with('/') {
+                let cleaned = part.replace('\\', "/");
+                let trimmed = cleaned.trim_start_matches('/');
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if !s.is_empty() && !s.ends_with('/') {
                     s.push('/');
                 }
-                s.push_str(part.trim_start_matches('/'));
+                s.push_str(trimmed);
             }
             PathBuf::from(s)
         }

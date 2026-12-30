@@ -154,11 +154,16 @@ fn merge_inactive_saved_sessions(
     out
 }
 
+fn is_windows_drive_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'/')
+}
+
 fn norm_path_key(path: &str) -> String {
     let trimmed = path.trim().replace('\\', "/");
     let stripped = trimmed.strip_prefix("//?/").unwrap_or(&trimmed);
     let clean = stripped.trim_end_matches('/');
-    if cfg!(windows) {
+    if cfg!(windows) || is_windows_drive_path(clean) {
         clean.to_lowercase()
     } else {
         clean.to_string()

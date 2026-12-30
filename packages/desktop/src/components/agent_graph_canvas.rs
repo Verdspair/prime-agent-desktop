@@ -808,10 +808,15 @@ fn normalize_workspace_key(path: &str) -> String {
     path_key_of(path).trim_end_matches('/').to_string()
 }
 
+fn is_windows_drive_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'/')
+}
+
 fn path_key_of(path: &str) -> String {
     let trimmed = path.trim().replace('\\', "/");
     let stripped = trimmed.strip_prefix("//?/").unwrap_or(&trimmed);
-    if cfg!(windows) {
+    if cfg!(windows) || is_windows_drive_path(stripped) {
         stripped.to_lowercase()
     } else {
         stripped.to_string()
@@ -2992,6 +2997,17 @@ mod tests {
             normalize_workspace_key(r"C:\Dev\prime-agent-desktop\"),
             normalize_workspace_key("c:/dev/prime-agent-desktop")
         );
+        #[cfg(not(windows))]
+        {
+            assert_eq!(
+                normalize_workspace_key("/Users/Alice/Dev/App/"),
+                "/Users/Alice/Dev/App"
+            );
+            assert_ne!(
+                normalize_workspace_key("/home/alice/Proj"),
+                normalize_workspace_key("/home/alice/proj")
+            );
+        }
     }
 
     #[test]
