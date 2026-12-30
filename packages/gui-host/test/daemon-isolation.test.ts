@@ -105,16 +105,26 @@ test("prepareDesktopAgentHome seeds config templates but never copies sessions",
 	}
 });
 
-test("filterSessionsForDesktopAgentDir filters by sessions root, keepKeys, and active no-file runtimes", () => {
+test("filterSessionsForDesktopAgentDir keeps desktop sessions and subagent session-artifacts, blocks host and config paths", () => {
 	const agentDir = join(tmpdir(), "pa-filter-desktop-agent");
 	const hostFile = join(homedir(), ".prime", "agent", "sessions", "--user--", "host.jsonl");
+	const hostSubagentFile = join(homedir(), ".prime", "agent", "session-artifacts", "root-host", "sub-1111", "child.jsonl");
 	const inFile1 = join(agentDir, "sessions", "--work--", "s1.jsonl");
 	const inFile2 = join(agentDir, "sessions", "--other--", "s2.jsonl");
+	const subagentFile = join(agentDir, "session-artifacts", "root-1", "sub-2c2b36ff", "child-1.jsonl");
+	const nestedSubagentFile = join(agentDir, "session-artifacts", "root-1", "sub-2c2b36ff", "sub-depth2", "child-2.jsonl");
+	const siblingTrapFile = join(agentDir, "session-artifacts2", "root-1", "sub-fake", "evil.jsonl");
+	const configFile = join(agentDir, "settings.json");
 	const items = [
 		{ id: "host-1", sessionFile: hostFile, path: hostFile, isActive: false },
 		{ id: "host-active-not-kept", sessionFile: hostFile, isActive: true, activeSessionId: "act-host" },
+		{ id: "host-subagent", sessionFile: hostSubagentFile, runtimeKind: "subagent", isActive: true },
 		{ id: "iso-1", sessionFile: inFile1 },
 		{ id: "iso-2", path: inFile2 },
+		{ id: "iso-sub-1", sessionFile: subagentFile, runtimeKind: "subagent", parentActiveSessionId: "act-root" },
+		{ id: "iso-sub-2", sessionFile: nestedSubagentFile, runtimeKind: "subagent", rlmDepth: 2 },
+		{ id: "sibling-trap", sessionFile: siblingTrapFile },
+		{ id: "config-file", sessionFile: configFile },
 		{ id: "runtime-only", activeSessionId: "act-runtime" },
 		{ id: "no-file-inactive" },
 		{ id: "kept-host", sessionFile: hostFile },
@@ -122,10 +132,11 @@ test("filterSessionsForDesktopAgentDir filters by sessions root, keepKeys, and a
 	const keep = new Set(["kept-host"]);
 	const filtered = filterSessionsForDesktopAgentDir(items, agentDir, keep);
 	const ids = filtered.map((i) => i.id);
-	// Entries with no sessionFile never reference host session files on disk and are kept.
-	assert.deepEqual(ids, ["iso-1", "iso-2", "runtime-only", "no-file-inactive", "kept-host"]);
+	// Desktop sessions + desktop session-artifacts subagents + no-file runtimes + keepKeys are kept;
+	// host sessions, host subagents, sibling prefix traps, and config files are dropped.
+	assert.deepEqual(ids, ["iso-1", "iso-2", "iso-sub-1", "iso-sub-2", "runtime-only", "no-file-inactive", "kept-host"]);
 	// Non-mutation and non-empty agentDir guard
-	assert.equal(items.length, 7);
+	assert.equal(items.length, 12);
 	assert.equal(filterSessionsForDesktopAgentDir(items, ""), items);
 });
 
@@ -138,7 +149,9 @@ test("DaemonBridge.savedSessions / sessionsList use only the current socket in a
 	writeFileSync(process.env.PA_DESKTOP_PREFS_PATH, JSON.stringify({ sessionFilterScope: "active_daemon" }));
 
 	const hostFile = join(homedir(), ".prime", "agent", "sessions", "--user--", "host.jsonl");
+	const hostSubFile = join(homedir(), ".prime", "agent", "session-artifacts", "host-1", "sub-host", "child.jsonl");
 	const isoFile = join(agentDir, "sessions", "--work--", "iso.jsonl");
+	const isoSubFile = join(agentDir, "session-artifacts", "iso-1", "sub-abc12345", "child-iso.jsonl");
 	const fakeWork = join(agentDir, "work");
 	const requests: any[] = [];
 	const fakeClient = {
@@ -167,7 +180,9 @@ test("DaemonBridge.savedSessions / sessionsList use only the current socket in a
 					data: {
 						sessions: [
 							{ id: "iso-1", sessionId: "iso-1", activeSessionId: "act-iso", sessionFile: isoFile, cwd: fakeWork },
+							{ id: "iso-sub", sessionId: "child-iso", activeSessionId: "act-iso-sub", parentActiveSessionId: "act-iso", runtimeKind: "subagent", rlmDepth: 1, rlmChildId: "sub-abc12345", sessionName: "researcher", sessionFile: isoSubFile, cwd: fakeWork },
 							{ id: "host-active", sessionId: "host-active", activeSessionId: "act-host", sessionFile: hostFile, cwd: fakeWork },
+							{ id: "host-sub", sessionId: "child-host", activeSessionId: "act-host-sub", runtimeKind: "subagent", sessionFile: hostSubFile, cwd: fakeWork },
 						],
 					},
 				};
@@ -194,8 +209,10 @@ test("DaemonBridge.savedSessions / sessionsList use only the current socket in a
 		assert.equal(listReq.sessionDir, join(agentDir, "sessions"));
 
 		const activeList: any = await bridge.handleRequest("sessions.list", {});
-		// Host active session is not in keepKeys (not opened in GUI sessions map), so it is filtered out.
-		assert.deepEqual(activeList.sessions.map((s: any) => s.id), ["iso-1"]);
+		// Desktop root + desktop subagent under session-artifacts are kept; host sessions & host subagents are filtered out.
+		assert.deepEqual(activeList.sessions.map((s: any) => s.id), ["iso-1", "iso-sub"]);
+		assert.equal(activeList.sessions[1].rlmChildId, "sub-abc12345");
+		assert.equal(activeList.sessions[1].parentActiveSessionId, "act-iso");
 	} finally {
 		restoreEnv();
 		delete process.env.PA_DESKTOP_PREFS_PATH;

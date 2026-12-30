@@ -1136,6 +1136,7 @@ export class DaemonBridge {
 		return {
 			activeSessionId: this.primary?.activeSessionId,
 			sessions: visible.map((s) => ({
+				...s,
 				id: s.id,
 				sessionId: s.sessionId,
 				activeSessionId: s.activeSessionId,

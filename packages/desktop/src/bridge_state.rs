@@ -554,6 +554,9 @@ fn run_connection_loop(ctrl: &Arc<BridgeController>, children: &Arc<Mutex<Vec<Ch
                         }
                         log_bridge(&format!("daemon.connect ok, activeSessionId={:?}", active_sid));
 
+                        // Subscribe to daemon roster updates so newly spawned/completed subagents appear immediately.
+                        let _ = client.send_request("daemon.roster", json!({ "action": "subscribe" }));
+
                         // Fetch sessions.list and create a session if the daemon has none yet.
                         let list_res = client.call_blocking("sessions.list", json!({}), Duration::from_secs(20));
                         let list_empty = match &list_res {
@@ -4183,22 +4186,31 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
         new_sessions.push(s);
     }
 
-    // Resolve parent_idx by parentActiveSessionId / parentSessionId (check item metadata).
+    // Resolve parent_idx by parentActiveSessionId / parentSessionId / parentSessionPath.
     for (idx, item) in arr.iter().enumerate() {
         if idx >= new_sessions.len() { break; }
-        let psid = item.get("parentActiveSessionId").and_then(Value::as_str)
-            .or_else(|| item.get("parentSessionId").and_then(Value::as_str));
-        if let Some(ps) = psid {
-            if let Some(&pi) = sid_to_idx.get(ps) {
+        let parent_keys: Vec<&str> = ["parentActiveSessionId", "parentSessionId", "parentSessionPath"]
+            .into_iter()
+            .filter_map(|k| item.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+            .collect();
+        if !parent_keys.is_empty() {
+            let resolved_parent = parent_keys
+                .iter()
+                .find_map(|pk| sid_to_idx.get(*pk).copied())
+                .or_else(|| {
+                    parent_keys.iter().find_map(|pk| {
+                        arr.iter().position(|other| {
+                            ["activeSessionId", "sessionId", "sessionFile"]
+                                .into_iter()
+                                .filter_map(|ok| other.get(ok).and_then(Value::as_str))
+                                .any(|v| crate::components::subagent_runtime::session_keys_equal(v, pk))
+                        })
+                    })
+                })
+                .filter(|&p| p < new_sessions.len() && p != idx);
+            if let Some(pi) = resolved_parent {
                 new_sessions[idx].parent_idx = Some(pi);
                 new_sessions[idx].role = AgentRole::Child;
-            } else {
-                // Match by sessionId of another item (in case parentActiveSessionId missing)
-                let parent_idx = arr.iter().position(|other| other.get("sessionId").and_then(Value::as_str) == Some(ps));
-                if let Some(pi) = parent_idx.filter(|&p| p < new_sessions.len()) {
-                    new_sessions[idx].parent_idx = Some(pi);
-                    new_sessions[idx].role = AgentRole::Child;
-                }
             }
         } else {
             new_sessions[idx].parent_idx = None;

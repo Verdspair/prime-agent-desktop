@@ -347,7 +347,8 @@ function isKeptByKeys(
 
 /**
  * Pure display-layer filter for desktop isolation.
- * Drops entries whose session file lives outside <desktopAgentDir>/sessions unless the entry
+ * Drops entries whose session file lives outside <desktopAgentDir>/sessions or
+ * <desktopAgentDir>/session-artifacts (where RLM subagent transcripts persist) unless the entry
  * belongs to a currently open GUI session listed in keepKeys. Keeps active runtime sessions
  * that have no session file. Never touches files on disk and never mutates the input array.
  */
@@ -357,7 +358,9 @@ export function filterSessionsForDesktopAgentDir<T>(
 	keepKeys?: Set<string>,
 ): T[] {
 	if (!desktopAgentDir || !desktopAgentDir.trim() || !Array.isArray(items)) return items;
-	const sessionsRoot = join(resolve(desktopAgentDir), "sessions");
+	const resolvedAgentDir = resolve(desktopAgentDir);
+	const sessionsRoot = join(resolvedAgentDir, "sessions");
+	const artifactsRoot = join(resolvedAgentDir, "session-artifacts");
 
 	return items.filter((raw) => {
 		if (!raw || typeof raw !== "object") return false;
@@ -365,6 +368,6 @@ export function filterSessionsForDesktopAgentDir<T>(
 		const file = itemFile(item);
 		if (keepKeys && isKeptByKeys(item, file, keepKeys)) return true;
 		if (!file) return true;
-		return isPathInside(file, sessionsRoot);
+		return isPathInside(file, sessionsRoot) || isPathInside(file, artifactsRoot);
 	});
 }
