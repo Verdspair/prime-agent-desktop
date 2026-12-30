@@ -842,6 +842,10 @@ export class DaemonBridge {
 			) as SessionSummary;
 		};
 
+		const isFailed = (s: SessionSummary): boolean => s.workerState === "failed" || s.statusLabel === "failed";
+		const isReady = (s: SessionSummary): boolean =>
+			!isFailed(s) && s.workerState !== "recovering" && s.statusLabel !== "recovering";
+
 		let summary: SessionSummary | undefined;
 		let targetActiveSessionId = activeSessionId;
 		if (sessionPath) {
@@ -857,7 +861,7 @@ export class DaemonBridge {
 						)
 					: undefined) ??
 				active.find((s) => s.sessionFile && canonicalPath(s.sessionFile) === canon && s.activeSessionId);
-			if (summary?.activeSessionId) {
+			if (summary?.activeSessionId && !isFailed(summary)) {
 				targetActiveSessionId = summary.activeSessionId;
 			} else {
 				const created = await reopenSessionPath(sessionPath);
@@ -872,43 +876,48 @@ export class DaemonBridge {
 					s.sessionId === targetActiveSessionId ||
 					s.id === targetActiveSessionId,
 			);
-			if (summary?.activeSessionId) {
+			if (summary?.activeSessionId && !isFailed(summary)) {
 				targetActiveSessionId = summary.activeSessionId;
-			} else if (
-				this.lastPrimarySessionPath &&
-				this.lastPrimarySocketKey === currentSocketKey &&
-				this.lastPrimaryActiveSessionId === targetActiveSessionId
-			) {
-				const created = await reopenSessionPath(this.lastPrimarySessionPath);
-				summary = created;
-				targetActiveSessionId = created.activeSessionId;
+			} else {
+				const fallbackPath =
+					summary?.sessionFile ??
+					(this.lastPrimarySocketKey === currentSocketKey &&
+					this.lastPrimaryActiveSessionId === targetActiveSessionId
+						? this.lastPrimarySessionPath
+						: undefined);
+				if (fallbackPath) {
+					const created = await reopenSessionPath(fallbackPath);
+					summary = created;
+					targetActiveSessionId = created.activeSessionId;
+				}
 			}
 		} else {
 			const active = await this.listActiveSummaries(client);
-			const isReady = (s: SessionSummary): boolean =>
-				s.workerState !== "recovering" && s.statusLabel !== "recovering";
 			const canonCwd = canonicalPath(cwd);
 			const sameCwd = (s: SessionSummary): boolean =>
 				Boolean(s.cwd && (s.cwd === cwd || canonicalPath(s.cwd) === canonCwd));
 			const rememberedPath =
 				this.lastPrimarySocketKey === currentSocketKey ? this.lastPrimarySessionPath : undefined;
 			const rememberedCanon = rememberedPath ? canonicalPath(rememberedPath) : undefined;
+			const rememberedMatch = rememberedCanon
+				? active.find(
+						(s) =>
+							s.runtimeKind !== "subagent" &&
+							s.sessionFile &&
+							canonicalPath(s.sessionFile) === rememberedCanon &&
+							s.activeSessionId,
+					)
+				: undefined;
 			summary =
-				(rememberedCanon
-					? active.find(
-							(s) =>
-								s.runtimeKind !== "subagent" &&
-								s.sessionFile &&
-								canonicalPath(s.sessionFile) === rememberedCanon &&
-								s.activeSessionId,
-						)
-					: undefined) ??
+				(rememberedMatch && isReady(rememberedMatch) ? rememberedMatch : undefined) ??
 				active.find((s) => sameCwd(s) && s.runtimeKind !== "subagent" && isReady(s)) ??
-				active.find((s) => sameCwd(s) && s.runtimeKind !== "subagent") ??
-				active.find((s) => s.runtimeKind !== "subagent" && isReady(s)) ??
-				active.find((s) => s.runtimeKind !== "subagent");
+				active.find((s) => s.runtimeKind !== "subagent" && isReady(s));
 			if (summary?.activeSessionId) {
 				targetActiveSessionId = summary.activeSessionId;
+			} else if (rememberedPath) {
+				const created = await reopenSessionPath(rememberedPath);
+				summary = created;
+				targetActiveSessionId = created.activeSessionId;
 			} else {
 				const createAgentDir = this.resolveSessionCreateAgentDir();
 				const created = unwrapDaemonData(
@@ -2063,7 +2072,8 @@ export class DaemonBridge {
 			}
 			return { state: await entry.connection.getState(), activeSessionId: targetActiveId, attached: true };
 		}
-		const summaryActiveId = summary?.activeSessionId;
+		const summaryFailed = Boolean(summary && (summary.workerState === "failed" || summary.statusLabel === "failed"));
+		const summaryActiveId = summaryFailed && resolvedSessionPath ? undefined : summary?.activeSessionId;
 		if (
 			summaryActiveId &&
 			this.primary &&
@@ -2078,7 +2088,9 @@ export class DaemonBridge {
 			};
 		}
 		// Open in a separate attached connection so other sessions stay alive.
-		let targetActiveId = summary?.activeSessionId;
+		// If the matched worker is failed and we have a sessionPath, fall through to `create`
+		// so the supervisor gets fresh launchEnv and reclaims/restarts the dead worker.
+		let targetActiveId = summaryActiveId;
 		if (!targetActiveId) {
 			const createAgentDir = this.resolveSessionCreateAgentDir();
 			summary = unwrapDaemonData(

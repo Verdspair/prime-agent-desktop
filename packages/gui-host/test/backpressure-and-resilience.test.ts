@@ -1123,3 +1123,84 @@ test("GuiHostServer end-to-end handles RPC requests promptly under streaming too
 		await server.stop();
 	}
 });
+
+test("DaemonBridge.connect and sessionOpen never attach to failed workers, creating or reopening with fresh launchEnv", async () => {
+	const sentCommands: any[] = [];
+	const attachedIds: string[] = [];
+	const currentSessions: any[] = [
+		{
+			id: "act-failed",
+			activeSessionId: "act-failed",
+			sessionId: "sess-failed",
+			sessionFile: "/tmp/failed-session.jsonl",
+			cwd: "/tmp/proj",
+			runtimeKind: "top-level",
+			workerState: "failed",
+			statusLabel: "failed",
+		},
+	];
+	const fakeClient = {
+		isConnected: true,
+		connect: async () => {},
+		close: () => {},
+		request: async (cmd: any) => {
+			sentCommands.push(cmd);
+			if (cmd.type === "list") {
+				return { success: true, data: { sessions: currentSessions } };
+			}
+			if (cmd.type === "create") {
+				const newId = cmd.sessionPath ? "act-reopened" : "act-fresh";
+				return {
+					success: true,
+					data: {
+						id: newId,
+						activeSessionId: newId,
+						sessionId: cmd.sessionPath ? "sess-failed" : "sess-fresh",
+						sessionFile: cmd.sessionPath ?? "/tmp/fresh-session.jsonl",
+						cwd: cmd.config?.cwd ?? "/tmp/proj",
+						runtimeKind: "top-level",
+						workerState: "running",
+					},
+				};
+			}
+			return { success: true, data: {} };
+		},
+		waitForHello: async () => ({}),
+		onClose: () => () => {},
+	};
+
+	const bridge = new DaemonBridge({
+		createClient: () => fakeClient as any,
+		ensureDaemon: async () => {},
+		attach: async (_client: any, sid: string) => {
+			attachedIds.push(sid);
+			return makeFakeConn(sid, { cwd: "/tmp/proj" }) as any;
+		},
+	});
+	const b = bridge as any;
+	b.client = fakeClient;
+	b.clientSocketPath = b.socketPath;
+
+	// 1) Startup connect() sees only a failed session -> creates a fresh session instead of attaching to act-failed
+	await bridge.handleRequest("daemon.connect", { cwd: "/tmp/proj" });
+	assert.deepEqual(attachedIds, ["act-fresh"]);
+	assert.ok(
+		sentCommands.some((c) => c.type === "create" && !c.sessionPath),
+		"connect() must create a fresh session when only failed sessions exist",
+	);
+
+	// 2) sessions.open on the failed sessionPath -> sends create { sessionPath } instead of attach(act-failed)
+	sentCommands.length = 0;
+	attachedIds.length = 0;
+	await bridge.handleRequest("session.open", { sessionPath: "/tmp/failed-session.jsonl" });
+	assert.deepEqual(attachedIds, ["act-reopened"]);
+	assert.ok(
+		sentCommands.some(
+			(c) =>
+				c.type === "create" && typeof c.sessionPath === "string" && c.sessionPath.includes("failed-session.jsonl"),
+		),
+		"sessions.open must revive a failed worker via create { sessionPath }",
+	);
+
+	await bridge.dispose();
+});

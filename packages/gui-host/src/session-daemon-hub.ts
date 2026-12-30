@@ -667,11 +667,13 @@ export class HubRpcManager {
 			return {
 				...(currentPrimarySid ? { activeSessionId: currentPrimarySid } : {}),
 				sessions: active.map((s) => {
+					const isFailed = s.workerState === "failed" || s.statusLabel === "failed" || s.status === "failed";
 					const isRecovering =
-						s.workerState === "recovering" ||
-						s.statusLabel === "recovering" ||
-						s.status === "recovering" ||
-						s.lifecycle === "recovering";
+						!isFailed &&
+						(s.workerState === "recovering" ||
+							s.statusLabel === "recovering" ||
+							s.status === "recovering" ||
+							s.lifecycle === "recovering");
 					const resolvedId = s.id ?? s.sessionId ?? s.activeSessionId;
 					return {
 						...s,
@@ -769,8 +771,15 @@ export class HubRpcManager {
 				const activeEntry = entry ?? fallbackEntry;
 				const activeSid =
 					activeEntry && typeof activeEntry.activeSessionId === "string" ? activeEntry.activeSessionId : undefined;
+				const isFailed = Boolean(
+					activeEntry &&
+						(activeEntry.workerState === "failed" ||
+							activeEntry.statusLabel === "failed" ||
+							activeEntry.status === "failed"),
+				);
 				const isRecovering = Boolean(
 					activeEntry &&
+						!isFailed &&
 						(activeEntry.workerState === "recovering" ||
 							activeEntry.statusLabel === "recovering" ||
 							activeEntry.status === "recovering" ||

@@ -4464,7 +4464,15 @@ export class DaemonSupervisor {
 						worker.descriptor.lifecycle = "failed";
 						worker.descriptor.lastError = "Waiting for a client with fresh runtime context";
 						this.persistWorker(worker);
-						this.markWorkerRosterEntries(worker, "failed");
+						if (worker.summaries.size === 0) {
+							// Persisted worker process was already dead when this supervisor started (e.g., clean
+							// shutdown, reboot, or app upgrade) and has no launchEnv to auto-relaunch. Passivate
+							// the temporary startup placeholder so dead workers do not linger as phantom active
+							// sessions; reopening the session via history/`create` reclaims the descriptor cleanly.
+							this.flipWorkerRosterEntriesInactive(worker);
+						} else {
+							this.markWorkerRosterEntries(worker, "failed");
+						}
 						return;
 					}
 					await this.recoverUncertainWorkerOperations(worker);
@@ -5101,8 +5109,11 @@ export class DaemonSupervisor {
 	}
 
 	private markWorkerRosterEntries(worker: ResidentWorker, statusLabel: "recovering" | "failed" | undefined): void {
+		const nextWorkerState =
+			statusLabel === "failed" ? "failed" : statusLabel === "recovering" ? "recovering" : "ready";
 		for (const entry of this.workerRosterEntries(worker)) {
 			if (!entry.queuedChild && entry.summary.activeSessionId === undefined) continue;
+			entry.summary.workerState = nextWorkerState;
 			this.roster().amend(entry.agentId, { statusLabel });
 		}
 	}
