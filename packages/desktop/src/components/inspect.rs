@@ -1894,6 +1894,7 @@ fn render_real_image_preview(p: &ThemePalette, detail: &serde_json::Value, path_
 
 #[allow(dead_code)]
 const INSPECT_PAGE_SIZE: usize = 64;
+#[allow(dead_code)]
 const INSPECT_MAX_PAGES: usize = 12;
 #[allow(dead_code)]
 const INSPECT_AUTO_IDLE_INTERVAL_SECS: u64 = 3;
@@ -1908,15 +1909,160 @@ thread_local! {
 static INSPECT_FETCH_IN_FLIGHT: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> = std::sync::OnceLock::new();
 static INSPECT_RESULT_RX: std::sync::OnceLock<(std::sync::mpsc::Sender<InspectFetchResult>, std::sync::Mutex<std::sync::mpsc::Receiver<InspectFetchResult>>)> = std::sync::OnceLock::new();
 
+#[derive(Clone, Copy, Debug)]
+struct InspectBackoffState {
+    failures: u32,
+    retry_after: std::time::Instant,
+}
+
+static INSPECT_BACKOFF_BY_SID: std::sync::OnceLock<std::sync::Mutex<HashMap<String, InspectBackoffState>>> = std::sync::OnceLock::new();
+
 struct InspectFetchResult {
     sid: String,
     slots: Vec<usize>,
     vars: Option<Vec<VarNode>>,
+    error: Option<String>,
+    started_dirty_gen: u64,
     seq: u64,
 }
 
 fn inspect_fetch_in_flight() -> &'static std::sync::Mutex<HashSet<String>> {
     INSPECT_FETCH_IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+fn inspect_backoff_map() -> &'static std::sync::Mutex<HashMap<String, InspectBackoffState>> {
+    INSPECT_BACKOFF_BY_SID.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Cooldown backoff duration after consecutive `inspect.list` failures / `"Kernel is busy"` responses:
+/// 5s -> 15s -> 30s (capped).
+pub(crate) fn inspect_backoff_duration(failures: u32) -> std::time::Duration {
+    match failures {
+        0 => std::time::Duration::ZERO,
+        1 => std::time::Duration::from_secs(5),
+        2 => std::time::Duration::from_secs(15),
+        _ => std::time::Duration::from_secs(30),
+    }
+}
+
+/// Returns true if an `inspect.list` fetch is currently in flight (and not stale) for `sid`.
+pub(crate) fn is_inspect_in_flight_for_sid(sid: &str) -> bool {
+    if sid.trim().is_empty() {
+        return false;
+    }
+    let inflight = match inspect_fetch_in_flight().lock() {
+        Ok(g) => g,
+        Err(_) => return false,
+    };
+    if !inflight.contains(sid) {
+        return false;
+    }
+    let stale = inspect_fetch_in_flight_since()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(sid).copied())
+        .map(|t| t.elapsed() >= std::time::Duration::from_secs(INSPECT_IN_FLIGHT_STALE_SECS))
+        .unwrap_or(false);
+    !stale
+}
+
+/// Atomically claim the per-session in-flight slot for `inspect.list` (shared across background worker
+/// and tracked bridge RPCs so duplicate requests never stack for the same session).
+pub(crate) fn try_acquire_inspect_in_flight(sid: &str) -> bool {
+    if sid.trim().is_empty() {
+        return false;
+    }
+    let mut inflight = match inspect_fetch_in_flight().lock() {
+        Ok(g) => g,
+        Err(_) => return false,
+    };
+    if inflight.contains(sid) {
+        let stale = inspect_fetch_in_flight_since()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(sid).copied())
+            .map(|t| t.elapsed() >= std::time::Duration::from_secs(INSPECT_IN_FLIGHT_STALE_SECS))
+            .unwrap_or(false);
+        if !stale {
+            return false;
+        }
+        inflight.remove(sid);
+    }
+    inflight.insert(sid.to_string());
+    if let Ok(mut since) = inspect_fetch_in_flight_since().lock() {
+        since.insert(sid.to_string(), std::time::Instant::now());
+    }
+    true
+}
+
+/// Release the per-session in-flight slot for `inspect.list`.
+pub(crate) fn release_inspect_in_flight(sid: &str) {
+    if let Ok(mut inflight) = inspect_fetch_in_flight().lock() {
+        inflight.remove(sid);
+        if let Ok(mut since) = inspect_fetch_in_flight_since().lock() {
+            since.remove(sid);
+        }
+    }
+}
+
+/// Returns true while `sid` is cooling down after a failed or busy `inspect.list` response.
+pub(crate) fn is_inspect_in_backoff(sid: &str) -> bool {
+    if sid.trim().is_empty() {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    inspect_backoff_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(sid).copied())
+        .map(|entry| now < entry.retry_after)
+        .unwrap_or(false)
+}
+
+/// Record a failed or `"Kernel is busy"` `inspect.list` response, escalating per-session cooldown
+/// (5s -> 15s -> 30s).
+pub(crate) fn record_inspect_failure(sid: &str, _err: &str) {
+    if sid.trim().is_empty() {
+        return;
+    }
+    if let Ok(mut map) = inspect_backoff_map().lock() {
+        let next_failures = map.get(sid).map(|e| e.failures.saturating_add(1)).unwrap_or(1);
+        let delay = inspect_backoff_duration(next_failures);
+        map.insert(
+            sid.to_string(),
+            InspectBackoffState {
+                failures: next_failures,
+                retry_after: std::time::Instant::now() + delay,
+            },
+        );
+    }
+}
+
+/// Reset per-session inspect failure/busy backoff (on successful fetch, Python tool end, or manual refresh).
+pub(crate) fn reset_inspect_backoff(sid: &str) {
+    if sid.trim().is_empty() {
+        return;
+    }
+    if let Ok(mut map) = inspect_backoff_map().lock() {
+        map.remove(sid);
+    }
+}
+
+pub(crate) fn record_inspect_success(sid: &str) {
+    reset_inspect_backoff(sid);
+}
+
+/// Clear all inspect in-flight leases and backoff timers (called on bridge disconnect).
+pub(crate) fn clear_all_inspect_in_flight_and_backoff() {
+    if let Ok(mut inflight) = inspect_fetch_in_flight().lock() {
+        inflight.clear();
+        if let Ok(mut since) = inspect_fetch_in_flight_since().lock() {
+            since.clear();
+        }
+    }
+    if let Ok(mut map) = inspect_backoff_map().lock() {
+        map.clear();
+    }
 }
 
 fn is_inspect_fetch_in_flight(app: &PrimeAgentApp, agent_idx: usize) -> bool {
@@ -1927,11 +2073,7 @@ fn is_inspect_fetch_in_flight(app: &PrimeAgentApp, agent_idx: usize) -> bool {
     if aliases.is_empty() {
         return false;
     }
-    inspect_fetch_in_flight()
-        .lock()
-        .ok()
-        .map(|set| aliases.iter().any(|a| set.contains(a)))
-        .unwrap_or(false)
+    aliases.iter().any(|a| is_inspect_in_flight_for_sid(a))
 }
 
 fn inspect_result_channel() -> &'static (std::sync::mpsc::Sender<InspectFetchResult>, std::sync::Mutex<std::sync::mpsc::Receiver<InspectFetchResult>>) {
@@ -2065,7 +2207,9 @@ fn parse_inspect_page_stdout(stdout: &str) -> Option<(usize, Vec<VarNode>)> {
     Some((total, out))
 }
 
-const INSPECT_FETCH_TIMEOUT_SECS: u64 = 20;
+/// Exceeds gui-host's 30s `inspect.list` runCode timeout so Desktop never releases
+/// `INSPECT_FETCH_IN_FLIGHT` while gui-host is still executing the inspect call.
+const INSPECT_FETCH_TIMEOUT_SECS: u64 = 35;
 
 /// Merge all fetched pages in page order, deduplicating variable names (namespace churn between pages
 /// can otherwise surface the same name twice or shift positions and duplicate/skip entries).
@@ -2083,22 +2227,26 @@ fn merge_fetched_pages(pages: Vec<Vec<VarNode>>) -> Vec<VarNode> {
     all
 }
 
-fn fetch_namespace_blocking(client: std::sync::Arc<crate::bridge_client::BridgeClient>, sid: &str) -> Option<Vec<VarNode>> {
+fn fetch_namespace_blocking(client: std::sync::Arc<crate::bridge_client::BridgeClient>, sid: &str) -> Result<Vec<VarNode>, String> {
     if sid.trim().is_empty() {
-        return None;
+        return Err("empty session id".into());
     }
     // Single on-change RPC to `inspect.list` (uses attachment transport on the bridge side).
-    // Replaces the old 12-page `python.exec` loop that executed 12 separate Python cells per poll
-    // and caused heavy kernel I/O and namespace churn.
+    // Timeout (35s) is strictly greater than gui-host's 30s timeout so Desktop never releases
+    // `INSPECT_FETCH_IN_FLIGHT` while gui-host is still running.
     let params = serde_json::json!({ "sessionId": sid });
-    let res = match client.call_blocking("inspect.list", params, std::time::Duration::from_secs(15)) {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
-    if res.get("error").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
-        return None;
+    let res = client.call_blocking(
+        "inspect.list",
+        params,
+        std::time::Duration::from_secs(INSPECT_FETCH_TIMEOUT_SECS),
+    )?;
+    if let Some(err) = res.get("error").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        return Err(err.to_string());
     }
-    let arr = res.get("variables")?.as_array()?;
+    let arr = res
+        .get("variables")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "inspect.list response missing variables array".to_string())?;
     let mut out: Vec<VarNode> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for item in arr {
@@ -2121,7 +2269,7 @@ fn fetch_namespace_blocking(client: std::sync::Arc<crate::bridge_client::BridgeC
         out.push(VarNode { name, type_name, preview, children, size_hint, dirty_kind });
         if out.len() >= 2000 { break; }
     }
-    Some(out)
+    Ok(out)
 }
 
 fn mark_inspect_dirty_clear(app: &mut PrimeAgentApp, keys: &[String]) {
@@ -2217,10 +2365,27 @@ pub(crate) fn apply_inspect_vars_for_slot(app: &mut PrimeAgentApp, idx: usize, v
     let _ = apply_inspect_vars_for_slot_inner(app, idx, vars, true);
 }
 
-/// Apply background-polled fetch data without clearing `vars_dirty_sids` (another fetch or user edit may
-/// still be pending). Returns `true` only when stored variable data actually changed.
-fn apply_inspect_vars_for_slot_background(app: &mut PrimeAgentApp, idx: usize, vars: Vec<VarNode>) -> bool {
-    apply_inspect_vars_for_slot_inner(app, idx, vars, false)
+/// Apply background fetch data and clear `vars_dirty_sids` iff no newer dirty mutation occurred
+/// while the fetch was in flight (`current_dirty_gen <= started_dirty_gen`).
+/// Returns `true` only when stored variable data actually changed.
+fn apply_inspect_vars_for_slot_background(
+    app: &mut PrimeAgentApp,
+    idx: usize,
+    fetch_sid: &str,
+    vars: Vec<VarNode>,
+    started_dirty_gen: u64,
+) -> bool {
+    let mut keys = app.session_id_aliases_for(idx);
+    if !fetch_sid.is_empty() && !keys.iter().any(|k| k == fetch_sid) {
+        keys.push(fetch_sid.to_string());
+    }
+    let current_gen = app.dirty_gen_for_keys(&keys);
+    let clear_dirty = current_gen <= started_dirty_gen;
+    let changed = apply_inspect_vars_for_slot_inner(app, idx, vars, clear_dirty);
+    if clear_dirty && !fetch_sid.is_empty() {
+        app.vars_dirty_sids.remove(fetch_sid);
+    }
+    changed
 }
 
 fn apply_inspect_vars_for_slot_inner(
@@ -2277,11 +2442,14 @@ fn drain_inspect_results(app: &mut PrimeAgentApp) -> bool {
         return false;
     }
 
-    // Release in-flight markers for EVERY drained result (including stale/failed ones) so a session
-    // whose slot moved never gets stuck marked in-flight.
-    if let Ok(mut inflight) = inspect_fetch_in_flight().lock() {
-        for res in &batch {
-            inflight.remove(&res.sid);
+    // Release in-flight markers and update per-session backoff for EVERY drained result
+    // (including stale/failed ones) so a session whose slot moved never wedges in-flight.
+    for res in &batch {
+        release_inspect_in_flight(&res.sid);
+        if res.vars.is_some() {
+            record_inspect_success(&res.sid);
+        } else {
+            record_inspect_failure(&res.sid, res.error.as_deref().unwrap_or("inspect.list failed"));
         }
     }
 
@@ -2294,9 +2462,13 @@ fn drain_inspect_results(app: &mut PrimeAgentApp) -> bool {
         for idx in res.slots {
             if idx < app.sessions.len()
                 && inspect_result_belongs_to_slot(&app.session_id_aliases_for(idx), &res.sid)
-                && apply_inspect_vars_for_slot_background(app, idx, vars.clone())
             {
-                changed = true;
+                for alias in app.session_id_aliases_for(idx) {
+                    record_inspect_success(&alias);
+                }
+                if apply_inspect_vars_for_slot_background(app, idx, &res.sid, vars.clone(), res.started_dirty_gen) {
+                    changed = true;
+                }
             }
         }
     }
@@ -2304,9 +2476,8 @@ fn drain_inspect_results(app: &mut PrimeAgentApp) -> bool {
 }
 
 /// Track when each in-flight session fetch started so a panicked/abandoned worker thread can never wedge
-/// that session in-flight forever. Worst-case legitimate fetch takes up to
-/// `INSPECT_FETCH_TIMEOUT_SECS * INSPECT_MAX_PAGES` seconds of RPC timeouts plus thread overhead.
-const INSPECT_IN_FLIGHT_STALE_SECS: u64 = INSPECT_FETCH_TIMEOUT_SECS * (INSPECT_MAX_PAGES as u64) + 30;
+/// that session in-flight forever. Single `inspect.list` call has a 35s timeout plus overhead.
+const INSPECT_IN_FLIGHT_STALE_SECS: u64 = INSPECT_FETCH_TIMEOUT_SECS + 30;
 static INSPECT_IN_FLIGHT_SINCE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> = std::sync::OnceLock::new();
 
 fn inspect_fetch_in_flight_since() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
@@ -2327,6 +2498,23 @@ pub(crate) fn request_namespace_fetch(app: &PrimeAgentApp, agent_idx: usize, for
     // send another slot's namespace into this agent's `vars_by_session`.
     let sid = app.session_id_for_agent(agent_idx).or_else(|| aliases.first().cloned());
     let Some(sid) = sid.filter(|s| !s.trim().is_empty()) else { return false; };
+
+    if force {
+        // Explicit manual Refresh bypasses failure/busy cooldown and running status skip.
+        reset_inspect_backoff(&sid);
+        for a in &aliases {
+            reset_inspect_backoff(a);
+        }
+    } else {
+        // Skip automatic inspect refreshes while the agent is actively running (kernel likely busy)
+        // or while cooling down after a recent error / `"Kernel is busy"` response.
+        if app.sessions[agent_idx].status == crate::mock::AgentStatus::Running {
+            return false;
+        }
+        if is_inspect_in_backoff(&sid) || aliases.iter().any(|a| is_inspect_in_backoff(a)) {
+            return false;
+        }
+    }
 
     {
         let now = std::time::Instant::now();
@@ -2350,28 +2538,16 @@ pub(crate) fn request_namespace_fetch(app: &PrimeAgentApp, agent_idx: usize, for
         if !allowed { return false; }
     }
 
-    // Per-session in-flight de-dup: never stack multiple `pa-inspect-fetch` threads for one agent.
-    {
-        let mut inflight = match inspect_fetch_in_flight().lock() {
-            Ok(g) => g,
-            Err(_) => return false,
-        };
-        if inflight.contains(&sid) {
-            let stale = inspect_fetch_in_flight_since().lock().ok()
-                .and_then(|m| m.get(&sid).copied())
-                .map(|t| t.elapsed() >= std::time::Duration::from_secs(INSPECT_IN_FLIGHT_STALE_SECS))
-                .unwrap_or(false);
-            if !stale {
-                return false;
-            }
-            inflight.remove(&sid);
-        }
-        inflight.insert(sid.clone());
-        if let Ok(mut since) = inspect_fetch_in_flight_since().lock() {
-            since.insert(sid.clone(), std::time::Instant::now());
-        }
+    // Per-session in-flight de-dup: never stack multiple `inspect.list` requests for one session.
+    if !try_acquire_inspect_in_flight(&sid) {
+        return false;
     }
 
+    let mut gen_keys = aliases.clone();
+    if !gen_keys.iter().any(|k| k == &sid) {
+        gen_keys.push(sid.clone());
+    }
+    let started_dirty_gen = app.dirty_gen_for_keys(&gen_keys);
     let seq = next_inspect_fetch_seq();
     // Capture only slots that resolve to this sid right now; `drain_inspect_results` re-validates them
     // by alias on apply, so an agent switch or session reorder can never misroute results.
@@ -2386,17 +2562,22 @@ pub(crate) fn request_namespace_fetch(app: &PrimeAgentApp, agent_idx: usize, for
     let spawned = std::thread::Builder::new()
         .name("pa-inspect-fetch".into())
         .spawn(move || {
-            let vars = fetch_namespace_blocking(client, &sid_bg);
-            let _ = tx.send(InspectFetchResult { sid: sid_bg, slots, vars, seq });
+            let (vars, error) = match fetch_namespace_blocking(client, &sid_bg) {
+                Ok(v) => (Some(v), None),
+                Err(e) => (None, Some(e)),
+            };
+            let _ = tx.send(InspectFetchResult {
+                sid: sid_bg,
+                slots,
+                vars,
+                error,
+                started_dirty_gen,
+                seq,
+            });
         })
         .is_ok();
     if !spawned {
-        if let Ok(mut inflight) = inspect_fetch_in_flight().lock() {
-            inflight.remove(&sid);
-        }
-        if let Ok(mut since) = inspect_fetch_in_flight_since().lock() {
-            since.remove(&sid);
-        }
+        release_inspect_in_flight(&sid);
         return false;
     }
     true
@@ -3804,15 +3985,15 @@ mod namespace_fetch_tests {
     #[test]
     fn select_applicable_results_drops_stale_target_and_keeps_newest() {
         let batch = vec![
-            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("a", "1")]), seq: 10 },
-            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("a", "2")]), seq: 12 },
-            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("a", "old")]), seq: 11 },
+            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("a", "1")]), error: None, started_dirty_gen: 0, seq: 10 },
+            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("a", "2")]), error: None, started_dirty_gen: 0, seq: 12 },
+            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("a", "old")]), error: None, started_dirty_gen: 0, seq: 11 },
             // Slot 0 moved to sid-B after the fetch started: must be dropped, never written into slot 0.
-            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("x", "9")]), seq: 99 },
+            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("x", "9")]), error: None, started_dirty_gen: 0, seq: 99 },
             // Slot 1 has alias "sid-C" (not sid-B): must be dropped for sid-B result.
-            InspectFetchResult { sid: "sid-B".into(), slots: vec![0, 1], vars: Some(vec![var_node("b", "1")]), seq: 13 },
+            InspectFetchResult { sid: "sid-B".into(), slots: vec![0, 1], vars: Some(vec![var_node("b", "1")]), error: None, started_dirty_gen: 0, seq: 13 },
             // Failed fetch (None): ignored.
-            InspectFetchResult { sid: "sid-C".into(), slots: vec![1], vars: None, seq: 14 },
+            InspectFetchResult { sid: "sid-C".into(), slots: vec![1], vars: None, error: Some("Kernel is busy".into()), started_dirty_gen: 0, seq: 14 },
         ];
         let out = select_applicable_fetch_results(batch, |idx| match idx {
             0 => vec!["sid-B".to_string()],
@@ -3826,9 +4007,9 @@ mod namespace_fetch_tests {
 
         // When slot 0 still belongs to sid-A, newest seq (12, value "2") wins over seq 10 and seq 11.
         let batch2 = vec![
-            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("a", "1")]), seq: 10 },
-            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("a", "2")]), seq: 12 },
-            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("a", "old")]), seq: 11 },
+            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("a", "1")]), error: None, started_dirty_gen: 0, seq: 10 },
+            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("a", "2")]), error: None, started_dirty_gen: 0, seq: 12 },
+            InspectFetchResult { sid: "sid-A".into(), slots: vec![0], vars: Some(vec![var_node("a", "old")]), error: None, started_dirty_gen: 0, seq: 11 },
         ];
         let out2 = select_applicable_fetch_results(batch2, |_| vec!["sid-A".to_string()]);
         assert_eq!(out2.len(), 1);
@@ -3952,6 +4133,80 @@ mod kernel_stress_tests {
         let merged = merge_root_vars(&old, incoming);
         assert_eq!(merged.len(), 2000);
         assert_eq!(merged[1500].children.len(), 1);
+    }
+
+    #[test]
+    fn inspect_backoff_escalates_5s_15s_30s_and_resets() {
+        assert_eq!(inspect_backoff_duration(0), std::time::Duration::ZERO);
+        assert_eq!(inspect_backoff_duration(1), std::time::Duration::from_secs(5));
+        assert_eq!(inspect_backoff_duration(2), std::time::Duration::from_secs(15));
+        assert_eq!(inspect_backoff_duration(3), std::time::Duration::from_secs(30));
+        assert_eq!(inspect_backoff_duration(10), std::time::Duration::from_secs(30));
+
+        let sid = "test-inspect-backoff-sid";
+        reset_inspect_backoff(sid);
+        assert!(!is_inspect_in_backoff(sid));
+        record_inspect_failure(sid, "Kernel is busy");
+        assert!(is_inspect_in_backoff(sid), "failure must activate cooldown backoff");
+        record_inspect_success(sid);
+        assert!(!is_inspect_in_backoff(sid), "success must clear cooldown backoff");
+
+        record_inspect_failure(sid, "timeout");
+        assert!(is_inspect_in_backoff(sid));
+        reset_inspect_backoff(sid);
+        assert!(!is_inspect_in_backoff(sid), "tool end / manual refresh reset must clear backoff");
+    }
+
+    #[test]
+    fn inspect_in_flight_dedup_prevents_concurrent_same_sid() {
+        let sid = "test-inspect-inflight-dedup";
+        release_inspect_in_flight(sid);
+        assert!(!is_inspect_in_flight_for_sid(sid));
+        assert!(try_acquire_inspect_in_flight(sid));
+        assert!(is_inspect_in_flight_for_sid(sid));
+        assert!(!try_acquire_inspect_in_flight(sid), "duplicate in-flight acquire must be rejected");
+        release_inspect_in_flight(sid);
+        assert!(!is_inspect_in_flight_for_sid(sid));
+        assert!(try_acquire_inspect_in_flight(sid));
+        release_inspect_in_flight(sid);
+    }
+
+    #[gpui_kit::test]
+    fn background_apply_clears_dirty_iff_generation_unchanged(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+        });
+        let (app_ent, cx) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+        app_ent.update(cx, |app, _| {
+            let sid = "act-dirty-gen-test";
+            app.sessions = vec![crate::mock::AgentSessionData::new_pending("s0", "C:/work")];
+            app.session_id_to_index.insert(sid.to_string(), 0);
+
+            // Case 1: dirty gen unchanged while fetch was in flight -> MUST clear vars_dirty_sids
+            let g1 = app.mark_vars_dirty(sid);
+            assert!(app.vars_dirty_sids.contains(sid));
+            let _ = apply_inspect_vars_for_slot_background(app, 0, sid, vec![stress_var("x", "int", "1")], g1);
+            assert!(
+                !app.vars_dirty_sids.contains(sid),
+                "background inspect success must clear vars_dirty_sids when generation did not advance"
+            );
+
+            // Case 2: newer dirty event occurred while fetch was in flight -> MUST keep vars_dirty_sids set
+            let g2 = app.mark_vars_dirty(sid);
+            let _g3 = app.mark_vars_dirty(sid);
+            let _ = apply_inspect_vars_for_slot_background(app, 0, sid, vec![stress_var("x", "int", "2")], g2);
+            assert!(
+                app.vars_dirty_sids.contains(sid),
+                "background inspect completion from older generation must preserve newer dirty flag"
+            );
+
+            // Case 3: subsequent fetch with latest generation clears dirty flag
+            let latest = app.dirty_gen_for_keys(&[sid.to_string()]);
+            let _ = apply_inspect_vars_for_slot_background(app, 0, sid, vec![stress_var("x", "int", "3")], latest);
+            assert!(!app.vars_dirty_sids.contains(sid));
+        });
     }
 }
 

@@ -718,6 +718,32 @@ fn enqueue_refresh_request(agent_idx: usize, var_name: &str, throttle_key: &str)
     }
 }
 
+/// App-aware hover refresh gate: skip enqueueing while the target agent is running,
+/// while an `inspect.list` fetch is already in flight, or while the session is in inspect backoff.
+fn enqueue_refresh_request_for_app(
+    app: &PrimeAgentApp,
+    agent_idx: usize,
+    var_name: &str,
+    throttle_key: &str,
+) {
+    if app
+        .sessions
+        .get(agent_idx)
+        .map(|s| s.status == crate::mock::AgentStatus::Running)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    if let Some(sid) = app.session_id_for_agent(agent_idx) {
+        if crate::components::inspect::is_inspect_in_flight_for_sid(&sid)
+            || crate::components::inspect::is_inspect_in_backoff(&sid)
+        {
+            return;
+        }
+    }
+    enqueue_refresh_request(agent_idx, var_name, throttle_key);
+}
+
 /// Drain hover-triggered inspect refresh requests as `(agent_idx, var_name)` pairs.
 /// Consumers can call `app.bridge.request_inspect_refresh_for(&sid)` for the agent's sid and/or
 /// `request_inspect_detail_for(agent_idx, var_name, cx)`.
@@ -734,7 +760,7 @@ pub fn variable_tooltip_text_for(app: &PrimeAgentApp, agent_idx: usize, var_name
         return sum.tooltip_text(hint.as_deref());
     }
     let ckey = cache_key_for_agent(app, agent_idx);
-    enqueue_refresh_request(agent_idx, var_name, &format!("hover:{}", ckey));
+    enqueue_refresh_request_for_app(app, agent_idx, var_name, &format!("hover:{}", ckey));
     let mut s = format!("{} (value loading... click to inspect live value)", var_name);
     if let Some(h) = hint.filter(|h| !h.trim().is_empty()) {
         let short: String = h.trim().chars().take(120).collect();
@@ -912,7 +938,7 @@ pub fn hover_tooltip_text_with_app(cx: &gpui_kit::App, agent_idx: usize, var_nam
                 return sum.tooltip_text(None);
             }
             let ckey = cache_key_for_agent(app, agent_idx);
-            enqueue_refresh_request(agent_idx, var_name, &format!("hover:{}", ckey));
+            enqueue_refresh_request_for_app(app, agent_idx, var_name, &format!("hover:{}", ckey));
             format!("{} (value loading... click to inspect live value)", var_name)
         }))
     });
@@ -1686,5 +1712,42 @@ mod kernel_stress_tests {
         let r2 = session_variable_ranges_for_line("x = var_2 + var_3", &names, 0, ck, 3);
         let w2: Vec<&str> = r2.iter().map(|(r, _)| &"x = var_2 + var_3"[r.clone()]).collect();
         assert_eq!(w2, vec!["var_2", "var_3"]);
+    }
+
+    #[gpui_kit::test]
+    fn hover_refresh_skips_when_running_or_inspect_in_flight(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx: &mut gpui_kit::App| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+            crate::bind_global_keys(cx);
+        });
+        let (app_entity, vcx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        app_entity.update(vcx, |app, _| {
+            let sid = "sid-hover-guard-test";
+            let mut s0 = crate::mock::AgentSessionData::new_pending("a", "/tmp");
+            s0.status = crate::mock::AgentStatus::Running;
+            app.sessions = vec![s0];
+            app.session_id_to_index.insert(sid.to_string(), 0);
+            PENDING_INSPECT_REFRESH.with(|q| q.borrow_mut().clear());
+            VAR_SUMMARY_REFRESHED_AT.with(|t| t.borrow_mut().clear());
+
+            // 1) Running session -> skipped
+            enqueue_refresh_request_for_app(app, 0, "df", "hover:test-run");
+            assert!(take_pending_inspect_refresh().is_empty(), "must skip hover inspect while Running");
+
+            // 2) Idle session but inspect already in flight -> skipped
+            app.sessions[0].status = crate::mock::AgentStatus::Idle;
+            crate::components::inspect::release_inspect_in_flight(sid);
+            assert!(crate::components::inspect::try_acquire_inspect_in_flight(sid));
+            enqueue_refresh_request_for_app(app, 0, "df", "hover:test-inflight");
+            assert!(take_pending_inspect_refresh().is_empty(), "must skip hover inspect while in flight");
+            crate::components::inspect::release_inspect_in_flight(sid);
+
+            // 3) Idle and not in flight -> enqueued
+            enqueue_refresh_request_for_app(app, 0, "df", "hover:test-idle");
+            let pending = take_pending_inspect_refresh();
+            assert_eq!(pending, vec![(0usize, "df".to_string())]);
+        });
     }
 }

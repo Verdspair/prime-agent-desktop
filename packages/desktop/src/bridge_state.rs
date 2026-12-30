@@ -120,6 +120,28 @@ pub struct BridgeController {
     /// Maps slot index -> known persistent sessionId (UUID), kept separately from activeSessionId
     /// so events carrying either id form resolve to the same slot.
     pub persistent_session_ids: Arc<Mutex<HashMap<usize, String>>>,
+    /// Last focused session file path preserved across daemon disconnect/reconnect so
+    /// `daemon.connect` re-attaches the user's session rather than jumping to an unrelated/empty one.
+    pub last_focused_session_path: Arc<Mutex<Option<String>>>,
+}
+
+pub(crate) fn is_session_item_recovering(item: &Value) -> bool {
+    ["lifecycle", "workerState", "statusLabel", "status"]
+        .into_iter()
+        .filter_map(|k| item.get(k).and_then(Value::as_str))
+        .any(|v| v.eq_ignore_ascii_case("recovering"))
+}
+
+fn build_daemon_connect_params(cwd: &str, session_path: Option<&str>) -> Value {
+    let mut params = json!({ "cwd": cwd });
+    if let Some(sp) = session_path.map(str::trim).filter(|s| !s.is_empty()) {
+        params["sessionPath"] = json!(sp);
+    }
+    params
+}
+
+fn is_python_tool_name(name: &str) -> bool {
+    matches!(name.trim(), "ipython" | "python" | "repl")
 }
 
 impl BridgeController {
@@ -149,7 +171,45 @@ impl BridgeController {
             last_history_refresh: Arc::new(Mutex::new(HashMap::new())),
             session_alias_ids: Arc::new(Mutex::new(HashMap::new())),
             persistent_session_ids: Arc::new(Mutex::new(HashMap::new())),
+            last_focused_session_path: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn set_last_focused_session_path(&self, path: Option<String>) {
+        if let Some(p) = path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            if let Ok(mut g) = self.last_focused_session_path.lock() {
+                *g = Some(p);
+            }
+        }
+    }
+
+    pub fn get_last_focused_session_path(&self) -> Option<String> {
+        self.last_focused_session_path.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn clear_last_focused_session_path(&self) {
+        if let Ok(mut g) = self.last_focused_session_path.lock() {
+            *g = None;
+        }
+    }
+
+    pub fn is_session_recovering(&self, sid: &str) -> bool {
+        if sid.trim().is_empty() {
+            return false;
+        }
+        if let Ok(cache) = self.session_list_cache.lock() {
+            if let Some(item) = cache.get(sid) {
+                return is_session_item_recovering(item);
+            }
+            for item in cache.values() {
+                if item.get("sessionId").and_then(Value::as_str) == Some(sid)
+                    || item.get("activeSessionId").and_then(Value::as_str) == Some(sid)
+                {
+                    return is_session_item_recovering(item);
+                }
+            }
+        }
+        false
     }
 
     pub fn set_state(&self, s: BridgeConnectionState) {
@@ -365,18 +425,37 @@ impl BridgeController {
         if !self.current_state().is_connected() { return; }
         let sid_opt = session_id.or_else(|| self.session_id_for(agent_idx));
         if let Some(sid) = sid_opt {
+            if !crate::components::inspect::try_acquire_inspect_in_flight(&sid) {
+                return;
+            }
             // Route strictly by session id in the tag so reordering app.sessions can never misroute results.
-            self.send_rpc_tracked("inspect.list", json!({ "sessionId": sid }), Some(format!("inspect.list:{}", sid)));
+            if self
+                .send_rpc_tracked("inspect.list", json!({ "sessionId": sid }), Some(format!("inspect.list:{}", sid)))
+                .is_none()
+            {
+                crate::components::inspect::release_inspect_in_flight(&sid);
+                return;
+            }
         } else {
             self.send_rpc_tracked("inspect.list", json!({}), Some(format!("inspect.list.idx:{}", agent_idx)));
         }
         if let Ok(mut t) = self.last_inspect.lock() { *t = Instant::now(); }
     }
 
-    /// Request `inspect.list` for a specific session id (tracked by `pending_ops`).
+    /// Request `inspect.list` for a specific session id (tracked by `pending_ops`),
+    /// deduplicated against `INSPECT_FETCH_IN_FLIGHT` so overlapping fetches never pile up.
     pub fn request_inspect_refresh_for(&self, sid: &str) {
         if sid.trim().is_empty() || !self.current_state().is_connected() { return; }
-        self.send_rpc_tracked("inspect.list", json!({ "sessionId": sid }), Some(format!("inspect.list:{}", sid)));
+        if !crate::components::inspect::try_acquire_inspect_in_flight(sid) {
+            return;
+        }
+        if self
+            .send_rpc_tracked("inspect.list", json!({ "sessionId": sid }), Some(format!("inspect.list:{}", sid)))
+            .is_none()
+        {
+            crate::components::inspect::release_inspect_in_flight(sid);
+            return;
+        }
         if let Ok(mut t) = self.last_inspect.lock() { *t = Instant::now(); }
     }
 
@@ -759,7 +838,30 @@ fn run_connection_loop(ctrl: &Arc<BridgeController>, children: &Arc<Mutex<Vec<Ch
                 // are pushed to this Rust desktop client (`gui.command` notifications).
                 let _ = client.send_request("gui.registerDesktop", json!({ "label": "prime-agent-desktop-gpui" }));
                 let cwd = crate::platform::initial_workspace_cwd();
-                match client.call_blocking("daemon.connect", json!({ "cwd": cwd }), Duration::from_secs(90)) {
+                let reconnect_session_path = ctrl.get_last_focused_session_path();
+                let connect_params = build_daemon_connect_params(&cwd, reconnect_session_path.as_deref());
+                let connect_res = match client.call_blocking("daemon.connect", connect_params, Duration::from_secs(90)) {
+                    Ok(res) => Ok(res),
+                    Err(e) if reconnect_session_path.is_some() => {
+                        let low = e.to_ascii_lowercase();
+                        let missing_file = low.contains("enoent")
+                            || low.contains("not found")
+                            || low.contains("does not exist")
+                            || low.contains("invalid session");
+                        if missing_file && client.is_connected() {
+                            log_bridge(&format!(
+                                "daemon.connect with saved sessionPath failed ({}); retrying without sessionPath",
+                                e
+                            ));
+                            ctrl.clear_last_focused_session_path();
+                            client.call_blocking("daemon.connect", build_daemon_connect_params(&cwd, None), Duration::from_secs(90))
+                        } else {
+                            Err(e)
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                match connect_res {
                     Ok(res) => {
                         let state_obj = res.get("state").cloned().unwrap_or(res.clone());
                         let active_sid = state_obj.get("activeSessionId").and_then(Value::as_str).map(|s| s.to_string());
@@ -787,6 +889,7 @@ fn run_connection_loop(ctrl: &Arc<BridgeController>, children: &Arc<Mutex<Vec<Ch
                         if let Ok(list) = client.call_blocking("sessions.list", json!({}), Duration::from_secs(20)) {
                             if let Some(arr) = list.get("sessions").and_then(Value::as_array) {
                                 if let Ok(mut cache) = ctrl.session_list_cache.lock() {
+                                    cache.clear();
                                     for item in arr {
                                         if let Some(sid) = item.get("activeSessionId").and_then(Value::as_str) {
                                             cache.insert(sid.to_string(), item.clone());
@@ -3062,6 +3165,9 @@ fn clear_deferred_events() {
 }
 
 fn handle_bridge_disconnect(app: &mut PrimeAgentApp, reason: Option<&str>) {
+    // Capture currently focused session's file path BEFORE clearing session_list_cache so
+    // `run_connection_loop` can pass `sessionPath` to `daemon.connect` on reconnect.
+    app.record_focused_session_path_for_reconnect();
     app.session_refresh_in_flight = false;
     if let Some(ctrl) = app.bridge.as_ref() {
         if let Ok(mut slot) = ctrl.client.lock() { *slot = None; }
@@ -3074,7 +3180,14 @@ fn handle_bridge_disconnect(app: &mut PrimeAgentApp, reason: Option<&str>) {
         }
         if let Ok(mut ops) = ctrl.pending_ops.lock() { ops.clear(); }
         if let Ok(mut pending) = ctrl.inspect_attach_pending.lock() { pending.clear(); }
+        // Clear stale active-session cache so inactive saved sessions are never hidden
+        // by ghost entries across disconnect/reconnect.
+        if let Ok(mut cache) = ctrl.session_list_cache.lock() { cache.clear(); }
+        if let Ok(mut pmap) = ctrl.persistent_session_ids.lock() { pmap.clear(); }
     }
+    crate::components::sidebar::invalidate_saved_sessions_cache();
+    crate::components::queue_panel::clear_in_flight_queue_requests();
+    crate::components::inspect::clear_all_inspect_in_flight_and_backoff();
     clear_deferred_events();
     if let Some(msg) = reason {
         log_bridge(&format!("bridge disconnected: {}", msg));
@@ -3317,9 +3430,21 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
         crate::components::code_vars::update_peek_snapshot(app);
     }
     for (agent_idx, var_name) in crate::components::code_vars::take_pending_inspect_refresh() {
+        if app
+            .sessions
+            .get(agent_idx)
+            .map(|s| s.status == AgentStatus::Running)
+            .unwrap_or(false)
+        {
+            continue;
+        }
         if let Some(sid) = app.session_id_for_agent(agent_idx) {
-            if let Some(ctrl) = app.bridge.as_ref() {
-                ctrl.request_inspect_refresh_for(&sid);
+            if !crate::components::inspect::is_inspect_in_flight_for_sid(&sid)
+                && !crate::components::inspect::is_inspect_in_backoff(&sid)
+            {
+                if let Some(ctrl) = app.bridge.as_ref() {
+                    ctrl.request_inspect_refresh_for(&sid);
+                }
             }
         }
         app.request_inspect_detail_for(agent_idx, &var_name, cx);
@@ -3509,7 +3634,8 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                         }
                         session.status = AgentStatus::Idle;
                         if let Some(sid) = session_id_of_slot(app, p.session_idx) {
-                            app.vars_dirty_sids.insert(sid.clone());
+                            crate::components::inspect::reset_inspect_backoff(&sid);
+                            app.mark_vars_dirty(sid.clone());
                             if let Some(ctrl) = app.bridge.as_ref() {
                                 ctrl.send_inspect_list_tracked(p.session_idx, Some(sid));
                             }
@@ -3524,7 +3650,11 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                     ctrl.pending_ops.lock().ok().and_then(|mut m| m.remove(&id))
                 });
                 if let Some(tag) = op_tag {
-                    if tag.starts_with("queue.list:") || tag.starts_with("queue.mutate:") {
+                    if tag.starts_with("agent.abort:") {
+                        if handle_agent_abort_rpc_response(app, ok, &result, error.as_deref()) {
+                            __ev_changed = true;
+                        }
+                    } else if tag.starts_with("queue.list:") || tag.starts_with("queue.mutate:") {
                         if let Some((key, refetch)) = crate::components::queue_panel::on_queue_rpc_response(&tag, ok, &result, error.clone()) {
                             if refetch {
                                 crate::components::queue_panel::request_queue_list(app, &key);
@@ -3660,17 +3790,23 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                         } else {
                             (Some(tag["inspect.list:".len()..].to_string()), None)
                         };
+                        if let Some(ref ts) = tag_sid_opt {
+                            crate::components::inspect::release_inspect_in_flight(ts);
+                        }
                         let backend_err = result.get("error").and_then(Value::as_str).filter(|s| !s.is_empty());
                         if ok && backend_err.is_none() {
                             let resp_sid = result.get("sessionId").or_else(|| result.get("activeSessionId")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| s.to_string());
                             let sid_opt = tag_sid_opt.or_else(|| resp_sid.clone()).or_else(|| fallback_idx.and_then(|i| session_id_of_slot(app, i)));
                             if let Some(sid) = sid_opt {
+                                crate::components::inspect::release_inspect_in_flight(&sid);
+                                crate::components::inspect::record_inspect_success(&sid);
                                 if let Some(vars) = map_inspect_vars(&result) {
                                     if let Some(idx) = session_index_by_sid(app, &sid) {
                                         let merged = crate::components::inspect::merge_root_vars(app.vars_for_agent(idx), vars);
                                         let aliases = app.session_id_aliases_for(idx);
                                         for key in &aliases {
                                             app.vars_by_session.insert(key.clone(), merged.clone());
+                                            crate::components::inspect::record_inspect_success(key);
                                         }
                                         app.vars_by_session.insert(sid.clone(), merged.clone());
                                         app.sessions[idx].vars = merged;
@@ -3687,17 +3823,21 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                             }
                         } else {
                             let err_s: String = error.clone().or_else(|| backend_err.map(|s| s.to_string())).unwrap_or_default();
+                            let req_sid = tag_sid_opt.or_else(|| fallback_idx.and_then(|i| session_id_of_slot(app, i)));
+                            if let Some(ref sid) = req_sid {
+                                crate::components::inspect::release_inspect_in_flight(sid);
+                                crate::components::inspect::record_inspect_failure(sid, &err_s);
+                            }
                             // Fetch failed (kernel error or attach error): never wipe existing cached vars with [].
-                            // Keep previous vars on transient failure; retry on next on-change event or manual refresh.
+                            // Keep previous vars on transient failure; retry after backoff / on-change / manual refresh.
                             if err_s.contains("session_not_found") || err_s.contains("Session is not attached") {
-                                let req_sid = tag_sid_opt.or_else(|| fallback_idx.and_then(|i| session_id_of_slot(app, i)));
                                 if let (Some(sid), Some(ctrl)) = (req_sid, app.bridge.as_ref()) {
                                     // Do not clear vars_by_session on attach failure; auto-attach non-destructively and retry.
                                     ctrl.request_inspect_session_attach(&sid);
-                                    app.vars_dirty_sids.insert(sid);
+                                    app.mark_vars_dirty(sid);
                                 }
                             } else if err_s.contains("method_not_found") {
-                                if let Some(sid) = tag_sid_opt.or_else(|| fallback_idx.and_then(|i| session_id_of_slot(app, i))) {
+                                if let Some(sid) = req_sid {
                                     app.vars_by_session.entry(sid).or_default();
                                 }
                             }
@@ -3930,7 +4070,8 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                         }
                         __ev_changed = true;
                     } else if tag == "sidebar.session.open" {
-                        if ok {
+                        let backend_err = result.get("error").and_then(Value::as_str).filter(|s| !s.is_empty());
+                        if ok && backend_err.is_none() {
                             let res_sid = result.get("activeSessionId").and_then(Value::as_str).map(|s| s.to_string())
                                 .or_else(|| result.get("state").and_then(|s| s.get("activeSessionId")).and_then(Value::as_str).map(|s| s.to_string()));
                             let res_psid = result.get("state").and_then(|s| s.get("sessionId")).and_then(Value::as_str)
@@ -3970,9 +4111,11 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                                 app.pending_focus_sid = Some(res_sid);
                             }
                         } else {
-                            let msg = error.clone().unwrap_or_else(|| "unknown error".into());
-                            push_model_or_ws_toast(app, format!("Open session failed: {}", msg));
-                            if let Some(l) = app.session_loading.as_mut() { l.error = Some(msg); }
+                            let msg = error
+                                .clone()
+                                .or_else(|| backend_err.map(|s| s.to_string()))
+                                .unwrap_or_else(|| "unknown error".into());
+                            handle_sidebar_session_open_failure(app, msg);
                         }
                         __ev_changed = true;
                     } else if tag.starts_with("session.fork:") {
@@ -4121,21 +4264,37 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                             crate::components::activity_status::clear_activity_by_sid(app.sessions.len(), idx);
                         }
                         if let Some(sid) = &canonical_sid {
+                            crate::components::inspect::reset_inspect_backoff(sid);
                             request_history_for_sid(app, sid);
                             if let Some(ctrl) = app.bridge.as_ref() {
-                                ctrl.request_inspect_refresh_for(sid);
+                                if !crate::components::inspect::is_inspect_in_flight_for_sid(sid) {
+                                    ctrl.request_inspect_refresh_for(sid);
+                                }
                             }
                             request_stats_for_sid(app, sid);
                         }
                         __ev_changed = true;
                     } else if ev_type == "tool_execution_end" || ev_type == "message_end" || ev_type == "user_python_end" {
-                        if ev_type != "message_end" || false {
-                            // (message_end without a python tool execution must never re-pull Inspect)
-                        }
-                        if ev_type == "tool_execution_end" || ev_type == "user_python_end" {
+                        let is_python_tool_end = if ev_type == "user_python_end" {
+                            true
+                        } else if ev_type == "tool_execution_end" {
+                            let tname = raw_inner
+                                .get("toolName")
+                                .or_else(|| raw_inner.get("name"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            is_python_tool_name(tname)
+                        } else {
+                            false
+                        };
+                        if is_python_tool_end {
                             if let Some(sid) = &canonical_sid {
-                                // Debounced on-change refresh: only once per python execution end.
-                                let should_pull = crate::components::inspect::notify_cell_finished(app, sid);
+                                // Python execution finished: reset inspect cooldown backoff and mark dirty.
+                                crate::components::inspect::reset_inspect_backoff(sid);
+                                app.mark_vars_dirty(sid.clone());
+                                // Debounced on-change refresh: only for Python/ipython tools, never stacked in-flight.
+                                let should_pull = !crate::components::inspect::is_inspect_in_flight_for_sid(sid)
+                                    && crate::components::inspect::notify_cell_finished(app, sid);
                                 if should_pull {
                                     if let Some(ctrl) = app.bridge.as_ref() {
                                         ctrl.request_inspect_refresh_for(sid);
@@ -4229,7 +4388,8 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
         changed = true;
     }
     // Safety net for session_loading stuck on a session whose blocks already exist and is Idle/Running.
-    if let Some(l) = app.session_loading.as_ref() {
+    // Never auto-clear an explicit error state so failed saved-session open banners stay visible.
+    if let Some(l) = app.session_loading.as_ref().filter(|l| l.error.is_none()) {
         let target_ok = (l.agent_idx < app.sessions.len()) && {
             let s = &app.sessions[l.agent_idx];
             !s.blocks.is_empty() || matches!(s.status, AgentStatus::Idle | AgentStatus::Running)
@@ -4379,6 +4539,42 @@ fn push_model_or_ws_toast(app: &mut PrimeAgentApp, message: String) {
         expires_at: Instant::now() + Duration::from_millis(6_000),
     });
     while app.gui_toasts.len() > 5 { app.gui_toasts.remove(0); }
+}
+
+fn handle_agent_abort_rpc_response(
+    app: &mut PrimeAgentApp,
+    ok: bool,
+    result: &Value,
+    error: Option<&str>,
+) -> bool {
+    let backend_err = result.get("error").and_then(Value::as_str).filter(|s| !s.is_empty());
+    if !ok || backend_err.is_some() {
+        let msg = error
+            .map(str::to_string)
+            .or_else(|| backend_err.map(str::to_string))
+            .unwrap_or_else(|| "Failed to stop agent".to_string());
+        push_model_or_ws_toast(app, format!("Stop failed: {}", msg));
+        return true;
+    }
+    false
+}
+
+fn handle_sidebar_session_open_failure(app: &mut PrimeAgentApp, msg: String) {
+    push_model_or_ws_toast(app, format!("Open session failed: {}", msg));
+    let notice = crate::components::sidebar::take_optimistic_saved_open_notice();
+    crate::components::session_manager_modal::set_optimistic_sidebar_selected(None);
+    if let Some(ref n) = notice {
+        crate::components::sidebar::clear_pending_opened_session_path(&n.path);
+    }
+    if let Some(l) = app.session_loading.as_mut() {
+        l.error = Some(msg);
+    } else if let Some(n) = notice {
+        let target_idx = app.focus_agent_idx.min(app.sessions.len().saturating_sub(1));
+        app.begin_session_loading(target_idx, n.name, None, Some(n.path));
+        if let Some(l) = app.session_loading.as_mut() {
+            l.error = Some(msg);
+        }
+    }
 }
 
 fn apply_daemon_state_to_app(app: &mut PrimeAgentApp, state: &Value) {
@@ -4553,10 +4749,28 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
         }
     }
 
-    // Choose focus: pending_focus_sid > current active_session_id > primary activeSessionId > 0.
+    // Choose focus: pending_focus_sid > prev focused aliases > saved last_focused_session_path > current active_session_id > primary > 0.
+    let reconnect_path_sid = app
+        .bridge
+        .as_ref()
+        .and_then(|ctrl| ctrl.get_last_focused_session_path())
+        .and_then(|saved_path| {
+            valid_items.iter().find_map(|(item, sid)| {
+                let sf = item
+                    .get("sessionFile")
+                    .or_else(|| item.get("sessionPath"))
+                    .and_then(Value::as_str)?;
+                if crate::components::subagent_runtime::session_keys_equal(sf, &saved_path) {
+                    Some(sid.clone())
+                } else {
+                    None
+                }
+            })
+        });
     let target_sid = app.pending_focus_sid.take()
         .or_else(|| prev_focus_sids.iter().find(|sid| sid_to_idx.contains_key(*sid)).cloned())
         .or_else(|| prev_focus_sids.iter().map(|sid| canonical_session_id(app, sid)).find(|sid| sid_to_idx.contains_key(sid.as_str())))
+        .or_else(|| reconnect_path_sid.filter(|sid| sid_to_idx.contains_key(sid)))
         .or_else(|| app.active_session_id.clone().filter(|sid| sid_to_idx.contains_key(sid)))
         .or_else(|| daemon_primary_sid.clone().filter(|sid| sid_to_idx.contains_key(sid.as_str())))
         .or_else(|| new_ids.get(&0).cloned());
@@ -4568,6 +4782,9 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
         app.session_id_to_index.clear();
         if let Some(ctrl) = app.bridge.as_ref() {
             if let Ok(mut m) = ctrl.session_ids.lock() { m.clear(); }
+            if let Ok(mut pmap) = ctrl.persistent_session_ids.lock() { pmap.clear(); }
+            // Clear stale session_list_cache even on empty list so saved sessions are never hidden.
+            if let Ok(mut cache) = ctrl.session_list_cache.lock() { cache.clear(); }
         }
         app.focus_agent_idx = 0;
         app.history_loaded_sids.clear();
@@ -4642,6 +4859,7 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
 
     app.sessions = new_sessions;
     app.focus_agent_idx = focus_idx;
+    app.record_focused_session_path_for_reconnect();
     let model_pending_guard = app.model_change_pending_at.map(|t| t.elapsed() < std::time::Duration::from_secs(12)).unwrap_or(false);
     if !model_pending_guard {
         if let Some(s) = app.sessions.get(focus_idx) {
@@ -4737,7 +4955,8 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
     }
     drain_pending_histories_for_app(app);
     // Clear stale session_loading when focused slot already has blocks or history loaded.
-    if let Some(l) = app.session_loading.as_ref() {
+    // Never auto-clear an explicit error state so failed saved-session open banners stay visible.
+    if let Some(l) = app.session_loading.as_ref().filter(|l| l.error.is_none()) {
         let lidx = session_index_by_sid(app, l.target_sid.as_deref().unwrap_or("")).unwrap_or(l.agent_idx);
         if let Some(s) = app.sessions.get(lidx) {
             let loaded = !s.blocks.is_empty() || app.history_loaded_sids.iter().any(|hsid| session_index_by_sid(app, hsid) == Some(lidx));
@@ -4746,10 +4965,20 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
             }
         }
     }
-    // Request inspect.list for focused session when its vars are not loaded yet.
+    // Request inspect.list for focused session when its vars are not loaded yet,
+    // skipping while the session is Running, already in flight, or in error/busy backoff.
     if let Some(fsid) = new_ids.get(&focus_idx).cloned() {
+        let is_running = app
+            .sessions
+            .get(focus_idx)
+            .map(|s| s.status == AgentStatus::Running)
+            .unwrap_or(false);
         let need_vars = !app.vars_by_session.contains_key(&fsid) || app.vars_dirty_sids.contains(&fsid);
-        if need_vars {
+        if need_vars
+            && !is_running
+            && !crate::components::inspect::is_inspect_in_flight_for_sid(&fsid)
+            && !crate::components::inspect::is_inspect_in_backoff(&fsid)
+        {
             if let Some(ctrl) = app.bridge.as_ref() {
                 ctrl.request_inspect_refresh_for(&fsid);
             }
@@ -4809,6 +5038,18 @@ pub fn sync_app_connection(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<P
         if need_sync || !app.bridge_real_sessions_seeded {
             app.bridge_real_sessions_seeded = true;
             if let Some(initial) = ctrl.initial_state_cache.lock().ok().and_then(|mut g| g.take()) {
+                // Reconnect `daemon.connect` returns the re-attached session's fresh activeSessionId;
+                // preserve focus on it across daemon restarts when activeSessionId changed.
+                if let Some(reattached_sid) = initial
+                    .get("activeSessionId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    if app.pending_focus_sid.is_none() {
+                        app.pending_focus_sid = Some(reattached_sid.to_string());
+                    }
+                    app.active_session_id = Some(reattached_sid.to_string());
+                }
                 apply_daemon_state_to_app(app, &initial);
             }
             request_sessions_refresh(app, true);
@@ -4818,7 +5059,14 @@ pub fn sync_app_connection(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<P
                 request_history_for_sid(app, &sid);
                 request_stats_for_sid(app, &sid);
             }
-            ctrl.request_inspect_refresh();
+            let focused_running = app
+                .sessions
+                .get(app.focus_agent_idx)
+                .map(|s| s.status == AgentStatus::Running)
+                .unwrap_or(false);
+            if !focused_running {
+                ctrl.request_inspect_refresh();
+            }
             cx.notify();
         }
 
@@ -7066,6 +7314,195 @@ mod regression_unit_tests {
         assert_eq!(valid.len(), 2);
         assert_eq!(valid[0].1, "a1");
         assert_eq!(valid[1].1, "s2");
+    }
+
+    #[test]
+    fn build_daemon_connect_params_includes_session_path_when_present() {
+        let p_none = build_daemon_connect_params("C:/work", None);
+        assert_eq!(p_none, json!({ "cwd": "C:/work" }));
+        let p_blank = build_daemon_connect_params("C:/work", Some("   "));
+        assert_eq!(p_blank, json!({ "cwd": "C:/work" }));
+        let p_some = build_daemon_connect_params("C:/work", Some("C:/sessions/s1.jsonl"));
+        assert_eq!(p_some, json!({ "cwd": "C:/work", "sessionPath": "C:/sessions/s1.jsonl" }));
+    }
+
+    #[test]
+    fn is_session_item_recovering_and_python_tool_classification() {
+        assert!(is_session_item_recovering(&json!({ "lifecycle": "recovering" })));
+        assert!(is_session_item_recovering(&json!({ "workerState": "recovering" })));
+        assert!(is_session_item_recovering(&json!({ "statusLabel": "recovering" })));
+        assert!(!is_session_item_recovering(&json!({ "lifecycle": "ready", "status": "idle" })));
+
+        assert!(is_python_tool_name("ipython"));
+        assert!(is_python_tool_name("python"));
+        assert!(is_python_tool_name("repl"));
+        assert!(!is_python_tool_name("bash"));
+        assert!(!is_python_tool_name("read"));
+        assert!(!is_python_tool_name("edit"));
+        assert!(!is_python_tool_name(""));
+    }
+
+    #[gpui_kit::test]
+    fn empty_sessions_list_clears_session_list_cache(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+        });
+        let (app_ent, cx) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+        app_ent.update(cx, |app, cx| {
+            let ctrl = Arc::new(BridgeController::new());
+            ctrl.session_list_cache.lock().unwrap().insert(
+                "act-stale-1".into(),
+                json!({ "activeSessionId": "act-stale-1", "sessionFile": "C:/sessions/stale.jsonl" }),
+            );
+            ctrl.persistent_session_ids.lock().unwrap().insert(0, "uuid-stale".into());
+            app.bridge = Some(ctrl.clone());
+
+            apply_sessions_list_result(app, &json!({ "sessions": [] }), cx);
+            assert!(
+                ctrl.session_list_cache.lock().unwrap().is_empty(),
+                "empty sessions.list must clear session_list_cache so saved sessions are not hidden"
+            );
+            assert!(ctrl.persistent_session_ids.lock().unwrap().is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn disconnect_preserves_focused_session_path_and_clears_stale_cache(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+        });
+        let (app_ent, cx) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+        app_ent.update(cx, |app, cx| {
+            let ctrl = Arc::new(BridgeController::new());
+            app.bridge = Some(ctrl.clone());
+            apply_sessions_list_result(
+                app,
+                &json!({
+                    "sessions": [
+                        {
+                            "activeSessionId": "act-keep-1",
+                            "sessionId": "uuid-keep-1",
+                            "sessionName": "My Active Session",
+                            "sessionFile": "C:/sessions/my-active.jsonl",
+                            "cwd": "C:/work",
+                            "lifecycle": "recovering"
+                        }
+                    ]
+                }),
+                cx,
+            );
+            assert!(ctrl.is_session_recovering("act-keep-1"));
+            assert_eq!(ctrl.get_last_focused_session_path().as_deref(), Some("C:/sessions/my-active.jsonl"));
+
+            handle_bridge_disconnect(app, Some("pipe closed"));
+            assert!(
+                ctrl.session_list_cache.lock().unwrap().is_empty(),
+                "disconnect must clear session_list_cache"
+            );
+            assert_eq!(
+                ctrl.get_last_focused_session_path().as_deref(),
+                Some("C:/sessions/my-active.jsonl"),
+                "disconnect must preserve last focused sessionPath for reconnect"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn reconnect_focuses_session_matching_preserved_session_path(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+        });
+        let (app_ent, cx) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+        app_ent.update(cx, |app, cx| {
+            let ctrl = Arc::new(BridgeController::new());
+            ctrl.set_last_focused_session_path(Some("C:/sessions/target.jsonl".into()));
+            app.bridge = Some(ctrl.clone());
+            app.active_session_id = Some("act-old-gone".into());
+
+            // Simulate reconnect where daemon assigned brand-new activeSessionIds and target is at index 1.
+            apply_sessions_list_result(
+                app,
+                &json!({
+                    "sessions": [
+                        {
+                            "activeSessionId": "act-other-new",
+                            "sessionFile": "C:/sessions/other.jsonl",
+                            "sessionName": "Other"
+                        },
+                        {
+                            "activeSessionId": "act-target-new",
+                            "sessionFile": "c:\\sessions\\target.jsonl",
+                            "sessionName": "Target"
+                        }
+                    ]
+                }),
+                cx,
+            );
+            assert_eq!(app.focus_agent_idx, 1, "reconnect must restore focus to matching sessionFile");
+            assert_eq!(app.active_session_id.as_deref(), Some("act-target-new"));
+        });
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn sidebar_session_open_failure_clears_optimistic_notice_and_surfaces_error(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+        });
+        let (app_ent, cx) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+        app_ent.update(cx, |app, cx| {
+            app.sessions = vec![AgentSessionData::new_pending("active-0", "C:/work")];
+            let saved_path = r"C:\work\savedroken-session.jsonl";
+            crate::components::sidebar::test_seed_saved_session_for_test(saved_path, "Broken Saved");
+            crate::components::sidebar::open_saved_session_path_for_test(app, saved_path, cx);
+            assert!(
+                crate::components::sidebar::optimistic_saved_open_notice().is_some(),
+                "precondition: optimistic notice published"
+            );
+
+            handle_sidebar_session_open_failure(app, "session file corrupted".into());
+
+            assert!(
+                crate::components::sidebar::optimistic_saved_open_notice().is_none(),
+                "failed open must clear OPTIMISTIC_SAVED_OPEN_NOTICE"
+            );
+            assert!(
+                app.gui_toasts.iter().any(|t| t.level == "error" && t.message.contains("session file corrupted")),
+                "failed open must surface error toast"
+            );
+            let loading = app.session_loading.as_ref().expect("failed open must populate session_loading error state");
+            assert_eq!(loading.target_label, "Broken Saved");
+            assert_eq!(loading.error.as_deref(), Some("session file corrupted"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn agent_abort_error_response_surfaces_toast(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+        });
+        let (app_ent, cx) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+        app_ent.update(cx, |app, _| {
+            assert!(!handle_agent_abort_rpc_response(app, true, &json!({ "aborted": true }), None));
+            assert!(app.gui_toasts.is_empty());
+
+            assert!(handle_agent_abort_rpc_response(app, false, &json!({}), Some("worker recovering")));
+            assert!(app.gui_toasts.iter().any(|t| t.level == "error" && t.message.contains("worker recovering")));
+
+            app.gui_toasts.clear();
+            assert!(handle_agent_abort_rpc_response(app, true, &json!({ "error": "abort rejected" }), None));
+            assert!(app.gui_toasts.iter().any(|t| t.level == "error" && t.message.contains("abort rejected")));
+        });
     }
 }
 

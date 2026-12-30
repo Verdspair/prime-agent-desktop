@@ -195,6 +195,10 @@ pub(crate) fn render_leaf(app: &PrimeAgentApp, id: &str, pane_type: &PaneType, d
                         crate::components::session_loading_view::render_session_loading_view(
                             &notice.name, notice.error.as_deref(), notice.started_at.elapsed().as_secs(), &p,
                         )
+                    } else if let Some(ld) = app.session_loading.as_ref().filter(|l| l.agent_idx == effective_agent_idx) {
+                        crate::components::session_loading_view::render_session_loading_view(
+                            &ld.target_label, ld.error.as_deref(), ld.started_at.elapsed().as_secs(), &p,
+                        )
                     } else {
                         render_conversation_empty_state(app).into_any_element()
                     }

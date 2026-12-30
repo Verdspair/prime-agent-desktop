@@ -41,6 +41,41 @@ unsafe impl Sync for KernelEvent {}
 /// bounding per-frame UI work when the daemon streams hundreds of deltas per second.
 pub const MAX_POLL_EVENTS: usize = 500;
 
+/// Per-iteration inbound read limits on the single-threaded Windows Named Pipe I/O loop.
+/// Bounding each read burst ensures outbound RPCs (such as `agent.abort`) are never starved
+/// by a continuous stdout flood from the daemon.
+pub(crate) const MAX_PIPE_READ_OPS_PER_ITER: usize = 16;
+pub(crate) const MAX_PIPE_READ_BYTES_PER_ITER: usize = 256 * 1024;
+#[cfg(windows)]
+const PIPE_WRITE_TIMEOUT_MS: u32 = 5000;
+
+/// Pure per-iteration read budget tracker used by the Windows pipe I/O loop.
+#[derive(Debug, Clone, Copy)]
+struct PipeReadBudget {
+    ops: usize,
+    bytes: usize,
+    max_ops: usize,
+    max_bytes: usize,
+}
+
+impl PipeReadBudget {
+    fn new(max_ops: usize, max_bytes: usize) -> Self {
+        Self { ops: 0, bytes: 0, max_ops, max_bytes }
+    }
+
+    /// Record a completed read of `n` bytes. Returns `true` once the per-iteration read budget
+    /// is exhausted and the loop must break so pending outbound writes flush immediately.
+    fn record(&mut self, n: usize) -> bool {
+        self.ops = self.ops.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(n);
+        self.exhausted()
+    }
+
+    fn exhausted(&self) -> bool {
+        self.ops >= self.max_ops || self.bytes >= self.max_bytes
+    }
+}
+
 pub struct BridgeClient {
     write_tx: mpsc::Sender<Vec<u8>>,
     #[cfg(windows)]
@@ -205,8 +240,8 @@ impl BridgeClient {
                         } else {
                             let err = unsafe { get_last_error_raw() };
                             if err == ERROR_IO_PENDING {
-                                // Wait briefly for pipe write completion; server drains continuously.
-                                let rc = unsafe { wait_for_single_object_raw(write_ev, 2000) };
+                                // Wait for pipe write completion; tolerate transient backpressure during bursts.
+                                let rc = unsafe { wait_for_single_object_raw(write_ev, PIPE_WRITE_TIMEOUT_MS) };
                                 let mut got: u32 = 0;
                                 if rc == WAIT_OBJECT_0 {
                                     let ok_gw = unsafe { get_overlapped_result_raw(h_raw, &w_ov, &mut got, 1) };
@@ -253,8 +288,12 @@ impl BridgeClient {
                         }
                     }
 
-                    // 3. Drain inbound pipe data via overlapped ReadFile (no PeekNamedPipe size cap).
+                    // 3. Drain inbound pipe data via overlapped ReadFile with a strict per-iteration
+                    // read budget so continuous stdout floods never starve Step 2 outbound writes
+                    // (e.g. `agent.abort`).
                     let mut disconnected: Option<String> = None;
+                    let mut read_budget = PipeReadBudget::new(MAX_PIPE_READ_OPS_PER_ITER, MAX_PIPE_READ_BYTES_PER_ITER);
+                    let mut hit_read_budget = false;
                     loop {
                         if read_in_flight {
                             let mut transferred: u32 = 0;
@@ -267,6 +306,10 @@ impl BridgeClient {
                                 }
                                 framer.push_bytes(&read_buf[..transferred as usize]);
                                 framer.drain_available(&pending_reader, &evt_tx);
+                                if read_budget.record(transferred as usize) {
+                                    hit_read_budget = true;
+                                    break;
+                                }
                             } else {
                                 let err = unsafe { get_last_error_raw() };
                                 if err == ERROR_IO_INCOMPLETE || err == ERROR_NO_DATA {
@@ -298,7 +341,10 @@ impl BridgeClient {
                             }
                             framer.push_bytes(&read_buf[..n as usize]);
                             framer.drain_available(&pending_reader, &evt_tx);
-                            // Loop immediately to drain everything already buffered in the pipe before waiting.
+                            if read_budget.record(n as usize) {
+                                hit_read_budget = true;
+                                break;
+                            }
                             continue;
                         }
                         let err = unsafe { get_last_error_raw() };
@@ -325,8 +371,9 @@ impl BridgeClient {
                     }
 
                     // 4. Sleep until bytes arrive or a new outbound write is queued (wakes immediately).
-                    // Skip waiting when remaining outbound chunks still need flushing.
-                    if out_offset >= out_buf.len() {
+                    // Skip waiting when remaining outbound chunks still need flushing OR when Step 3
+                    // yielded early due to its read budget (loop immediately to drain writes then continue reading).
+                    if out_offset >= out_buf.len() && !hit_read_budget {
                         let handles = [read_ev, write_signal_io.0];
                         unsafe { wait_for_multiple_objects_raw(2, handles.as_ptr(), 0, 50); }
                     }
@@ -1115,5 +1162,27 @@ mod infra_stress_tests {
         framer.drain_available(&pending, &evt_tx);
         assert!(framer.buf.is_empty());
         assert!(framer.buf.capacity() <= 512 * 1024, "oversized framer buffer must shrink after drain");
+    }
+
+    #[test]
+    fn pipe_read_budget_bounds_ops_during_small_chunk_flood() {
+        let mut budget = PipeReadBudget::new(MAX_PIPE_READ_OPS_PER_ITER, MAX_PIPE_READ_BYTES_PER_ITER);
+        for i in 1..MAX_PIPE_READ_OPS_PER_ITER {
+            assert!(!budget.record(64), "should not exhaust before op limit (op {})", i);
+        }
+        assert!(budget.record(64), "must yield at MAX_PIPE_READ_OPS_PER_ITER so outbound writes flush");
+        assert!(budget.exhausted());
+    }
+
+    #[test]
+    fn pipe_read_budget_bounds_bytes_during_large_stdout_flood() {
+        let mut budget = PipeReadBudget::new(MAX_PIPE_READ_OPS_PER_ITER, MAX_PIPE_READ_BYTES_PER_ITER);
+        assert!(!budget.record(128 * 1024));
+        assert!(budget.record(128 * 1024), "must yield at MAX_PIPE_READ_BYTES_PER_ITER so abort can write");
+        assert!(budget.exhausted());
+
+        // Single 256 KiB read immediately hits byte budget on first op
+        let mut single = PipeReadBudget::new(MAX_PIPE_READ_OPS_PER_ITER, MAX_PIPE_READ_BYTES_PER_ITER);
+        assert!(single.record(MAX_PIPE_READ_BYTES_PER_ITER));
     }
 }

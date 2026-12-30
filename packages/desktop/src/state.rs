@@ -149,6 +149,11 @@ pub struct PrimeAgentApp {
     // Real backend state caches (all keyed by real activeSessionId; never populated with mock data)
     pub vars_by_session: HashMap<String, Vec<VarNodeAlias>>,
     pub vars_dirty_sids: HashSet<String>,
+    /// Monotonic per-session dirty generation counter: incremented whenever a session's vars are marked
+    /// dirty so background `inspect.list` completions clear `vars_dirty_sids` iff no newer dirty event
+    /// happened while the fetch was in flight.
+    pub vars_dirty_gen: HashMap<String, u64>,
+    pub vars_dirty_seq: u64,
     pub inspect_detail: Option<serde_json::Value>,
     pub model_change_pending_at: Option<std::time::Instant>,
     pub last_models_catalog_request: Option<std::time::Instant>,
@@ -369,6 +374,8 @@ impl PrimeAgentApp {
             bridge_status_color: 0x94a3b8,
             vars_by_session: HashMap::new(),
             vars_dirty_sids: HashSet::new(),
+            vars_dirty_gen: HashMap::new(),
+            vars_dirty_seq: 0,
             inspect_detail: None,
             model_change_pending_at: None,
             last_models_catalog_request: None,
@@ -584,7 +591,17 @@ impl PrimeAgentApp {
         }
         if let Some(sid) = self.session_id_for_agent(idx) {
             self.active_session_id = Some(sid.clone());
-            if !self.vars_by_session.contains_key(&sid) {
+            if let Some(b) = self.bridge.as_ref() {
+                if let Some(sf) = b.session_file_for_id(&sid) {
+                    b.set_last_focused_session_path(Some(sf));
+                }
+            }
+            let is_running = self.sessions[idx].status == AgentStatus::Running;
+            if !is_running
+                && !self.vars_by_session.contains_key(&sid)
+                && !crate::components::inspect::is_inspect_in_flight_for_sid(&sid)
+                && !crate::components::inspect::is_inspect_in_backoff(&sid)
+            {
                 if let Some(b) = self.bridge.as_ref() { b.request_inspect_refresh_for(&sid); }
             }
             if !self.history_loaded_sids.contains(&sid) {
@@ -1395,17 +1412,60 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         cx.notify();
     }
 
+    pub fn mark_vars_dirty(&mut self, sid: impl Into<String>) -> u64 {
+        let sid = sid.into();
+        if sid.trim().is_empty() {
+            return self.vars_dirty_seq;
+        }
+        self.vars_dirty_seq = self.vars_dirty_seq.wrapping_add(1).max(1);
+        let gen = self.vars_dirty_seq;
+        self.vars_dirty_sids.insert(sid.clone());
+        self.vars_dirty_gen.insert(sid, gen);
+        gen
+    }
+
+    pub fn dirty_gen_for_keys(&self, keys: &[String]) -> u64 {
+        keys.iter()
+            .filter_map(|k| self.vars_dirty_gen.get(k).copied())
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn record_focused_session_path_for_reconnect(&self) {
+        let Some(b) = self.bridge.as_ref() else { return; };
+        let sid = self
+            .session_id_for_agent(self.focus_agent_idx)
+            .or_else(|| self.active_session_id.clone());
+        if let Some(sid) = sid {
+            if let Some(sf) = b.session_file_for_id(&sid) {
+                b.set_last_focused_session_path(Some(sf));
+            }
+        }
+    }
+
     pub fn abort_agent(&mut self, target_idx: usize, cx: &mut gpui_kit::Context<Self>) {
         let idx = target_idx.min(self.sessions.len().saturating_sub(1));
         let Some(b) = self.bridge.as_ref().filter(|b| b.current_state().is_connected()) else { return; };
         let mut params = serde_json::json!({});
-        if let Some(sid) = self.session_id_for_agent(idx) {
+        let op_tag = if let Some(sid) = self.session_id_for_agent(idx) {
             params["sessionId"] = serde_json::json!(sid);
+            format!("agent.abort:{}", sid)
+        } else {
+            format!("agent.abort:idx:{}", idx)
+        };
+        if b.send_rpc_tracked("agent.abort", params, Some(op_tag)).is_none() {
+            self.gui_toasts.push(crate::agent_gui::GuiToast {
+                id: format!("abort-toast-{}", crate::ui_orchestrator::now_ms()),
+                message: "Stop failed: bridge write unavailable.".to_string(),
+                level: "error".to_string(),
+                expires_at: std::time::Instant::now() + std::time::Duration::from_millis(6_000),
+            });
+            while self.gui_toasts.len() > 5 {
+                self.gui_toasts.remove(0);
+            }
         }
-        b.send_rpc("agent.abort", params);
-        if let Some(s) = self.sessions.get_mut(idx) {
-            if s.status == AgentStatus::Running { s.status = AgentStatus::Idle; }
-        }
+        // Do NOT optimistically force `AgentStatus::Idle` here: keep the Stop button
+        // visible and clickable to retry until the daemon delivers `agent_end` / idle status.
         cx.notify();
     }
 
@@ -1431,6 +1491,11 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         self.open_dropdown = None;
         if let Some(sid) = self.session_id_for_agent(target_idx) {
             self.active_session_id = Some(sid.clone());
+            if let Some(b) = self.bridge.as_ref() {
+                if let Some(sf) = b.session_file_for_id(&sid) {
+                    b.set_last_focused_session_path(Some(sf));
+                }
+            }
             if !self.history_loaded_sids.contains(&sid) {
                 self.request_session_history_for(&sid);
             }
@@ -1718,7 +1783,7 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         if let Some(b) = self.bridge.as_ref().filter(|b| b.current_state().is_connected()) {
             b.assign_var_for(idx, name, &format!("{} = {}", name, expr));
             if let Some(sid) = self.session_id_for_agent(idx) {
-                self.vars_dirty_sids.insert(sid);
+                self.mark_vars_dirty(sid);
             }
         }
         cx.notify();
@@ -1729,7 +1794,7 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         if let Some(b) = self.bridge.as_ref().filter(|b| b.current_state().is_connected()) {
             b.delete_var_for(idx, name);
             if let Some(sid) = self.session_id_for_agent(idx) {
-                self.vars_dirty_sids.insert(sid);
+                self.mark_vars_dirty(sid);
             }
         }
         cx.notify();
@@ -2531,6 +2596,55 @@ mod inspect_vars_state_tests {
             // Calling refresh for slot 1 must not panic or redirect to 0; offline bridge -> returns cleanly.
             app.request_inspect_refresh_for(1, cx);
             app.request_inspect_refresh_for(5, cx); // out of range is safe no-op
+        });
+    }
+
+    #[gpui_kit::test]
+    fn abort_agent_keeps_running_status_until_daemon_confirms(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+        });
+        let (app_ent, cx) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+        app_ent.update(cx, |app, cx| {
+            let mut s0 = AgentSessionData::new_pending("s0", "C:/work");
+            s0.status = AgentStatus::Running;
+            app.sessions = vec![s0];
+            app.session_id_to_index.insert("act-abort-1".into(), 0);
+            let ctrl = std::sync::Arc::new(crate::bridge_state::BridgeController::new());
+            ctrl.set_state(crate::bridge_state::BridgeConnectionState::Connected);
+            app.bridge = Some(ctrl);
+
+            app.abort_agent(0, cx);
+            // Status MUST stay Running so Stop button remains visible/clickable to retry
+            // until the daemon delivers `agent_end` / idle status.
+            assert_eq!(app.sessions[0].status, AgentStatus::Running);
+            // With no live BridgeClient attached, send_rpc_tracked fails and surfaces an error toast.
+            assert!(
+                app.gui_toasts.iter().any(|t| t.level == "error" && t.message.contains("Stop failed")),
+                "failed abort send must surface error toast"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn mark_vars_dirty_increments_per_session_generation(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+        });
+        let (app_ent, cx) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+        app_ent.update(cx, |app, _| {
+            assert_eq!(app.dirty_gen_for_keys(&["sid-a".to_string()]), 0);
+            let g1 = app.mark_vars_dirty("sid-a");
+            let g2 = app.mark_vars_dirty("sid-b");
+            let g3 = app.mark_vars_dirty("sid-a");
+            assert!(g1 > 0 && g2 > g1 && g3 > g2);
+            assert!(app.vars_dirty_sids.contains("sid-a"));
+            assert_eq!(app.dirty_gen_for_keys(&["sid-a".to_string()]), g3);
+            assert_eq!(app.dirty_gen_for_keys(&["sid-b".to_string()]), g2);
         });
     }
 }

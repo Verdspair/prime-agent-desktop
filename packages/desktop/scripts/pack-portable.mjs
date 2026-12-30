@@ -119,11 +119,14 @@ fs.mkdirSync(runtimeDir, { recursive: true });
 
 fs.copyFileSync(path.join(codingAgentDir, "package.json"), path.join(runtimeDir, "package.json"));
 
-copyDirFiltered(path.join(codingAgentDir, "dist"), path.join(runtimeDir, "dist"));
+const runtimeSkipNames = new Set([".venv", ".pytest_cache", "__pycache__", ".git"]);
+const runtimeFilter = (s) => !runtimeSkipNames.has(path.basename(s));
+
+copyDirFiltered(path.join(codingAgentDir, "dist"), path.join(runtimeDir, "dist"), runtimeFilter);
 
 if (fs.existsSync(path.join(codingAgentDir, "skills"))) {
 
-	copyDirFiltered(path.join(codingAgentDir, "skills"), path.join(runtimeDir, "skills"));
+	copyDirFiltered(path.join(codingAgentDir, "skills"), path.join(runtimeDir, "skills"), runtimeFilter);
 
 }
 
@@ -131,7 +134,7 @@ const rootRuntime = path.join(repoRoot, "prime-agent-runtime");
 
 if (fs.existsSync(rootRuntime)) {
 
-	copyDirFiltered(rootRuntime, path.join(runtimeDir, "prime-agent-runtime"));
+	copyDirFiltered(rootRuntime, path.join(runtimeDir, "prime-agent-runtime"), runtimeFilter);
 
 }
 

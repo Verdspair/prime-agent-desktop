@@ -1048,6 +1048,26 @@ fn active_session_identity(app: &PrimeAgentApp) -> (HashSet<String>, HashSet<Str
     (paths, ids)
 }
 
+/// Invalidate the saved-sessions cache (e.g. on bridge disconnect) so reconnect immediately
+/// fetches fresh saved sessions instead of waiting for the 15s TTL.
+pub fn invalidate_saved_sessions_cache() {
+    SAVED_SESSIONS_CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        g.last_fetch = None;
+        g.fetching = false;
+        g.last_error = None;
+    });
+    SAVED_CACHE_DIRTY.with(|d| d.set(true));
+}
+
+/// Remove a path from pending saved-open tracking (e.g. when `sidebar.session.open` fails).
+pub fn clear_pending_opened_session_path(path: &str) {
+    let target = norm_path_key(path);
+    PENDING_OPENED_SESSION_PATHS.with(|p| {
+        p.borrow_mut().retain(|(entry, _)| norm_path_key(entry) != target);
+    });
+}
+
 /// Kick off a background `sessions.saved` RPC fetch (`scope: "all"`, 25s timeout).
 /// Uses a thread-safe mpsc channel so the worker thread never touches thread_local state.
 fn maybe_fetch_saved_sessions(app: &PrimeAgentApp, force: bool) {
@@ -1337,8 +1357,10 @@ fn open_saved_session_path_with_split(this: &mut PrimeAgentApp, path: &str, spli
             );
         }
     } else {
-        // For not-yet-attached sessions, push a lightweight pending placeholder ONLY to drive loading UI? No:
-        // never mutate app.sessions (indices map to session_ids). Record pending saved path + publish loading notice.
+        // Clear any previous stale error screen before publishing a new optimistic loading notice.
+        this.session_loading = None;
+        // For not-yet-attached sessions, never mutate app.sessions (indices map to session_ids).
+        // Record pending saved path + publish loading notice.
         OPTIMISTIC_SAVED_OPEN_NOTICE.with(|n| *n.borrow_mut() = Some(OptimisticSavedOpenNotice {
             path: path_trim.clone(),
             name: find_saved_item_by_path(&path_trim).map(|it| it.name).unwrap_or_else(|| "Saved session".to_string()),
@@ -1348,6 +1370,7 @@ fn open_saved_session_path_with_split(this: &mut PrimeAgentApp, path: &str, spli
     }
 
     // Background wake RPC (never blocks UI thread).
+    let mut track_pending = true;
     if let Some(b) = this.bridge.as_ref() {
         if b.current_state().is_connected() {
             let mut open_params = serde_json::json!({ "sessionPath": path_trim, "setPrimary": !split });
@@ -1356,18 +1379,36 @@ fn open_saved_session_path_with_split(this: &mut PrimeAgentApp, path: &str, spli
                     open_params["cwd"] = serde_json::json!(meta.cwd);
                 }
             }
-            b.send_rpc_tracked(
+            let sent = b.send_rpc_tracked(
                 "session.open",
                 open_params,
                 Some("sidebar.session.open".to_string()),
             );
+            if sent.is_none() {
+                track_pending = false;
+                let msg = "Failed to send session.open request to daemon.".to_string();
+                let notice = take_optimistic_saved_open_notice();
+                crate::components::session_manager_modal::set_optimistic_sidebar_selected(None);
+                push_local_sidebar_toast(this, format!("Open session failed: {}", msg), "error");
+                if let Some(l) = this.session_loading.as_mut() {
+                    l.error = Some(msg);
+                } else if let Some(n) = notice {
+                    let target_idx = this.focus_agent_idx.min(this.sessions.len().saturating_sub(1));
+                    this.begin_session_loading(target_idx, n.name, None, Some(n.path));
+                    if let Some(l) = this.session_loading.as_mut() {
+                        l.error = Some(msg);
+                    }
+                }
+            }
         } else {
             push_local_sidebar_toast(this, "Daemon bridge is not connected yet; session open queued.".into(), "warning");
         }
     }
-    PENDING_OPENED_SESSION_PATHS.with(|p| {
-        p.borrow_mut().push((path_trim, std::time::Instant::now()));
-    });
+    if track_pending {
+        PENDING_OPENED_SESSION_PATHS.with(|p| {
+            p.borrow_mut().push((path_trim, std::time::Instant::now()));
+        });
+    }
     this.sidebar_menu = None;
     cx.notify();
     cx.refresh_windows();
@@ -1445,6 +1486,9 @@ pub fn click_session_optimistic_with(app: &mut PrimeAgentApp, idx: usize, split:
     // Show waking placeholder immediately for inactive sessions or sessions without loaded history yet.
     if status_inactive || app.sessions.get(idx).map(|s| s.blocks.is_empty()).unwrap_or(false) {
         app.begin_session_loading(idx, name, sid.clone(), session_file.clone());
+    } else if app.session_loading.as_ref().map(|l| l.error.is_some()).unwrap_or(false) {
+        // Navigating to an already-loaded active session clears any prior failed-open error overlay.
+        app.session_loading = None;
     }
 
     // Background wake: send session.open when session is inactive or unsynced so daemon ensures session live.
@@ -3169,31 +3213,42 @@ fn render_meta_agent_row(
         m.borrow().as_ref().map(|k| k == &menu_key).unwrap_or(false)
     });
 
-    let status_indicator = match s.status {
-        AgentStatus::Running => div()
+    let status_indicator = if s.recovering {
+        div()
             .w(px(10.))
             .h(px(10.))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(p.c(&p.running))),
-        AgentStatus::Idle => div()
-            .w(px(10.))
-            .h(px(10.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(div().w(px(6.)).h(px(6.)).rounded_full().border_1().border_color(text_muted)),
-        AgentStatus::Inactive => div()
-            .w(px(10.))
-            .h(px(10.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(p.c(&p.text_faint))),
+            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(p.c(&p.warning)))
+    } else {
+        match s.status {
+            AgentStatus::Running => div()
+                .w(px(10.))
+                .h(px(10.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(p.c(&p.running))),
+            AgentStatus::Idle => div()
+                .w(px(10.))
+                .h(px(10.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().w(px(6.)).h(px(6.)).rounded_full().border_1().border_color(text_muted)),
+            AgentStatus::Inactive => div()
+                .w(px(10.))
+                .h(px(10.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(div().w(px(5.)).h(px(5.)).rounded_full().bg(p.c(&p.text_faint))),
+        }
     };
 
     let role_icon = if s.role == AgentRole::Sibling {
@@ -3251,10 +3306,11 @@ fn render_meta_agent_row(
     let focused_cost = FOCUSED_COST_SNAPSHOT.with(|c| c.get());
     let metric_text = metric_label_for_active(s, cur_metric, if selected { focused_cost } else { None });
 
+    let status_text = if s.recovering { "recovering" } else { status_tag(&s.status) };
     let tip_info = RowPreviewInfo {
         title: s.name.clone(),
         subtitle: s.summary_preview.clone(),
-        status_line: format!("Status: {}  |  Context: {}", status_tag(&s.status), s.ctx_percent.map(|p| format!("{}%", p)).unwrap_or_else(|| "--%".to_string())),
+        status_line: format!("Status: {}  |  Context: {}", status_text, s.ctx_percent.map(|p| format!("{}%", p)).unwrap_or_else(|| "--%".to_string())),
         model_line: format!("Model: {}", s.model),
         context_line: format!("Row metric ({}): {}", cur_metric.label(), metric_text),
         cwd: if s.cwd.is_empty() { s.session_file.clone() } else { s.cwd.clone() },
@@ -3359,6 +3415,23 @@ fn render_meta_agent_row(
         row = row.child(ri);
     }
     row = row.child(name_el);
+    if s.recovering {
+        let warn_col = p.c(&p.warning);
+        row = row.child(
+            div()
+                .px(px(4.))
+                .h(px(15.))
+                .rounded(px(4.))
+                .bg(with_alpha(warn_col, 0.16))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .text_size(px(9.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(warn_col)
+                .child("recovering"),
+        );
+    }
     row = row.child(plus_n_badge(hidden_subagent_count, subagents_expanded, subagent_key, p));
     if SHOW_DAEMON_BADGES.with(|b| b.get()) {
         row = row.child(icon("cpu", 10., text_muted));
@@ -4059,11 +4132,16 @@ pub fn render_sidebar(
             } else {
                 "--".to_string()
             };
+            let recovering = sid
+                .as_ref()
+                .and_then(|s| app.bridge.as_ref().map(|b| b.is_session_recovering(s)))
+                .unwrap_or(false);
             SessionMeta {
                 name: s.name.clone(),
                 role: s.role.clone(),
                 model: s.model.clone(),
                 status: s.status.clone(),
+                recovering,
                 ctx_percent: s.ctx_percent.or_else(|| {
                     if i == app.focus_agent_idx {
                         app.context_card_data.context_percent.map(|v| v.round().clamp(0.0, 100.0) as u32)
@@ -4416,6 +4494,7 @@ struct SessionMeta {
     role: AgentRole,
     model: String,
     status: AgentStatus,
+    recovering: bool,
     ctx_percent: Option<u32>,
     cwd: String,
     session_file: String,
@@ -5000,6 +5079,43 @@ mod tests {
             anc = extend_ancestor_flags(&anc, d, false);
         }
         assert_eq!(anc.len(), MAX_INDENT_DEPTH);
+    }
+
+    #[test]
+    fn invalidate_saved_sessions_cache_clears_fetch_cooldown_and_error() {
+        SAVED_SESSIONS_CACHE.with(|c| {
+            let mut g = c.borrow_mut();
+            g.last_fetch = Some(std::time::Instant::now());
+            g.fetching = true;
+            g.last_error = Some("stale error".into());
+        });
+        SAVED_CACHE_DIRTY.with(|d| d.set(false));
+
+        invalidate_saved_sessions_cache();
+
+        SAVED_SESSIONS_CACHE.with(|c| {
+            let g = c.borrow();
+            assert!(g.last_fetch.is_none(), "last_fetch must clear so reconnect refreshes immediately");
+            assert!(!g.fetching, "fetching flag must clear on disconnect invalidation");
+            assert!(g.last_error.is_none(), "stale error must clear on invalidation");
+        });
+        assert!(SAVED_CACHE_DIRTY.with(|d| d.get()));
+    }
+
+    #[test]
+    fn clear_pending_opened_session_path_removes_matching_normalized_entry() {
+        PENDING_OPENED_SESSION_PATHS.with(|p| {
+            let mut v = p.borrow_mut();
+            v.clear();
+            v.push((r"C:\Work\SessionA.jsonl".into(), std::time::Instant::now()));
+            v.push((r"C:\Work\SessionB.jsonl".into(), std::time::Instant::now()));
+        });
+        clear_pending_opened_session_path("c:/work/sessiona.jsonl");
+        PENDING_OPENED_SESSION_PATHS.with(|p| {
+            let v = p.borrow();
+            assert_eq!(v.len(), 1);
+            assert!(v[0].0.contains("SessionB"));
+        });
     }
 }
 

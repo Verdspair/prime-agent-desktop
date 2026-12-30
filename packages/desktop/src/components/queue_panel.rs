@@ -34,6 +34,8 @@ pub struct SessionQueueState {
     pub collapsed: bool,
 }
 
+const QUEUE_LIST_IN_FLIGHT_STALE_SECS: u64 = 15;
+
 thread_local! {
     static QUEUE_STORE: RefCell<HashMap<String, SessionQueueState>> = RefCell::new(HashMap::new());
     static SLOT_SID: RefCell<HashMap<usize, String>> = RefCell::new(HashMap::new());
@@ -41,6 +43,40 @@ thread_local! {
     /// Local pending snapshot captured right after submit so queue items appear immediately
     /// even before the daemon's next snapshot round-trip (reconciled by daemon updates).
     static LOCAL_ECHO: RefCell<HashMap<String, Vec<(String, String)>>> = RefCell::new(HashMap::new());
+    /// In-flight guard for `daemon.get_queue` requests keyed by session id (prevents duplicate pileup).
+    static QUEUE_LIST_IN_FLIGHT: RefCell<HashMap<String, std::time::Instant>> = RefCell::new(HashMap::new());
+}
+
+fn try_acquire_queue_list_in_flight(sid: &str) -> bool {
+    let now = std::time::Instant::now();
+    QUEUE_LIST_IN_FLIGHT.with(|m| {
+        let mut map = m.borrow_mut();
+        if let Some(started) = map.get(sid) {
+            if now.duration_since(*started) < std::time::Duration::from_secs(QUEUE_LIST_IN_FLIGHT_STALE_SECS) {
+                return false;
+            }
+        }
+        map.insert(sid.to_string(), now);
+        true
+    })
+}
+
+fn release_queue_list_in_flight(sid: &str) {
+    QUEUE_LIST_IN_FLIGHT.with(|m| {
+        m.borrow_mut().remove(sid);
+    });
+}
+
+/// Clear all in-flight queue list guards (e.g. on bridge disconnect).
+pub(crate) fn clear_in_flight_queue_requests() {
+    QUEUE_LIST_IN_FLIGHT.with(|m| {
+        m.borrow_mut().clear();
+    });
+    QUEUE_STORE.with(|m| {
+        for st in m.borrow_mut().values_mut() {
+            st.loading = false;
+        }
+    });
 }
 
 fn now_ms() -> u64 {
@@ -157,8 +193,11 @@ pub(crate) fn on_session_action_event(data: &Value, inner: &Value) -> bool {
 }
 
 /// Queue RPC response handler for tracked `op_tag` values `queue.list:<sid>` and `queue.mutate:<sid>`.
+/// Returns `Some((key, should_refetch))` where `should_refetch == true` instructs the caller to pull
+/// a fresh `daemon.get_queue` snapshot (true after `queue.mutate`, always false after `queue.list`).
 pub(crate) fn on_queue_rpc_response(tag: &str, ok: bool, result: &Value, error: Option<String>) -> Option<(String, bool)> {
     if let Some(key) = tag.strip_prefix("queue.list:") {
+        release_queue_list_in_flight(key);
         if ok {
             // daemon get_queue may wrap in data or return directly
             let obj = result.get("data").filter(|d| d.is_object()).unwrap_or(result);
@@ -174,7 +213,8 @@ pub(crate) fn on_queue_rpc_response(tag: &str, ok: bool, result: &Value, error: 
                 }
             });
         }
-        return Some((key.to_string(), ok));
+        // Never re-fetch immediately after a list response (prevents infinite RPC loop).
+        return Some((key.to_string(), false));
     }
     if let Some(key) = tag.strip_prefix("queue.mutate:") {
         let status = result.get("status").or_else(|| result.get("data").and_then(|d| d.get("status"))).and_then(Value::as_str).unwrap_or("");
@@ -192,8 +232,8 @@ pub(crate) fn on_queue_rpc_response(tag: &str, ok: bool, result: &Value, error: 
                 }
             });
         }
-        // Always re-pull authoritative queue after mutation
-        return Some((key.to_string(), false)); // false = caller should trigger re-fetch
+        // Always re-pull authoritative queue once after mutation.
+        return Some((key.to_string(), true));
     }
     None
 }
@@ -235,17 +275,29 @@ pub(crate) fn queue_items_for_slot(slot_idx: usize) -> (Vec<QueuedPromptItem>, O
     (Vec::new(), None)
 }
 
-/// Trigger a non-debounced daemon `get_queue` fetch for a specific session id.
+/// Trigger a non-debounced daemon `get_queue` fetch for a specific session id,
+/// guarded by a per-session in-flight lease so duplicate requests do not pile up.
 pub(crate) fn request_queue_list(app: &crate::state::PrimeAgentApp, sid: &str) {
-    if let Some(ctrl) = app.bridge.as_ref() {
+    if sid.trim().is_empty() {
+        return;
+    }
+    let Some(ctrl) = app.bridge.as_ref() else { return; };
+    if !try_acquire_queue_list_in_flight(sid) {
+        return;
+    }
+    QUEUE_STORE.with(|m| {
+        if let Some(st) = m.borrow_mut().get_mut(sid) { st.loading = true; }
+    });
+    let sent = ctrl.send_rpc_tracked(
+        "daemon.get_queue",
+        json!({ "sessionId": sid, "activeSessionId": sid }),
+        Some(format!("queue.list:{}", sid)),
+    );
+    if sent.is_none() {
+        release_queue_list_in_flight(sid);
         QUEUE_STORE.with(|m| {
-            if let Some(st) = m.borrow_mut().get_mut(sid) { st.loading = true; }
+            if let Some(st) = m.borrow_mut().get_mut(sid) { st.loading = false; }
         });
-        ctrl.send_rpc_tracked(
-            "daemon.get_queue",
-            json!({ "sessionId": sid, "activeSessionId": sid }),
-            Some(format!("queue.list:{}", sid)),
-        );
     }
 }
 
@@ -686,15 +738,17 @@ pub(crate) fn pump_deferred_queue_refresh(app: &crate::state::PrimeAgentApp, vis
     }
 
     // 2. First time seeing a slot's session: fetch its pending queue once so panel shows existing backlog
-    if let Some(sid) = sid_for_slot(visible_slot) {
-        let needs_initial = QUEUE_STORE.with(|m| {
-            !m.borrow().contains_key(&sid)
-        });
-        if needs_initial {
-            QUEUE_STORE.with(|m| {
-                m.borrow_mut().insert(sid.clone(), SessionQueueState { loading: true, ..Default::default() });
+    if app.bridge.is_some() {
+        if let Some(sid) = sid_for_slot(visible_slot) {
+            let needs_initial = QUEUE_STORE.with(|m| {
+                !m.borrow().contains_key(&sid)
             });
-            request_queue_list(app, &sid);
+            if needs_initial {
+                QUEUE_STORE.with(|m| {
+                    m.borrow_mut().insert(sid.clone(), SessionQueueState { loading: true, ..Default::default() });
+                });
+                request_queue_list(app, &sid);
+            }
         }
     }
 }
@@ -772,10 +826,64 @@ mod tests {
         let sid = "test-sid-queue-panel-3";
         let res = json!({ "status": "rejected" });
         let signal = on_queue_rpc_response(&format!("queue.mutate:{}", sid), true, &res, None);
-        assert_eq!(signal, Some((sid.to_string(), false)));
+        assert_eq!(signal, Some((sid.to_string(), true)));
         let (items, err) = queue_items_for_slot(779);
         let _ = items;
         let _ = err;
+    }
+
+    #[test]
+    fn queue_rpc_response_refetch_flag_matches_list_vs_mutate_contract() {
+        let sid = "test-sid-queue-refetch-contract";
+        // queue.list success MUST NOT trigger refetch (prevents infinite daemon.get_queue loop)
+        let list_ok = on_queue_rpc_response(
+            &format!("queue.list:{}", sid),
+            true,
+            &json!({ "steering": ["s1"], "followUp": ["f1"] }),
+            None,
+        );
+        assert_eq!(list_ok, Some((sid.to_string(), false)));
+
+        // queue.list error MUST NOT trigger refetch either
+        let list_err = on_queue_rpc_response(
+            &format!("queue.list:{}", sid),
+            false,
+            &json!({}),
+            Some("timeout".into()),
+        );
+        assert_eq!(list_err, Some((sid.to_string(), false)));
+
+        // queue.mutate success MUST trigger one authoritative refetch
+        let mut_ok = on_queue_rpc_response(
+            &format!("queue.mutate:{}", sid),
+            true,
+            &json!({ "status": "ok" }),
+            None,
+        );
+        assert_eq!(mut_ok, Some((sid.to_string(), true)));
+
+        // queue.mutate error MUST also trigger refetch to reconcile authoritative state
+        let mut_err = on_queue_rpc_response(
+            &format!("queue.mutate:{}", sid),
+            false,
+            &json!({}),
+            Some("failed".into()),
+        );
+        assert_eq!(mut_err, Some((sid.to_string(), true)));
+    }
+
+    #[test]
+    fn queue_list_in_flight_guard_deduplicates_until_response() {
+        let sid = "test-sid-queue-inflight-guard";
+        release_queue_list_in_flight(sid);
+        assert!(try_acquire_queue_list_in_flight(sid), "first request acquires in-flight slot");
+        assert!(!try_acquire_queue_list_in_flight(sid), "duplicate request for same sid is blocked");
+        let sig = on_queue_rpc_response(&format!("queue.list:{}", sid), true, &json!({}), None);
+        assert_eq!(sig, Some((sid.to_string(), false)));
+        assert!(try_acquire_queue_list_in_flight(sid), "slot released after list response");
+        clear_in_flight_queue_requests();
+        assert!(try_acquire_queue_list_in_flight(sid), "clear_in_flight_queue_requests releases slot");
+        release_queue_list_in_flight(sid);
     }
 
     #[test]
