@@ -67,6 +67,29 @@ export interface DaemonSocketIdentity {
 	ino: number;
 }
 
+export function isWindowsNamedPipePath(socketPath: string): boolean {
+	const lowered = socketPath.toLowerCase();
+	const prefix = lowered.startsWith("\\\\.\\pipe\\")
+		? "\\\\.\\pipe\\"
+		: lowered.startsWith("\\\\?\\pipe\\")
+			? "\\\\?\\pipe\\"
+			: undefined;
+	if (!prefix) {
+		return false;
+	}
+	const pipeName = socketPath.slice(prefix.length);
+	return pipeName.length > 0 && !pipeName.includes("/") && pipeName !== "." && pipeName !== "..";
+}
+
+export function supervisorLaunchLockDir(supervisorSocketPath: string, key: string): string {
+	const baseDir =
+		process.platform === "win32" || isWindowsNamedPipePath(supervisorSocketPath)
+			? defaultDaemonSocketDir()
+			: dirname(supervisorSocketPath);
+	mkdirSync(baseDir, { recursive: true, mode: DAEMON_SOCKET_DIR_MODE });
+	return join(baseDir, `.supervisor-launch-${key}.lock`);
+}
+
 export function defaultDaemonSocketPath(): string {
 	if (process.platform === "win32") {
 		return "\\\\.\\pipe\\prime-agent-daemon";

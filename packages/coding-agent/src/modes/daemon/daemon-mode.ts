@@ -206,6 +206,7 @@ import {
 	normalizeSocketPath,
 	prepareDaemonSocketPath,
 	restrictDaemonSocketPath,
+	supervisorLaunchLockDir,
 } from "./daemon-socket.js";
 import { assertDaemonSupervisorOwnerCurrent, isDaemonShutdownAdmissionActive } from "./daemon-supervisor-ownership.js";
 import {
@@ -300,6 +301,15 @@ const CLIENT_CATCHUP_RETRY_MS = 250;
  */
 const MAX_DEFERRED_SESSION_FRAMES = 256;
 const MAX_DEFERRED_SESSION_BYTES = 8 * 1024 * 1024;
+const CLIENT_EPHEMERAL_DROP_WRITABLE_BYTES = 8 * 1024 * 1024;
+const CLIENT_HARD_MAX_WRITABLE_BYTES = 64 * 1024 * 1024;
+
+function isEphemeralSessionOutbound(message: DaemonOutbound): boolean {
+	return (
+		message.type === "session_event" &&
+		(message.event.type === "tool_execution_update" || message.event.type === "user_python_output")
+	);
+}
 const UPDATE_RESTART_ABORT_BASH_TIMEOUT_MS = 5000;
 const SUPERVISOR_FENCE_POLL_MS = 250;
 const UPDATE_RESTART_MARKER =
@@ -880,7 +890,7 @@ export class AgentDaemon {
 		}
 		this.supervisorLaunchInProgress = true;
 		const key = createHash("sha256").update(supervisorSocketPath).digest("hex").slice(0, 12);
-		const lockDirectory = join(dirname(supervisorSocketPath), `.supervisor-launch-${key}.lock`);
+		const lockDirectory = supervisorLaunchLockDir(supervisorSocketPath, key);
 		let ownsLock = false;
 		try {
 			for (let attempt = 0; attempt < 3 && !ownsLock; attempt++) {
@@ -3549,6 +3559,7 @@ export class AgentDaemon {
 			schemaRevision: DAEMON_SCHEMA_REVISION,
 			appVersion: VERSION,
 			runtime: getDaemonRuntimeIdentity(),
+			...(this.options.worker?.workerInstanceId ? { workerInstanceId: this.options.worker.workerInstanceId } : {}),
 			clientId: client.id,
 			serverCapabilities: DAEMON_DEFAULT_SERVER_CAPABILITIES,
 		});
@@ -4784,13 +4795,43 @@ export class AgentDaemon {
 
 			case "execute_python": {
 				const state = this.getSessionState(command.activeSessionId);
+				const abortController = new AbortController();
+				const onDisconnect = () => abortController.abort();
+				if (client.socket.destroyed) {
+					abortController.abort();
+				} else if (typeof client.socket.on === "function") {
+					client.socket.on("close", onDisconnect);
+					client.socket.on("error", onDisconnect);
+				}
 				try {
-					const result = await state.runtime.session.runUserPython(command.code, {
+					const runOptions: {
+						silent?: boolean;
+						runId?: string;
+						failIfBusy?: boolean;
+						signal?: AbortSignal;
+					} = {
 						silent: command.silent,
 						runId: command.runId,
-					});
+						failIfBusy: command.failIfBusy,
+						signal: abortController.signal,
+					};
+					const result = await state.runtime.session.runUserPython(command.code, runOptions);
 					return success(command.id, "execute_python", result);
+				} catch (error) {
+					if (error instanceof Error && error.name === "KernelBusyError") {
+						const message = error.message.includes("Kernel is busy")
+							? error.message
+							: error.message
+								? `Kernel is busy: ${error.message}`
+								: "Kernel is busy";
+						return failure(command.id, "execute_python", message);
+					}
+					throw error;
 				} finally {
+					if (typeof client.socket.off === "function") {
+						client.socket.off("close", onDisconnect);
+						client.socket.off("error", onDisconnect);
+					}
 					this.scheduleRosterFlush();
 				}
 			}
@@ -7024,6 +7065,7 @@ export class AgentDaemon {
 				this.write(client, sequencedMessage);
 				continue;
 			}
+			const ephemeral = isEphemeralSessionOutbound(sequencedMessage);
 			if (client.snapshotActiveSessionIds?.has(state.activeSessionId)) {
 				// A replacement swaps the session wholesale; buffered frames from
 				// the old session must never replay, so fall back to a replacement
@@ -7035,6 +7077,10 @@ export class AgentDaemon {
 					this.queueClientCatchup(client, state.activeSessionId, "replacement");
 					continue;
 				}
+				if (ephemeral) {
+					// Drop ephemeral progress updates during snapshots instead of overflowing the deferral buffer.
+					continue;
+				}
 				if (this.deferSessionFrame(client, state.activeSessionId, sequencedMessage)) {
 					continue;
 				}
@@ -7043,6 +7089,11 @@ export class AgentDaemon {
 				continue;
 			}
 			if (client.deferredSessionFramesDropped?.has(state.activeSessionId)) continue;
+			const writableLength = typeof client.socket.writableLength === "number" ? client.socket.writableLength : 0;
+			if (ephemeral && (client.backpressured === true || writableLength >= CLIENT_EPHEMERAL_DROP_WRITABLE_BYTES)) {
+				// Ephemeral streaming updates are safe to drop under backpressure without triggering full-snapshot resync thrashing.
+				continue;
+			}
 			if (client.backpressured === true) {
 				this.queueClientCatchup(
 					client,
@@ -7796,6 +7847,17 @@ export class AgentDaemon {
 		snapshotPurpose?: "attach" | "replacement" | "catchup",
 	): boolean {
 		if (client.socket.destroyed) {
+			return false;
+		}
+		const writableLength = typeof client.socket.writableLength === "number" ? client.socket.writableLength : 0;
+		if (client.authenticationRole !== "supervisor" && writableLength >= CLIENT_HARD_MAX_WRITABLE_BYTES) {
+			client.backpressured = true;
+			this.log(
+				`Destroying stalled client ${client.id}: socket write buffer reached ${writableLength} bytes (limit ${CLIENT_HARD_MAX_WRITABLE_BYTES})`,
+			);
+			client.socket.destroy(
+				new Error(`Client write buffer exceeded hard limit (${CLIENT_HARD_MAX_WRITABLE_BYTES} bytes)`),
+			);
 			return false;
 		}
 		const wireData =

@@ -129,6 +129,7 @@ import {
 	defaultDaemonSocketDir,
 	defaultDaemonSocketPath,
 	getDaemonSocketIdentity,
+	isWindowsNamedPipePath,
 	normalizeSocketPath,
 	prepareDaemonSocketPath,
 	restrictDaemonSocketPath,
@@ -181,8 +182,13 @@ type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : n
 type DaemonCommandBody = DistributiveOmit<DaemonCommand, "id">;
 
 const structuredLog = getLogger("coding-agent.daemon-supervisor");
-// Windows antivirus scanning can delay worker startup beyond 30 seconds.
+// Windows antivirus scanning can delay cold worker startup beyond 30 seconds.
+// Keep this 90s ceiling ONLY for freshly spawned workers; already-running workers use fast probe timeouts below.
 const WORKER_CONNECT_TIMEOUT_MS = process.platform === "win32" ? 90_000 : 30_000;
+export const WORKER_ADOPTION_PROBE_TIMEOUT_MS = 5_000;
+export const WORKER_RECOVERY_PROBE_TIMEOUT_MS = 5_000;
+export const SUPERVISOR_STARTUP_ADOPTION_BUDGET_MS = 5_000;
+const CREATE_RECOVERY_WAIT_MS = 10_000;
 const WORKER_CONNECT_PROBE_MS = process.platform === "win32" ? 2_000 : 500;
 const WORKER_PROBE_BACKOFF_MIN_MS = 25;
 const WORKER_PROBE_BACKOFF_MAX_MS = process.platform === "win32" ? 2_000 : 25;
@@ -202,6 +208,46 @@ const SUPERVISOR_SERVER_CAPABILITIES: readonly DaemonServerCapability[] = [
 ];
 const PEER_TRANSPORT_GRANT_TTL_MS = 10_000;
 const WORKER_REQUEST_TIMEOUT_MS = 24 * 60 * 60 * 1000;
+export const WORKER_CONTROL_REQUEST_TIMEOUT_MS = 45_000;
+const FAST_WORKER_CONTROL_COMMANDS: ReadonlySet<DaemonCommand["type"]> = new Set([
+	"list",
+	"get_state",
+	"get_connection_state",
+	"get_session_stats",
+	"get_queue",
+	"get_session_header",
+	"get_commands",
+	"get_rlm_children",
+	"get_rlm_max_depth_status",
+	"get_direct_worker_transport",
+	"abort",
+	"abort_bash",
+	"abort_python",
+	"abort_compaction",
+	"abort_branch_summary",
+	"abort_retry",
+	"cancel_rlm_child",
+	"cron_list",
+	"heartbeats_list",
+	"heartbeat_get",
+	"agent_messages_status",
+]);
+
+/**
+ * Bound interactive control/metadata/silent-inspect requests so a wedged worker fails fast,
+ * while keeping long-running prompt, wait_for_idle, and non-silent execute_python cells unbounded.
+ */
+export function workerRequestTimeoutMs(
+	command: Pick<DaemonCommand, "type"> & { silent?: boolean; failIfBusy?: boolean },
+): number {
+	if (command.type === "execute_python" && command.silent === true && command.failIfBusy === true) {
+		return WORKER_CONTROL_REQUEST_TIMEOUT_MS;
+	}
+	if (FAST_WORKER_CONTROL_COMMANDS.has(command.type)) {
+		return WORKER_CONTROL_REQUEST_TIMEOUT_MS;
+	}
+	return WORKER_REQUEST_TIMEOUT_MS;
+}
 // The daemon client's default request budget is 30s and each ready-worker heartbeat
 // forward gets 5s, so waiting longer than this on in-flight launches would only
 // surface as a client transport timeout instead of a bounded per-worker state error.
@@ -235,9 +281,11 @@ const WORKER_RETRY_DELAYS_MS = [250, 1000, 5000] as const;
  */
 const MAX_DEFERRED_SESSION_PAYLOADS = 256;
 const MAX_DEFERRED_SESSION_BYTES = 8 * 1024 * 1024;
+const CLIENT_EPHEMERAL_DROP_WRITABLE_BYTES = 8 * 1024 * 1024;
+const CLIENT_HARD_MAX_WRITABLE_BYTES = 64 * 1024 * 1024;
 const DEFERRED_RECOVERY_RECHECK_MS = 5000;
-// ~2.5 minutes of probing: each round is one 5s defer recheck plus a ~11s three-delay probe pass.
-const MAX_DEFERRED_RECOVERY_ROUNDS = 10;
+// ~45-65 seconds of probing across 3 passes (9 fast probes total) before force-reclaiming a wedged worker.
+const MAX_DEFERRED_RECOVERY_ROUNDS = 2;
 const STOP_FINALIZATION_RECHECK_MS = 250;
 const STOP_FINALIZATION_SIGKILL_GRACE_MS = 5000;
 const STOP_FINALIZATION_RETRY_MS = 5000;
@@ -614,6 +662,19 @@ function isFinalizedTranscriptEvent(eventType: string | undefined): boolean {
 	);
 }
 
+function isEphemeralWorkerEvent(
+	outboundType: string,
+	sessionEventType: string | undefined,
+	decodedOutbound?: DaemonOutbound,
+): boolean {
+	if (outboundType !== "session_event") {
+		return false;
+	}
+	const eventType =
+		sessionEventType ?? (decodedOutbound?.type === "session_event" ? decodedOutbound.event.type : undefined);
+	return eventType === "tool_execution_update" || eventType === "user_python_output";
+}
+
 function normalizeCapabilities(
 	capabilities: readonly DaemonClientCapability[] | undefined,
 	supportsExtensionUi: boolean | undefined,
@@ -775,6 +836,7 @@ export class DaemonSupervisor {
 			this.ownsSocketPath = true;
 			restrictDaemonSocketPath(this.socketPath);
 
+			this.installCrashHandlers();
 			this.registerSignalHandlers();
 			const ownedSessionFiles = new Set(
 				[...this.workers.values()]
@@ -790,22 +852,35 @@ export class DaemonSupervisor {
 			}
 			this.assertSocketLeaseHeld();
 			await this.seedRosterLedger();
-			let adoptionFailure: unknown;
-			let adoptionFailed = false;
-			await Promise.all(
-				workersToAdopt.map(async (worker) => {
-					try {
-						await this.adoptOrRecoverWorker(worker);
-					} catch (error) {
-						if (!adoptionFailed) {
-							adoptionFailed = true;
-							adoptionFailure = error;
+			let ownershipFailure: unknown;
+			const adoptionTasks = workersToAdopt.map((worker) =>
+				this.adoptOrRecoverWorker(worker)
+					.catch((error) => {
+						if (isSupervisorGenerationStale(error)) {
+							ownershipFailure ??= error;
+							return;
 						}
-					}
-				}),
+						this.log(`Worker ${worker.descriptor.workerId} adoption failed: ${String(error)}`);
+						if (this.workers.get(worker.descriptor.workerId) === worker) {
+							worker.descriptor.lifecycle = "failed";
+							worker.descriptor.lastError = error instanceof Error ? error.message : String(error);
+							this.persistWorker(worker);
+							this.markWorkerRosterEntries(worker, "failed");
+						}
+					})
+					.finally(() => {
+						if (!this.shuttingDown && this.workers.get(worker.descriptor.workerId) === worker) {
+							this.scheduleOwnedWorkerCleanup(worker);
+						}
+					}),
 			);
-			if (adoptionFailed) {
-				throw adoptionFailure;
+			if (adoptionTasks.length > 0) {
+				// Bound synchronous startup adoption so one hung worker never delays daemon_hello;
+				// any slow worker keeps adopting asynchronously with its placeholder "recovering" roster row.
+				await Promise.race([Promise.all(adoptionTasks), unrefDelay(SUPERVISOR_STARTUP_ADOPTION_BUDGET_MS)]);
+			}
+			if (ownershipFailure) {
+				throw ownershipFailure;
 			}
 			for (const worker of this.workers.values()) {
 				this.scheduleOwnedWorkerCleanup(worker);
@@ -1569,6 +1644,7 @@ export class DaemonSupervisor {
 				};
 				this.persistWorker(worker);
 				this.workers.set(durableDescriptor.workerId, worker);
+				this.seedRecoveringWorkerRosterEntry(worker);
 			} catch (error) {
 				this.log(`Ignoring invalid worker descriptor ${path}: ${String(error)}`);
 			}
@@ -2863,15 +2939,31 @@ export class DaemonSupervisor {
 				: undefined;
 		try {
 			throwIfAdmissionCancelled(admission);
-			const match = await waitForPromptAdmission(
-				command.type === "set_session_name" && command.workerToken !== undefined
-					? this.findWorker(
-							command.activeSessionId,
-							(worker) => worker.descriptor.authenticationToken === command.workerToken,
-						)
-					: this.findWorkerForClient(client, command.activeSessionId),
-				admission?.controller.signal,
-			);
+			let match: WorkerMatch;
+			try {
+				match = await waitForPromptAdmission(
+					command.type === "set_session_name" && command.workerToken !== undefined
+						? this.findWorker(
+								command.activeSessionId,
+								(worker) => worker.descriptor.authenticationToken === command.workerToken,
+							)
+						: this.findWorkerForClient(client, command.activeSessionId),
+					admission?.controller.signal,
+				);
+			} catch (error) {
+				if (command.type === "kill") {
+					const stuckRoot = this.findRootWorkerDirectlyForClient(client, command.activeSessionId);
+					if (
+						stuckRoot &&
+						(error instanceof DaemonSessionRecoveringError ||
+							stuckRoot.descriptor.lifecycle === "recovering" ||
+							stuckRoot.descriptor.lifecycle === "failed")
+					) {
+						return await this.forceKillStuckRootWorker(command.id, stuckRoot);
+					}
+				}
+				throw error;
+			}
 			throwIfAdmissionCancelled(admission);
 			const resolvedCommand = {
 				...command,
@@ -2899,6 +2991,12 @@ export class DaemonSupervisor {
 					});
 				}
 				return await forward();
+			}
+			if (
+				match.worker.client === undefined &&
+				(match.worker.descriptor.lifecycle === "recovering" || match.worker.descriptor.lifecycle === "failed")
+			) {
+				return await this.forceKillStuckRootWorker(command.id, match.worker);
 			}
 			this.persistWorkerStopTombstone(match.worker, true);
 			const releaseStopOwnership = this.acquireWorkerStopOwnership(match.worker);
@@ -3131,7 +3229,12 @@ export class DaemonSupervisor {
 				activeMatches.length === 1 &&
 				!(await this.reclaimStaleWorkerRegistration(activeMatches[0]!.worker, command.launchEnv !== undefined))
 			) {
-				return this.reuseWorkerForCreate(activeMatches[0]!.worker, ownerClientId, command.sessionPath);
+				const reused = await this.tryReuseOrReclaimWorkerForCreate(
+					activeMatches[0]!.worker,
+					ownerClientId,
+					command.sessionPath,
+				);
+				if (reused) return reused;
 			}
 			if (activeMatches.length > 1) {
 				throw new Error(`Ambiguous active session "${command.sessionPath}"`);
@@ -3152,7 +3255,12 @@ export class DaemonSupervisor {
 		if (createCommand.sessionPath) {
 			const existing = this.findWorkerBySessionFile(createCommand.sessionPath);
 			if (existing && !(await this.reclaimStaleWorkerRegistration(existing, command.launchEnv !== undefined))) {
-				return this.reuseWorkerForCreate(existing, ownerClientId, createCommand.sessionPath);
+				const reused = await this.tryReuseOrReclaimWorkerForCreate(
+					existing,
+					ownerClientId,
+					createCommand.sessionPath,
+				);
+				if (reused) return reused;
 			}
 			// The reclaim await may have let a concurrent opener register; join it instead of double-launching.
 			const opened = this.openingWorkers.get(key);
@@ -3163,7 +3271,12 @@ export class DaemonSupervisor {
 		if (createCommand.sessionPath) {
 			const existing = this.findWorkerBySessionFile(createCommand.sessionPath);
 			if (existing && !(await this.reclaimStaleWorkerRegistration(existing, command.launchEnv !== undefined))) {
-				return this.reuseWorkerForCreate(existing, ownerClientId, createCommand.sessionPath);
+				const reused = await this.tryReuseOrReclaimWorkerForCreate(
+					existing,
+					ownerClientId,
+					createCommand.sessionPath,
+				);
+				if (reused) return reused;
 			}
 		}
 		const opening = (async () => {
@@ -3211,12 +3324,12 @@ export class DaemonSupervisor {
 		}
 		this.assertWorkerCreateOwner(worker, ownerClientId, sessionPath);
 		if (this.canRetryFailedWorker(worker)) {
-			await this.retryWorkerRecovery(worker);
+			await Promise.race([this.retryWorkerRecovery(worker), unrefDelay(CREATE_RECOVERY_WAIT_MS)]);
 		} else if (!this.isWorkerReadyForCreate(worker)) {
 			if (worker.recovery) {
-				await worker.recovery;
+				await Promise.race([worker.recovery, unrefDelay(CREATE_RECOVERY_WAIT_MS)]);
 			} else if (this.isWorkerRecoveryEligible(worker)) {
-				await this.recoverWorker(worker);
+				await Promise.race([this.recoverWorker(worker), unrefDelay(CREATE_RECOVERY_WAIT_MS)]);
 			}
 		}
 		const current = this.workers.get(worker.descriptor.workerId);
@@ -3234,6 +3347,77 @@ export class DaemonSupervisor {
 			throw new Error(`Session "${sessionPath}" worker is ${this.effectiveWorkerState(current)}${detail}`);
 		}
 		return current;
+	}
+
+	/**
+	 * Reuse a healthy/recoverable worker for `create`, or reclaim a confirmed-dead / genuinely
+	 * unresponsive wedged worker (leaving healthy IPC-responsive workers untouched) so `create`
+	 * can immediately spawn a fresh worker for `sessionPath`.
+	 */
+	private async tryReuseOrReclaimWorkerForCreate(
+		worker: ResidentWorker,
+		ownerClientId: string | undefined,
+		sessionPath: string,
+	): Promise<ResidentWorker | undefined> {
+		try {
+			return await this.reuseWorkerForCreate(worker, ownerClientId, sessionPath);
+		} catch (error) {
+			if (error instanceof SessionAlreadyActiveError || this.shuttingDown) {
+				throw error;
+			}
+			const current = this.workers.get(worker.descriptor.workerId);
+			if (!current) {
+				return undefined;
+			}
+			this.assertWorkerCreateOwner(current, ownerClientId, sessionPath);
+			if (this.isWorkerReadyForCreate(current)) {
+				return current;
+			}
+			// Never terminate a connected worker that is responsive on IPC.
+			if (current.client !== undefined) {
+				throw error;
+			}
+			const identity = this.processIdentity(current.descriptor.pid, current.descriptor.processStartId);
+			if (identity === "gone" || identity === "replaced") {
+				current.intentionalStop = true;
+				await this.recoverUncertainWorkerOperations(current);
+				this.invalidateWorkerSessionInputPauses(current, "Session worker stopped while input was paused");
+				this.workers.delete(current.descriptor.workerId);
+				this.flipWorkerRosterEntriesInactive(current);
+				this.deleteWorkerDescriptor(current);
+				this.log(`Reclaimed dead worker ${current.descriptor.workerId} during create for ${sessionPath}`);
+				return undefined;
+			}
+			if (identity === "current" && current.descriptor.processStartId !== undefined) {
+				// Healthy workers busy in a heavy Python cell still answer IPC hello immediately;
+				// run one quick probe if no probe failure has been observed yet before force-reclaiming.
+				if (current.descriptor.consecutiveFailures === 0 && current.descriptor.lastError === undefined) {
+					let probedClient: DaemonWorkerClient | undefined;
+					try {
+						probedClient = await this.connectWorker(current, WORKER_ADOPTION_PROBE_TIMEOUT_MS);
+						await this.subscribeWorker(current, current.descriptor.rootActiveSessionId);
+						await this.refreshWorkerSummaries(current, true);
+						current.descriptor.lifecycle = "ready";
+						current.descriptor.consecutiveFailures = 0;
+						current.deferredRecoveryRounds = 0;
+						this.persistWorker(current);
+						this.onWorkerResidencyGained(current);
+						if (this.isWorkerReadyForCreate(current)) {
+							return current;
+						}
+					} catch {
+						probedClient?.close();
+						current.client = undefined;
+					}
+				}
+				this.log(
+					`Force-reclaiming unresponsive worker ${current.descriptor.workerId} (pid ${current.descriptor.pid}) during create for ${sessionPath}`,
+				);
+				await this.stopWorker(current, true, true);
+				return undefined;
+			}
+			throw error;
+		}
 	}
 
 	private async joinOpeningWorker(
@@ -3716,7 +3900,7 @@ export class DaemonSupervisor {
 				if (worker.descriptor.processStartId === undefined && isProcessAlive(worker.descriptor.pid)) {
 					const observedProcessStartId = getProcessStartId(worker.descriptor.pid);
 					try {
-						await this.connectWorker(worker, WORKER_CONNECT_TIMEOUT_MS);
+						await this.connectWorker(worker, WORKER_ADOPTION_PROBE_TIMEOUT_MS);
 						if (observedProcessStartId) {
 							worker.descriptor.processStartId = observedProcessStartId;
 							this.persistWorker(worker);
@@ -3743,7 +3927,7 @@ export class DaemonSupervisor {
 				throw new Error("Session worker process is no longer running");
 			}
 			observedProcessStartId = getProcessStartId(worker.descriptor.pid);
-			await this.connectWorker(worker, WORKER_CONNECT_TIMEOUT_MS);
+			await this.connectWorker(worker, WORKER_ADOPTION_PROBE_TIMEOUT_MS);
 			await this.subscribeWorker(worker, worker.descriptor.rootActiveSessionId);
 			await this.refreshWorkerSummaries(worker, true);
 			if (worker.descriptor.processStartId === undefined && observedProcessStartId) {
@@ -3930,11 +4114,42 @@ export class DaemonSupervisor {
 			this.log(
 				`Worker ${worker.descriptor.workerId} is unresponsive; parked failed after ${MAX_DEFERRED_RECOVERY_ROUNDS} probe rounds`,
 			);
+			if (
+				worker.descriptor.processStartId !== undefined &&
+				this.processIdentity(worker.descriptor.pid, worker.descriptor.processStartId) === "current"
+			) {
+				void this.forceReclaimUnresponsiveWorker(worker);
+			}
 			return;
 		}
 		worker.deferredRecovery = this.resumeDeferredWorkerRecovery(worker, disconnectError).finally(() => {
 			worker.deferredRecovery = undefined;
 		});
+	}
+
+	private async forceReclaimUnresponsiveWorker(worker: ResidentWorker): Promise<void> {
+		if (
+			this.shuttingDown ||
+			this.workers.get(worker.descriptor.workerId) !== worker ||
+			worker.descriptor.lifecycle !== "failed" ||
+			worker.client !== undefined
+		) {
+			return;
+		}
+		if (
+			worker.descriptor.processStartId === undefined ||
+			this.processIdentity(worker.descriptor.pid, worker.descriptor.processStartId, true) !== "current"
+		) {
+			return;
+		}
+		this.log(
+			`Force-reclaiming unresponsive worker ${worker.descriptor.workerId} (pid ${worker.descriptor.pid}) after exhausting recovery probes`,
+		);
+		try {
+			await this.stopWorker(worker, true, true);
+		} catch (error) {
+			this.log(`Could not force-reclaim unresponsive worker ${worker.descriptor.workerId}: ${String(error)}`);
+		}
 	}
 
 	private async resumeDeferredWorkerRecovery(worker: ResidentWorker, disconnectError: Error): Promise<void> {
@@ -4205,7 +4420,7 @@ export class DaemonSupervisor {
 						(identityNow === "unknown" && worker.descriptor.processStartId === undefined);
 					if (identityCompatible) {
 						try {
-							await this.connectWorker(worker, WORKER_CONNECT_TIMEOUT_MS);
+							await this.connectWorker(worker, WORKER_RECOVERY_PROBE_TIMEOUT_MS);
 							await this.subscribeWorker(worker, worker.descriptor.rootActiveSessionId);
 							await this.refreshWorkerSummaries(worker, true);
 							if (this.isWorkerRecoveryCancelled(worker)) {
@@ -4525,6 +4740,7 @@ export class DaemonSupervisor {
 	}
 
 	private onRosterMutation(mutation: AgentRosterMutation): void {
+		if (!this.pendingRosterChanged || !this.pendingRosterRemoved) return;
 		if (mutation.type === "delete") {
 			this.pendingRosterChanged.delete(mutation.agentId);
 			this.pendingRosterRemoved.add(mutation.agentId);
@@ -4617,6 +4833,40 @@ export class DaemonSupervisor {
 
 	private workerRosterEntries(worker: ResidentWorker): AgentRosterEntry[] {
 		return this.roster().entriesForWorker(worker.descriptor.workerId);
+	}
+
+	/**
+	 * Seed a placeholder "recovering" roster entry immediately when loading a persisted descriptor
+	 * so `list`, `roster_subscribe`, `markWorkerRosterEntries`, and `findWorker` never lose sight
+	 * of a session while its worker is being adopted or recovered.
+	 */
+	private seedRecoveringWorkerRosterEntry(worker: ResidentWorker): void {
+		const { descriptor } = worker;
+		if (descriptor.stopRequestedAt !== undefined || !descriptor.rootActiveSessionId) {
+			return;
+		}
+		const sessionFile = descriptor.sessionFile ?? descriptor.createCommand.sessionPath;
+		const sessionId =
+			descriptor.rootSessionId ?? (sessionFile ? basename(sessionFile, ".jsonl") : descriptor.rootActiveSessionId);
+		const cwd = this.defaultSessionConfig?.cwd ?? (sessionFile ? dirname(sessionFile) : process.cwd());
+		const summary: WorkerRosterEntry["summary"] = {
+			id: descriptor.rootActiveSessionId,
+			activeSessionId: descriptor.rootActiveSessionId,
+			lifecycle: "live",
+			activity: "idle",
+			isSessionActive: false,
+			runtimeKind: "top-level",
+			sessionId,
+			...(sessionFile ? { sessionFile } : {}),
+			cwd,
+			isStreaming: false,
+			isCompacting: false,
+			attachedClients: 0,
+			messageCount: 0,
+			workerState: "recovering",
+			workerPid: descriptor.pid,
+		};
+		this.writeRosterEntry({ agentId: rosterAgentIdForSummary(summary), summary }, worker, "recovering");
 	}
 
 	private async seedRosterLedger(): Promise<void> {
@@ -4836,6 +5086,16 @@ export class DaemonSupervisor {
 			const entry = workerRosterEntryFromSummary(summary);
 			const existing = this.roster().get(entry.agentId);
 			if (existing?.workerId !== undefined && existing.workerId !== worker.descriptor.workerId) continue;
+			if (summary.activeSessionId) {
+				const previousByActive = this.roster().byActiveSessionId(summary.activeSessionId);
+				if (
+					previousByActive &&
+					previousByActive.agentId !== entry.agentId &&
+					previousByActive.workerId === worker.descriptor.workerId
+				) {
+					this.roster().delete(previousByActive.agentId);
+				}
+			}
 			this.writeRosterEntry(entry, worker);
 		}
 	}
@@ -5066,13 +5326,19 @@ export class DaemonSupervisor {
 			throw new Error("Direct transport worker process identity is not current");
 		}
 		let socketIdentity: DaemonSocketIdentity | undefined;
-		try {
-			socketIdentity = getDaemonSocketIdentity(worker.descriptor.socketPath);
-		} catch {
-			socketIdentity = undefined;
-		}
-		if (!socketIdentity) {
-			throw new Error("Direct transport requires an exact worker socket identity");
+		if (process.platform === "win32") {
+			if (!isWindowsNamedPipePath(worker.descriptor.socketPath)) {
+				throw new Error("Direct transport requires a valid Windows named pipe path");
+			}
+		} else {
+			try {
+				socketIdentity = getDaemonSocketIdentity(worker.descriptor.socketPath);
+			} catch {
+				socketIdentity = undefined;
+			}
+			if (!socketIdentity) {
+				throw new Error("Direct transport requires an exact worker socket identity");
+			}
 		}
 		const grantId = randomUUID();
 		const token = randomBytes(32).toString("base64url");
@@ -5099,7 +5365,7 @@ export class DaemonSupervisor {
 		return {
 			purpose: "session_client",
 			socketPath: worker.descriptor.socketPath,
-			socketIdentity,
+			...(socketIdentity ? { socketIdentity } : {}),
 			workerInstanceId,
 			activeSessionId: resolvedActiveSessionId,
 			grantId,
@@ -5192,9 +5458,23 @@ export class DaemonSupervisor {
 					worker.descriptor.lifecycle !== "failed" &&
 					this.isWorkerRecoveryCandidate(worker),
 			);
-		// matchWorkers' addressing rule: exact ids first, unambiguous hex suffixes second.
+		const pathSelector = looksLikeSessionPath(selector) ? canonicalSessionPath(selector) : undefined;
+		const matchesWorkerSessionFile = (worker: ResidentWorker): boolean => {
+			if (pathSelector === undefined) return false;
+			if (worker.descriptor.sessionFile && canonicalSessionPath(worker.descriptor.sessionFile) === pathSelector) {
+				return true;
+			}
+			return (
+				worker.descriptor.createCommand?.sessionPath !== undefined &&
+				canonicalSessionPath(worker.descriptor.createCommand.sessionPath) === pathSelector
+			);
+		};
+		// matchWorkers' addressing rule: exact ids/paths first, unambiguous hex suffixes second.
 		const exactRecovering = recoveringRoots(
-			(worker) => worker.descriptor.rootActiveSessionId === selector || worker.descriptor.rootSessionId === selector,
+			(worker) =>
+				worker.descriptor.rootActiveSessionId === selector ||
+				worker.descriptor.rootSessionId === selector ||
+				matchesWorkerSessionFile(worker),
 		);
 		const recoveringMatches =
 			exactRecovering.length > 0
@@ -5208,6 +5488,43 @@ export class DaemonSupervisor {
 			throw new DaemonSessionRecoveringError(recoveringMatches[0]!.descriptor.rootActiveSessionId);
 		}
 		throw new Error(`Unknown active session: ${selector}`);
+	}
+
+	private findRootWorkerDirectlyForClient(client: DaemonSocketClient, selector: string): ResidentWorker | undefined {
+		const pathSelector = looksLikeSessionPath(selector) ? canonicalSessionPath(selector) : undefined;
+		const candidates = [...this.workers.values()].filter((worker) => this.isWorkerAccessibleToClient(client, worker));
+		const exact = candidates.filter(
+			(worker) =>
+				worker.descriptor.rootActiveSessionId === selector ||
+				worker.descriptor.rootSessionId === selector ||
+				(pathSelector !== undefined &&
+					((worker.descriptor.sessionFile !== undefined &&
+						canonicalSessionPath(worker.descriptor.sessionFile) === pathSelector) ||
+						(worker.descriptor.createCommand?.sessionPath !== undefined &&
+							canonicalSessionPath(worker.descriptor.createCommand.sessionPath) === pathSelector))),
+		);
+		if (exact.length === 1) return exact[0];
+		if (exact.length > 1) return undefined;
+		const suffix = candidates.filter(
+			(worker) =>
+				matchesSessionIdSuffix(worker.descriptor.rootActiveSessionId, selector) ||
+				matchesSessionIdSuffix(worker.descriptor.rootSessionId ?? "", selector),
+		);
+		return suffix.length === 1 ? suffix[0] : undefined;
+	}
+
+	private async forceKillStuckRootWorker(
+		commandId: string | undefined,
+		worker: ResidentWorker,
+	): Promise<DaemonResponse> {
+		this.persistWorkerStopTombstone(worker, true);
+		const releaseStopOwnership = this.acquireWorkerStopOwnership(worker);
+		try {
+			await this.stopWorker(worker, true, true, true);
+		} finally {
+			releaseStopOwnership();
+		}
+		return success(commandId, "kill");
 	}
 
 	private findWorkerForClient(client: DaemonSocketClient, selector: string): Promise<WorkerMatch> {
@@ -5228,6 +5545,7 @@ export class DaemonSupervisor {
 	}
 
 	private matchWorkers(selector: string, includeWorker?: (worker: ResidentWorker) => boolean): WorkerMatch[] {
+		const pathSelector = looksLikeSessionPath(selector) ? canonicalSessionPath(selector) : undefined;
 		const exact: WorkerMatch[] = [];
 		const suffix: WorkerMatch[] = [];
 		for (const entry of this.roster().values()) {
@@ -5239,7 +5557,14 @@ export class DaemonSupervisor {
 			const summary = sessionSummaryFromRosterEntry(entry);
 			const activeSessionId = summary.activeSessionId ?? summary.id;
 			const match = { worker, summary };
-			if (activeSessionId === selector || summary.sessionId === selector || summary.sessionName === selector) {
+			if (
+				activeSessionId === selector ||
+				summary.sessionId === selector ||
+				summary.sessionName === selector ||
+				(pathSelector !== undefined &&
+					summary.sessionFile !== undefined &&
+					canonicalSessionPath(summary.sessionFile) === pathSelector)
+			) {
 				exact.push(match);
 			} else if (
 				matchesSessionIdSuffix(activeSessionId, selector) ||
@@ -5314,7 +5639,7 @@ export class DaemonSupervisor {
 	private async forwardToWorker(
 		worker: ResidentWorker,
 		command: DaemonCommand,
-		timeoutMs = WORKER_REQUEST_TIMEOUT_MS,
+		timeoutMs = workerRequestTimeoutMs(command),
 	): Promise<DaemonResponse> {
 		// Every forwarded command is a touch: a cached failed roster row must not outrank
 		// the descriptor truth that the worker is recoverable (--attach-agent's get_state preflight lands here).
@@ -6274,6 +6599,7 @@ export class DaemonSupervisor {
 				this.writeSerialized(client, publicPayload);
 				continue;
 			}
+			const ephemeral = isEphemeralWorkerEvent(outboundType, sessionEventType, decodedOutbound);
 			if (client.snapshotActiveSessionIds?.has(activeSessionId)) {
 				// A replacement swaps the session wholesale; buffered payloads from
 				// the old session must never replay, so fall back to a replacement
@@ -6285,6 +6611,10 @@ export class DaemonSupervisor {
 					this.queueCatchup(client, activeSessionId, "replacement");
 					continue;
 				}
+				if (ephemeral) {
+					// Drop ephemeral progress updates during snapshots instead of overflowing the deferral buffer.
+					continue;
+				}
 				if (this.deferSessionPayload(client, activeSessionId, publicPayload)) {
 					continue;
 				}
@@ -6293,6 +6623,11 @@ export class DaemonSupervisor {
 				continue;
 			}
 			if (client.deferredSessionPayloadsDropped?.has(activeSessionId)) continue;
+			const writableLength = typeof client.socket.writableLength === "number" ? client.socket.writableLength : 0;
+			if (ephemeral && (client.backpressured === true || writableLength >= CLIENT_EPHEMERAL_DROP_WRITABLE_BYTES)) {
+				// Drop ephemeral streaming updates under backpressure instead of triggering full-snapshot resync loops.
+				continue;
+			}
 			if (client.backpressured === true) {
 				this.queueCatchup(client, activeSessionId, outboundType === "session_replaced" ? "replacement" : "resync");
 				continue;
@@ -6777,6 +7112,7 @@ export class DaemonSupervisor {
 	private processIdentity(
 		pid: number,
 		processStartId: string | undefined,
+		bypassCache = false,
 	): "current" | "replaced" | "gone" | "unknown" {
 		if (!isProcessAlive(pid)) {
 			return "gone";
@@ -6784,7 +7120,7 @@ export class DaemonSupervisor {
 		if (processStartId === undefined) {
 			return "unknown";
 		}
-		const observed = getProcessStartId(pid);
+		const observed = bypassCache ? getProcessStartId(pid, { bypassCache: true }) : getProcessStartId(pid);
 		if (observed === undefined) {
 			return "unknown";
 		}
@@ -6938,9 +7274,19 @@ export class DaemonSupervisor {
 		if (force && isWorkerProcessAlive()) {
 			if (directChild) {
 				sigkillSent = directChild.child.kill("SIGKILL");
-			} else if (this.processIdentity(entryPid, entryStartId) === "current") {
+			} else if (this.processIdentity(entryPid, entryStartId, true) === "current") {
 				// Recheck without the cache: the pid may have been recycled.
 				signalProcessGroupOrProcess(entryPid, "SIGKILL");
+				if (process.platform === "win32") {
+					try {
+						const treeKill = spawnHidden("taskkill", ["/PID", String(entryPid), "/T", "/F"], {
+							stdio: "ignore",
+						});
+						treeKill.unref();
+					} catch {
+						// Best-effort Windows tree termination alongside TerminateProcess.
+					}
+				}
 				sigkillSent = true;
 			}
 			const forceDeadline = Date.now() + 1000;
@@ -7055,7 +7401,8 @@ export class DaemonSupervisor {
 				// Recheck without the cache before signalling a possibly recycled pid.
 				// An unobservable identity skips this attempt but keeps escalation
 				// armed so a wedged worker is still killed on a later pass.
-				const observedNow = processStartId === undefined ? undefined : getProcessStartId(pid);
+				const observedNow =
+					processStartId === undefined ? undefined : getProcessStartId(pid, { bypassCache: true });
 				if (processStartId === undefined || observedNow === processStartId) {
 					signalProcessGroupOrProcess(pid, "SIGKILL");
 					killed = true;
@@ -7242,11 +7589,43 @@ export class DaemonSupervisor {
 		if (client.socket.destroyed) {
 			return false;
 		}
+		const writableLength = typeof client.socket.writableLength === "number" ? client.socket.writableLength : 0;
+		if (writableLength >= CLIENT_HARD_MAX_WRITABLE_BYTES) {
+			client.backpressured = true;
+			this.log(
+				`Destroying stalled client ${client.id}: socket write buffer reached ${writableLength} bytes (limit ${CLIENT_HARD_MAX_WRITABLE_BYTES})`,
+			);
+			client.socket.destroy(
+				new Error(`Client write buffer exceeded hard limit (${CLIENT_HARD_MAX_WRITABLE_BYTES} bytes)`),
+			);
+			return false;
+		}
 		const accepted = client.socket.write(line);
 		if (!accepted) {
 			client.backpressured = true;
 		}
 		return accepted;
+	}
+
+	// A crash thrown outside a command handler would otherwise vanish with detached stdio;
+	// capture its stack in the rotating daemon log before exiting.
+	private installCrashHandlers(): void {
+		const onUncaughtException = (error: unknown) => {
+			this.log(`uncaught exception: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
+			process.exit(1);
+		};
+		const onUnhandledRejection = (reason: unknown) => {
+			this.log(
+				`unhandled rejection: ${reason instanceof Error ? (reason.stack ?? reason.message) : String(reason)}`,
+			);
+			process.exit(1);
+		};
+		process.on("uncaughtException", onUncaughtException);
+		process.on("unhandledRejection", onUnhandledRejection);
+		this.signalCleanupHandlers.push(
+			() => process.off("uncaughtException", onUncaughtException),
+			() => process.off("unhandledRejection", onUnhandledRejection),
+		);
 	}
 
 	private registerSignalHandlers(): void {

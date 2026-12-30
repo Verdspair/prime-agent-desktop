@@ -30,21 +30,27 @@ export interface ActiveSessionBindingCallbacks {
 type BroadcastSessionEvent = Extract<DaemonOutbound, { type: "session_event" }>["event"];
 
 /**
- * message_update events carry the full partial assistant message twice: once
- * as event.message and once nested as assistantMessageEvent.partial. Socket
- * clients read event.message (and assistantMessageEvent.type/toolCall), so the
- * nested copy is dropped before serialization, halving streaming wire bytes
- * per token. In-process consumers (extensions) still receive the full event.
+ * Slim high-frequency streaming session events before wire broadcast:
+ * - message_update carries the full partial assistant message twice (event.message
+ *   and assistantMessageEvent.partial); drop the nested copy.
+ * - tool_execution_update repeats the tool's full args (e.g. a large ipython cell
+ *   or file payload) on every chunk even though tool_execution_start already sent
+ *   them; drop args before serialization.
+ * In-process consumers (extensions) still receive the full event.
  */
 function slimSessionEventForWire(event: BroadcastSessionEvent): BroadcastSessionEvent {
-	if (event.type !== "message_update") {
-		return event;
+	if (event.type === "message_update") {
+		const { partial: _partial, ...assistantMessageEvent } = event.assistantMessageEvent as { partial?: unknown };
+		return {
+			...event,
+			assistantMessageEvent: assistantMessageEvent as typeof event.assistantMessageEvent,
+		};
 	}
-	const { partial: _partial, ...assistantMessageEvent } = event.assistantMessageEvent as { partial?: unknown };
-	return {
-		...event,
-		assistantMessageEvent: assistantMessageEvent as typeof event.assistantMessageEvent,
-	};
+	if (event.type === "tool_execution_update") {
+		const { args: _args, ...rest } = event;
+		return rest as BroadcastSessionEvent;
+	}
+	return event;
 }
 
 export async function bindActiveSessionState(

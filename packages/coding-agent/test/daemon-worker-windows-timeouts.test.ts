@@ -86,7 +86,7 @@ describe("Windows worker connection timing", () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
-	it("uses the 90-second budget when adopting a resident worker", async () => {
+	it("uses the fast adoption probe timeout instead of the 90-second cold-spawn budget when adopting a resident worker", async () => {
 		vi.spyOn(childProcess, "isProcessAlive").mockReturnValue(true);
 		vi.spyOn(sessionLease, "getProcessStartId").mockReturnValue("start-id");
 		const worker = {
@@ -103,7 +103,7 @@ describe("Windows worker connection timing", () => {
 			onWorkerResidencyGained: () => {},
 		}) as { adoptOrRecoverWorker(candidate: typeof worker): Promise<void> };
 		await supervisor.adoptOrRecoverWorker(worker);
-		expect(connectWorker).toHaveBeenCalledWith(worker, 90_000);
+		expect(connectWorker).toHaveBeenCalledWith(worker, 5_000);
 		expect(worker.descriptor.lifecycle).toBe("ready");
 	});
 

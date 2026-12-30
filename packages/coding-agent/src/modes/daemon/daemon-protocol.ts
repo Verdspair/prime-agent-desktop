@@ -169,8 +169,8 @@ export const DAEMON_DEFAULT_SERVER_CAPABILITIES: readonly DaemonServerCapability
 export interface DaemonPeerTransportTicket {
 	purpose: "session_client";
 	socketPath: string;
-	/** Filesystem identity of the worker socket at issue time; re-checked by the client before connecting. */
-	socketIdentity: { dev: number; ino: number };
+	/** Filesystem identity of the worker socket at issue time on POSIX; omitted on Windows named pipes. */
+	socketIdentity?: { dev: number; ino: number };
 	workerInstanceId: string;
 	activeSessionId: string;
 	grantId: string;
@@ -643,6 +643,7 @@ export type DaemonCommand =
 			code: string;
 			silent?: boolean;
 			runId?: string;
+			failIfBusy?: boolean;
 	  }
 	| { id?: string; type: "abort_python"; activeSessionId: string }
 	| { id?: string; type: "reload"; activeSessionId: string }
@@ -1138,6 +1139,8 @@ export type DaemonOutbound =
 			supervisorProcessStartId?: string;
 			/** Normalized socket identity stored in the durable owner record. */
 			supervisorSocketPath?: string;
+			/** Per-incarnation identity advertised by a worker process, verified during Windows direct peer handshakes. */
+			workerInstanceId?: string;
 			clientId: DaemonClientId;
 			serverCapabilities: readonly DaemonServerCapability[];
 	  }
@@ -1358,7 +1361,10 @@ const READ_ONLY_DAEMON_COMMANDS: ReadonlySet<DaemonCommand["type"]> = new Set([
 	"get_tool_definition",
 ]);
 
-export function isDaemonMutatingCommand(command: Pick<DaemonCommand, "type">): boolean {
+export function isDaemonMutatingCommand(command: Pick<DaemonCommand, "type"> & { silent?: boolean }): boolean {
+	if (command.type === "execute_python" && command.silent === true) {
+		return false;
+	}
 	return !READ_ONLY_DAEMON_COMMANDS.has(command.type);
 }
 

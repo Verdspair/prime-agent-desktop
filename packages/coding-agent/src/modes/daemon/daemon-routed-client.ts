@@ -19,7 +19,7 @@ import {
 	isSessionPlaneDaemonCommand,
 	meetsDaemonCommandCompatibility,
 } from "./daemon-protocol.js";
-import { getDaemonSocketIdentity } from "./daemon-socket.js";
+import { getDaemonSocketIdentity, isWindowsNamedPipePath } from "./daemon-socket.js";
 import { DaemonWorkerClient } from "./daemon-worker-client.js";
 
 export class DaemonDirectTransportClosedError extends DaemonSocketClosedError {
@@ -231,17 +231,41 @@ export async function createDaemonSessionTransport(
 		if (!ticket || ticket.activeSessionId !== activeSessionId || Date.parse(ticket.expiresAt) <= Date.now()) {
 			return supervisor;
 		}
-		const currentIdentity = getDaemonSocketIdentity(ticket.socketPath);
-		if (
-			!currentIdentity ||
-			currentIdentity.dev !== ticket.socketIdentity.dev ||
-			currentIdentity.ino !== ticket.socketIdentity.ino
-		) {
-			return supervisor;
+		if (process.platform === "win32") {
+			if (!isWindowsNamedPipePath(ticket.socketPath)) {
+				return supervisor;
+			}
+			if (ticket.socketIdentity) {
+				const currentIdentity = getDaemonSocketIdentity(ticket.socketPath);
+				if (
+					currentIdentity &&
+					(currentIdentity.dev !== ticket.socketIdentity.dev || currentIdentity.ino !== ticket.socketIdentity.ino)
+				) {
+					return supervisor;
+				}
+			}
+		} else {
+			const currentIdentity = getDaemonSocketIdentity(ticket.socketPath);
+			if (
+				!ticket.socketIdentity ||
+				!currentIdentity ||
+				currentIdentity.dev !== ticket.socketIdentity.dev ||
+				currentIdentity.ino !== ticket.socketIdentity.ino
+			) {
+				return supervisor;
+			}
 		}
 		direct = new DaemonWorkerClient(ticket.socketPath);
 		await direct.connect(1000);
-		await direct.waitForHello();
+		const hello = await direct.waitForHello();
+		// On Windows named pipes there is no dev/ino socket identity; verify the worker's announced
+		// incarnation id before presenting the single-use peer token so a hijacked pipe cannot capture it.
+		if (!ticket.socketIdentity || hello.workerInstanceId !== undefined) {
+			if (hello.workerInstanceId !== ticket.workerInstanceId) {
+				direct.close();
+				return supervisor;
+			}
+		}
 		await direct.authenticatePeer(ticket);
 		return new DaemonRoutedClient(supervisor, direct);
 	} catch {
@@ -264,11 +288,15 @@ function readSessionTransportTicket(value: unknown): DaemonPeerTransportTicket |
 	) {
 		return undefined;
 	}
-	if (
-		!candidate.socketIdentity ||
-		typeof candidate.socketIdentity.dev !== "number" ||
-		typeof candidate.socketIdentity.ino !== "number"
-	) {
+	if (candidate.socketIdentity !== undefined) {
+		if (
+			!candidate.socketIdentity ||
+			typeof candidate.socketIdentity.dev !== "number" ||
+			typeof candidate.socketIdentity.ino !== "number"
+		) {
+			return undefined;
+		}
+	} else if (process.platform !== "win32" || !isWindowsNamedPipePath(candidate.socketPath)) {
 		return undefined;
 	}
 	return candidate as DaemonPeerTransportTicket;

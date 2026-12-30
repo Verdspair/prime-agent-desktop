@@ -74,6 +74,8 @@ describe("createDaemonSessionTransport", () => {
 	});
 
 	it("falls back to the supervisor when the worker socket identity does not match the ticket", async () => {
+		// test-policy: allow environment-gated-path -- POSIX Unix socket dev/ino identity does not exist on Windows named pipes
+		if (process.platform === "win32") return;
 		const directory = mkdtempSync(join(tmpdir(), "prime-agent-routed-ticket-"));
 		const socketPath = join(directory, "worker.sock");
 		const server = createServer();

@@ -126,9 +126,51 @@ function runProcessQuery(command: string, args: string[], options?: ProcessQuery
 	});
 }
 
-export function getWindowsProcessStartId(pid: number, query: ProcessQuery = runProcessQuery): string | undefined {
+const WINDOWS_PROCESS_START_ID_CACHE_TTL_MS = 10_000;
+const WINDOWS_PROCESS_START_ID_CACHE_MAX_ENTRIES = 256;
+
+interface WindowsProcessStartIdCacheEntry {
+	startId: string;
+	expiresAt: number;
+}
+
+const windowsProcessStartIdCache = new Map<number, WindowsProcessStartIdCacheEntry>();
+
+export function clearWindowsProcessStartIdCache(): void {
+	windowsProcessStartIdCache.clear();
+}
+
+export interface WindowsProcessStartIdOptions {
+	useCache?: boolean;
+	bypassCache?: boolean;
+	ttlMs?: number;
+	now?: number;
+	isAlive?: (pid: number) => boolean;
+}
+
+export function getWindowsProcessStartId(
+	pid: number,
+	query: ProcessQuery = runProcessQuery,
+	options?: WindowsProcessStartIdOptions,
+): string | undefined {
 	if (!Number.isInteger(pid) || pid <= 0) {
 		return undefined;
+	}
+	const useCache = (options?.useCache ?? query === runProcessQuery) && options?.bypassCache !== true;
+	const now = options?.now ?? Date.now();
+	const checkAlive = options?.isAlive ?? isProcessAlive;
+	if (useCache) {
+		const cached = windowsProcessStartIdCache.get(pid);
+		if (cached) {
+			if (!checkAlive(pid)) {
+				windowsProcessStartIdCache.delete(pid);
+				return undefined;
+			}
+			if (cached.expiresAt > now) {
+				return cached.startId;
+			}
+			windowsProcessStartIdCache.delete(pid);
+		}
 	}
 	try {
 		const startTicks = query("powershell.exe", [
@@ -138,8 +180,33 @@ export function getWindowsProcessStartId(pid: number, query: ProcessQuery = runP
 			"-Command",
 			`([System.Diagnostics.Process]::GetProcessById(${pid})).StartTime.ToUniversalTime().Ticks`,
 		]).trim();
-		return /^\d+$/.test(startTicks) ? `win:${startTicks}` : undefined;
+		const startId = /^\d+$/.test(startTicks) ? `win:${startTicks}` : undefined;
+		if (useCache) {
+			if (startId) {
+				if (windowsProcessStartIdCache.size >= WINDOWS_PROCESS_START_ID_CACHE_MAX_ENTRIES) {
+					for (const [cachedPid, entry] of windowsProcessStartIdCache) {
+						if (entry.expiresAt <= now) {
+							windowsProcessStartIdCache.delete(cachedPid);
+						}
+					}
+					if (windowsProcessStartIdCache.size >= WINDOWS_PROCESS_START_ID_CACHE_MAX_ENTRIES) {
+						const oldestPid = windowsProcessStartIdCache.keys().next().value;
+						if (oldestPid !== undefined) windowsProcessStartIdCache.delete(oldestPid);
+					}
+				}
+				windowsProcessStartIdCache.set(pid, {
+					startId,
+					expiresAt: now + (options?.ttlMs ?? WINDOWS_PROCESS_START_ID_CACHE_TTL_MS),
+				});
+			} else {
+				windowsProcessStartIdCache.delete(pid);
+			}
+		}
+		return startId;
 	} catch {
+		if (useCache) {
+			windowsProcessStartIdCache.delete(pid);
+		}
 		return undefined;
 	}
 }
@@ -159,12 +226,12 @@ export function getPsProcessStartId(pid: number, query: ProcessQuery = runProces
 	}
 }
 
-export function getProcessStartId(pid: number): string | undefined {
+export function getProcessStartId(pid: number, options?: { bypassCache?: boolean }): string | undefined {
 	if (!Number.isInteger(pid) || pid <= 0) {
 		return undefined;
 	}
 	if (process.platform === "win32") {
-		return getWindowsProcessStartId(pid);
+		return getWindowsProcessStartId(pid, runProcessQuery, options?.bypassCache ? { bypassCache: true } : undefined);
 	}
 	try {
 		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");

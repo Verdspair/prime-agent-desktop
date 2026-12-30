@@ -465,7 +465,10 @@ export class InProcessAgentConnection implements AgentConnection {
 		this.session.abortBash();
 	}
 
-	async runUserPython(code: string, options?: { silent?: boolean; runId?: string }): Promise<UserPythonResult> {
+	async runUserPython(
+		code: string,
+		options?: { silent?: boolean; runId?: string; failIfBusy?: boolean },
+	): Promise<UserPythonResult> {
 		return this.session.runUserPython(code, options);
 	}
 

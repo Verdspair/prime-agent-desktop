@@ -1480,7 +1480,10 @@ export class DaemonAgentConnection implements AgentConnection {
 		}
 	}
 
-	async runUserPython(code: string, options?: { silent?: boolean; runId?: string }): Promise<UserPythonResult> {
+	async runUserPython(
+		code: string,
+		options?: { silent?: boolean; runId?: string; failIfBusy?: boolean },
+	): Promise<UserPythonResult> {
 		if (!this.client.supportsServerCapability("user_python_exec")) {
 			throw new Error("the daemon does not support execute_python; restart the daemon and try again");
 		}
@@ -1491,6 +1494,7 @@ export class DaemonAgentConnection implements AgentConnection {
 				code,
 				silent: options?.silent,
 				runId: options?.runId,
+				...(options?.failIfBusy !== undefined ? { failIfBusy: options.failIfBusy } : {}),
 			},
 			DAEMON_LONG_RUNNING_REQUEST_TIMEOUT_MS,
 		);

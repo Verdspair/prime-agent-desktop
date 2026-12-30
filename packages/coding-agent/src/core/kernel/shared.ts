@@ -16,6 +16,15 @@ export const MAX_LATE_SENT_AGENT_MESSAGE_HANDLERS = 256;
 const KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE =
 	"The Python kernel is still running the previously interrupted cell. Wait and try again, or kill the kernel to start fresh.";
 
+const KERNEL_BUSY_MESSAGE = "Kernel is busy executing another cell";
+
+export class KernelBusyError extends Error {
+	constructor() {
+		super(KERNEL_BUSY_MESSAGE);
+		this.name = "KernelBusyError";
+	}
+}
+
 export class KernelBusyAfterInterruptError extends Error {
 	constructor() {
 		super(KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE);
@@ -80,6 +89,12 @@ export interface ExecuteOptions {
 	internal?: boolean;
 	/** The protocol repair's own restore; exempt from waiting on the repair it belongs to. */
 	protocolRepair?: boolean;
+	/** Fail immediately with KernelBusyError when another execution or repair/rebootstrap is in flight. */
+	failIfBusy?: boolean;
+	/** Skip scheduling an automatic post-cell namespace snapshot. */
+	skipSnapshot?: boolean;
+	/** Skip updating lastCellCode attribution. */
+	skipLastCellCode?: boolean;
 }
 
 /** MIME tag the `edit` skill emits diff payloads under. */

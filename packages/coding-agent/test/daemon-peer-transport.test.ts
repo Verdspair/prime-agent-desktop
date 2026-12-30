@@ -376,6 +376,8 @@ describe("supervisor direct transport issuance", () => {
 	}
 
 	it("issues a dev/ino-bound single-use ticket only after the worker accepted the grant", async () => {
+		// test-policy: allow environment-gated-path -- POSIX Unix socket dev/ino identity does not exist on Windows named pipes
+		if (process.platform === "win32") return;
 		const directory = mkdtempSync(join(tmpdir(), "prime-agent-peer-ticket-"));
 		const socketPath = join(directory, "worker.sock");
 		const server = createServer();

@@ -1550,6 +1550,7 @@ export class AgentSession {
 	/** Serialized last-emitted queue snapshot, so a mutation pays one stringify, not two. */
 	private _lastSessionActionSnapshot = JSON.stringify({ queuedCount: 0, steering: [], followUps: [] });
 	private _agentEventQueue: Promise<void> = Promise.resolve();
+	private _pendingToolUpdates = new Map<string, Extract<AgentEvent, { type: "tool_execution_update" }>>();
 
 	/** Session-owned actions. Items are never fed into Agent.steer/followUp. */
 	private readonly _actionStore = new ActionStore<QueuedSessionAction>();
@@ -4539,12 +4540,35 @@ export class AgentSession {
 				}
 			}
 		}
+		if (event.type === "tool_execution_update") {
+			const toolCallId = event.toolCallId;
+			const alreadyQueued = this._pendingToolUpdates.has(toolCallId);
+			this._pendingToolUpdates.set(toolCallId, event);
+			if (alreadyQueued) {
+				// Coalesce rapid updates for the same toolCallId onto its existing queue slot
+				// so _agentEventQueue stays O(1) depth while preserving ordering around start/end.
+				return;
+			}
+			this._agentEventQueue = this._agentEventQueue.then(
+				() => this._flushPendingToolUpdate(toolCallId),
+				() => this._flushPendingToolUpdate(toolCallId),
+			);
+			this._agentEventQueue.catch(() => {});
+			return;
+		}
 		this._agentEventQueue = this._agentEventQueue.then(
 			() => this._processAgentEvent(event),
 			() => this._processAgentEvent(event),
 		);
 		this._agentEventQueue.catch(() => {});
 	};
+
+	private async _flushPendingToolUpdate(toolCallId: string): Promise<void> {
+		const latest = this._pendingToolUpdates.get(toolCallId);
+		if (!latest) return;
+		this._pendingToolUpdates.delete(toolCallId);
+		await this._processAgentEvent(latest);
+	}
 
 	private _createRetryPromiseForAgentEnd(event: AgentEvent): void {
 		if (event.type !== "agent_end" || this._retryPromise) {
@@ -14232,7 +14256,7 @@ export class AgentSession {
 	 */
 	async runUserPython(
 		code: string,
-		opts?: { silent?: boolean; runId?: string; signal?: AbortSignal },
+		opts?: { silent?: boolean; runId?: string; signal?: AbortSignal; failIfBusy?: boolean },
 	): Promise<UserPythonResult> {
 		const silent = opts?.silent ?? false;
 		const runId = opts?.runId;
@@ -14241,19 +14265,114 @@ export class AgentSession {
 		this._userPythonAbortControllers.add(abortController);
 		if (!silent) this._emit({ type: "user_python_start", code, runId, silent });
 		const startedAt = Date.now();
+
+		const USER_PYTHON_OUTPUT_THROTTLE_MS = 75;
+		const USER_PYTHON_OUTPUT_MAX_BUFFER_CHARS = 16 * 1024;
+		let pendingStdout = "";
+		let pendingStderr = "";
+		let droppedStdout = 0;
+		let droppedStderr = 0;
+		let streamTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
+		let lastStreamEmitAt = 0;
+		let streamClosed = false;
+
+		const clearStreamTimer = () => {
+			if (streamTimer) {
+				globalThis.clearTimeout(streamTimer);
+				streamTimer = undefined;
+			}
+		};
+
+		const flushPendingUserPythonOutput = () => {
+			if (silent || streamClosed || signal.aborted) {
+				pendingStdout = "";
+				pendingStderr = "";
+				droppedStdout = 0;
+				droppedStderr = 0;
+				return;
+			}
+			if (!pendingStdout && !pendingStderr && droppedStdout === 0 && droppedStderr === 0) return;
+			lastStreamEmitAt = Date.now();
+			if (pendingStdout || droppedStdout > 0) {
+				const notice = droppedStdout > 0 ? `\n[... ${droppedStdout} chars omitted during burst ...]\n` : "";
+				const chunk = notice + pendingStdout;
+				pendingStdout = "";
+				droppedStdout = 0;
+				if (chunk) this._emit({ type: "user_python_output", chunk, name: "stdout", runId });
+			}
+			if (pendingStderr || droppedStderr > 0) {
+				const notice = droppedStderr > 0 ? `\n[... ${droppedStderr} chars omitted during burst ...]\n` : "";
+				const chunk = notice + pendingStderr;
+				pendingStderr = "";
+				droppedStderr = 0;
+				if (chunk) this._emit({ type: "user_python_output", chunk, name: "stderr", runId });
+			}
+		};
+
+		const onStreamAbort = () => {
+			streamClosed = true;
+			clearStreamTimer();
+			pendingStdout = "";
+			pendingStderr = "";
+			droppedStdout = 0;
+			droppedStderr = 0;
+		};
+		signal.addEventListener("abort", onStreamAbort, { once: true });
+
+		const handleUserPythonStream = (chunk: string, name: "stdout" | "stderr") => {
+			if (silent || streamClosed || signal.aborted || !chunk) return;
+			if (name === "stdout") {
+				const combined = pendingStdout + chunk;
+				if (combined.length > USER_PYTHON_OUTPUT_MAX_BUFFER_CHARS) {
+					const overflow = combined.length - USER_PYTHON_OUTPUT_MAX_BUFFER_CHARS;
+					droppedStdout += overflow;
+					pendingStdout = combined.slice(overflow);
+				} else {
+					pendingStdout = combined;
+				}
+			} else {
+				const combined = pendingStderr + chunk;
+				if (combined.length > USER_PYTHON_OUTPUT_MAX_BUFFER_CHARS) {
+					const overflow = combined.length - USER_PYTHON_OUTPUT_MAX_BUFFER_CHARS;
+					droppedStderr += overflow;
+					pendingStderr = combined.slice(overflow);
+				} else {
+					pendingStderr = combined;
+				}
+			}
+			const elapsed = Date.now() - lastStreamEmitAt;
+			if (elapsed >= USER_PYTHON_OUTPUT_THROTTLE_MS) {
+				clearStreamTimer();
+				flushPendingUserPythonOutput();
+			} else if (!streamTimer) {
+				streamTimer = globalThis.setTimeout(() => {
+					streamTimer = undefined;
+					flushPendingUserPythonOutput();
+				}, USER_PYTHON_OUTPUT_THROTTLE_MS - elapsed);
+				streamTimer.unref?.();
+			}
+		};
+
 		try {
 			const provisioner = this._ipythonKernelProvisioner;
 			if (!provisioner) {
 				throw new Error("The Python kernel is not available in this session");
 			}
 			const manager = await provisioner.ensure(undefined, signal);
+			const isBackgroundProbe = silent && opts?.failIfBusy === true;
 			const r = await manager.execute(code, {
 				internal: false,
 				signal,
-				onStream: silent
-					? undefined
-					: (chunk, name) => this._emit({ type: "user_python_output", chunk, name, runId }),
+				failIfBusy: opts?.failIfBusy,
+				skipSnapshot: isBackgroundProbe,
+				skipLastCellCode: isBackgroundProbe,
+				onStream: silent ? undefined : handleUserPythonStream,
 			});
+			clearStreamTimer();
+			if (!signal.aborted && r.status !== "aborted") {
+				flushPendingUserPythonOutput();
+			}
+			streamClosed = true;
 			const result: UserPythonResult = {
 				stdout: r.stdout,
 				stderr: r.stderr,
@@ -14267,6 +14386,8 @@ export class AgentSession {
 			if (!silent) this._emit({ type: "user_python_end", result, runId });
 			return result;
 		} catch (error) {
+			streamClosed = true;
+			clearStreamTimer();
 			const result: UserPythonResult = {
 				stdout: "",
 				stderr: "",
@@ -14281,6 +14402,13 @@ export class AgentSession {
 			if (!silent) this._emit({ type: "user_python_end", result, runId });
 			return result;
 		} finally {
+			streamClosed = true;
+			clearStreamTimer();
+			pendingStdout = "";
+			pendingStderr = "";
+			droppedStdout = 0;
+			droppedStderr = 0;
+			signal.removeEventListener("abort", onStreamAbort);
 			this._userPythonAbortControllers.delete(abortController);
 			this._notifySessionInputCheckpointChange();
 		}

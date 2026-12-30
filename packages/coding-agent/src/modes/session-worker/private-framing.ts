@@ -12,8 +12,13 @@ export interface PrivateFrameLimits {
 
 export const DEFAULT_PRIVATE_FRAME_LIMITS: PrivateFrameLimits = {
 	maxHeaderBytes: 1024 * 1024,
-	maxPayloadBytes: 1024 * 1024 * 1024,
+	maxPayloadBytes: 256 * 1024 * 1024,
 };
+
+export interface PrivateFramedChannelOptions {
+	/** Pause reading from the underlying stream when buffered/queued bytes reach this threshold. */
+	highWaterBytes?: number;
+}
 
 export interface PrivateFrame<THeader extends object> {
 	header: THeader;
@@ -187,17 +192,74 @@ export type PrivateFrameListener<THeader extends object> = (frame: PrivateFrame<
 export class PrivateFramedChannel<THeader extends object> {
 	private readonly decoder: PrivateFrameDecoder<THeader>;
 	private readonly listeners = new Set<PrivateFrameListener<THeader>>();
+	private readonly highWaterBytes?: number;
 	private closed = false;
+	private paused = false;
+	private endPending = false;
+	private queuedFrames: PrivateFrame<THeader>[] = [];
+	private queuedHead = 0;
+	private queuedPayloadBytes = 0;
 
 	constructor(
 		private readonly stream: Duplex,
 		validateHeader: PrivateFrameHeaderValidator<THeader>,
 		private readonly limits: PrivateFrameLimits = DEFAULT_PRIVATE_FRAME_LIMITS,
+		options?: PrivateFramedChannelOptions,
 	) {
+		this.highWaterBytes = options?.highWaterBytes;
 		this.decoder = new PrivateFrameDecoder(validateHeader, limits);
 		stream.on("data", this.handleData);
 		stream.on("end", this.handleEnd);
 		stream.on("close", this.handleClose);
+	}
+
+	get isPaused(): boolean {
+		return this.paused;
+	}
+
+	get bufferedBytes(): number {
+		const readableLength = typeof this.stream.readableLength === "number" ? this.stream.readableLength : 0;
+		return this.decoder.bufferedBytes + this.queuedPayloadBytes + readableLength;
+	}
+
+	pause(): void {
+		if (this.closed || this.paused) {
+			return;
+		}
+		this.paused = true;
+		this.stream.pause();
+	}
+
+	resume(): void {
+		if (this.closed || !this.paused) {
+			return;
+		}
+		this.paused = false;
+		try {
+			while (!this.closed && !this.paused && this.queuedHead < this.queuedFrames.length) {
+				const frame = this.queuedFrames[this.queuedHead++]!;
+				this.queuedPayloadBytes -= frame.payload.byteLength;
+				this.dispatchFrame(frame);
+			}
+			if (this.queuedHead >= this.queuedFrames.length) {
+				this.queuedFrames = [];
+				this.queuedHead = 0;
+			} else if (this.queuedHead >= PENDING_COMPACTION_MIN_HEAD && this.queuedHead * 2 >= this.queuedFrames.length) {
+				this.queuedFrames.splice(0, this.queuedHead);
+				this.queuedHead = 0;
+			}
+			if (this.closed || this.paused) {
+				return;
+			}
+			if (this.endPending) {
+				this.endPending = false;
+				this.decoder.finish();
+				return;
+			}
+			this.stream.resume();
+		} catch (error) {
+			this.stream.destroy(error instanceof Error ? error : new Error(String(error)));
+		}
 	}
 
 	onFrame(listener: PrivateFrameListener<THeader>): () => void {
@@ -230,19 +292,44 @@ export class PrivateFramedChannel<THeader extends object> {
 		this.stream.end();
 	}
 
+	private dispatchFrame(frame: PrivateFrame<THeader>): void {
+		for (const listener of [...this.listeners]) {
+			listener(frame);
+		}
+	}
+
+	private maybePauseForHighWater(): void {
+		if (!this.paused && this.highWaterBytes !== undefined && this.bufferedBytes >= this.highWaterBytes) {
+			this.pause();
+		}
+	}
+
 	private readonly handleData = (chunk: Buffer): void => {
 		try {
 			for (const frame of this.decoder.push(chunk)) {
-				for (const listener of this.listeners) {
-					listener(frame);
+				if (this.closed) {
+					return;
 				}
+				if (this.paused || this.queuedHead < this.queuedFrames.length) {
+					this.queuedFrames.push(frame);
+					this.queuedPayloadBytes += frame.payload.byteLength;
+					this.maybePauseForHighWater();
+					continue;
+				}
+				this.dispatchFrame(frame);
+				this.maybePauseForHighWater();
 			}
+			this.maybePauseForHighWater();
 		} catch (error) {
 			this.stream.destroy(error instanceof Error ? error : new Error(String(error)));
 		}
 	};
 
 	private readonly handleEnd = (): void => {
+		if (this.paused || this.queuedHead < this.queuedFrames.length) {
+			this.endPending = true;
+			return;
+		}
 		try {
 			this.decoder.finish();
 		} catch (error) {
@@ -260,5 +347,10 @@ export class PrivateFramedChannel<THeader extends object> {
 		this.stream.off("end", this.handleEnd);
 		this.stream.off("close", this.handleClose);
 		this.listeners.clear();
+		this.queuedFrames = [];
+		this.queuedHead = 0;
+		this.queuedPayloadBytes = 0;
+		this.paused = false;
+		this.endPending = false;
 	}
 }

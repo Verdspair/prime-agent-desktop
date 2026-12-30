@@ -771,7 +771,10 @@ export interface AgentConnection {
 	executeBash(command: string, options?: AgentConnectionExecuteBashOptions): Promise<void>;
 	executeBashAndWait(command: string): Promise<BashResult>;
 	abortBash(): Promise<void>;
-	runUserPython(code: string, options?: { silent?: boolean; runId?: string }): Promise<UserPythonResult>;
+	runUserPython(
+		code: string,
+		options?: { silent?: boolean; runId?: string; failIfBusy?: boolean },
+	): Promise<UserPythonResult>;
 	abortUserPython(): Promise<void>;
 
 	setModel(provider: string, modelId: string): Promise<AgentConnectionModel>;

@@ -675,6 +675,9 @@ export function imageBlocksFromAttachments(attachments: readonly KernelAttachmen
 		.map((a) => ({ type: "image", data: a.data, mimeType: a.mimeType }));
 }
 
+const IPYTHON_UPDATE_THROTTLE_MS = 80;
+const IPYTHON_UPDATE_MAX_BUFFER_CHARS = 16 * 1024;
+
 export function createIpythonToolDefinition(
 	cwd: string,
 	options?: IpythonToolOptions,
@@ -704,6 +707,70 @@ export function createIpythonToolDefinition(
 				});
 			};
 
+			let pendingChunk = "";
+			let droppedChars = 0;
+			let updateTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
+			let lastUpdateAt = 0;
+			let streamClosed = false;
+
+			const clearUpdateTimer = () => {
+				if (updateTimer) {
+					globalThis.clearTimeout(updateTimer);
+					updateTimer = undefined;
+				}
+			};
+
+			const flushPendingUpdate = () => {
+				if (!onUpdate || streamClosed || signal?.aborted) {
+					pendingChunk = "";
+					droppedChars = 0;
+					return;
+				}
+				if (!pendingChunk && droppedChars === 0) return;
+				const notice = droppedChars > 0 ? `\n[... ${droppedChars} chars omitted during burst ...]\n` : "";
+				const text = notice + pendingChunk;
+				pendingChunk = "";
+				droppedChars = 0;
+				lastUpdateAt = Date.now();
+				if (text) {
+					onUpdate({
+						content: [{ type: "text", text }],
+						details: { status: "ok" },
+					});
+				}
+			};
+
+			const onAbort = () => {
+				streamClosed = true;
+				clearUpdateTimer();
+				pendingChunk = "";
+				droppedChars = 0;
+			};
+			signal?.addEventListener("abort", onAbort, { once: true });
+
+			const handleStreamChunk = (chunk: string) => {
+				if (!onUpdate || streamClosed || signal?.aborted || !chunk) return;
+				const combined = pendingChunk + chunk;
+				if (combined.length > IPYTHON_UPDATE_MAX_BUFFER_CHARS) {
+					const overflow = combined.length - IPYTHON_UPDATE_MAX_BUFFER_CHARS;
+					droppedChars += overflow;
+					pendingChunk = combined.slice(overflow);
+				} else {
+					pendingChunk = combined;
+				}
+				const elapsed = Date.now() - lastUpdateAt;
+				if (elapsed >= IPYTHON_UPDATE_THROTTLE_MS) {
+					clearUpdateTimer();
+					flushPendingUpdate();
+				} else if (!updateTimer) {
+					updateTimer = globalThis.setTimeout(() => {
+						updateTimer = undefined;
+						flushPendingUpdate();
+					}, IPYTHON_UPDATE_THROTTLE_MS - elapsed);
+					updateTimer.unref?.();
+				}
+			};
+
 			try {
 				const { result: r, kernelRestarted } = await executeWithBusyKernelChoice(
 					provisioner,
@@ -711,16 +778,16 @@ export function createIpythonToolDefinition(
 					toolCallId,
 					params.code,
 					signal,
-					(chunk) => {
-						onUpdate?.({
-							content: [{ type: "text", text: chunk }],
-							details: { status: "ok" },
-						});
-					},
+					handleStreamChunk,
 					setToolWorkingMessage,
 					options?.onLateSentAgentMessage,
 					ctx,
 				);
+				clearUpdateTimer();
+				if (!signal?.aborted && r.status !== "aborted") {
+					flushPendingUpdate();
+				}
+				streamClosed = true;
 
 				let text = r.stdout;
 				if (r.stderr) text += (text ? "\n" : "") + r.stderr;
@@ -757,6 +824,11 @@ export function createIpythonToolDefinition(
 					isError: r.status === "error" || r.status === "aborted",
 				};
 			} finally {
+				streamClosed = true;
+				clearUpdateTimer();
+				pendingChunk = "";
+				droppedChars = 0;
+				signal?.removeEventListener("abort", onAbort);
 				if (hasWorkingMessage) {
 					setToolWorkingMessage();
 				}

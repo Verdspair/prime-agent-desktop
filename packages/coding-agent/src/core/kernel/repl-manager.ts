@@ -41,6 +41,7 @@ import {
 	KERNEL_SHUTDOWN_TIMEOUT_MS,
 	type KernelAttachment,
 	KernelBusyAfterInterruptError,
+	KernelBusyError,
 	type KernelDiffDisplay,
 	type KernelManagerOptions,
 	type KernelSentAgentMessage,
@@ -63,7 +64,13 @@ import {
 	type SnapshotResult,
 } from "./state-snapshot.js";
 
+export { KernelBusyError } from "./shared.js";
+
 const REPL_PROTOCOL_VERSION = 3;
+// After an execution crosses maxChars, keep live onStream progress flowing as
+// O(1) coalesced rolling tail chunks instead of flooding callers per frame.
+const LIVE_STREAM_OVERFLOW_THROTTLE_MS = 75;
+const LIVE_STREAM_OVERFLOW_MAX_CHARS = 16 * 1024;
 const READY_TIMEOUT_MS = 30_000;
 const REPAIR_STEP_TIMEOUT_MS = 30_000;
 // Runtime-minted host-request ids never repeat; the bound only guards a
@@ -138,8 +145,43 @@ interface ActiveExecution {
 	status: ExecuteResult["status"];
 	doneFields?: Record<string, unknown>;
 	settled: boolean;
+	overflowStream?: {
+		stdout: string;
+		stderr: string;
+		stdoutDropped: number;
+		stderrDropped: number;
+		lastEmitAt: number;
+		timer?: ReturnType<typeof globalThis.setTimeout>;
+	};
 	resolve: (result: InternalExecuteResult) => void;
 	reject: (error: Error) => void;
+}
+
+function waitForQueueTurnOrAbort(prev: Promise<unknown>, signal?: AbortSignal): Promise<boolean> {
+	if (!signal) {
+		return prev.then(
+			() => false,
+			() => false,
+		);
+	}
+	if (signal.aborted) {
+		return Promise.resolve(true);
+	}
+	return new Promise<boolean>((resolve) => {
+		let settled = false;
+		const finish = (aborted: boolean) => {
+			if (settled) return;
+			settled = true;
+			signal.removeEventListener("abort", onAbort);
+			resolve(aborted);
+		};
+		const onAbort = () => finish(true);
+		signal.addEventListener("abort", onAbort, { once: true });
+		void prev.then(
+			() => finish(signal.aborted),
+			() => finish(signal.aborted),
+		);
+	});
 }
 
 // Complete event vocabulary of protocol version 2 (see prime-agent-runtime/src/rlm/repl.md).
@@ -208,6 +250,7 @@ export class ReplKernelManager {
 	private kernelStderr = "";
 	/** Serializes execute() calls — the runtime runs one request at a time. */
 	private executionQueue: Promise<unknown> = Promise.resolve();
+	private pendingQueueCount = 0;
 	private activeExecution?: ActiveExecution;
 	private readonly activeExecutionIdleWaiters = new Set<() => void>();
 	private readonly lateSentAgentMessageHandlers = new Map<string, (message: KernelSentAgentMessage) => void>();
@@ -911,36 +954,58 @@ export class ReplKernelManager {
 			return;
 		}
 
-		if (execution.settled && type === "display" && isRecord(event.data)) {
-			if (this.dispatchLateSentAgentMessage(id, event.data[AGENT_MESSAGE_DISPLAY_MIME])) {
-				return;
+		if (execution.settled) {
+			if (type === "display" && isRecord(event.data)) {
+				this.dispatchLateSentAgentMessage(id, event.data[AGENT_MESSAGE_DISPLAY_MIME]);
+			} else if (type === "done") {
+				this.finishActiveExecution(execution);
 			}
+			return;
 		}
 		if (type === "stdout" || type === "stderr") {
 			const text = typeof event.text === "string" ? event.text : "";
+			let losslessPortion = "";
+			let overflowPortion = "";
 			if (type === "stdout") {
-				if (execution.stdout.length < execution.maxChars) {
-					execution.stdout += text;
-					if (execution.stdout.length > execution.maxChars) {
-						execution.stdout = execution.stdout.slice(0, execution.maxChars);
+				const remaining = execution.maxChars - execution.stdout.length;
+				if (remaining > 0) {
+					if (text.length <= remaining) {
+						execution.stdout += text;
+						losslessPortion = text;
+					} else {
+						losslessPortion = text.slice(0, remaining);
+						overflowPortion = text.slice(remaining);
+						execution.stdout += losslessPortion;
 						execution.stdoutTruncated = true;
 					}
 				} else if (text.length > 0) {
 					// The buffer filled exactly on an earlier frame; the dropped remainder still counts as truncation.
 					execution.stdoutTruncated = true;
+					overflowPortion = text;
 				}
 			} else {
-				if (execution.stderr.length < execution.maxChars) {
-					execution.stderr += text;
-					if (execution.stderr.length > execution.maxChars) {
-						execution.stderr = execution.stderr.slice(0, execution.maxChars);
+				const remaining = execution.maxChars - execution.stderr.length;
+				if (remaining > 0) {
+					if (text.length <= remaining) {
+						execution.stderr += text;
+						losslessPortion = text;
+					} else {
+						losslessPortion = text.slice(0, remaining);
+						overflowPortion = text.slice(remaining);
+						execution.stderr += losslessPortion;
 						execution.stderrTruncated = true;
 					}
 				} else if (text.length > 0) {
 					execution.stderrTruncated = true;
+					overflowPortion = text;
 				}
 			}
-			execution.opts.onStream?.(text, type);
+			if (losslessPortion) {
+				this.emitExecutionStream(execution, type, losslessPortion, false);
+			}
+			if (overflowPortion) {
+				this.emitExecutionStream(execution, type, overflowPortion, true);
+			}
 		} else if (type === "result") {
 			if (typeof event.text === "string") execution.result = event.text;
 		} else if (type === "display") {
@@ -976,12 +1041,26 @@ export class ReplKernelManager {
 		}
 	}
 
+	private isBusyForFailFast(opts: ExecuteOptions): boolean {
+		return (
+			this.activeExecution !== undefined ||
+			this.pendingQueueCount > 0 ||
+			(!opts.protocolRepair &&
+				(this.protocolRepairPromise !== undefined ||
+					this.pendingRebootstrap ||
+					this.rebootstrapPromise !== undefined))
+		);
+	}
+
 	async execute(code: string, opts: ExecuteOptions = {}): Promise<ExecuteResult> {
+		if (opts.failIfBusy && this.isBusyForFailFast(opts)) {
+			throw new KernelBusyError();
+		}
 		await this.waitForProtocolRepair(opts.signal);
 		const result = await this.enqueueExecute(code, opts);
 		// Refresh the on-disk snapshot after real work so a later resume (or a
 		// crash before graceful shutdown) revives the most recent namespace.
-		if (result.status === "ok") {
+		if (result.status === "ok" && !opts.skipSnapshot) {
 			this.scheduleSnapshot();
 		}
 		return result;
@@ -993,7 +1072,11 @@ export class ReplKernelManager {
 		opts: ExecuteOptions,
 		executionTimeoutMs?: number,
 	): Promise<InternalExecuteResult> {
-		return this.enqueueRequest({ type: "execute", code }, code, opts, executionTimeoutMs);
+		const requestFields: Record<string, unknown> & { type: string } = { type: "execute", code };
+		if (opts.maxOutputChars !== undefined && opts.maxOutputChars > DEFAULT_MAX_OUTPUT_CHARS) {
+			requestFields.max_output_chars = opts.maxOutputChars;
+		}
+		return this.enqueueRequest(requestFields, code, opts, executionTimeoutMs);
 	}
 
 	/** Queue one protocol request (execute or state op) behind every other request. */
@@ -1006,12 +1089,18 @@ export class ReplKernelManager {
 		if (opts.signal?.aborted) {
 			return { stdout: "", stderr: "", status: "aborted", durationMs: 0 };
 		}
+		if (opts.failIfBusy && this.isBusyForFailFast(opts)) {
+			throw new KernelBusyError();
+		}
 		await this.start({ signal: opts.signal });
 		if ((this.state as string) === "shutdown") {
 			throw new Error("Kernel has been shut down");
 		}
 		if (this.flushingSnapshotForDispose && !opts.internal) {
 			throw new Error("Kernel is shutting down");
+		}
+		if (opts.failIfBusy && this.isBusyForFailFast(opts)) {
+			throw new KernelBusyError();
 		}
 		if (!opts.protocolRepair) await this.ensureKernelRebootstrapped(opts.signal);
 		// Aborted while waiting on the re-bootstrap: settle now instead of parking
@@ -1025,13 +1114,39 @@ export class ReplKernelManager {
 		if (this.flushingSnapshotForDispose && !opts.internal) {
 			throw new Error("Kernel is shutting down");
 		}
+		if (opts.failIfBusy && this.isBusyForFailFast(opts)) {
+			throw new KernelBusyError();
+		}
 
 		const prev = this.executionQueue;
 		let resolveNext: () => void = () => {};
+		let released = false;
+		const release = () => {
+			if (!released) {
+				released = true;
+				resolveNext();
+			}
+		};
 		this.executionQueue = new Promise<void>((r) => {
 			resolveNext = r;
 		});
-		await prev;
+		this.pendingQueueCount++;
+		let counted = true;
+		const releaseCount = () => {
+			if (counted) {
+				counted = false;
+				this.pendingQueueCount = Math.max(0, this.pendingQueueCount - 1);
+			}
+		};
+
+		const queuedAt = Date.now();
+		const abortedWhileQueued = await waitForQueueTurnOrAbort(prev, opts.signal);
+		if (abortedWhileQueued) {
+			releaseCount();
+			// Preserve executionQueue ordering without running this aborted request or deadlocking later callers.
+			void prev.then(release, release);
+			return { stdout: "", stderr: "", status: "aborted", durationMs: Date.now() - queuedAt };
+		}
 
 		const started = Date.now();
 		let executionTimeout: ReturnType<typeof globalThis.setTimeout> | undefined;
@@ -1046,7 +1161,8 @@ export class ReplKernelManager {
 			// A repair started while this request was queued or busy-waiting: release
 			// the slot so the repair's own restore can run, then requeue behind it.
 			if (this.protocolRepairPromise && !opts.protocolRepair) {
-				resolveNext();
+				releaseCount();
+				release();
 				await this.waitForProtocolRepair(opts.signal);
 				return this.enqueueRequest(requestFields, code, opts, executionTimeoutMs);
 			}
@@ -1061,7 +1177,8 @@ export class ReplKernelManager {
 			return await this.executeInner(requestFields, code, { ...opts, signal }, started);
 		} finally {
 			if (executionTimeout) globalThis.clearTimeout(executionTimeout);
-			resolveNext();
+			releaseCount();
+			release();
 		}
 	}
 
@@ -1135,7 +1252,7 @@ export class ReplKernelManager {
 			if (opts.signal?.aborted) {
 				onAbort();
 			}
-			if (!opts.internal) {
+			if (!opts.internal && !opts.skipLastCellCode) {
 				this.lastCellCode = code;
 			}
 			try {
@@ -1191,12 +1308,107 @@ export class ReplKernelManager {
 		this.resolveExecution(execution, { clearActive: true });
 	}
 
+	private clearOverflowStreamTimer(execution: ActiveExecution): void {
+		const overflow = execution.overflowStream;
+		if (overflow?.timer) {
+			globalThis.clearTimeout(overflow.timer);
+			overflow.timer = undefined;
+		}
+	}
+
+	private flushOverflowStream(execution: ActiveExecution): void {
+		if (execution.settled) {
+			this.clearOverflowStreamTimer(execution);
+			return;
+		}
+		const overflow = execution.overflowStream;
+		const onStream = execution.opts.onStream;
+		if (!overflow || !onStream) return;
+		overflow.lastEmitAt = Date.now();
+		if (overflow.stdout || overflow.stdoutDropped > 0) {
+			const notice =
+				overflow.stdoutDropped > 0 ? `\n[... ${overflow.stdoutDropped} chars omitted during burst ...]\n` : "";
+			const chunk = notice + overflow.stdout;
+			overflow.stdout = "";
+			overflow.stdoutDropped = 0;
+			if (chunk) onStream(chunk, "stdout");
+		}
+		if (overflow.stderr || overflow.stderrDropped > 0) {
+			const notice =
+				overflow.stderrDropped > 0 ? `\n[... ${overflow.stderrDropped} chars omitted during burst ...]\n` : "";
+			const chunk = notice + overflow.stderr;
+			overflow.stderr = "";
+			overflow.stderrDropped = 0;
+			if (chunk) onStream(chunk, "stderr");
+		}
+	}
+
+	private emitExecutionStream(
+		execution: ActiveExecution,
+		type: "stdout" | "stderr",
+		text: string,
+		overflowMode: boolean,
+	): void {
+		if (execution.settled || !text || !execution.opts.onStream) return;
+		if (!overflowMode) {
+			execution.opts.onStream(text, type);
+			return;
+		}
+		let overflow = execution.overflowStream;
+		if (!overflow) {
+			overflow = {
+				stdout: "",
+				stderr: "",
+				stdoutDropped: 0,
+				stderrDropped: 0,
+				lastEmitAt: 0,
+			};
+			execution.overflowStream = overflow;
+		}
+		if (type === "stdout") {
+			const combined = overflow.stdout + text;
+			if (combined.length > LIVE_STREAM_OVERFLOW_MAX_CHARS) {
+				const trim = combined.length - LIVE_STREAM_OVERFLOW_MAX_CHARS;
+				overflow.stdoutDropped += trim;
+				overflow.stdout = combined.slice(trim);
+			} else {
+				overflow.stdout = combined;
+			}
+		} else {
+			const combined = overflow.stderr + text;
+			if (combined.length > LIVE_STREAM_OVERFLOW_MAX_CHARS) {
+				const trim = combined.length - LIVE_STREAM_OVERFLOW_MAX_CHARS;
+				overflow.stderrDropped += trim;
+				overflow.stderr = combined.slice(trim);
+			} else {
+				overflow.stderr = combined;
+			}
+		}
+		const elapsed = Date.now() - overflow.lastEmitAt;
+		if (elapsed >= LIVE_STREAM_OVERFLOW_THROTTLE_MS) {
+			this.clearOverflowStreamTimer(execution);
+			this.flushOverflowStream(execution);
+		} else if (!overflow.timer) {
+			overflow.timer = globalThis.setTimeout(() => {
+				if (execution.overflowStream) {
+					execution.overflowStream.timer = undefined;
+				}
+				this.flushOverflowStream(execution);
+			}, LIVE_STREAM_OVERFLOW_THROTTLE_MS - elapsed);
+			overflow.timer.unref?.();
+		}
+	}
+
 	private resolveExecution(execution: ActiveExecution, options: { clearActive: boolean }): void {
 		const didClearActive = options.clearActive && this.activeExecution === execution;
 		if (options.clearActive && this.activeExecution === execution) {
 			this.activeExecution = undefined;
 		}
 		if (!execution.settled) {
+			this.clearOverflowStreamTimer(execution);
+			if (!execution.opts.signal?.aborted && execution.status !== "aborted") {
+				this.flushOverflowStream(execution);
+			}
 			execution.settled = true;
 			this.completedExecutions += 1;
 			if (execution.opts.onLateSentAgentMessage) {
@@ -1273,6 +1485,8 @@ export class ReplKernelManager {
 		if (!execution) {
 			return;
 		}
+		this.clearOverflowStreamTimer(execution);
+		execution.settled = true;
 		this.activeExecution = undefined;
 		execution.reject(error);
 		this.notifyActiveExecutionIdle();
