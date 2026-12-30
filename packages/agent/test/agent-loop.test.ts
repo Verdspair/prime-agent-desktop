@@ -492,6 +492,135 @@ describe("agentLoop with AgentMessage", () => {
 		expect(events.some((event) => event.type === "agent_end")).toBe(true);
 	});
 
+	it("should handle 100k+ rapid tool updates with bounded memory, fast completion, and clean abort", async () => {
+		const toolSchema = Type.Object({});
+		const TOTAL_UPDATES = 120_000;
+		const syncTool: AgentTool<typeof toolSchema, Record<string, never>> = {
+			name: "flood",
+			label: "Flood",
+			description: "Flood",
+			parameters: toolSchema,
+			execute: async (_toolCallId, _params, _signal, onUpdate) => {
+				for (let i = 0; i < TOTAL_UPDATES; i++) {
+					onUpdate?.({ content: [{ type: "text", text: `chunk-${i}` }], details: {} });
+				}
+				return { content: [{ type: "text", text: "done" }], details: {} };
+			},
+		};
+		const assistantMessage = createAssistantMessage(
+			[{ type: "toolCall", id: "tool_flood", name: "flood", arguments: {} }],
+			"toolUse",
+		);
+		const makeStreamFn = () => {
+			let callCount = 0;
+			return () => {
+				const stream = new MockAssistantStream();
+				const msg =
+					callCount++ === 0
+						? assistantMessage
+						: createAssistantMessage([{ type: "text", text: "finished" }], "stop");
+				queueMicrotask(() => {
+					stream.push({ type: "done", reason: msg.stopReason as "toolUse" | "stop", message: msg });
+				});
+				return stream;
+			};
+		};
+
+		let syncUpdateCount = 0;
+		const t0 = Date.now();
+		const syncMessages = await runAgentLoop(
+			[createUserMessage("Go")],
+			{ systemPrompt: "You are helpful.", messages: [], tools: [syncTool] },
+			{ model: createModel(), convertToLlm: identityConverter, toolExecution: "sequential" },
+			(event) => {
+				if (event.type === "tool_execution_update") {
+					syncUpdateCount++;
+				}
+			},
+			undefined,
+			makeStreamFn(),
+		);
+		expect(Date.now() - t0).toBeLessThan(2000);
+		expect(syncUpdateCount).toBe(TOTAL_UPDATES);
+		const syncToolResult = syncMessages.find((m) => m.role === "toolResult");
+		expect(syncToolResult?.role === "toolResult" && !syncToolResult.isError).toBe(true);
+
+		// Async slow emit: unsettled concurrent updates stay bounded (<= 64) and abort settles immediately.
+		const controller = new AbortController();
+		let inFlight = 0;
+		let maxInFlight = 0;
+		let deliveredAsyncUpdates = 0;
+		let lastDeliveredText = "";
+		const asyncTool: AgentTool<typeof toolSchema, Record<string, never>> = {
+			name: "flood",
+			label: "Flood",
+			description: "Flood",
+			parameters: toolSchema,
+			execute: async (_toolCallId, _params, signal, onUpdate) => {
+				for (let i = 0; i < 5000; i++) {
+					onUpdate?.({ content: [{ type: "text", text: `async-${i}` }], details: {} });
+				}
+				// Wait for abort after emitting thousands of async updates.
+				return new Promise((_resolve, reject) => {
+					signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+				});
+			},
+		};
+		const abortStart = Date.now();
+		const resolvers: Array<() => void> = [];
+		let resolveFilled!: () => void;
+		const filledPromise = new Promise<void>((r) => {
+			resolveFilled = r;
+		});
+		let resolveLatestDelivered!: () => void;
+		const latestDeliveredPromise = new Promise<void>((r) => {
+			resolveLatestDelivered = r;
+		});
+		const asyncPromise = runAgentLoop(
+			[createUserMessage("Go async")],
+			{ systemPrompt: "You are helpful.", messages: [], tools: [asyncTool] },
+			{ model: createModel(), convertToLlm: identityConverter, toolExecution: "sequential" },
+			(event) => {
+				if (event.type === "tool_execution_update") {
+					deliveredAsyncUpdates++;
+					inFlight++;
+					if (inFlight > maxInFlight) maxInFlight = inFlight;
+					const textBlock = event.partialResult?.content?.[0];
+					if (textBlock?.type === "text") {
+						lastDeliveredText = textBlock.text;
+						if (textBlock.text === "async-4999") resolveLatestDelivered();
+					}
+					if (deliveredAsyncUpdates === 64) resolveFilled();
+					return new Promise<void>((resolve) => {
+						resolvers.push(() => {
+							inFlight--;
+							resolve();
+						});
+					});
+				}
+			},
+			controller.signal,
+			makeStreamFn(),
+		);
+		// Wait deterministically until 64 slots are saturated, settle one to drain coalesced latest ("async-4999"), then abort.
+		await filledPromise;
+		expect(maxInFlight).toBeLessThanOrEqual(64);
+		expect(deliveredAsyncUpdates).toBe(64);
+		resolvers.shift()?.();
+		await latestDeliveredPromise;
+		expect(lastDeliveredText).toBe("async-4999");
+
+		const tAbort = Date.now();
+		controller.abort();
+		const abortedMessages = await asyncPromise;
+		expect(Date.now() - tAbort).toBeLessThan(500);
+		expect(Date.now() - abortStart).toBeLessThan(2000);
+		const abortedResult = abortedMessages.find((m) => m.role === "toolResult");
+		expect(abortedResult?.role === "toolResult" && abortedResult.isError).toBe(true);
+		// Clean up remaining test promises.
+		while (resolvers.length > 0) resolvers.shift()?.();
+	});
+
 	it("should freeze synthetic aborted messages against later partial mutation", async () => {
 		const context: AgentContext = {
 			systemPrompt: "You are helpful.",

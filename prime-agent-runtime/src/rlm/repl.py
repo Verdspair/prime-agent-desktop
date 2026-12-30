@@ -7,6 +7,7 @@ next to this file. Cells execute with top-level await in one persistent
 
 from __future__ import annotations
 
+import _thread
 import ast
 import codecs
 import contextvars
@@ -24,6 +25,7 @@ import time
 import traceback
 import types
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -38,10 +40,30 @@ DEFAULT_SNAPSHOT_MAX_VARIABLE_BYTES = 16 * 1024 * 1024
 # payloads from legacy (single dill-pickled dict) ones.
 _SNAPSHOT_MAGIC = b"PRIME-AGENT-KERNEL-SNAPSHOT-V2\n"
 
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.environ.get(name, "")
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return max(minimum, val)
+
+
 # Stream writes must fit one protocol frame: the host buffers whole lines
 # before its per-execution truncation, and raw fd writes already arrive as
 # 64 KiB pump chunks.
 _STREAM_FRAME_TEXT_CAP = 64 * 1024
+# Coalesce rapid tiny stdout/stderr writes (e.g. print(a, b) = 4 write() calls)
+# into larger frames on a short cadence while keeping short cells immediate on drain.
+_STREAM_COALESCE_CHARS = _env_int("PRIME_AGENT_REPL_STREAM_COALESCE_CHARS", 16 * 1024, minimum=64)
+_STREAM_FLUSH_INTERVAL_SEC = _env_int("PRIME_AGENT_REPL_STREAM_FLUSH_INTERVAL_MS", 40, minimum=5) / 1000.0
+# Generous per-cell per-stream lossless head budget (raised when execute.max_output_chars is larger).
+# Beyond this budget, extreme bursts within a single burst window coalesce into a rolling tail frame
+# while live streaming stays active for the entire lifetime of the cell.
+_DEFAULT_LOSSLESS_STREAM_CHARS = _env_int("PRIME_AGENT_REPL_LOSSLESS_STREAM_CHARS", 512 * 1024, minimum=1024)
+_STREAM_BURST_WINDOW_SEC = _env_int("PRIME_AGENT_REPL_STREAM_BURST_WINDOW_MS", 50, minimum=5) / 1000.0
+_STREAM_BURST_MAX_CHARS = _env_int("PRIME_AGENT_REPL_STREAM_BURST_MAX_CHARS", 32 * 1024, minimum=256)
+_STREAM_IMMEDIATE_FLUSHES_PER_WINDOW = 8
 # The host truncates results at a smaller per-execution maxChars, so this only
 # bounds a pathological repr or exception text in transit.
 _RESULT_TEXT_CAP = 1_048_576
@@ -88,6 +110,36 @@ _pending_interrupts: dict[str, Any] = {"ids": set(), "any": False}
 _sigint_target: str | None = None
 _finishing_rid: str | None = None
 _handoff_interrupted = False
+# Tracks synchronous user-code execution and SIGINT-shielded state commits so
+# Windows fallback async-exception injection can never land in REPL plumbing.
+_in_sync_user_code_rid: str | None = None
+_sigint_shielded = 0
+
+# Per-cell stream coalescing / burst-window coordination shared by writers and pumps.
+_stream_state_lock = threading.Lock()
+_stream_cell_gen = 0
+_stream_cell_lossless_budget = _DEFAULT_LOSSLESS_STREAM_CHARS
+_stdout_writer: _TaggedWriter | None = None
+_stderr_writer: _TaggedWriter | None = None
+
+
+def _begin_cell_stream_window(max_output_chars: Any = None) -> None:
+    global _stream_cell_gen, _stream_cell_lossless_budget
+    budget = _DEFAULT_LOSSLESS_STREAM_CHARS
+    if isinstance(max_output_chars, int) and not isinstance(max_output_chars, bool) and max_output_chars > budget:
+        budget = max_output_chars
+    with _stream_state_lock:
+        _stream_cell_gen += 1
+        _stream_cell_lossless_budget = budget
+
+
+def _flush_tagged_writers() -> None:
+    for writer in (_stdout_writer, _stderr_writer):
+        if writer is not None:
+            try:
+                writer.force_flush()
+            except BaseException:  # noqa: BLE001
+                pass
 
 
 def _send(event: dict[str, Any]) -> None:
@@ -123,6 +175,7 @@ def emit(data: dict[str, Any]) -> None:
     if not isinstance(data, dict) or not data or not all(isinstance(k, str) for k in data):
         raise TypeError("emit() requires a non-empty dict keyed by MIME type strings")
     _check_payload("display", data)
+    _flush_tagged_writers()
     _send({"event": "display", "id": _current_cell.get(), "data": data})
 
 
@@ -160,6 +213,7 @@ async def host_request(data: dict[str, Any]) -> dict[str, Any]:
     future: asyncio.Future[dict[str, Any]] = _loop.create_future()
     _pending_host[rid] = future
     try:
+        _flush_tagged_writers()
         _send({"event": "host_request", "id": rid, "data": data})
         return await future
     finally:
@@ -188,6 +242,229 @@ def _resolve_host_reply(rid: str, data: dict[str, Any]) -> None:
     _loop.call_soon_threadsafe(deliver)
 
 
+class _StreamCoalescer:
+    """Coalesces tiny stream writes and rate-limits bursts with a rolling tail.
+
+    Within the per-cell lossless head budget, writes coalesce into bounded frames
+    and ship losslessly. Beyond the lossless head budget, extreme bursts within
+    one burst window retain only the latest rolling tail (O(1) memory) and emit
+    at most one frame per burst window, keeping live streaming active for the
+    entire lifetime of the cell without saturating the protocol pipe.
+
+    Lock ordering is always ``_send_lock`` -> ``_lock`` to keep frames strictly
+    ordered and deadlock-free.
+    """
+
+    def __init__(self, stream: str) -> None:
+        self._stream = stream
+        self._send_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._flusher_started = False
+        self._gen = -1
+        self._lossless_budget = _DEFAULT_LOSSLESS_STREAM_CHARS
+        self._emitted_in_cell = 0
+        self._buf_cell_id: str | None = None
+        self._lossless_parts: list[str] = []
+        self._lossless_len = 0
+        self._tail_parts: deque[str] = deque()
+        self._tail_len = 0
+        self._burst_dropped = 0
+        self._burst_window_start = 0.0
+        self._flush_window_start = 0.0
+        self._flush_calls_in_window = 0
+        self._pending_flush_at: float | None = None
+
+    def _has_buffered_locked(self) -> bool:
+        return self._lossless_len > 0 or self._tail_len > 0 or self._burst_dropped > 0
+
+    def _ensure_flusher_locked(self) -> None:
+        if not self._flusher_started:
+            self._flusher_started = True
+            threading.Thread(target=self._flusher_loop, daemon=True).start()
+
+    def _schedule_flush_locked(self, deadline: float) -> None:
+        self._ensure_flusher_locked()
+        if self._pending_flush_at is None or deadline < self._pending_flush_at:
+            self._pending_flush_at = deadline
+            self._cond.notify()
+
+    def _append_tail_locked(self, text: str) -> None:
+        cap = _STREAM_BURST_MAX_CHARS
+        if len(text) >= cap:
+            self._burst_dropped += self._tail_len + (len(text) - cap)
+            self._tail_parts.clear()
+            self._tail_parts.append(text[-cap:])
+            self._tail_len = cap
+            return
+        self._tail_parts.append(text)
+        self._tail_len += len(text)
+        while self._tail_len > cap and self._tail_parts:
+            oldest = self._tail_parts.popleft()
+            excess = self._tail_len - cap
+            if len(oldest) <= excess:
+                self._tail_len -= len(oldest)
+                self._burst_dropped += len(oldest)
+            else:
+                self._tail_parts.appendleft(oldest[excess:])
+                self._tail_len -= excess
+                self._burst_dropped += excess
+                break
+
+    def _pop_frames_locked(
+        self,
+        *,
+        force: bool,
+        allow_tail: bool,
+        now: float,
+    ) -> list[tuple[str | None, str]]:
+        frames: list[tuple[str | None, str]] = []
+        cell_id = self._buf_cell_id
+        if self._lossless_len > 0:
+            joined = "".join(self._lossless_parts)
+            self._lossless_parts.clear()
+            self._lossless_len = 0
+            self._emitted_in_cell += len(joined)
+            for start in range(0, len(joined), _STREAM_FRAME_TEXT_CAP):
+                frames.append((cell_id, joined[start : start + _STREAM_FRAME_TEXT_CAP]))
+        if (self._tail_len > 0 or self._burst_dropped > 0) and (force or allow_tail):
+            body = "".join(self._tail_parts)
+            self._tail_parts.clear()
+            self._tail_len = 0
+            dropped = self._burst_dropped
+            self._burst_dropped = 0
+            notice = f"\n[... {dropped} chars omitted during burst ...]\n" if dropped > 0 else ""
+            max_body = max(0, _STREAM_FRAME_TEXT_CAP - len(notice))
+            if len(body) > max_body:
+                body = body[-max_body:] if max_body > 0 else ""
+            text = notice + body
+            if text:
+                frames.append((cell_id, text))
+            self._burst_window_start = now
+        if not self._has_buffered_locked():
+            self._pending_flush_at = None
+        return frames
+
+    def _emit_frames(self, *, force: bool, allow_tail: bool = True) -> None:
+        with self._send_lock:
+            now = time.monotonic()
+            with self._lock:
+                frames = self._pop_frames_locked(force=force, allow_tail=allow_tail, now=now)
+            for cell_id, text in frames:
+                _send({"event": self._stream, "id": cell_id, "text": text})
+
+    def _flusher_loop(self) -> None:
+        while True:
+            with self._lock:
+                while self._pending_flush_at is None:
+                    self._cond.wait()
+                wait_for = self._pending_flush_at - time.monotonic()
+                if wait_for > 0:
+                    self._cond.wait(timeout=wait_for)
+                    continue
+                self._pending_flush_at = None
+            self._emit_frames(force=False, allow_tail=True)
+
+    def push(self, cell_id: str | None, text: str) -> None:
+        if not text:
+            return
+        while True:
+            need_flush = False
+            flush_allow_tail = False
+            with _stream_state_lock:
+                cur_gen = _stream_cell_gen
+                cur_budget = _stream_cell_lossless_budget
+            with self._lock:
+                if cur_gen != self._gen:
+                    if self._has_buffered_locked():
+                        need_flush = True
+                        flush_allow_tail = True
+                    else:
+                        self._gen = cur_gen
+                        self._lossless_budget = cur_budget
+                        self._emitted_in_cell = 0
+                        self._burst_window_start = 0.0
+                        self._flush_window_start = 0.0
+                        self._flush_calls_in_window = 0
+                        need_flush = False
+                if need_flush:
+                    pass
+                elif self._has_buffered_locked() and cell_id != self._buf_cell_id:
+                    need_flush = True
+                    flush_allow_tail = True
+                else:
+                    self._buf_cell_id = cell_id
+                    now = time.monotonic()
+                    remaining_lossless = max(0, self._lossless_budget - (self._emitted_in_cell + self._lossless_len))
+                    if remaining_lossless >= len(text):
+                        self._lossless_parts.append(text)
+                        self._lossless_len += len(text)
+                        if self._lossless_len >= _STREAM_COALESCE_CHARS:
+                            need_flush = True
+                            flush_allow_tail = False
+                        else:
+                            self._schedule_flush_locked(now + _STREAM_FLUSH_INTERVAL_SEC)
+                        break
+                    if remaining_lossless > 0:
+                        head = text[:remaining_lossless]
+                        tail = text[remaining_lossless:]
+                        self._lossless_parts.append(head)
+                        self._lossless_len += len(head)
+                        need_flush = True
+                        flush_allow_tail = False
+                    else:
+                        tail = text
+                        if self._lossless_len > 0:
+                            need_flush = True
+                            flush_allow_tail = False
+                    if self._burst_window_start == 0.0:
+                        self._burst_window_start = now
+                    elif now - self._burst_window_start >= _STREAM_BURST_WINDOW_SEC:
+                        if self._tail_len > 0 or self._burst_dropped > 0:
+                            # Emit the completed previous burst window before placing `tail` in the next.
+                            text = tail
+                            need_flush = True
+                            flush_allow_tail = True
+                        else:
+                            self._burst_window_start = now
+                    if not (need_flush and flush_allow_tail):
+                        self._append_tail_locked(tail)
+                        self._schedule_flush_locked(self._burst_window_start + _STREAM_BURST_WINDOW_SEC)
+                        break
+            if need_flush:
+                self._emit_frames(force=False, allow_tail=flush_allow_tail)
+        if need_flush:
+            self._emit_frames(force=False, allow_tail=flush_allow_tail)
+
+    def flush(self, *, force: bool = False) -> None:
+        if force:
+            self._emit_frames(force=True, allow_tail=True)
+            return
+        now = time.monotonic()
+        should_emit = False
+        allow_tail = False
+        with self._lock:
+            if not self._has_buffered_locked():
+                return
+            if self._lossless_len > 0:
+                if now - self._flush_window_start >= _STREAM_BURST_WINDOW_SEC:
+                    self._flush_window_start = now
+                    self._flush_calls_in_window = 0
+                if self._flush_calls_in_window < _STREAM_IMMEDIATE_FLUSHES_PER_WINDOW:
+                    self._flush_calls_in_window += 1
+                    should_emit = True
+                else:
+                    self._schedule_flush_locked(self._flush_window_start + _STREAM_BURST_WINDOW_SEC)
+            if self._tail_len > 0 or self._burst_dropped > 0:
+                if self._burst_window_start == 0.0 or now - self._burst_window_start >= _STREAM_BURST_WINDOW_SEC:
+                    should_emit = True
+                    allow_tail = True
+                else:
+                    self._schedule_flush_locked(self._burst_window_start + _STREAM_BURST_WINDOW_SEC)
+        if should_emit:
+            self._emit_frames(force=False, allow_tail=allow_tail)
+
+
 class _Pump:
     """Reads one captured-output pipe and ships its bytes as stream events."""
 
@@ -196,6 +473,7 @@ class _Pump:
         # Private write end: a cell closing/reclaiming fd 1/2 cannot hijack drain tokens.
         self._token_fd = os.dup(write_fd)
         self._stream = stream
+        self._coalescer = _StreamCoalescer(stream)
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._lock = threading.Lock()
         self._watch: tuple[bytes, threading.Event] | None = None
@@ -214,8 +492,10 @@ class _Pump:
             # Backstop only: a dead pump (read end closed under it) can never set seen.
             while not seen.wait(0.1):
                 if not self._thread.is_alive():
+                    self._coalescer.flush(force=True)
                     return
         except OSError:
+            self._coalescer.flush(force=True)
             return
         finally:
             with self._lock:
@@ -230,6 +510,7 @@ class _Pump:
             if not chunk:
                 break
             self._feed(chunk)
+        self._finish_decode()
 
     def _feed(self, chunk: bytes) -> None:
         data = self._buf + chunk
@@ -266,13 +547,14 @@ class _Pump:
         if text:
             # Raw fd bytes have no provable owner (os.write, C extensions,
             # subprocesses, threads from earlier cells): never credit a cell.
-            _send({"event": self._stream, "id": None, "text": text})
+            self._coalescer.push(None, text)
 
     def _finish_decode(self) -> None:
         text = self._decoder.decode(b"", final=True)
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         if text:
-            _send({"event": self._stream, "id": None, "text": text})
+            self._coalescer.push(None, text)
+        self._coalescer.flush(force=True)
 
 
 class _TaggedBuffer(io.RawIOBase):
@@ -319,28 +601,21 @@ class _TaggedWriter(io.TextIOBase):
     def __init__(self, stream: str, fallback_fd: int) -> None:
         self._stream = stream
         self._fallback_fd = fallback_fd
-        # Keeps one write()'s frames contiguous under concurrent writers.
-        self._frame_lock = threading.Lock()
+        self._coalescer = _StreamCoalescer(stream)
         self._buffer = _TaggedBuffer(fallback_fd)
 
     def write(self, text: str) -> int:
         if not isinstance(text, str):
             raise TypeError(f"write() argument must be str, not {type(text).__name__}")
         if text:
-            cell_id = _current_cell.get()
-            with self._frame_lock:
-                for start in range(0, len(text), _STREAM_FRAME_TEXT_CAP):
-                    _send(
-                        {
-                            "event": self._stream,
-                            "id": cell_id,
-                            "text": text[start : start + _STREAM_FRAME_TEXT_CAP],
-                        }
-                    )
+            self._coalescer.push(_current_cell.get(), text)
         return len(text)
 
     def flush(self) -> None:
-        pass
+        self._coalescer.flush(force=False)
+
+    def force_flush(self) -> None:
+        self._coalescer.flush(force=True)
 
     def fileno(self) -> int:
         return self._fallback_fd
@@ -403,6 +678,49 @@ def _sigint_handler(signum: int, frame: types.FrameType | None) -> None:
         raise KeyboardInterrupt
 
 
+def _wake_windows_sigint_event() -> None:
+    """Wake blocking time.sleep() on Windows by signaling CPython's internal SIGINT event."""
+    if os.name != "nt":
+        return
+    try:
+        sigint_event_fn = getattr(ctypes.pythonapi, "_PyOS_SigintEvent", None)
+        if sigint_event_fn is None:
+            return
+        sigint_event_fn.restype = ctypes.c_void_p
+        ev = sigint_event_fn()
+        if ev:
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.SetEvent.argtypes = [ctypes.c_void_p]
+            k32.SetEvent.restype = ctypes.c_int
+            k32.SetEvent(ev)
+    except BaseException:  # noqa: BLE001 - best-effort wakeup
+        pass
+
+
+def _inject_windows_async_keyboard_interrupt() -> bool:
+    """Inject KeyboardInterrupt into the main Python thread on Windows via C API.
+
+    Caller must hold _interrupt_lock and verify synchronous user code (never REPL
+    protocol plumbing and never a SIGINT-shielded state commit) is active.
+    """
+    if os.name != "nt":
+        return False
+    main_tid = threading.main_thread().ident
+    if main_tid is None:
+        return False
+    try:
+        set_async_exc = ctypes.pythonapi.PyThreadState_SetAsyncExc
+        set_async_exc.argtypes = [ctypes.c_ulong, ctypes.py_object]
+        set_async_exc.restype = ctypes.c_int
+        count = set_async_exc(ctypes.c_ulong(main_tid), ctypes.py_object(KeyboardInterrupt))
+        if count > 1:
+            set_async_exc(ctypes.c_ulong(main_tid), ctypes.py_object(None))
+            return False
+        return count == 1
+    except BaseException:  # noqa: BLE001 - best-effort fallback
+        return False
+
+
 def _request_interrupt(target: str | None) -> None:
     """Deliver an interrupt now, or park it for the request it targets.
 
@@ -413,6 +731,8 @@ def _request_interrupt(target: str | None) -> None:
     Interrupts for finished or unknown requests are dropped.
     """
     global _sigint_target
+    injected_async = False
+    handler_active = False
     with _interrupt_lock:
         task = _active["task"]
         rid = _active["rid"]
@@ -432,14 +752,37 @@ def _request_interrupt(target: str | None) -> None:
             return
         else:
             return
-    # SIGINT must land on the main thread, where cells execute. Windows has no
-    # signal.pthread_kill: fall back to cancelling the active task on the loop
-    # (sync-blocked cells and the finishing repr/drain cannot be broken there;
-    # best-effort parity).
+        if not hasattr(signal, "pthread_kill"):
+            handler_active = signal.getsignal(signal.SIGINT) is _sigint_handler
+            if (
+                os.name == "nt"
+                and not handler_active
+                and _sigint_shielded == 0
+                and _in_sync_user_code_rid is not None
+                and _in_sync_user_code_rid == _sigint_target
+            ):
+                if rid is not None and rid == _sigint_target:
+                    _active["interrupted"] = True
+                injected_async = _inject_windows_async_keyboard_interrupt()
+    # SIGINT must land on the main thread, where cells execute.
     if hasattr(signal, "pthread_kill"):
         signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
         if _loop is not None:
             # Wake the selector so a cancel scheduled by the handler runs promptly.
+            _loop.call_soon_threadsafe(lambda: None)
+        return
+    # Windows (or environments without pthread_kill):
+    # - When _sigint_handler is installed, _thread.interrupt_main() + waking CPython's
+    #   internal SIGINT event invokes _sigint_handler on the main thread with full POSIX
+    #   parity (sync loops, blocking time.sleep, slow __repr__, hogging background tasks,
+    #   done-task handoff, and snapshot/restore SIGINT shields).
+    # - If user code rebound SIGINT inside the active cell, the gated
+    #   PyThreadState_SetAsyncExc injection above breaks synchronous loops while
+    #   cancel_active cancels any awaited task on the loop.
+    if not injected_async and handler_active:
+        _thread.interrupt_main()
+        _wake_windows_sigint_event()
+        if _loop is not None:
             _loop.call_soon_threadsafe(lambda: None)
         return
     if _loop is not None:
@@ -565,11 +908,22 @@ def _compile_cell(code: str, filename: str) -> tuple[list[types.CodeType], bool]
     return codes, trailing is not None
 
 
-async def _run_codes(codes: list[types.CodeType], ns: dict[str, Any]) -> Any:
+async def _run_codes(codes: list[types.CodeType], ns: dict[str, Any], rid: str) -> Any:
+    global _in_sync_user_code_rid
     value: Any = None
     for code_obj in codes:
-        value = eval(code_obj, ns)  # noqa: S307 - executing the model's cell is the runtime's job
-        if code_obj.co_flags & inspect.CO_COROUTINE:
+        is_coro = bool(code_obj.co_flags & inspect.CO_COROUTINE)
+        if not is_coro:
+            with _interrupt_lock:
+                _in_sync_user_code_rid = rid
+        try:
+            value = eval(code_obj, ns)  # noqa: S307 - executing the model's cell is the runtime's job
+        finally:
+            if not is_coro:
+                with _interrupt_lock:
+                    if _in_sync_user_code_rid == rid:
+                        _in_sync_user_code_rid = None
+        if is_coro:
             value = await value
     return value
 
@@ -608,9 +962,10 @@ async def _run_guarded(task: asyncio.Task[Any], rid: str) -> tuple[str, Any, dic
 
 
 async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
-    global _cell_counter
+    global _cell_counter, _in_sync_user_code_rid
     cell_id = req["id"]
     _cell_counter += 1
+    _begin_cell_stream_window(req.get("max_output_chars"))
     filename = f"<cell-{_cell_counter}>"
     execution = _CellExecution()
     cell_token = _current_cell.set(cell_id)
@@ -618,7 +973,7 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
     try:
         codes, has_trailing = _compile_cell(req["code"], filename)
         assert _loop is not None
-        task = _loop.create_task(_run_codes(codes, ns))
+        task = _loop.create_task(_run_codes(codes, ns, cell_id))
         execution.owner = task
         status, value, error = await _run_guarded(task, cell_id)
         result_text: str | None = None
@@ -628,11 +983,17 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
                 # phase: it targeted this request, so cancel its remaining work.
                 status, error = "error", _error_event(cell_id, KeyboardInterrupt())
             if status == "ok" and has_trailing and value is not None:
+                with _interrupt_lock:
+                    _in_sync_user_code_rid = cell_id
                 try:
                     ns["_"] = value
                     result_text = repr(value)
                 except BaseException as exc:  # noqa: BLE001 - a broken __repr__ is a cell error
                     status, error = "error", _error_event(cell_id, exc)
+                finally:
+                    with _interrupt_lock:
+                        if _in_sync_user_code_rid == cell_id:
+                            _in_sync_user_code_rid = None
             if result_text is not None:
                 result_text = _cap_text(result_text)
             _drain_output()
@@ -662,6 +1023,7 @@ def _drain_output() -> None:
             stream.flush()
         except (OSError, ValueError, AttributeError):
             pass
+    _flush_tagged_writers()
     _pump_out.drain()
     _pump_err.drain()
 
@@ -835,6 +1197,9 @@ def _snapshot_state(
         # A SIGINT-raised KeyboardInterrupt anywhere from the first commit through the
         # last cleanup removal would desync payload/manifest/namespace or misreport a
         # committed snapshot: park SIGINT until the end; it is consumed, see below.
+        global _sigint_shielded
+        with _interrupt_lock:
+            _sigint_shielded += 1
         previous = signal.signal(signal.SIGINT, lambda signum, frame: parked.append(signum))
         handler_installed = True
         try:
@@ -862,6 +1227,8 @@ def _snapshot_state(
         finally:
             if handler_installed:
                 signal.signal(signal.SIGINT, previous)
+                with _interrupt_lock:
+                    _sigint_shielded = max(0, _sigint_shielded - 1)
                 # The parked SIGINT is consumed, not re-raised: with the manifest committed and
                 # the namespace pruned, the destructive snapshot has succeeded, and re-raising
                 # would misreport it as failed and risk the host discarding the only copy of
@@ -1008,6 +1375,9 @@ def _restore_state(
             revive_failed.append({"name": name, "reason": f"{type(err).__name__}: {_safe_str(err)[:200]}"})
     result = {"restored": sorted(prepared), "failed": failed + revive_failed}
     # Park SIGINT across the whole apply so it is all-or-nothing; the parked interrupt is consumed by the commit (as in snapshot).
+    global _sigint_shielded
+    with _interrupt_lock:
+        _sigint_shielded += 1
     previous = signal.signal(signal.SIGINT, lambda signum, frame: None)
     try:
         for name, value in prepared.items():
@@ -1021,6 +1391,8 @@ def _restore_state(
             committed.append(result)
     finally:
         signal.signal(signal.SIGINT, previous)
+        with _interrupt_lock:
+            _sigint_shielded = max(0, _sigint_shielded - 1)
     return result
 
 
@@ -1316,7 +1688,7 @@ _pump_err: _Pump
 
 def _setup_fds() -> int:
     """Reserve stdout for the protocol; route fds 1/2 through captured pipes."""
-    global _protocol_fd, _pump_out, _pump_err
+    global _protocol_fd, _pump_out, _pump_err, _stdout_writer, _stderr_writer
     _protocol_fd = os.dup(1)
     os.set_inheritable(_protocol_fd, False)
     out_r, out_w = os.pipe()
@@ -1325,8 +1697,10 @@ def _setup_fds() -> int:
     os.dup2(err_w, 2)
     os.close(out_w)
     os.close(err_w)
-    sys.stdout = _TaggedWriter("stdout", fallback_fd=os.dup(1))
-    sys.stderr = _TaggedWriter("stderr", fallback_fd=os.dup(2))
+    _stdout_writer = _TaggedWriter("stdout", fallback_fd=os.dup(1))
+    _stderr_writer = _TaggedWriter("stderr", fallback_fd=os.dup(2))
+    sys.stdout = _stdout_writer
+    sys.stderr = _stderr_writer
     stdin_fd = os.dup(0)
     devnull = os.open(os.devnull, os.O_RDONLY)
     os.dup2(devnull, 0)

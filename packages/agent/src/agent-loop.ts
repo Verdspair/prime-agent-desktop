@@ -824,53 +824,112 @@ async function prepareToolCall(
 	}
 }
 
+const MAX_PENDING_TOOL_UPDATES = 64;
+
 async function executePreparedToolCall(
 	prepared: PreparedToolCall,
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
 ): Promise<ExecutedToolCallOutcome> {
-	const updateEvents: Promise<void>[] = [];
+	const pendingUpdates = new Set<Promise<void>>();
 	let acceptingUpdates = true;
+	let hasOverflowPartial = false;
+	let latestOverflowPartial: AgentToolResult<any> | undefined;
+	let hasUpdateError = false;
+	let firstUpdateError: unknown;
+
+	const dispatchUpdate = (partialResult: AgentToolResult<any>): void => {
+		if (!acceptingUpdates || signal?.aborted) {
+			return;
+		}
+		if (pendingUpdates.size >= MAX_PENDING_TOOL_UPDATES) {
+			// Bound concurrent unsettled async updates to O(1) memory by retaining only the latest partial.
+			latestOverflowPartial = partialResult;
+			hasOverflowPartial = true;
+			return;
+		}
+		const maybePromise = emit({
+			type: "tool_execution_update",
+			toolCallId: prepared.toolCall.id,
+			toolName: prepared.toolCall.name,
+			args: prepared.toolCall.arguments,
+			partialResult,
+		});
+		if (!maybePromise || typeof (maybePromise as PromiseLike<void>).then !== "function") {
+			return;
+		}
+		let tracked!: Promise<void>;
+		const onSettled = () => {
+			pendingUpdates.delete(tracked);
+			if (
+				acceptingUpdates &&
+				!signal?.aborted &&
+				hasOverflowPartial &&
+				pendingUpdates.size < MAX_PENDING_TOOL_UPDATES
+			) {
+				const nextPartial = latestOverflowPartial!;
+				latestOverflowPartial = undefined;
+				hasOverflowPartial = false;
+				try {
+					dispatchUpdate(nextPartial);
+				} catch (err) {
+					if (!hasUpdateError) {
+						hasUpdateError = true;
+						firstUpdateError = err;
+					}
+				}
+			}
+		};
+		tracked = Promise.resolve(maybePromise).then(
+			() => {
+				onSettled();
+			},
+			(err) => {
+				if (!hasUpdateError) {
+					hasUpdateError = true;
+					firstUpdateError = err;
+				}
+				onSettled();
+			},
+		);
+		pendingUpdates.add(tracked);
+	};
 
 	try {
 		throwIfAborted(signal);
 		const result = await raceWithAbort(
-			prepared.tool.execute(prepared.toolCall.id, prepared.args as never, signal, (partialResult) => {
-				if (!acceptingUpdates || signal?.aborted) {
-					return;
-				}
-				updateEvents.push(
-					Promise.resolve(
-						emit({
-							type: "tool_execution_update",
-							toolCallId: prepared.toolCall.id,
-							toolName: prepared.toolCall.name,
-							args: prepared.toolCall.arguments,
-							partialResult,
-						}),
-					),
-				);
-			}),
+			prepared.tool.execute(prepared.toolCall.id, prepared.args as never, signal, dispatchUpdate),
 			signal,
 		);
 		acceptingUpdates = false;
-		try {
-			await raceWithAbort(
-				Promise.all(updateEvents).then(() => undefined),
-				signal,
-			);
-		} catch (error) {
-			if (!signal?.aborted || !isAbortError(error)) {
-				throw error;
+		latestOverflowPartial = undefined;
+		hasOverflowPartial = false;
+		if (!signal?.aborted && pendingUpdates.size > 0) {
+			try {
+				await raceWithAbort(
+					Promise.all(pendingUpdates).then(() => undefined),
+					signal,
+				);
+			} catch (error) {
+				if (!signal?.aborted || !isAbortError(error)) {
+					throw error;
+				}
 			}
+		}
+		if (hasUpdateError && !signal?.aborted) {
+			throw firstUpdateError;
 		}
 		return { result, isError: false };
 	} catch (error) {
 		acceptingUpdates = false;
-		await raceWithAbort(
-			Promise.all(updateEvents).then(() => undefined),
-			signal,
-		).catch(() => undefined);
+		latestOverflowPartial = undefined;
+		hasOverflowPartial = false;
+		if (!signal?.aborted && pendingUpdates.size > 0) {
+			await raceWithAbort(
+				Promise.all(pendingUpdates).then(() => undefined),
+				signal,
+			).catch(() => undefined);
+		}
 		return {
 			result: createErrorToolResult(
 				signal?.aborted ? "Tool execution aborted" : error instanceof Error ? error.message : String(error),
