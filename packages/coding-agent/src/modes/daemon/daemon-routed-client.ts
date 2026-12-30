@@ -175,15 +175,24 @@ export class DaemonRoutedClient implements DaemonTransportClient {
 		direct.close();
 	}
 
-	close(): void {
+	/**
+	 * Close only this routed wrapper's direct worker socket and supervisor subscriptions,
+	 * leaving the shared supervisor transport open for other sessions.
+	 */
+	disposeRouting(): void {
 		if (this.closed) return;
 		this.closed = true;
 		this.fallbackToSupervisor();
 		this.unsubscribeSupervisorMessage();
 		this.unsubscribeSupervisorClose();
-		this.supervisor.close();
 		this.messageListeners.clear();
 		this.closeListeners.clear();
+	}
+
+	close(): void {
+		if (this.closed) return;
+		this.disposeRouting();
+		this.supervisor.close();
 	}
 
 	private bindDirect(direct: DaemonWorkerClient): void {

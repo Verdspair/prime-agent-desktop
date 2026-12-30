@@ -3361,7 +3361,12 @@ describe("DaemonAgentConnection deferred session events", () => {
 					type: "session_resynced",
 					snapshot: expect.objectContaining({ messages: recoveredMessages }),
 				}),
-				{ type: "session_event", event: { type: "session_info_changed", name: "1014" } },
+				{
+					type: "session_event",
+					event: { type: "session_info_changed", name: "1014" },
+					sequence: 1014,
+					cursor: { generation: "generation-active-1", sequence: 1014 },
+				},
 			]);
 
 			emitSequencedSessionEvent(fakeClient, "active-1", 1015);
@@ -3520,6 +3525,8 @@ describe("DaemonAgentConnection deferred session events", () => {
 			expect(delivered[1]).toEqual({
 				type: "session_event",
 				event: { type: "session_info_changed", name: String(sequence) },
+				sequence,
+				cursor: { generation: `generation-${activeSessionId}`, sequence },
 			});
 			if (change !== "reattach")
 				expect(
@@ -3576,7 +3583,14 @@ describe("DaemonAgentConnection deferred session events", () => {
 			});
 			emitSequencedSessionEvent(fakeClient, "active-1", 13);
 			await connection.flushBufferedSessionEvents();
-			expect(delivered).toEqual([{ type: "session_event", event: { type: "session_info_changed", name: "13" } }]);
+			expect(delivered).toEqual([
+				{
+					type: "session_event",
+					event: { type: "session_info_changed", name: "13" },
+					sequence: 13,
+					cursor: { generation: "generation-active-1", sequence: 13 },
+				},
+			]);
 			const snapshot = await connection.getInitialSnapshot();
 			expect(snapshot.lastEventCursor).toEqual({ generation: "generation-active-1", sequence: 13 });
 		} finally {
@@ -3927,6 +3941,8 @@ describe("DaemonAgentConnection deferred session events", () => {
 				expect(delivered.at(-1)).toEqual({
 					type: "session_event",
 					event: { type: "session_info_changed", name: "13" },
+					sequence: 13,
+					cursor: { generation: "generation-active-1", sequence: 13 },
 				});
 				const additionalListener = vi.fn();
 				connection.subscribe(additionalListener);
@@ -4140,7 +4156,14 @@ describe("DaemonAgentConnection deferred session events", () => {
 				delivered.push(event);
 			});
 			await connection.flushBufferedSessionEvents();
-			expect(delivered).toEqual([{ type: "session_event", event: { type: "session_info_changed", name: "2" } }]);
+			expect(delivered).toEqual([
+				{
+					type: "session_event",
+					event: { type: "session_info_changed", name: "2" },
+					sequence: 2,
+					cursor: { generation: "generation-active-2", sequence: 2 },
+				},
+			]);
 		} finally {
 			await connection.dispose();
 		}

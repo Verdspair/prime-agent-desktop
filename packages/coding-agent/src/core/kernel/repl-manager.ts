@@ -43,10 +43,12 @@ import {
 	KernelBusyAfterInterruptError,
 	KernelBusyError,
 	type KernelDiffDisplay,
+	type KernelLifecycleState,
 	type KernelManagerOptions,
 	type KernelSentAgentMessage,
 	type KernelShutdownOptions,
 	type KernelStartOptions,
+	type KernelStatusSnapshot,
 	liveKernels,
 	MAX_ATTACHMENT_DATA_CHARS,
 	MAX_LATE_SENT_AGENT_MESSAGE_HANDLERS,
@@ -111,6 +113,14 @@ function writeFullySync(fd: number, data: Buffer): void {
 	while (offset < data.length) {
 		offset += writeSync(fd, data, offset);
 	}
+}
+
+const MAX_STATUS_CODE_PREVIEW_CHARS = 160;
+
+function compactKernelCodePreview(code: string): string {
+	const collapsed = code.replace(/\s+/g, " ").trim();
+	if (collapsed.length <= MAX_STATUS_CODE_PREVIEW_CHARS) return collapsed;
+	return `${collapsed.slice(0, MAX_STATUS_CODE_PREVIEW_CHARS - 1)}…`;
 }
 
 function capCellSourceCode(code: string | undefined): string | undefined {
@@ -2027,5 +2037,48 @@ export class ReplKernelManager {
 
 	get isDefunct(): boolean {
 		return this.state === "shutdown";
+	}
+
+	/** Synchronous, zero-IPC lifecycle snapshot of the kernel subprocess. */
+	getStatusSnapshot(): KernelStatusSnapshot {
+		let state: KernelLifecycleState;
+		if (this.state === "shutdown") {
+			state = "shutdown";
+		} else if (
+			this.protocolRepairPromise !== undefined ||
+			this.rebootstrapPromise !== undefined ||
+			this.pendingRebootstrap
+		) {
+			state = "repairing";
+		} else if (this.activeExecution !== undefined) {
+			state = "executing";
+		} else if (this.state === "starting" || (this.state === "idle" && this.startPromise !== undefined)) {
+			state = "starting";
+		} else if (this.state === "running") {
+			state = "idle";
+		} else {
+			state = "not_started";
+		}
+
+		const pid = typeof this.child?.pid === "number" ? this.child.pid : undefined;
+		const activeExecution = this.activeExecution
+			? {
+					startedAt: this.activeExecution.started,
+					elapsedMs: Math.max(0, Date.now() - this.activeExecution.started),
+					codePreview: compactKernelCodePreview(this.activeExecution.code),
+					internal: Boolean(this.activeExecution.opts.internal),
+				}
+			: undefined;
+
+		return {
+			state,
+			...(pid !== undefined ? { pid } : {}),
+			busy: state === "shutdown" ? false : this.isBusyForFailFast({}),
+			queuedCount: this.pendingQueueCount,
+			backgroundBashCount: this.backgroundBashHandles.size,
+			completedExecutions: this.completedExecutions,
+			...(activeExecution ? { activeExecution } : {}),
+			...(this.startupProtocolError ? { lastError: this.startupProtocolError.message } : {}),
+		};
 	}
 }

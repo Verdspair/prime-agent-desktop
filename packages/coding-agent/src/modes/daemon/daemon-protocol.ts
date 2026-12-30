@@ -646,6 +646,7 @@ export type DaemonCommand =
 			failIfBusy?: boolean;
 	  }
 	| { id?: string; type: "abort_python"; activeSessionId: string }
+	| { id?: string; type: "get_kernel_status"; activeSessionId: string }
 	| { id?: string; type: "reload"; activeSessionId: string }
 	| { id?: string; type: "new_session"; activeSessionId: string; parentSession?: string }
 	| { id?: string; type: "switch_session"; activeSessionId: string; sessionPath: string; cwdOverride?: string }
@@ -782,6 +783,7 @@ export const DAEMON_COMMAND_COMPATIBILITY = {
 	abort_and_send_queued: { minProtocol: 7, minSchemaRevision: 29, capability: "abort_and_send_queued" },
 	execute_python: { minProtocol: 7, minSchemaRevision: 31, capability: "user_python_exec" },
 	abort_python: { minProtocol: 7, minSchemaRevision: 31, capability: "user_python_exec" },
+	get_kernel_status: CURRENT_DAEMON_COMMAND,
 	start_side_question: LEGACY_DAEMON_COMMAND,
 	abort_side_question: LEGACY_DAEMON_COMMAND,
 	execute_bash: LEGACY_DAEMON_COMMAND,
@@ -974,6 +976,7 @@ export const DAEMON_COMMAND_PLANE = {
 	execute_bash_and_wait: "session",
 	execute_python: "session",
 	abort_python: "session",
+	get_kernel_status: "session",
 	reload: "session",
 	new_session: "session",
 	switch_session: "session",
@@ -1339,6 +1342,7 @@ const READ_ONLY_DAEMON_COMMANDS: ReadonlySet<DaemonCommand["type"]> = new Set([
 	"wait_for_idle",
 	"get_session_header",
 	"get_state",
+	"get_kernel_status",
 	"get_connection_state",
 	"get_messages",
 	"get_rlm_children",

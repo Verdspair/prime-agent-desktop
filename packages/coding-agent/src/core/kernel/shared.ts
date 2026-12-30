@@ -298,6 +298,24 @@ export interface KernelShutdownOptions {
 	drainHostRequests?: boolean;
 }
 
+export type KernelLifecycleState = "not_started" | "starting" | "idle" | "executing" | "repairing" | "shutdown";
+
+export interface KernelStatusSnapshot {
+	state: KernelLifecycleState;
+	pid?: number;
+	busy: boolean;
+	queuedCount: number;
+	backgroundBashCount: number;
+	completedExecutions: number;
+	activeExecution?: {
+		startedAt: number;
+		elapsedMs: number;
+		codePreview: string;
+		internal: boolean;
+	};
+	lastError?: string;
+}
+
 /** Public surface every kernel client exposes to the provisioner and session layer. */
 export interface KernelClient {
 	readonly ownerSessionId: string | undefined;
@@ -315,6 +333,7 @@ export interface KernelClient {
 	pruneOversizedVariables(): Promise<SnapshotResult | null>;
 	restoreState(): Promise<RestoreResult | null>;
 	listNamespaceNames(signal?: AbortSignal): Promise<string[] | null>;
+	getStatusSnapshot?(): KernelStatusSnapshot;
 }
 
 // One registry serves every client kind; two parallel registries would

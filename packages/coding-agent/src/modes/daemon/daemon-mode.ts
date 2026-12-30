@@ -4842,6 +4842,11 @@ export class AgentDaemon {
 				return success(command.id, "abort_python");
 			}
 
+			case "get_kernel_status": {
+				const state = this.getSessionState(command.activeSessionId);
+				return success(command.id, "get_kernel_status", state.runtime.session.getKernelStatus());
+			}
+
 			case "cancel_rlm_child": {
 				const state = this.getSessionState(command.activeSessionId);
 				const cancelled = state.runtime.session.cancelRlmChildRun(command.childId);

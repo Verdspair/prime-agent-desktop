@@ -302,6 +302,7 @@ export class DaemonAgentConnection implements AgentConnection {
 		event: AgentSessionEvent;
 		sequence: number | undefined;
 		generation: string | undefined;
+		cursor: DaemonEventCursor | undefined;
 	}[] = [];
 	private deferSessionEvents = false;
 	private deferredSessionEventsOverflowed = false;
@@ -734,7 +735,7 @@ export class DaemonAgentConnection implements AgentConnection {
 						this.stopDeferringSessionEvents();
 						break;
 					}
-					const { event, sequence } = deferred;
+					const { event, sequence, cursor } = deferred;
 					this.observeStreamingMessage(event);
 					if (event.type === "rlm_child_update") {
 						this.childRosterSequence = maxEventSequence(this.childRosterSequence, sequence);
@@ -742,7 +743,14 @@ export class DaemonAgentConnection implements AgentConnection {
 					}
 					this.latestSnapshotIsFresh = false;
 					// Enqueue the whole replay before yielding; the UI serializes its rendering.
-					deliveries.push(this.emit({ type: "session_event", event }));
+					deliveries.push(
+						this.emit({
+							type: "session_event",
+							event,
+							...(sequence !== undefined ? { sequence } : {}),
+							...(cursor ? { cursor } : {}),
+						}),
+					);
 				}
 				await Promise.all(deliveries);
 			})
@@ -1897,6 +1905,8 @@ export class DaemonAgentConnection implements AgentConnection {
 		}
 		if (this.options.closeClientOnDispose) {
 			this.client.close();
+		} else if (this.client instanceof DaemonRoutedClient) {
+			this.client.disposeRouting();
 		}
 		this.abortSnapshotTransfers(new Error("Daemon connection disposed during snapshot transfer"));
 	}
@@ -2157,6 +2167,8 @@ export class DaemonAgentConnection implements AgentConnection {
 		this.observeDaemonEventSequence(message);
 
 		if (message.type === "session_event") {
+			const cursor = getDaemonMessageCursor(message);
+			const sequence = getDaemonMessageSequence(message) ?? cursor?.sequence;
 			if (this.deferSessionEvents) {
 				if (this.deferredSessionEventsOverflowed) return;
 				if (this.deferredSessionEvents.length >= MAX_DEFERRED_SESSION_EVENTS) {
@@ -2165,8 +2177,9 @@ export class DaemonAgentConnection implements AgentConnection {
 				} else {
 					this.deferredSessionEvents.push({
 						event: message.event,
-						sequence: getDaemonMessageSequence(message),
-						generation: getDaemonMessageCursor(message)?.generation,
+						sequence,
+						generation: cursor?.generation,
+						cursor,
 					});
 				}
 				return;
@@ -2175,11 +2188,16 @@ export class DaemonAgentConnection implements AgentConnection {
 				this.observeStreamingMessage(message.event);
 			}
 			if (message.event.type === "rlm_child_update") {
-				this.childRosterSequence = maxEventSequence(this.childRosterSequence, getDaemonMessageSequence(message));
+				this.childRosterSequence = maxEventSequence(this.childRosterSequence, sequence);
 				this.observeRlmChildUpdate(message.event.child);
 			}
 			this.latestSnapshotIsFresh = false;
-			await this.emit({ type: "session_event", event: message.event });
+			await this.emit({
+				type: "session_event",
+				event: message.event,
+				...(sequence !== undefined ? { sequence } : {}),
+				...(cursor ? { cursor } : {}),
+			});
 			return;
 		}
 		if (message.type === "side_question_event") {

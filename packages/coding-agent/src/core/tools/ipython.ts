@@ -16,6 +16,7 @@ import {
 	type KernelClient,
 	type KernelDiffDisplay,
 	type KernelSentAgentMessage,
+	type KernelStatusSnapshot,
 	ReplKernelManager,
 } from "../kernel/index.js";
 import { manifestPathIn, type RestoreResult, snapshotPathIn } from "../kernel/state-snapshot.js";
@@ -390,6 +391,38 @@ export class IpythonKernelProvisioner {
 	/** Whether a kernel has finished starting and is currently running. */
 	get hasRunningKernel(): boolean {
 		return this.startedManager?.isRunning ?? false;
+	}
+
+	/** Synchronous, zero-IPC kernel lifecycle snapshot; never spawns or prewarms a kernel. */
+	getKernelStatus(): KernelStatusSnapshot {
+		if (this.startedManager?.getStatusSnapshot) {
+			return this.startedManager.getStatusSnapshot();
+		}
+		if (this.startedManager) {
+			return {
+				state: this.startedManager.isRunning ? "idle" : "shutdown",
+				busy: false,
+				queuedCount: 0,
+				backgroundBashCount: this.startedManager.hasBackgroundWork ? 1 : 0,
+				completedExecutions: 0,
+			};
+		}
+		if (this.managerPromise) {
+			return {
+				state: "starting",
+				busy: true,
+				queuedCount: 0,
+				backgroundBashCount: 0,
+				completedExecutions: 0,
+			};
+		}
+		return {
+			state: "not_started",
+			busy: false,
+			queuedCount: 0,
+			backgroundBashCount: 0,
+			completedExecutions: 0,
+		};
 	}
 
 	/** Remove live variables above the snapshot's per-variable size limit. */

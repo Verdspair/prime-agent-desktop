@@ -644,7 +644,12 @@ export type AgentConnectionSessionEvent =
 	| { type: "refine_failed"; error: string };
 
 export type AgentConnectionEvent =
-	| { type: "session_event"; event: AgentConnectionSessionEvent }
+	| {
+			type: "session_event";
+			event: AgentConnectionSessionEvent;
+			sequence?: number;
+			cursor?: AgentConnectionEventCursor;
+	  }
 	| { type: "side_question_event"; event: AgentConnectionSideQuestionEvent }
 	| { type: "session_replaced"; state: AgentConnectionState; messages: AgentMessage[] }
 	| { type: "session_resynced"; snapshot: AgentConnectionSnapshot }

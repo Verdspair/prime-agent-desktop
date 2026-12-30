@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ReplKernelManager } from "../src/core/kernel/repl-manager.js";
 import { clearWindowsProcessStartIdCache, getWindowsProcessStartId } from "../src/core/session-lease.js";
 import type { ActiveSessionState, DaemonSocketClient } from "../src/modes/daemon/active-session-state.js";
 import { CommandRecoveryJournal } from "../src/modes/daemon/command-recovery-journal.js";
@@ -892,6 +893,8 @@ describe("5. Backpressure, framing limits, timeout isolation, execute_python con
 		);
 		expect(workerRequestTimeoutMs({ type: "get_queue" })).toBe(WORKER_CONTROL_REQUEST_TIMEOUT_MS);
 		expect(workerRequestTimeoutMs({ type: "get_state" })).toBe(WORKER_CONTROL_REQUEST_TIMEOUT_MS);
+		expect(workerRequestTimeoutMs({ type: "get_kernel_status" })).toBe(WORKER_CONTROL_REQUEST_TIMEOUT_MS);
+		expect(isDaemonMutatingCommand({ type: "get_kernel_status" })).toBe(false);
 		expect(workerRequestTimeoutMs({ type: "get_connection_state" })).toBe(WORKER_CONTROL_REQUEST_TIMEOUT_MS);
 		expect(workerRequestTimeoutMs({ type: "get_session_stats" })).toBe(WORKER_CONTROL_REQUEST_TIMEOUT_MS);
 		expect(workerRequestTimeoutMs({ type: "abort" })).toBe(WORKER_CONTROL_REQUEST_TIMEOUT_MS);
@@ -1087,5 +1090,120 @@ describe("5. Backpressure, framing limits, timeout isolation, execute_python con
 			getWindowsProcessStartId(7777, query, { useCache: true, ttlMs: 5_000, now, isAlive: () => alive }),
 		).toBeUndefined();
 		expect(calls).toBe(3);
+	});
+
+	it("ReplKernelManager.getStatusSnapshot reports not_started, starting, idle, executing, repairing, and shutdown accurately", () => {
+		const manager = new ReplKernelManager({ cwd: process.cwd() });
+		const internal = manager as unknown as Record<string, unknown>;
+
+		// 1) Newly created manager -> not_started
+		expect(manager.getStatusSnapshot()).toEqual({
+			state: "not_started",
+			busy: false,
+			queuedCount: 0,
+			backgroundBashCount: 0,
+			completedExecutions: 0,
+		});
+
+		// 2) Startup in progress -> starting
+		internal.state = "starting";
+		internal.startPromise = Promise.resolve();
+		expect(manager.getStatusSnapshot().state).toBe("starting");
+
+		// 3) Running and idle (even while memoized startPromise stays defined) -> idle with pid
+		internal.state = "running";
+		internal.child = { pid: 9876 };
+		internal.completedExecutions = 4;
+		(internal.backgroundBashHandles as Map<string, number>).set("bg-1", 1);
+		expect(manager.getStatusSnapshot()).toEqual({
+			state: "idle",
+			pid: 9876,
+			busy: false,
+			queuedCount: 0,
+			backgroundBashCount: 1,
+			completedExecutions: 4,
+		});
+
+		// 4) Executing cell -> executing, busy: true, queuedCount, compacted <= 160 char codePreview
+		const longCode = `import time\n   ${"x = 1234567890; ".repeat(20)}`;
+		const startedAt = Date.now() - 250;
+		internal.pendingQueueCount = 2;
+		internal.activeExecution = {
+			requestId: "req-1",
+			code: longCode,
+			started: startedAt,
+			opts: { internal: false },
+		};
+		const execSnapshot = manager.getStatusSnapshot();
+		expect(execSnapshot.state).toBe("executing");
+		expect(execSnapshot.busy).toBe(true);
+		expect(execSnapshot.pid).toBe(9876);
+		expect(execSnapshot.queuedCount).toBe(2);
+		expect(execSnapshot.backgroundBashCount).toBe(1);
+		expect(execSnapshot.completedExecutions).toBe(4);
+		expect(execSnapshot.activeExecution).toBeDefined();
+		expect(execSnapshot.activeExecution?.startedAt).toBe(startedAt);
+		expect(execSnapshot.activeExecution?.elapsedMs).toBeGreaterThanOrEqual(0);
+		expect(execSnapshot.activeExecution?.internal).toBe(false);
+		expect(execSnapshot.activeExecution?.codePreview.includes("\n")).toBe(false);
+		expect(execSnapshot.activeExecution?.codePreview.length ?? 0).toBeLessThanOrEqual(160);
+		expect(execSnapshot.activeExecution?.codePreview.startsWith("import time x = 1234567890;")).toBe(true);
+
+		// 5) Repairing takes precedence over executing/idle
+		internal.pendingRebootstrap = true;
+		expect(manager.getStatusSnapshot().state).toBe("repairing");
+		expect(manager.getStatusSnapshot().busy).toBe(true);
+
+		// 6) Shutdown reports shutdown and surfaces startupProtocolError as lastError
+		internal.activeExecution = undefined;
+		internal.pendingQueueCount = 0;
+		internal.state = "shutdown";
+		internal.startupProtocolError = new Error("bad ready frame");
+		const shutdownSnap = manager.getStatusSnapshot();
+		expect(shutdownSnap.state).toBe("shutdown");
+		expect(shutdownSnap.busy).toBe(false);
+		expect(shutdownSnap.lastError).toBe("bad ready frame");
+	});
+
+	it("daemon-mode get_kernel_status handler returns session.getKernelStatus()", async () => {
+		const socket = Object.assign(new EventEmitter(), { destroyed: false }) as unknown as Socket;
+		const client = { id: "client-kstat", socket } as DaemonSocketClient;
+		const expectedStatus = {
+			state: "executing" as const,
+			pid: 5150,
+			busy: true,
+			queuedCount: 1,
+			backgroundBashCount: 0,
+			completedExecutions: 3,
+			activeExecution: {
+				startedAt: 1700000000000,
+				elapsedMs: 1200,
+				codePreview: "print(123)",
+				internal: false,
+			},
+		};
+		const getKernelStatus = vi.fn(() => expectedStatus);
+		const daemon = Object.assign(Object.create(AgentDaemon.prototype), {
+			getSessionState: () => ({ runtime: { session: { getKernelStatus } } }) as unknown as ActiveSessionState,
+		}) as {
+			handleCommand(
+				target: DaemonSocketClient,
+				command: { id: string; type: "get_kernel_status"; activeSessionId: string },
+			): Promise<DaemonResponse>;
+		};
+
+		const response = await daemon.handleCommand(client, {
+			id: "kstat-1",
+			type: "get_kernel_status",
+			activeSessionId: "active-1",
+		});
+		expect(getKernelStatus).toHaveBeenCalledOnce();
+		expect(response).toEqual({
+			id: "kstat-1",
+			type: "response",
+			command: "get_kernel_status",
+			success: true,
+			data: expectedStatus,
+		});
 	});
 });

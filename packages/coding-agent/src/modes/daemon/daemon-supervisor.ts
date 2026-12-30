@@ -212,6 +212,7 @@ export const WORKER_CONTROL_REQUEST_TIMEOUT_MS = 45_000;
 const FAST_WORKER_CONTROL_COMMANDS: ReadonlySet<DaemonCommand["type"]> = new Set([
 	"list",
 	"get_state",
+	"get_kernel_status",
 	"get_connection_state",
 	"get_session_stats",
 	"get_queue",

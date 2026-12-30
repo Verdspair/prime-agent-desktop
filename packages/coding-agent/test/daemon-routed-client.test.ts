@@ -3,7 +3,10 @@ import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { DaemonAgentConnection } from "../src/modes/agent-connection/daemon-agent-connection.js";
+import type { AgentConnectionEvent } from "../src/modes/agent-connection/types.js";
 import {
+	createDaemonEventMeta,
 	DAEMON_PROTOCOL_INFO,
 	DAEMON_SCHEMA_REVISION,
 	type DaemonOutbound,
@@ -25,22 +28,50 @@ const HELLO = {
 
 function makeFakeEndpoint(hello: unknown = HELLO) {
 	const requests: { type: string }[] = [];
+	const messageListeners = new Set<(message: DaemonOutbound) => void>();
+	const closeListeners = new Set<(error: Error) => void>();
+	let closeCount = 0;
+	const client = {
+		hello,
+		isConnected: true,
+		supportsServerCapability: (capability: string) =>
+			Array.isArray((hello as { serverCapabilities?: string[] })?.serverCapabilities) &&
+			(hello as { serverCapabilities: string[] }).serverCapabilities.includes(capability),
+		onMessage: (listener: (message: DaemonOutbound) => void) => {
+			messageListeners.add(listener);
+			return () => {
+				messageListeners.delete(listener);
+			};
+		},
+		onClose: (listener: (error: Error) => void) => {
+			closeListeners.add(listener);
+			return () => {
+				closeListeners.delete(listener);
+			};
+		},
+		request: async (command: { type: string }): Promise<DaemonResponse> => {
+			requests.push(command);
+			return { type: "response", command: command.type, success: true };
+		},
+		close: () => {
+			closeCount++;
+			client.isConnected = false;
+		},
+	};
 	return {
 		requests,
-		client: {
-			hello,
-			isConnected: true,
-			supportsServerCapability: (capability: string) =>
-				Array.isArray((hello as { serverCapabilities?: string[] })?.serverCapabilities) &&
-				(hello as { serverCapabilities: string[] }).serverCapabilities.includes(capability),
-			onMessage: () => () => {},
-			onClose: () => () => {},
-			request: async (command: { type: string }): Promise<DaemonResponse> => {
-				requests.push(command);
-				return { type: "response", command: command.type, success: true };
-			},
-			close: () => {},
+		messageListeners,
+		closeListeners,
+		get closeCount() {
+			return closeCount;
 		},
+		emitMessage: (message: DaemonOutbound) => {
+			for (const listener of [...messageListeners]) listener(message);
+		},
+		emitClose: (error: Error) => {
+			for (const listener of [...closeListeners]) listener(error);
+		},
+		client,
 	};
 }
 
@@ -60,6 +91,144 @@ describe("DaemonRoutedClient routing", () => {
 		expect(direct.requests.map((request) => request.type)).toEqual(["abort"]);
 		expect(supervisor.requests.map((request) => request.type)).toEqual(["list", "prompt"]);
 		routed.close();
+	});
+
+	it("disposeRouting closes the direct socket and unsubscribes supervisor listeners without closing the shared supervisor", async () => {
+		const supervisor = makeFakeEndpoint();
+		const direct = makeFakeEndpoint();
+		const routed = new DaemonRoutedClient(supervisor.client as never, direct.client as unknown as DaemonWorkerClient);
+
+		const routedMessages: DaemonOutbound[] = [];
+		const routedCloses: Error[] = [];
+		routed.onMessage((message) => routedMessages.push(message));
+		routed.onClose((error) => routedCloses.push(error));
+
+		expect(supervisor.messageListeners.size).toBe(1);
+		expect(supervisor.closeListeners.size).toBe(1);
+		expect(direct.messageListeners.size).toBe(1);
+		expect(direct.closeListeners.size).toBe(1);
+
+		routed.disposeRouting();
+		// Idempotent second call
+		routed.disposeRouting();
+
+		expect(direct.closeCount).toBe(1);
+		expect(routed.hasDirectTransport).toBe(false);
+		expect(direct.messageListeners.size).toBe(0);
+		expect(direct.closeListeners.size).toBe(0);
+		expect(supervisor.messageListeners.size).toBe(0);
+		expect(supervisor.closeListeners.size).toBe(0);
+		expect(supervisor.closeCount).toBe(0);
+		expect(supervisor.client.isConnected).toBe(true);
+
+		// Supervisor remains fully usable and no leaked listeners receive further frames.
+		supervisor.emitMessage({ type: "session_detached", activeSessionId: "active-1" });
+		supervisor.emitClose(new Error("later close"));
+		expect(routedMessages).toEqual([]);
+		expect(routedCloses).toEqual([]);
+		const res = await supervisor.client.request({ type: "list" });
+		expect(res.success).toBe(true);
+	});
+
+	it("DaemonAgentConnection.dispose with closeClientOnDispose: false disposes routing after detach without closing supervisor", async () => {
+		const supervisor = makeFakeEndpoint();
+		const direct = makeFakeEndpoint();
+		const callOrder: string[] = [];
+		const origDirectRequest = direct.client.request;
+		direct.client.request = async (command: { type: string }) => {
+			callOrder.push(`direct:${command.type}`);
+			return origDirectRequest(command);
+		};
+		const origDirectClose = direct.client.close;
+		direct.client.close = () => {
+			callOrder.push("direct:close");
+			origDirectClose();
+		};
+
+		const routed = new DaemonRoutedClient(supervisor.client as never, direct.client as unknown as DaemonWorkerClient);
+		const connection = new DaemonAgentConnection(routed, "active-1", { closeClientOnDispose: false });
+
+		await connection.dispose();
+
+		expect(callOrder).toEqual(["direct:detach", "direct:close"]);
+		expect(direct.closeCount).toBe(1);
+		expect(supervisor.closeCount).toBe(0);
+		expect(supervisor.client.isConnected).toBe(true);
+		expect(supervisor.messageListeners.size).toBe(0);
+		expect(supervisor.closeListeners.size).toBe(0);
+	});
+});
+
+describe("DaemonAgentConnection session_event metadata forwarding", () => {
+	it("preserves sequence and cursor on both live and deferred-flush session_event emissions", async () => {
+		const liveEndpoint = makeFakeEndpoint();
+		const liveConn = new DaemonAgentConnection(liveEndpoint.client as never, "active-live", {
+			closeClientOnDispose: false,
+		});
+		const liveEvents: AgentConnectionEvent[] = [];
+		liveConn.subscribe((ev) => {
+			liveEvents.push(ev);
+		});
+
+		liveEndpoint.emitMessage({
+			type: "session_event",
+			activeSessionId: "active-live",
+			event: { type: "agent_start" },
+			meta: createDaemonEventMeta("active-live", 11, "2026-12-30T00:00:00.000Z", "gen-live-1"),
+		});
+		await Promise.resolve();
+		await Promise.resolve();
+
+		expect(liveEvents).toEqual([
+			{
+				type: "session_event",
+				event: { type: "agent_start" },
+				sequence: 11,
+				cursor: { generation: "gen-live-1", sequence: 11 },
+			},
+		]);
+		await liveConn.dispose();
+
+		const deferredEndpoint = makeFakeEndpoint();
+		const deferredConn = new DaemonAgentConnection(deferredEndpoint.client as never, "active-deferred", {
+			closeClientOnDispose: false,
+			deferSessionEvents: true,
+		});
+		const deferredEvents: AgentConnectionEvent[] = [];
+		deferredConn.subscribe((ev) => {
+			deferredEvents.push(ev);
+		});
+
+		deferredEndpoint.emitMessage({
+			type: "session_event",
+			activeSessionId: "active-deferred",
+			event: { type: "agent_start" },
+			meta: createDaemonEventMeta("active-deferred", 21, "2026-12-30T00:00:00.000Z", "gen-def-1"),
+		});
+		deferredEndpoint.emitMessage({
+			type: "session_event",
+			activeSessionId: "active-deferred",
+			event: { type: "turn_start" },
+			meta: createDaemonEventMeta("active-deferred", 22, "2026-12-30T00:00:01.000Z", "gen-def-1"),
+		});
+		expect(deferredEvents).toEqual([]);
+
+		await deferredConn.flushBufferedSessionEvents();
+		expect(deferredEvents).toEqual([
+			{
+				type: "session_event",
+				event: { type: "agent_start" },
+				sequence: 21,
+				cursor: { generation: "gen-def-1", sequence: 21 },
+			},
+			{
+				type: "session_event",
+				event: { type: "turn_start" },
+				sequence: 22,
+				cursor: { generation: "gen-def-1", sequence: 22 },
+			},
+		]);
+		await deferredConn.dispose();
 	});
 });
 

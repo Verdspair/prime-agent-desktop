@@ -181,7 +181,13 @@ import {
 	validateGoalObjective,
 } from "./goals.js";
 import { resolveImageModelOverride } from "./image-model-routing.js";
-import type { ExecuteResult, HostRequestHandlers, KernelAttachment, KernelSentAgentMessage } from "./kernel/index.js";
+import type {
+	ExecuteResult,
+	HostRequestHandlers,
+	KernelAttachment,
+	KernelSentAgentMessage,
+	KernelStatusSnapshot,
+} from "./kernel/index.js";
 import { type RestoreResult, snapshotPathIn } from "./kernel/state-snapshot.js";
 import type { AcpMcpServerConfig } from "./mcp/acp-mcp-types.js";
 import type { McpManager } from "./mcp/mcp-manager.js";
@@ -14418,6 +14424,18 @@ export class AgentSession {
 		for (const controller of this._userPythonAbortControllers) {
 			controller.abort();
 		}
+	}
+
+	getKernelStatus(): KernelStatusSnapshot {
+		return (
+			this._ipythonKernelProvisioner?.getKernelStatus() ?? {
+				state: "not_started",
+				busy: false,
+				queuedCount: 0,
+				backgroundBashCount: 0,
+				completedExecutions: 0,
+			}
+		);
 	}
 
 	/**
