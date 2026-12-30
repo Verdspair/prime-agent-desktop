@@ -4159,14 +4159,24 @@ export class AgentDaemon {
 				let activeSessionId: string | undefined;
 				let cwd: string;
 				let sessionDir: string | undefined;
-				if ("activeSessionId" in command) {
-					activeSessionId = command.activeSessionId;
+				const rawSessionDir = (command as { sessionDir?: unknown }).sessionDir;
+				const explicitSessionDir =
+					typeof rawSessionDir === "string" && rawSessionDir.trim().length > 0 ? rawSessionDir : undefined;
+				const requestedActiveSessionId =
+					"activeSessionId" in command &&
+					typeof command.activeSessionId === "string" &&
+					command.activeSessionId.trim().length > 0
+						? command.activeSessionId
+						: undefined;
+				if (requestedActiveSessionId) {
+					activeSessionId = requestedActiveSessionId;
 					const sessionManager = this.getSessionState(activeSessionId).runtime.session.sessionManager;
 					cwd = sessionManager.getCwd();
-					sessionDir = sessionManager.getSessionDir();
+					sessionDir = explicitSessionDir ?? sessionManager.getSessionDir();
 				} else {
-					cwd = resolve(command.cwd);
-					sessionDir = command.sessionDir;
+					const rawCwd = (command as { cwd?: unknown }).cwd;
+					cwd = typeof rawCwd === "string" && rawCwd.trim().length > 0 ? resolve(rawCwd) : process.cwd();
+					sessionDir = explicitSessionDir;
 				}
 				const callbacks = command.id
 					? {

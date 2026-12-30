@@ -121,13 +121,39 @@ pub fn set_path_pills_enabled(v: bool, cx: &mut gpui_kit::App) {
     } else {
         root["prefs"] = serde_json::json!({ "path_pills_enabled": v });
     }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if let Ok(serialized) = serde_json::to_string_pretty(&root) {
-        let _ = std::fs::write(&path, serialized);
+        let _ = write_file_atomically(&path, serialized.as_bytes());
     }
     cx.refresh_windows();
+}
+
+fn write_file_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("prefs");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{}.{}.{}.tmp", file_name, std::process::id(), seq));
+
+    if let Err(e) = std::fs::write(&tmp_path, contents) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Optional workspace root hint for Copy Relative Path. Set from the active session cwd.
@@ -1547,6 +1573,28 @@ mod open_path_reentry_tests {
         }
         let len = EXISTS_CACHE.with(|c| c.borrow().len());
         assert!(len <= PATH_CACHE_MAX_ENTRIES, "EXISTS_CACHE grew unboundedly: {}", len);
+    }
+
+    #[test]
+    fn write_file_atomically_replaces_existing_without_leaving_temp_files() {
+        let dir = std::env::temp_dir().join(format!("pa-path-pills-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prefs = dir.join("gui-desktop-prefs.json");
+
+        write_file_atomically(&prefs, br#"{"path_pills_enabled": true}"#).expect("first write");
+        assert_eq!(std::fs::read_to_string(&prefs).unwrap(), r#"{"path_pills_enabled": true}"#);
+
+        write_file_atomically(&prefs, br#"{"path_pills_enabled": false}"#).expect("atomic replace");
+        assert_eq!(std::fs::read_to_string(&prefs).unwrap(), r#"{"path_pills_enabled": false}"#);
+
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["gui-desktop-prefs.json".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

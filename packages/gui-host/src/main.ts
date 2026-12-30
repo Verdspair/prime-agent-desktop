@@ -497,14 +497,121 @@ export function configureDaemonLaunchArgv(): void {
 	}
 }
 
+export interface ParentExitWatchdogOptions {
+	env?: NodeJS.ProcessEnv;
+	intervalMs?: number;
+	isPidAlive?: (pid: number) => boolean;
+	stdin?: NodeJS.ReadableStream & { readableEnded?: boolean; destroyed?: boolean };
+	onParentExit: (reason: "parent_pid_gone" | "stdin_eof") => void;
+}
+
+export function defaultIsPidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException | undefined)?.code;
+		if (code === "ESRCH") return false;
+		// EPERM or other non-ESRCH errors indicate the process still exists.
+		return true;
+	}
+}
+
+export function parseParentWatchdogPid(env: NodeJS.ProcessEnv = process.env): number | undefined {
+	const raw = env.PA_DESKTOP_PARENT_PID?.trim() || env.PA_PARENT_PID?.trim();
+	if (!raw || !/^\d+$/.test(raw)) return undefined;
+	const pid = Number.parseInt(raw, 10);
+	return Number.isSafeInteger(pid) && pid > 1 ? pid : undefined;
+}
+
+/**
+ * Watch for parent desktop process exit so `gui-host` never leaks as an orphan on normal quit or crash.
+ * - When `PA_DESKTOP_PARENT_PID` (or `PA_PARENT_PID`) is a valid integer > 1, polls `process.kill(pid, 0)`
+ *   on a lightweight interval and triggers `onParentExit("parent_pid_gone")` when `ESRCH` is observed.
+ * - When `PA_DESKTOP_EXIT_ON_STDIN_EOF=1` is set, also triggers `onParentExit("stdin_eof")` on stdin end/close.
+ * Both mechanisms are opt-in via environment variables so standalone and unit-test runs remain unaffected.
+ */
+export function installParentExitWatchdog(options: ParentExitWatchdogOptions): () => void {
+	const env = options.env ?? process.env;
+	const parentPid = parseParentWatchdogPid(env);
+	const rawStdinFlag = env.PA_DESKTOP_EXIT_ON_STDIN_EOF?.trim().toLowerCase();
+	const exitOnStdinEof = rawStdinFlag === "1" || rawStdinFlag === "true";
+
+	let disposed = false;
+	let triggered = false;
+	let intervalTimer: ReturnType<typeof setInterval> | undefined;
+	let cleanupStdin: (() => void) | undefined;
+
+	const dispose = () => {
+		if (disposed) return;
+		disposed = true;
+		if (intervalTimer !== undefined) {
+			clearInterval(intervalTimer);
+			intervalTimer = undefined;
+		}
+		if (cleanupStdin) {
+			cleanupStdin();
+			cleanupStdin = undefined;
+		}
+	};
+
+	const trigger = (reason: "parent_pid_gone" | "stdin_eof") => {
+		if (disposed || triggered) return;
+		triggered = true;
+		dispose();
+		options.onParentExit(reason);
+	};
+
+	if (parentPid !== undefined) {
+		const isPidAlive = options.isPidAlive ?? defaultIsPidAlive;
+		const intervalMs = Math.max(50, options.intervalMs ?? 2_000);
+		const checkParent = () => {
+			if (disposed || triggered) return;
+			if (!isPidAlive(parentPid)) {
+				trigger("parent_pid_gone");
+			}
+		};
+		intervalTimer = setInterval(checkParent, intervalMs);
+		if (typeof intervalTimer.unref === "function") intervalTimer.unref();
+		queueMicrotask(checkParent);
+	}
+
+	if (exitOnStdinEof) {
+		const stdin = options.stdin ?? process.stdin;
+		if (stdin.readableEnded || stdin.destroyed) {
+			queueMicrotask(() => trigger("stdin_eof"));
+		} else {
+			const onEndOrClose = () => trigger("stdin_eof");
+			const onError = () => {
+				// Pipe EOF on Windows can emit an error right before close; avoid unhandled 'error'.
+			};
+			stdin.on("end", onEndOrClose);
+			stdin.on("close", onEndOrClose);
+			stdin.on("error", onError);
+			stdin.resume();
+			cleanupStdin = () => {
+				stdin.off("end", onEndOrClose);
+				stdin.off("close", onEndOrClose);
+				stdin.off("error", onError);
+				try { stdin.pause(); } catch { /* ignore */ }
+			};
+		}
+	}
+
+	return dispose;
+}
+
 export async function main(): Promise<void> {
 	configureDaemonLaunchArgv();
 	const host = new GuiHostServer();
 	await host.start();
 	let shuttingDown = false;
+	let disposeWatchdog: (() => void) | undefined;
 	const shutdown = () => {
 		if (shuttingDown) return;
 		shuttingDown = true;
+		disposeWatchdog?.();
+		disposeWatchdog = undefined;
 		const forceTimer = setTimeout(() => {
 			host.cleanupSocketFilesSync();
 			process.exit(0);
@@ -520,6 +627,10 @@ export async function main(): Promise<void> {
 	if (process.platform !== "win32") {
 		process.on("SIGHUP", shutdown);
 	}
+	disposeWatchdog = installParentExitWatchdog({
+		env: process.env,
+		onParentExit: () => shutdown(),
+	});
 	process.on("unhandledRejection", (reason) => {
 		process.stderr.write(`[gui-host] unhandled rejection: ${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}\n`);
 	});

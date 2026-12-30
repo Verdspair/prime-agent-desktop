@@ -181,6 +181,7 @@ pub struct PrimeAgentApp {
     pub heartbeat_jobs: std::collections::HashMap<String, serde_json::Value>,
     pub heartbeat_panel_open: bool,
     pub context_card_data: crate::components::context_card::ContextCardData,
+    pub root_focus_handle: gpui_kit::FocusHandle,
 }
 
 thread_local! {
@@ -195,6 +196,17 @@ thread_local! {
     pub static PREBUILT_LEAF_INPUTS: std::cell::RefCell<std::collections::HashMap<String, Entity<TextareaState>>> = std::cell::RefCell::new(std::collections::HashMap::new());
     pub static SPARE_LEAF_INPUTS: std::cell::RefCell<Vec<Entity<TextareaState>>> = const { std::cell::RefCell::new(Vec::new()) };
     pub static PREBUILT_PRIMARY_INPUT: std::cell::RefCell<Option<Entity<TextareaState>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Clear thread-local window-bound input entity caches when the last window closes
+/// (required on macOS so clicking the Dock icon to reopen creates fresh window-bound inputs).
+pub fn clear_window_input_caches_for_reopen() {
+    MOUSE_COMPOSER_TARGET.with(|c| c.set(None));
+    PREBUILT_LEAF_INPUTS.with(|m| m.borrow_mut().clear());
+    SPARE_LEAF_INPUTS.with(|s| s.borrow_mut().clear());
+    PREBUILT_PRIMARY_INPUT.with(|p| *p.borrow_mut() = None);
+    crate::components::composer::clear_window_input_caches();
+    crate::ui_orchestrator::clear_window_input_caches();
 }
 
 pub fn leaf_input_from_cache(leaf_id: &str) -> Option<Entity<TextareaState>> {
@@ -289,7 +301,7 @@ impl PrimeAgentApp {
                 if !leaf_id.is_empty() { this.composer_drafts.insert(leaf_id, text); }
                 return;
             }
-            if let InputEvent::PressEnter { shift: false, secondary: false, .. } = event {
+            if let InputEvent::PressEnter { shift: false, .. } = event {
                 crate::components::composer::submit_leaf_input(this, _input, &this.primary_conversation_leaf_id().unwrap_or_default(), window, cx);
             }
         }).detach();
@@ -388,6 +400,7 @@ impl PrimeAgentApp {
             heartbeat_jobs: HashMap::new(),
             heartbeat_panel_open: false,
             context_card_data: Default::default(),
+            root_focus_handle: cx.focus_handle(),
         };
         SPARE_LEAF_INPUTS.with(|s| {
             let mut b = s.borrow_mut();
@@ -902,7 +915,9 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
     fn submit_composer_text_internal(&mut self, raw: &str, origin: Option<(String, usize)>, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) {
         crate::diagnostics::record_breadcrumb("prompt", &format!("Submit text ({} chars): {}", raw.len(), raw.chars().take(60).collect::<String>()));
         let txt = raw.trim().to_string();
-        if txt.is_empty() { return; }
+        let att_leaf_id = origin.as_ref().map(|(l, _)| l.as_str()).unwrap_or("");
+        let leaf_attachment_paths = self.attachments_for_leaf(att_leaf_id);
+        if txt.is_empty() && leaf_attachment_paths.is_empty() { return; }
 
         let is_py_slash = txt == "/py" || txt.starts_with("/py ");
         if txt.starts_with('/') && !is_py_slash {
@@ -925,7 +940,7 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
             return;
         };
 
-        if txt.starts_with("/py ") || self.py_mode {
+        if txt.starts_with("/py ") || (self.py_mode && !txt.is_empty()) {
             let code = if txt.starts_with("/py ") { txt[4..].trim_start().to_string() } else { txt.clone() };
             if code.is_empty() { return; }
             let sent = self.bridge.as_ref().and_then(|b| b.submit_python(idx, &code, 60_000));
@@ -954,8 +969,6 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         use base64::engine::general_purpose::STANDARD;
         let mut prompt_text = txt.clone();
         let mut images: Vec<serde_json::Value> = Vec::new();
-        let att_leaf_id = origin.as_ref().map(|(l, _)| l.as_str()).unwrap_or("");
-        let leaf_attachment_paths = self.attachments_for_leaf(att_leaf_id);
         for p_str in &leaf_attachment_paths {
             let path = PathBuf::from(p_str);
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -974,12 +987,30 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
                     }));
                 }
             } else {
-                prompt_text.push_str(&format!("\n[Attached file: {}]", path.to_string_lossy()));
+                if !prompt_text.is_empty() {
+                    prompt_text.push('\n');
+                }
+                prompt_text.push_str(&format!("[Attached file: {}]", path.to_string_lossy()));
+            }
+        }
+        if prompt_text.trim().is_empty() {
+            if !images.is_empty() {
+                prompt_text = if images.len() == 1 {
+                    "[Attached image]".to_string()
+                } else {
+                    format!("[Attached {} images]", images.len())
+                };
+            } else {
+                self.bridge_state_label = "Failed to read attached image(s)".into();
+                self.bridge_status_color = 0xef4444;
+                cx.notify();
+                return;
             }
         }
 
+        let display_text = if txt.is_empty() { prompt_text.clone() } else { txt };
         let origin_for_send = origin.clone();
-        self.send_prompt_tracked_internal(idx, prompt_text, images, txt, origin_for_send, window, cx);
+        self.send_prompt_tracked_internal(idx, prompt_text, images, display_text, origin_for_send, window, cx);
         if self.last_prompt_send_accepted {
             self.clear_attachments_for_leaf(att_leaf_id);
             cx.notify();
@@ -1364,18 +1395,23 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         cx.notify();
     }
 
-    pub fn abort_current(&mut self, cx: &mut gpui_kit::Context<Self>) {
+    pub fn abort_agent(&mut self, target_idx: usize, cx: &mut gpui_kit::Context<Self>) {
+        let idx = target_idx.min(self.sessions.len().saturating_sub(1));
         let Some(b) = self.bridge.as_ref().filter(|b| b.current_state().is_connected()) else { return; };
         let mut params = serde_json::json!({});
-        if let Some(sid) = self.session_id_for_agent(self.active_target_agent_idx()) {
+        if let Some(sid) = self.session_id_for_agent(idx) {
             params["sessionId"] = serde_json::json!(sid);
         }
         b.send_rpc("agent.abort", params);
-        let at_idx = self.active_target_agent_idx();
-        if let Some(s) = self.sessions.get_mut(at_idx) {
+        if let Some(s) = self.sessions.get_mut(idx) {
             if s.status == AgentStatus::Running { s.status = AgentStatus::Idle; }
         }
         cx.notify();
+    }
+
+    pub fn abort_current(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        let at_idx = self.active_target_agent_idx();
+        self.abort_agent(at_idx, cx);
     }
 
     pub fn request_session_history_for(&self, sid: &str) {

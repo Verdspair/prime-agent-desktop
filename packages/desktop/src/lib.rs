@@ -88,9 +88,13 @@ fn load_fonts(cx: &mut App) {
 }
 
 use gpui_kit::actions;
-actions!(prime_agent_gui, [ToggleSettings, PresetFocus, PresetCommand, PresetDebug, CycleThemeGlobal,
+actions!(prime_agent_gui, [
+    ToggleSettings, PresetFocus, PresetCommand, PresetDebug, CycleThemeGlobal,
     ToggleSidebar, SplitRight, SplitDown, ClosePaneGlobal, UndoCloseGlobal, EscapeGlobal,
-    OrchVerbosity, OrchHeartbeatPanel, OrchModelDropdown, OrchCommandPalette, OrchClosePane]);
+    OrchVerbosity, OrchHeartbeatPanel, OrchModelDropdown, OrchCommandPalette, OrchClosePane,
+    Quit, Hide, HideOthers, ShowAll, Minimize, Zoom, CloseWindow, ToggleFullScreen,
+    NewSession, OpenWorkspace
+]);
 
 thread_local! {
     pub static MAIN_APP: std::cell::RefCell<Option<gpui_kit::WeakEntity<state::PrimeAgentApp>>> = const { std::cell::RefCell::new(None) };
@@ -110,15 +114,11 @@ pub fn bind_global_keys(cx: &mut App) {
         gpui_kit::KeyBinding::load(keys, action, None, false, None, cx)
             .unwrap_or_else(|e| panic!("invalid global keybinding '{}': {:?}", keys, e))
     };
-    let bindings = [
+    let is_mac = cx.platform_info().is_mac();
+    let mut bindings = vec![
         kb("secondary-,", Box::new(ToggleSettings)),
-        kb("alt-1", Box::new(PresetFocus)),
-        kb("alt-2", Box::new(PresetCommand)),
-        kb("alt-3", Box::new(PresetDebug)),
+        kb("secondary-n", Box::new(NewSession)),
         kb("secondary-shift-t", Box::new(CycleThemeGlobal)),
-        kb("alt-/", Box::new(ToggleSidebar)),
-        kb("alt-d", Box::new(SplitRight)),
-        kb("alt-shift-d", Box::new(SplitDown)),
         kb("secondary-shift-w", Box::new(ClosePaneGlobal)),
         kb("escape", Box::new(EscapeGlobal)),
         kb("secondary-alt-z", Box::new(UndoCloseGlobal)),
@@ -128,106 +128,349 @@ pub fn bind_global_keys(cx: &mut App) {
         kb("secondary-shift-p", Box::new(OrchCommandPalette)),
         kb("secondary-k", Box::new(OrchCommandPalette)),
     ];
+    if is_mac {
+        // On macOS, register CJK-IME-safe `Cmd+...` bindings first so native menu items
+        // display `Cmd` equivalents, while keeping `Alt/Option+...` aliases active.
+        bindings.extend([
+            kb("secondary-1", Box::new(PresetFocus)),
+            kb("secondary-2", Box::new(PresetCommand)),
+            kb("secondary-3", Box::new(PresetDebug)),
+            kb("secondary-b", Box::new(ToggleSidebar)),
+            kb("secondary-\\", Box::new(ToggleSidebar)),
+            kb("secondary-d", Box::new(SplitRight)),
+            kb("secondary-shift-d", Box::new(SplitDown)),
+            kb("alt-1", Box::new(PresetFocus)),
+            kb("alt-2", Box::new(PresetCommand)),
+            kb("alt-3", Box::new(PresetDebug)),
+            kb("alt-/", Box::new(ToggleSidebar)),
+            kb("alt-d", Box::new(SplitRight)),
+            kb("alt-shift-d", Box::new(SplitDown)),
+            kb("cmd-q", Box::new(Quit)),
+            kb("cmd-h", Box::new(Hide)),
+            kb("cmd-alt-h", Box::new(HideOthers)),
+            kb("cmd-m", Box::new(Minimize)),
+            kb("cmd-w", Box::new(CloseWindow)),
+            kb("ctrl-cmd-f", Box::new(ToggleFullScreen)),
+        ]);
+    } else {
+        bindings.extend([
+            kb("alt-1", Box::new(PresetFocus)),
+            kb("alt-2", Box::new(PresetCommand)),
+            kb("alt-3", Box::new(PresetDebug)),
+            kb("alt-/", Box::new(ToggleSidebar)),
+            kb("alt-d", Box::new(SplitRight)),
+            kb("alt-shift-d", Box::new(SplitDown)),
+            kb("secondary-1", Box::new(PresetFocus)),
+            kb("secondary-2", Box::new(PresetCommand)),
+            kb("secondary-3", Box::new(PresetDebug)),
+            kb("secondary-b", Box::new(ToggleSidebar)),
+            kb("secondary-\\", Box::new(ToggleSidebar)),
+            kb("secondary-d", Box::new(SplitRight)),
+            kb("secondary-shift-d", Box::new(SplitDown)),
+        ]);
+    }
     cx.bind_keys(bindings);
-    cx.on_action(|_: &ToggleSettings, cx| with_main_app(|this, cx| { this.settings_open = !this.settings_open; cx.notify(); }, cx));
+
+    cx.on_action(|_: &Quit, cx| {
+        cx.quit();
+    });
+    cx.on_action(|_: &Hide, cx| {
+        cx.hide();
+    });
+    cx.on_action(|_: &HideOthers, cx| {
+        cx.hide_other_apps();
+    });
+    cx.on_action(|_: &ShowAll, cx| {
+        cx.unhide_other_apps();
+    });
+    cx.on_action(|_: &Minimize, cx| {
+        cx.defer(|cx| {
+            if let Some(win) = cx.active_window().or_else(|| cx.windows().into_iter().next()) {
+                let _ = win.update(cx, |_, window, _| window.minimize_window());
+            }
+        });
+    });
+    cx.on_action(|_: &Zoom, cx| {
+        cx.defer(|cx| {
+            if let Some(win) = cx.active_window().or_else(|| cx.windows().into_iter().next()) {
+                let _ = win.update(cx, |_, window, _| window.zoom_window());
+            }
+        });
+    });
+    cx.on_action(|_: &ToggleFullScreen, cx| {
+        cx.defer(|cx| {
+            if let Some(win) = cx.active_window().or_else(|| cx.windows().into_iter().next()) {
+                let _ = win.update(cx, |_, window, _| window.toggle_fullscreen());
+            }
+        });
+    });
+    cx.on_action(|_: &CloseWindow, cx| {
+        cx.defer(|cx| {
+            if let Some(win) = cx.active_window().or_else(|| cx.windows().into_iter().next()) {
+                let _ = win.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+    });
+    cx.on_action(|_: &NewSession, cx| {
+        let mut handled = false;
+        with_main_app(|this, wcx| {
+            if !crate::ui_orchestrator::any_overlay_open(this) {
+                let cwd = this.sessions.get(this.focus_agent_idx).map(|s| s.cwd.clone()).unwrap_or_default();
+                this.create_real_session(cwd, wcx);
+                handled = true;
+            }
+        }, cx);
+        if !handled {
+            cx.propagate();
+        }
+    });
+    cx.on_action(|_: &OpenWorkspace, cx| {
+        with_main_app(|_this, wcx| {
+            crate::components::workspace_picker::open_workspace_picker_on_tab(0, wcx);
+        }, cx);
+    });
+    cx.on_action(|_: &ToggleSettings, cx| {
+        let mut closed = false;
+        with_main_app(|this, wcx| {
+            this.settings_open = !this.settings_open;
+            closed = !this.settings_open;
+            wcx.notify();
+        }, cx);
+        if closed {
+            crate::components::composer::request_composer_focus(cx);
+        }
+    });
     cx.on_action(|_: &PresetFocus, cx| {
         if crate::components::workspace_picker::is_workspace_picker_open() {
             crate::components::workspace_picker::switch_picker_tab_by_shortcut(0, cx);
         } else {
-            with_main_app(|this, cx| { crate::agent_gui::execute_gui_command(this, "set_layout_preset", &serde_json::json!({"preset": "focus"}), "human", cx); }, cx);
+            let mut handled = false;
+            with_main_app(|this, wcx| {
+                if !crate::ui_orchestrator::any_overlay_open(this) {
+                    crate::agent_gui::execute_gui_command(this, "set_layout_preset", &serde_json::json!({"preset": "focus"}), "human", wcx);
+                    handled = true;
+                }
+            }, cx);
+            if !handled { cx.propagate(); }
         }
     });
     cx.on_action(|_: &PresetCommand, cx| {
         if crate::components::workspace_picker::is_workspace_picker_open() {
             crate::components::workspace_picker::switch_picker_tab_by_shortcut(1, cx);
         } else {
-            with_main_app(|this, cx| { crate::agent_gui::execute_gui_command(this, "set_layout_preset", &serde_json::json!({"preset": "command"}), "human", cx); }, cx);
+            let mut handled = false;
+            with_main_app(|this, wcx| {
+                if !crate::ui_orchestrator::any_overlay_open(this) {
+                    crate::agent_gui::execute_gui_command(this, "set_layout_preset", &serde_json::json!({"preset": "command"}), "human", wcx);
+                    handled = true;
+                }
+            }, cx);
+            if !handled { cx.propagate(); }
         }
     });
     cx.on_action(|_: &PresetDebug, cx| {
         if crate::components::workspace_picker::is_workspace_picker_open() {
             crate::components::workspace_picker::switch_picker_tab_by_shortcut(2, cx);
         } else {
-            with_main_app(|this, cx| { crate::agent_gui::execute_gui_command(this, "set_layout_preset", &serde_json::json!({"preset": "debug"}), "human", cx); }, cx);
+            let mut handled = false;
+            with_main_app(|this, wcx| {
+                if !crate::ui_orchestrator::any_overlay_open(this) {
+                    crate::agent_gui::execute_gui_command(this, "set_layout_preset", &serde_json::json!({"preset": "debug"}), "human", wcx);
+                    handled = true;
+                }
+            }, cx);
+            if !handled { cx.propagate(); }
         }
     });
-    cx.on_action(|_: &CycleThemeGlobal, cx| with_main_app(|this, cx| this.cycle_theme(cx), cx));
-    cx.on_action(|_: &ToggleSidebar, cx| with_main_app(|this, cx| this.toggle_sidebar_real(cx), cx));
-    cx.on_action(|_: &SplitRight, cx| with_main_app(|this, cx| this.split_focus_pane(true, cx), cx));
-    cx.on_action(|_: &SplitDown, cx| with_main_app(|this, cx| this.split_focus_pane(false, cx), cx));
-    cx.on_action(|_: &ClosePaneGlobal, cx| with_main_app(|this, cx| this.close_focus_pane_real(cx), cx));
-    cx.on_action(|_: &UndoCloseGlobal, cx| with_main_app(|this, cx| this.undo_close_leaf(cx), cx));
+    cx.on_action(|_: &CycleThemeGlobal, cx| {
+        let mut handled = false;
+        with_main_app(|this, wcx| {
+            if !crate::ui_orchestrator::any_overlay_open(this) {
+                this.cycle_theme(wcx);
+                handled = true;
+            }
+        }, cx);
+        if !handled { cx.propagate(); }
+    });
+    cx.on_action(|_: &ToggleSidebar, cx| {
+        let mut handled = false;
+        with_main_app(|this, wcx| {
+            if !crate::ui_orchestrator::any_overlay_open(this) {
+                this.toggle_sidebar_real(wcx);
+                handled = true;
+            }
+        }, cx);
+        if !handled { cx.propagate(); }
+    });
+    cx.on_action(|_: &SplitRight, cx| {
+        let mut handled = false;
+        with_main_app(|this, wcx| {
+            if !crate::ui_orchestrator::any_overlay_open(this) {
+                this.split_focus_pane(true, wcx);
+                handled = true;
+            }
+        }, cx);
+        if !handled { cx.propagate(); }
+    });
+    cx.on_action(|_: &SplitDown, cx| {
+        let mut handled = false;
+        with_main_app(|this, wcx| {
+            if !crate::ui_orchestrator::any_overlay_open(this) {
+                this.split_focus_pane(false, wcx);
+                handled = true;
+            }
+        }, cx);
+        if !handled { cx.propagate(); }
+    });
+    cx.on_action(|_: &ClosePaneGlobal, cx| {
+        let mut handled = false;
+        with_main_app(|this, wcx| {
+            if !crate::ui_orchestrator::any_overlay_open(this) {
+                this.close_focus_pane_real(wcx);
+                handled = true;
+            }
+        }, cx);
+        if !handled { cx.propagate(); }
+    });
+    cx.on_action(|_: &UndoCloseGlobal, cx| {
+        let mut handled = false;
+        with_main_app(|this, wcx| {
+            if !crate::ui_orchestrator::any_overlay_open(this) {
+                this.undo_close_leaf(wcx);
+                handled = true;
+            }
+        }, cx);
+        if !handled { cx.propagate(); }
+    });
     cx.on_action(|_: &EscapeGlobal, cx: &mut gpui_kit::App| {
-        // Runs in Bubble phase AFTER local element on_key_down / capture handlers.
-        // Only handle Escape if nothing in the local tree stopped propagation.
+        // GPUI dispatches matched global keymap actions BEFORE element `on_key_down` handlers.
+        // Dismiss overlays strictly top-down BEFORE ever aborting a running agent, and always
+        // notify + refresh windows whenever an overlay or state changes.
         let mut consumed = false;
+        let mut restore_focus = false;
         with_main_app(|this, wcx| {
             // 1. Active pane drag
-            if this.escape_pane_dock(wcx) { consumed = true; return; }
-            // 2. Topmost overlay/modals
-            if crate::components::image_view::OPEN_IMAGE_MODAL.with(|m| m.borrow().is_some()) {
-                crate::components::image_view::close_image_modal(wcx); consumed = true; return;
+            if this.escape_pane_dock(wcx) {
+                consumed = true;
             }
-            if crate::components::rename_modal::rename_modal_is_open() {
-                crate::components::rename_modal::close_rename_modal(wcx); consumed = true; return;
-            }
-            if crate::components::command_palette::command_palette_is_open() {
-                crate::components::command_palette::set_command_palette_open(false); consumed = true; return;
-            }
-            if crate::components::session_tree_view::session_tree_view_is_open() {
-                crate::components::session_tree_view::set_session_tree_view_open(false); consumed = true; return;
-            }
-            if crate::components::workspace_picker::is_workspace_picker_open() {
-                crate::components::workspace_picker::set_workspace_picker_open(false, wcx); consumed = true; return;
-            }
-            if crate::components::context_card::context_card_is_open() {
-                crate::components::context_card::set_context_card_open(false); consumed = true; return;
-            }
-            if crate::components::verbosity_pill::is_verbosity_menu_open() {
-                crate::components::verbosity_pill::set_verbosity_menu_open(false); consumed = true; return;
-            }
-            // Chat search bar open -> close it
-            if crate::components::chat_search::active_chat_search_leaf().is_some() {
-                crate::components::chat_search::close_active_chat_search(wcx); consumed = true; return;
-            }
-            if this.settings_open {
-                this.settings_open = false; consumed = true; return;
-            }
-            if this.open_dropdown.is_some() {
+            // 2. Topmost overlays / modals (strictly top-down)
+            else if crate::components::image_view::OPEN_IMAGE_MODAL.with(|m| m.borrow().is_some()) {
+                crate::components::image_view::close_image_modal(wcx);
+                consumed = true;
+                restore_focus = true;
+            } else if crate::components::rename_modal::rename_modal_is_open() {
+                crate::components::rename_modal::close_rename_modal(wcx);
+                consumed = true;
+                restore_focus = true;
+            } else if crate::components::session_manager_modal::is_session_manager_open() {
+                crate::components::session_manager_modal::close_session_manager(wcx);
+                consumed = true;
+                restore_focus = true;
+            } else if crate::components::background_tasks_panel::is_background_tasks_panel_open() {
+                crate::components::background_tasks_panel::set_background_tasks_panel_open(false);
+                consumed = true;
+                restore_focus = true;
+            } else if crate::components::command_palette::command_palette_is_open() {
+                crate::components::command_palette::set_command_palette_open(false);
+                consumed = true;
+                restore_focus = true;
+            } else if crate::components::session_tree_view::session_tree_view_is_open()
+                || crate::components::session_tree_view::session_fork_view_is_open()
+            {
+                let (tree_handled, closed) = crate::components::session_tree_view::handle_session_tree_escape(wcx);
+                consumed = tree_handled;
+                restore_focus = closed;
+            } else if crate::components::workspace_picker::is_workspace_picker_open() {
+                crate::components::workspace_picker::set_workspace_picker_open(false, wcx);
+                consumed = true;
+                restore_focus = true;
+            } else if crate::components::context_card::context_card_is_open() {
+                crate::components::context_card::set_context_card_open(false);
+                consumed = true;
+                restore_focus = true;
+            } else if crate::components::verbosity_pill::is_verbosity_menu_open() {
+                crate::components::verbosity_pill::set_verbosity_menu_open(false);
+                consumed = true;
+                restore_focus = true;
+            } else if crate::components::chat_search::active_chat_search_leaf().is_some() {
+                crate::components::chat_search::close_active_chat_search(wcx);
+                consumed = true;
+                restore_focus = true;
+            } else if crate::components::daemon_manager_panel::cancel_daemon_alias_edit() {
+                // Cancel inline daemon alias edit inside Settings without closing Settings.
+                consumed = true;
+            } else if this.settings_open {
+                this.settings_open = false;
+                consumed = true;
+                restore_focus = true;
+            } else if this.heartbeat_panel_open {
+                this.heartbeat_panel_open = false;
+                consumed = true;
+                restore_focus = true;
+            } else if this.open_dropdown.is_some() {
                 this.open_dropdown = None;
                 crate::components::composer::clear_model_dropdown_state();
-                consumed = true; return;
+                consumed = true;
+            } else if this.sidebar_menu.is_some() {
+                this.sidebar_menu = None;
+                consumed = true;
+            } else if this.zoomed_leaf.is_some() {
+                this.zoomed_leaf = None;
+                consumed = true;
             }
-            if this.sidebar_menu.is_some() {
-                this.sidebar_menu = None; consumed = true; return;
-            }
-            if this.zoomed_leaf.is_some() {
-                this.zoomed_leaf = None; consumed = true; return;
-            }
-            // 3. Clear text selection if any
-            if crate::components::chat_interaction::active_selection_text().is_some() {
+            // 3. Clear active chat text selection if any
+            else if crate::components::chat_interaction::active_selection_text().is_some() {
                 crate::components::chat_interaction::clear_selection_public();
-                consumed = true; return;
+                consumed = true;
             }
-            // 4. Running agent -> interrupt (abort) on Escape
-            let idx = this.focus_agent_idx.min(this.sessions.len().saturating_sub(1));
-            let running = this.sessions.get(idx).map(|s| s.status == crate::mock::AgentStatus::Running).unwrap_or(false);
-            if running {
-                this.composer_target_agent = Some(idx);
-                this.abort_current(wcx);
-                this.composer_target_agent = None;
-                consumed = true; return;
+            // 4. Running agent -> interrupt (abort) on Escape when no overlay is open
+            else {
+                let idx = this.focus_agent_idx.min(this.sessions.len().saturating_sub(1));
+                let running = this.sessions.get(idx).map(|s| s.status == crate::mock::AgentStatus::Running).unwrap_or(false);
+                if running {
+                    this.abort_agent(idx, wcx);
+                    consumed = true;
+                }
             }
-            wcx.refresh_windows();
+            if consumed {
+                wcx.notify();
+            }
         }, cx);
-        if !consumed {
+        if consumed {
+            cx.refresh_windows();
+            if restore_focus {
+                crate::components::composer::request_composer_focus(cx);
+            }
+        } else {
             cx.propagate();
         }
     });
-    cx.on_action(|_: &OrchVerbosity, cx| with_main_app(|this, cx| crate::ui_orchestrator::dispatch_named_ui_action(this, "verbosity", cx), cx));
-    cx.on_action(|_: &OrchHeartbeatPanel, cx| with_main_app(|this, cx| crate::ui_orchestrator::dispatch_named_ui_action(this, "heartbeat", cx), cx));
-    cx.on_action(|_: &OrchModelDropdown, cx| with_main_app(|this, cx| crate::ui_orchestrator::dispatch_named_ui_action(this, "model_dropdown", cx), cx));
-    cx.on_action(|_: &OrchCommandPalette, cx| with_main_app(|this, cx| crate::ui_orchestrator::dispatch_named_ui_action(this, "palette", cx), cx));
+    cx.on_action(|_: &OrchVerbosity, cx| {
+        let mut handled = false;
+        with_main_app(|this, wcx| {
+            handled = crate::ui_orchestrator::try_dispatch_named_ui_action(this, "verbosity", wcx);
+        }, cx);
+        if !handled { cx.propagate(); }
+    });
+    cx.on_action(|_: &OrchHeartbeatPanel, cx| {
+        let mut handled = false;
+        with_main_app(|this, wcx| {
+            handled = crate::ui_orchestrator::try_dispatch_named_ui_action(this, "heartbeat", wcx);
+        }, cx);
+        if !handled { cx.propagate(); }
+    });
+    cx.on_action(|_: &OrchModelDropdown, cx| {
+        let mut handled = false;
+        with_main_app(|this, wcx| {
+            handled = crate::ui_orchestrator::try_dispatch_named_ui_action(this, "model_dropdown", wcx);
+        }, cx);
+        if !handled { cx.propagate(); }
+    });
+    cx.on_action(|_: &OrchCommandPalette, cx| {
+        with_main_app(|this, wcx| {
+            let _ = crate::ui_orchestrator::try_dispatch_named_ui_action(this, "palette", wcx);
+        }, cx);
+    });
 }
 
 
@@ -286,10 +529,111 @@ pub fn install_crash_panic_hook() {
     });
 }
 
+fn build_app_menus() -> Vec<gpui_kit::Menu> {
+    use gpui_kit::{Menu, MenuItem, OsAction, SystemMenuType};
+    use gpui_kit::component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
+
+    vec![
+        Menu::new("Prime Agent Desktop").items(vec![
+            MenuItem::action("Settings…", ToggleSettings),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide Prime Agent Desktop", Hide),
+            MenuItem::action("Hide Others", HideOthers),
+            MenuItem::action("Show All", ShowAll),
+            MenuItem::separator(),
+            MenuItem::action("Quit Prime Agent Desktop", Quit),
+        ]),
+        Menu::new("File").items(vec![
+            MenuItem::action("New Session", NewSession),
+            MenuItem::action("Open Workspace…", OpenWorkspace),
+            MenuItem::separator(),
+            MenuItem::action("Close Window", CloseWindow),
+            MenuItem::action("Close Pane", ClosePaneGlobal),
+        ]),
+        Menu::new("Edit").items(vec![
+            MenuItem::os_action("Undo", Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+        ]),
+        Menu::new("View").items(vec![
+            MenuItem::action("Command Palette…", OrchCommandPalette),
+            MenuItem::action("Toggle Sidebar", ToggleSidebar),
+            MenuItem::separator(),
+            MenuItem::action("Split Right", SplitRight),
+            MenuItem::action("Split Down", SplitDown),
+            MenuItem::separator(),
+            MenuItem::action("Toggle Full Screen", ToggleFullScreen),
+        ]),
+        Menu::new("Window").items(vec![
+            MenuItem::action("Minimize", Minimize),
+            MenuItem::action("Zoom", Zoom),
+            MenuItem::separator(),
+            MenuItem::action("Close Window", CloseWindow),
+        ]),
+    ]
+}
+
+fn compute_initial_window_bounds(cx: &App) -> gpui_kit::WindowBounds {
+    let default_w = 1360.0_f32;
+    let default_h = 840.0_f32;
+    let target_size = if let Some(display) = cx.primary_display() {
+        let vis = display.visible_bounds().size;
+        let vis_w = f32::from(vis.width);
+        let vis_h = f32::from(vis.height);
+        let capped_w = default_w.min((vis_w - 40.0).max(860.0)).min(vis_w.max(320.0));
+        let capped_h = default_h.min((vis_h - 40.0).max(560.0)).min(vis_h.max(240.0));
+        gpui_kit::size(px(capped_w), px(capped_h))
+    } else {
+        gpui_kit::size(px(default_w), px(default_h))
+    };
+    gpui_kit::WindowBounds::centered(None, target_size, cx)
+}
+
+fn open_main_window(cx: &mut App) {
+    let options = WindowOptions {
+        window_bounds: Some(compute_initial_window_bounds(cx)),
+        window_min_size: Some(gpui_kit::size(px(860.), px(560.))),
+        app_owns_titlebar_drag: true,
+        titlebar: Some(gpui_kit::TitlebarOptions {
+            title: Some("Prime Agent Desktop".into()),
+            appears_transparent: true,
+            #[cfg(target_os = "macos")]
+            traffic_light_position: Some(gpui_kit::point(px(12.), px(10.))),
+            #[cfg(not(target_os = "macos"))]
+            traffic_light_position: None,
+        }),
+        inactive_frame_interval: None,
+        ..Default::default()
+    };
+    // `gpui_kit::open_window` wraps the returned view in `gpui_base::Root` automatically;
+    // return `app_view` directly so we never create double `Root(Root(PrimeAgentApp))`.
+    gpui_kit::open_window(options, cx, |window, cx| {
+        #[cfg(target_os = "windows")]
+        apply_native_window_branding(window);
+        let app_view = cx.new(|cx| state::PrimeAgentApp::new(window, cx));
+        MAIN_APP.with(|m| *m.borrow_mut() = Some(app_view.downgrade()));
+        app_view
+    })
+    .detach();
+}
+
 pub fn run_native() {
     install_crash_panic_hook();
-    let app = gpui_kit::application();
-    app.with_assets(gpui_kit::assets::Assets).run(move |cx| {
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    app.on_reopen(|cx| {
+        if cx.windows().is_empty() {
+            state::clear_window_input_caches_for_reopen();
+            open_main_window(cx);
+        }
+        cx.activate(true);
+    });
+    app.run(move |cx| {
         load_fonts(cx);
         register_external_assets(cx);
         gpui_kit::init(cx);
@@ -297,46 +641,41 @@ pub fn run_native() {
         crate::components::chat_interaction::ensure_chat_interaction_hooks(cx);
         crate::components::chat_search::ensure_chat_search_hotkeys(cx);
         bind_global_keys(cx);
-        gpui_kit::component::theme::Theme::change(gpui_kit::component::theme::ThemeMode::Dark, None, cx);
-        let bounds = gpui_kit::Bounds { origin: gpui_kit::point(px(40.), px(40.)), size: gpui_kit::size(px(1360.), px(840.)) };
-        let options = WindowOptions {
-            window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)),
-            titlebar: Some(gpui_kit::TitlebarOptions {
-                title: Some("Prime Agent".into()),
-                appears_transparent: true,
-                #[cfg(target_os = "macos")]
-                traffic_light_position: Some(gpui_kit::point(px(12.), px(11.))),
+        cx.set_menus(build_app_menus());
+        cx.on_app_quit(|_cx| {
+            crate::bridge_state::shutdown_bridge_children();
+            async {}
+        })
+        .detach();
+        cx.on_window_closed(|cx, _window_id| {
+            if cx.windows().is_empty() {
+                MAIN_APP.with(|m| *m.borrow_mut() = None);
+                state::clear_window_input_caches_for_reopen();
                 #[cfg(not(target_os = "macos"))]
-                traffic_light_position: None,
-            }),
-            inactive_frame_interval: None,
-            ..Default::default()
-        };
-        gpui_kit::open_window(options, cx, |window, cx| {
-            #[cfg(target_os = "windows")]
-            apply_native_window_branding(window);
-            let app_view = cx.new(|cx| state::PrimeAgentApp::new(window, cx));
-            MAIN_APP.with(|m| *m.borrow_mut() = Some(app_view.downgrade()));
-            cx.new(|cx| gpui_kit::component::Root::new(app_view, window, cx))
-        }).detach();
+                cx.quit();
+            }
+        })
+        .detach();
+        gpui_kit::component::theme::Theme::change(gpui_kit::component::theme::ThemeMode::Dark, None, cx);
+        open_main_window(cx);
         cx.activate(true);
     });
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub fn load_fonts_for_test(cx: &mut App) {
     load_fonts(cx);
     crate::i18n::init();
     let _ = crate::i18n::set_locale("en");
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub fn register_test_assets(cx: &mut App) { register_external_assets(cx); }
 
 #[cfg(all(test, feature = "test-support"))]
 mod e2e_tests;
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub fn test_redraw(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
     window.refresh();
     window.draw(cx).clear(cx);
@@ -345,6 +684,7 @@ pub fn test_redraw(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
 #[cfg(all(test, feature = "test-support"))]
 #[path = "qa_streaming_tests.rs"]
 mod qa_streaming_tests;
+#[cfg(all(test, feature = "test-support"))]
 #[path = "qa_spawn_cell_regress_tests.rs"]
 mod qa_spawn_cell_regress_tests;
 

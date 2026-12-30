@@ -56,21 +56,14 @@ pub fn user_card(p: &ThemePalette, text: &str) -> impl IntoElement {
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .rounded(px(4.))
-        .bg(p.c(&p.bg_card))
+        .rounded(px(6.))
+        .bg(p.card_bg())
         .py(px(8.))
         .px(px(12.))
         .flex()
         .flex_row()
         .gap(px(12.))
-        .child(
-            div()
-                .w(px(p.accent_bar_width()))
-                .self_stretch()
-                .flex_shrink_0()
-                .rounded_full()
-                .bg(p.accent_bar_or(p.c(&p.border_strong))),
-        )
+        .child(p.render_accent_bar(p.c(&p.border_strong)))
         .child(
             div()
                 .flex_1()
@@ -108,21 +101,14 @@ pub fn user_card_selectable(
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .rounded(px(4.))
-        .bg(p.c(&p.bg_card))
+        .rounded(px(6.))
+        .bg(p.card_bg())
         .py(px(8.))
         .px(px(12.))
         .flex()
         .flex_row()
         .gap(px(12.))
-        .child(
-            div()
-                .w(px(p.accent_bar_width()))
-                .self_stretch()
-                .flex_shrink_0()
-                .rounded_full()
-                .bg(p.accent_bar_or(p.c(&p.border_strong))),
-        )
+        .child(p.render_accent_bar(p.c(&p.border_strong)))
         .child(
             div()
                 .flex_1()
@@ -177,6 +163,7 @@ pub fn agent_message_card(
         p.c(&p.text_secondary),
         p.c(&p.bg_hover),
     )
+    .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Focus agent").build(w, cx))
     .on_click(cx.listener(move |this, _, _, cx| {
         cx.stop_propagation();
         this.focus_agent(peer_idx, cx);
@@ -188,20 +175,31 @@ pub fn agent_message_card(
         p.c(&p.text_secondary),
         p.c(&p.bg_hover),
     )
+    .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Open in split").build(w, cx))
     .on_click(cx.listener(move |this, _, _, cx| {
         cx.stop_propagation();
         this.open_agent_beside(peer_idx, cx);
     }));
 
+    let toggle_key_hdr = toggle_key.clone();
     let header = div()
+        .id(SharedString::from(format!("am-card-hdr-{}", card_key)))
         .w_full()
         .min_w_0()
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.toggle_block(&toggle_key_hdr, cx);
+        }))
         .flex()
         .items_center()
         .gap(px(7.))
         .child(icon(dir_icon, 13., role_color))
         .child(
             div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
                 .text_size(px(12.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(role_color)
@@ -339,19 +337,16 @@ pub fn agent_message_card(
         content = content.child(footer);
     }
 
+    let _ = toggle_key;
     div()
         .id(SharedString::from(format!("am-card-{}", card_key)))
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .rounded(px(5.))
-        .bg(p.c(&p.bg_card))
+        .rounded(px(6.))
+        .bg(p.card_bg())
         .border_1()
         .border_color(p.c(&p.border_subtle))
-        .cursor_pointer()
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.toggle_block(&toggle_key, cx);
-        }))
         .flex()
         .flex_row()
         .child(
@@ -359,7 +354,7 @@ pub fn agent_message_card(
                 .w(px(p.accent_bar_width()))
                 .self_stretch()
                 .flex_shrink_0()
-                .bg(p.accent_bar_or(role_color)),
+                .bg(p.role_accent_bar(role_color)),
         )
         .child(content)
 }
@@ -948,8 +943,89 @@ fn set_code_cell_output_open(card_key: &str, code_default: bool, open: bool) {
         let mut st = map.get(card_key).copied().unwrap_or_else(|| CodeCellOpenState::from_default(code_default));
         st.output_open = open;
         st.output_explicit = true;
+        if !open {
+            st.closed_explicitly = true;
+        }
         map.insert(card_key.to_string(), st);
     });
+}
+
+thread_local! {
+    static CARD_COPIED_AT: RefCell<std::collections::HashMap<String, std::time::Instant>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+fn card_recently_copied(key: &str) -> bool {
+    CARD_COPIED_AT.with(|m| {
+        m.borrow()
+            .get(key)
+            .map(|t| t.elapsed() < std::time::Duration::from_millis(1500))
+            .unwrap_or(false)
+    })
+}
+
+fn render_card_copy_button(
+    btn_id: String,
+    dbg_id: String,
+    text_to_copy: String,
+    tip_idle: &'static str,
+    p: &ThemePalette,
+    cx: &mut gpui_kit::Context<PrimeAgentApp>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let copied = card_recently_copied(&btn_id);
+    let icon_name = if copied { "check" } else { "copy" };
+    let icon_color = if copied { p.c(&p.success) } else { p.c(&p.text_muted) };
+    let hover_bg = p.c(&p.bg_hover);
+    let tip = if copied { "Copied" } else { tip_idle };
+    let key_click = btn_id.clone();
+    let mut btn = div()
+        .id(SharedString::from(btn_id))
+        .debug_selector(move || dbg_id.clone())
+        .h(px(20.))
+        .flex_shrink_0()
+        .rounded(px(4.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(3.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip).build(w, cx))
+        .on_click(cx.listener(move |_this, _ev, _w, cx| {
+            cx.stop_propagation();
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text_to_copy.clone()));
+            CARD_COPIED_AT.with(|m| m.borrow_mut().insert(key_click.clone(), std::time::Instant::now()));
+            let task_key = key_click.clone();
+            cx.spawn(async move |weak, async_cx| {
+                async_cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_millis(1550))
+                    .await;
+                let _ = weak.update(async_cx, |_app, cx| {
+                    CARD_COPIED_AT.with(|m| m.borrow_mut().remove(&task_key));
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+        }))
+        .child(icon(icon_name, 11.5, icon_color));
+    if copied {
+        btn = btn
+            .px(px(6.))
+            .bg(p.c(&p.success).alpha(0.12))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(icon_color)
+                    .child("Copied"),
+            );
+    } else {
+        btn = btn.w(px(22.));
+    }
+    btn
 }
 
 fn extract_bash_from_pos(s: &str, open_paren: usize) -> Option<String> {
@@ -1247,6 +1323,7 @@ pub(crate) fn code_cell_card_ref(
 
     let primary_for_bar = primary_action.clone();
 
+    let toolbar_hover = p.c(&p.bg_hover);
     let mut toolbar = div()
         .id(SharedString::from(format!("code-bar-{}", card_key)))
         .debug_selector({
@@ -1261,6 +1338,7 @@ pub(crate) fn code_cell_card_ref(
         .items_center()
         .gap(px(8.))
         .cursor_pointer()
+        .hover(move |s| s.bg(toolbar_hover))
         .when(code_open || output_open, |b| b.border_b_1().border_color(p.c(&p.border_subtle)))
         .on_click(cx.listener(move |_this, _, _, cx| {
             primary_for_bar(_this, cx);
@@ -1279,9 +1357,9 @@ pub(crate) fn code_cell_card_ref(
                 .gap(px(6.))
                 .cursor_pointer()
                 .on_click(cx.listener(move |_this, _, _, cx| {
-                    let cur = resolve_code_cell_open(&code_chevron_key, code_default, false);
+                    let cur = resolve_code_cell_open(&code_chevron_key, code_default, c_expanded_prop);
                     let next = !cur.code_open;
-                    set_code_cell_code_open(&code_chevron_key, code_default, next, true);
+                    set_code_cell_code_open(&code_chevron_key, code_default, next, next);
                     if !next && !code_default {
                         // In collapsed-default mode keep the pair consistent when collapsing via chevron.
                         set_code_cell_output_open(&code_chevron_key, code_default, false);
@@ -1326,9 +1404,11 @@ pub(crate) fn code_cell_card_ref(
     if !output_brief.is_empty() {
         meta = meta.child(
             div()
+                .min_w_0()
                 .max_w(px(220.))
                 .overflow_hidden()
                 .whitespace_nowrap()
+                .text_ellipsis()
                 .text_color(if c.status == "error" { p.c(&p.diff_del_text) } else { p.c(&p.text_muted) })
                 .child(format!("\u{2193} {}", output_brief)),
         );
@@ -1348,6 +1428,16 @@ pub(crate) fn code_cell_card_ref(
                 .text_color(p.c(&p.text_faint))
                 .child(c.duration.to_string()),
         );
+    }
+    if has_code {
+        meta = meta.child(render_card_copy_button(
+            format!("code-copy-{}", card_key),
+            format!("code-copy-debug-{}", card_key),
+            c.code.to_string(),
+            "Copy code",
+            p,
+            cx,
+        ));
     }
     toolbar = toolbar.child(meta);
 
@@ -1514,6 +1604,48 @@ pub(crate) fn code_cell_card_ref(
         let has_stdout = !stdout_ref.trim().is_empty();
         let has_result = !c.result.trim().is_empty();
         let has_stderr = !c.stderr.trim().is_empty();
+
+        if has_stdout || has_result || has_stderr {
+            let mut combined_out = String::new();
+            for part in [stdout_ref, c.result, c.stderr] {
+                if !part.trim().is_empty() {
+                    if !combined_out.is_empty() {
+                        combined_out.push('\n');
+                    }
+                    combined_out.push_str(part);
+                }
+            }
+            let out_label = if crate::i18n::locale().starts_with("zh") {
+                "输出"
+            } else {
+                "Output"
+            };
+            out_col = out_col.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.c(&p.text_faint))
+                            .child(out_label),
+                    )
+                    .child(render_card_copy_button(
+                        format!("code-copy-output-{}", card_key),
+                        format!("code-copy-output-debug-{}", card_key),
+                        combined_out,
+                        "Copy output",
+                        p,
+                        cx,
+                    )),
+            );
+        }
 
         if has_stdout {
             let a_stdout = crate::components::markdown::chat_history_cache::analyze_stdout_cached(stdout_ref);
@@ -1790,7 +1922,7 @@ pub(crate) fn code_cell_card_ref(
             .text_size(px(10.5))
             .text_color(p.c(&p.text_muted))
             .on_click(cx.listener(move |_this, _, _, cx| {
-                let cur = resolve_code_cell_open(&toggle_key_r, code_default, false);
+                let cur = resolve_code_cell_open(&toggle_key_r, code_default, c_expanded_prop);
                 if !code_default && !cur.code_open {
                     set_code_cell_code_open(&toggle_key_r, code_default, true, true);
                     set_code_cell_output_open(&toggle_key_r, code_default, true);
@@ -1813,9 +1945,9 @@ pub(crate) fn code_cell_card_ref(
                     .gap(px(6.))
                     .cursor_pointer()
                     .on_click(cx.listener(move |_this, _, _, cx| {
-                        let cur = resolve_code_cell_open(&code_chev_key_r, code_default, false);
+                        let cur = resolve_code_cell_open(&code_chev_key_r, code_default, c_expanded_prop);
                         let next = !cur.code_open;
-                        set_code_cell_code_open(&code_chev_key_r, code_default, next, true);
+                        set_code_cell_code_open(&code_chev_key_r, code_default, next, next);
                         cx.stop_propagation();
                         cx.notify();
                     }))
@@ -1880,12 +2012,19 @@ pub(crate) fn code_cell_card_ref(
         }
 
         if !preview_text.is_empty() {
+            let out_prefix = if crate::i18n::locale().starts_with("zh") {
+                "| 输出:"
+            } else {
+                "| Output:"
+            };
             receipt = receipt.child(
                 div()
-                    .flex_shrink_0()
+                    .flex_shrink(1.0)
+                    .min_w_0()
                     .max_w(px(260.))
                     .overflow_hidden()
                     .whitespace_nowrap()
+                    .text_ellipsis()
                     .font_family(MONO_FONT)
                     .text_size(px(10.))
                     .text_color(if c.status == "error" {
@@ -1893,7 +2032,7 @@ pub(crate) fn code_cell_card_ref(
                     } else {
                         p.c(&p.text_muted)
                     })
-                    .child(format!("| 输出: {}", preview_text)),
+                    .child(format!("{} {}", out_prefix, preview_text)),
             );
         }
 
@@ -2321,12 +2460,20 @@ fn inline_interactive_code_line(
     }
 }
 
-/// File diff card with 26px header and `+`/`-` gutter lines.
+/// File diff card with 26px header, Copy button, and horizontally scrollable `+`/`-` gutter lines.
 pub fn diff_card(p: &ThemePalette, c: &DiffProps) -> impl IntoElement {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in c.file.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^= (c.lines.len() as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    let diff_copy_key = format!("diff-copy-{:016x}", hash);
+    let diff_scroll_id = format!("diff-scroll-{:016x}", hash);
+
+    let mut diff_text = String::new();
     let mut code_col = div()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
+        .min_w_full()
         .font_family(MONO_FONT)
         .text_size(px(11.))
         .line_height(px(18.))
@@ -2340,6 +2487,11 @@ pub fn diff_card(p: &ThemePalette, c: &DiffProps) -> impl IntoElement {
             '-' => '-',
             _ => ' ',
         };
+        if !diff_text.is_empty() {
+            diff_text.push('\n');
+        }
+        diff_text.push(mark_ch);
+        diff_text.push_str(content);
 
         let (row_bg, mark_col) = match mark_ch {
             '+' => (
@@ -2355,9 +2507,7 @@ pub fn diff_card(p: &ThemePalette, c: &DiffProps) -> impl IntoElement {
 
         let row_div = div()
             .w_full()
-            .h(px(18.))
-            .min_w_0()
-            .overflow_hidden();
+            .h(px(18.));
 
         let row_div = match row_bg {
             Some(c) => row_div.bg(c),
@@ -2383,10 +2533,8 @@ pub fn diff_card(p: &ThemePalette, c: &DiffProps) -> impl IntoElement {
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
-                        .w_full()
+                        .pr(px(12.))
                         .whitespace_nowrap()
-                        .overflow_hidden()
                         .text_color(p.c(&p.text_primary))
                         .child(if content.is_empty() {
                             " ".to_string()
@@ -2397,12 +2545,72 @@ pub fn diff_card(p: &ThemePalette, c: &DiffProps) -> impl IntoElement {
         );
     }
 
+    let copied = card_recently_copied(&diff_copy_key);
+    let copy_icon_name = if copied { "check" } else { "copy" };
+    let copy_icon_col = if copied { p.c(&p.success) } else { p.c(&p.text_muted) };
+    let copy_hover = p.c(&p.bg_hover);
+    let copy_tip = if copied { "Copied" } else { "Copy diff" };
+    let copy_key_click = diff_copy_key.clone();
+    let mut copy_btn = div()
+        .id(SharedString::from(diff_copy_key))
+        .h(px(20.))
+        .flex_shrink_0()
+        .rounded(px(4.))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(3.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(copy_hover))
+        .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(copy_tip).build(w, cx))
+        .on_click(move |_ev, _w, cx: &mut App| {
+            cx.stop_propagation();
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(diff_text.clone()));
+            CARD_COPIED_AT.with(|m| m.borrow_mut().insert(copy_key_click.clone(), std::time::Instant::now()));
+            let task_key = copy_key_click.clone();
+            cx.spawn(async move |async_cx: &mut gpui_kit::AsyncApp| {
+                async_cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_millis(1550))
+                    .await;
+                async_cx.update(|app_cx: &mut App| {
+                    CARD_COPIED_AT.with(|m| m.borrow_mut().remove(&task_key));
+                    app_cx.refresh_windows();
+                });
+            })
+            .detach();
+            cx.refresh_windows();
+        })
+        .child(icon(copy_icon_name, 11.5, copy_icon_col));
+    if copied {
+        copy_btn = copy_btn
+            .px(px(6.))
+            .bg(p.c(&p.success).alpha(0.12))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(copy_icon_col)
+                    .child("Copied"),
+            );
+    } else {
+        copy_btn = copy_btn.w(px(22.));
+    }
+
+    let scroll_wrap = div()
+        .id(SharedString::from(diff_scroll_id))
+        .w_full()
+        .min_w_0()
+        .overflow_x_scroll()
+        .child(code_col);
+
     div()
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .rounded(px(5.))
-        .bg(p.c(&p.bg_card))
+        .rounded(px(6.))
+        .bg(p.card_bg())
         .border_1()
         .border_color(p.c(&p.border_subtle))
         .flex()
@@ -2428,6 +2636,7 @@ pub fn diff_card(p: &ThemePalette, c: &DiffProps) -> impl IntoElement {
                         .text_size(px(11.))
                         .line_height(px(15.))
                         .text_color(p.c(&p.text_secondary))
+                        .whitespace_nowrap()
                         .truncate()
                         .child(c.file.clone()),
                 )
@@ -2449,10 +2658,11 @@ pub fn diff_card(p: &ThemePalette, c: &DiffProps) -> impl IntoElement {
                             div()
                                 .text_color(p.c(&p.diff_del_text))
                                 .child(format!("-{}", c.dels)),
-                        ),
+                        )
+                        .child(copy_btn),
                 ),
         )
-        .child(code_col)
+        .child(scroll_wrap)
 }
 
 

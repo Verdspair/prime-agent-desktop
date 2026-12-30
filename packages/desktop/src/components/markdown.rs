@@ -1122,10 +1122,11 @@ fn render_table(table: &mdast::Table, ctx: &RenderCtx<'_>, _cx: &mut Context<Pri
     }
     let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
 
-    // Compute proportional column weights from plain text lengths so numeric
-    // columns stay compact and prose columns get more room, aligned across rows.
+    // Compute proportional column weights and readable minimum widths from cell text lengths
+    // so narrow tables fill 100% width while wide tables scroll horizontally instead of crushing.
     let mut weights = vec![4.0f32; cols];
-    for (c, w) in weights.iter_mut().enumerate() {
+    let mut col_min_w = vec![72.0f32; cols];
+    for c in 0..cols {
         let mut max_len = 4usize;
         for r in &rows {
             if let Some(cell) = r.get(c) {
@@ -1134,7 +1135,8 @@ fn render_table(table: &mdast::Table, ctx: &RenderCtx<'_>, _cx: &mut Context<Pri
                 max_len = max_len.max(len);
             }
         }
-        *w = max_len as f32;
+        weights[c] = max_len as f32;
+        col_min_w[c] = (max_len as f32 * 6.8 + 24.0).clamp(72.0, 180.0);
     }
     let sum_w: f32 = weights.iter().sum::<f32>().max(1.0);
     for w in &mut weights {
@@ -1142,9 +1144,8 @@ fn render_table(table: &mdast::Table, ctx: &RenderCtx<'_>, _cx: &mut Context<Pri
     }
 
     let mut table_col = div()
-        .w_full()
-        .min_w_0()
-        .rounded(px(5.))
+        .min_w_full()
+        .rounded(px(6.))
         .border_1()
         .border_color(p.c(&p.border_subtle))
         .overflow_hidden()
@@ -1156,7 +1157,7 @@ fn render_table(table: &mdast::Table, ctx: &RenderCtx<'_>, _cx: &mut Context<Pri
     for (ri, row) in rows.iter().enumerate() {
         let is_header = ri == 0;
 
-        let mut row_div = div().w_full().min_w_0().flex().flex_row();
+        let mut row_div = div().w_full().flex().flex_row();
         if is_header {
             row_div = row_div.bg(p.c(&p.bg_card));
             if nrows > 1 {
@@ -1176,7 +1177,7 @@ fn render_table(table: &mdast::Table, ctx: &RenderCtx<'_>, _cx: &mut Context<Pri
             let cell_children = row.get(c).cloned().unwrap_or_default();
             let inline = build_inline(&cell_children, &InlineStyle::default(), ctx);
             let mut cell_div = div()
-                .min_w_0()
+                .min_w(px(col_min_w[c]))
                 .px(px(10.))
                 .py(px(6.))
                 .flex()
@@ -1184,7 +1185,10 @@ fn render_table(table: &mdast::Table, ctx: &RenderCtx<'_>, _cx: &mut Context<Pri
                 .text_size(px(ctx.body_size - 0.5))
                 .line_height(px(ctx.line_height - 2.))
                 .text_align(ta);
-            cell_div = cell_div.flex_grow(weights[c].max(0.05)).flex_shrink(1.0).flex_basis(px(0.));
+            cell_div = cell_div
+                .flex_grow(weights[c].max(0.05))
+                .flex_shrink(1.0)
+                .flex_basis(px(col_min_w[c]));
             if is_header {
                 cell_div = cell_div
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1866,7 +1870,9 @@ fn build_styled_or_interactive(inline: &InlineBuffer, ctx: &RenderCtx<'_>) -> An
             let key_ctx = block_key.clone();
             let text_ctx = inline.text.clone();
             move |ev: &gpui_kit::MouseDownEvent, _w, cx| {
-                if crate::components::path_pills::path_pill_context_menu_is_open() {
+                if crate::components::path_pills::path_pill_context_menu_is_open()
+                    || link_pills::link_pill_context_menu_is_open()
+                {
                     return;
                 }
                 crate::components::chat_interaction::open_context_menu_for_block(&key_ctx, &key_ctx, &text_ctx, f32::from(ev.position.x), f32::from(ev.position.y), 0, None);
@@ -1961,14 +1967,15 @@ fn code_block_card(
     let hover_bg = p.c(&p.bg_hover);
     let tip_text = if recently_copied { "Copied" } else { "Copy code" };
 
-    let copy_btn = div()
+    let mut copy_btn = div()
         .id(SharedString::from(copy_id.clone()))
-        .w(px(24.))
         .h(px(22.))
         .rounded(px(4.))
         .flex()
+        .flex_row()
         .items_center()
         .justify_center()
+        .gap(px(4.))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -2000,6 +2007,20 @@ fn code_block_card(
             cx.notify();
         }))
         .child(icon(icon_name, 12.5, icon_color));
+    if recently_copied {
+        copy_btn = copy_btn
+            .px(px(6.))
+            .bg(p.c(&p.success).alpha(0.12))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(icon_color)
+                    .child("Copied"),
+            );
+    } else {
+        copy_btn = copy_btn.w(px(24.));
+    }
 
     let header = div()
         .w_full()

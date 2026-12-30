@@ -425,7 +425,7 @@
         "description": "Show changelog entries"
       },
       "clear": {
-        "description": "clear"
+        "description": "Clear current conversation view"
       },
       "clone": {
         "description": "Duplicate the current session at the current position"
@@ -452,7 +452,7 @@
         "description": "Create a new fork from a previous user message"
       },
       "fullscreen": {
-        "description": "Toggle fullscreen (alternate screen) rendering with scrollable transcript"
+        "description": "Toggle fullscreen view with scrollable transcript"
       },
       "goal": {
         "description": "Set or view a persistent goal; supports pause, resume, and clear"
@@ -494,7 +494,7 @@
         "description": "Start a new session, optionally named and/or with an initial prompt"
       },
       "nightly": {
-        "description": "nightly"
+        "description": "Toggle nightly release update channel"
       },
       "plugins": {
         "description": "Browse and connect external services"
@@ -503,7 +503,7 @@
         "description": "Run Python directly in the persistent kernel (no model call)"
       },
       "quit": {
-        "description": "quit"
+        "description": "Quit Prime Agent"
       },
       "refine": {
         "description": "Refine continual harness prompt notes, skills, subagents, and memory"
@@ -512,16 +512,16 @@
         "description": "Reload keybindings, extensions, skills, prompts, and themes"
       },
       "rename": {
-        "description": "rename"
+        "description": "Rename current session"
       },
       "resume": {
         "description": "Open the agents view, or resume a session by id or path"
       },
       "rlm-max-depth": {
-        "description": "Set/view the per-chat persistent RLM max depth immediately; never interrupts or queues the"
+        "description": "Set or view the per-chat persistent RLM max depth immediately without interrupting the current run"
       },
       "scoped-models": {
-        "description": "Enable/disable models for Alt+M cycling"
+        "description": "Enable or disable models available in the model switcher"
       },
       "session": {
         "description": "Show session info"
@@ -533,7 +533,7 @@
         "description": "Share session as a secret GitHub gist"
       },
       "side": {
-        "description": "side"
+        "description": "Open a side conversation beside the current session"
       },
       "speed": {
         "description": "Toggle footer readout of model output tok/sec (latest response and session average)"
@@ -542,7 +542,7 @@
         "description": "Show the exact system prompt sent to the model"
       },
       "thinking": {
-        "description": "thinking"
+        "description": "Choose thinking effort level"
       },
       "tier": {
         "description": "Show or set the service tier"
@@ -554,10 +554,10 @@
         "description": "Navigate session tree (switch branches)"
       },
       "update": {
-        "description": "update"
+        "description": "Update Prime Agent or extensions"
       },
       "usage": {
-        "description": "usage"
+        "description": "View current session resource usage"
       }
     }
   },
@@ -617,10 +617,10 @@
     "message_of": "Message %{index} of %{total}"
   },
   "workspace": {
-    "clone_hint": "`git clone` runs off the UI thread, then opens the cloned repository.",
+    "clone_hint": "git clone runs off the UI thread, then opens the cloned repository.",
     "close_tip": "Close (Esc)",
     "current_cwd": "Current cwd",
-    "new_folder_hint": "Creates `parent/name` recursively on disk and opens it as a workspace.",
+    "new_folder_hint": "Creates parent/name recursively on disk and opens it as a workspace.",
     "new_here": "New session here",
     "no_recent": "No recent project folders yet",
     "open_folder": "Open folder...",

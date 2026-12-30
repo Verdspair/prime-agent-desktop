@@ -142,10 +142,10 @@ impl<'de> Deserialize<'de> for PaneKeybindings {
         let raw = RawKb::deserialize(deserializer)?;
         let keep = |s: String| -> String {
             match s.as_str() {
-                "Ctrl+," | "Ctrl+Shift+T" | "Alt+1" | "Alt+2" | "Alt+3" | "Alt+/" | "Alt+D" | "Alt+Shift+D" | "Ctrl+Shift+W" => {
+                "Ctrl+," | "Ctrl+Shift+T" | "Alt+1" | "Alt+2" | "Alt+3" | "Alt+/" | "Alt+D" | "Alt+Shift+D" | "Ctrl+D" | "Ctrl+Shift+D" | "Ctrl+Shift+W" => {
                     crate::platform::fmt_shortcut(&s)
                 }
-                "Cmd+," | "Cmd+Shift+T" | "Option+1" | "Option+2" | "Option+3" | "Option+/" | "Option+D" | "Option+Shift+D" | "Cmd+Shift+W" => s,
+                "Cmd+," | "Cmd+Shift+T" | "Option+1" | "Option+2" | "Option+3" | "Option+/" | "Option+D" | "Option+Shift+D" | "Cmd+D" | "Cmd+Shift+D" | "Cmd+Shift+W" => s,
                 _ => String::new(),
             }
         };
@@ -510,6 +510,16 @@ fn render_conversation_header(
     if matches!(props.pane_type, PaneType::Conversation) {
         let split_right_leaf_id = props.leaf_id.clone();
         let split_down_leaf_id = props.leaf_id.clone();
+        let split_right_tip = if kb.split_right.is_empty() {
+            "Split right".to_string()
+        } else {
+            format!("Split right ({})", kb.split_right)
+        };
+        let split_down_tip = if kb.split_down.is_empty() {
+            "Split down".to_string()
+        } else {
+            format!("Split down ({})", kb.split_down)
+        };
         actions = actions
             .child(action_btn(
                 format!("pane-split-right-{}", props.leaf_id),
@@ -518,7 +528,7 @@ fn render_conversation_header(
                 p.c(&p.bg_elevated),
                 v.icon_button_size_px,
                 v.icon_size_px,
-                "Split right".to_string(),
+                split_right_tip,
                 cx,
                 move |this, cx| { this.split_leaf_local(&split_right_leaf_id, true, cx); },
             ))
@@ -529,7 +539,7 @@ fn render_conversation_header(
                 p.c(&p.bg_elevated),
                 v.icon_button_size_px,
                 v.icon_size_px,
-                "Split down".to_string(),
+                split_down_tip,
                 cx,
                 move |this, cx| { this.split_leaf_local(&split_down_leaf_id, false, cx); },
             ));
@@ -1113,6 +1123,7 @@ mod tests {
         assert!(d.keybindings.zoom_toggle.is_empty());
         assert_eq!(d.keybindings.split_right, crate::platform::fmt_shortcut("Alt+D"));
         assert_eq!(d.keybindings.split_down, crate::platform::fmt_shortcut("Alt+Shift+D"));
+        assert_eq!(d.keybindings.close_pane, crate::platform::fmt_shortcut("Ctrl+Shift+W"));
     }
 
     #[test]

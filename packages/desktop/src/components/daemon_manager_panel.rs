@@ -8,7 +8,8 @@
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::Sizable;
 use gpui_kit::{
-    div, prelude::*, px, AppContext, Context, Entity, FontWeight, SharedString,
+    div, prelude::*, px, App, AppContext, Context, Entity, FontWeight, KeyDownEvent, SharedString,
+    Window,
 };
 
 use crate::icons::icon;
@@ -24,11 +25,53 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
     static ALIAS_EDITING_SOCKET: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    static ALIAS_FOCUS_PENDING: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Cancel an active inline daemon alias edit. Returns `true` if one was active and cleared.
+pub fn cancel_daemon_alias_edit() -> bool {
+    ALIAS_FOCUS_PENDING.with(|f| *f.borrow_mut() = None);
+    ALIAS_EDITING_SOCKET.with(|s| s.borrow_mut().take().is_some())
 }
 
 pub fn reset_daemon_panel_state_for_test() {
     ALIAS_INPUTS.with(|m| m.borrow_mut().clear());
     ALIAS_EDITING_SOCKET.with(|s| *s.borrow_mut() = None);
+    ALIAS_FOCUS_PENDING.with(|f| *f.borrow_mut() = None);
+}
+
+#[derive(gpui_kit::IntoElement)]
+struct AliasInputHost {
+    socket: String,
+    ent: Entity<InputState>,
+}
+
+impl RenderOnce for AliasInputHost {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        crate::i18n_gpui::sync_input_placeholder(
+            &self.ent,
+            "settings.daemons.alias_placeholder",
+            window,
+            cx,
+        );
+        let should_focus = ALIAS_FOCUS_PENDING.with(|f| {
+            let mut guard = f.borrow_mut();
+            if guard.as_deref() == Some(self.socket.as_str()) {
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        });
+        if should_focus {
+            self.ent.update(cx, |st, c| {
+                st.focus(window, c);
+                st.select_all(window, c);
+            });
+        }
+        Input::new(&self.ent).small().w_full().appearance(true).bordered(true)
+    }
 }
 
 pub fn render_daemon_manager_panel(
@@ -123,7 +166,7 @@ pub fn render_daemon_manager_panel(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(settings_real::section_title("Multi-daemon connections", c))
+                .child(settings_real::section_title(crate::i18n::tr("settings.real.multi_daemon"), c))
                 .child(
                     div()
                         .id("daemon-manager-refresh")
@@ -207,7 +250,7 @@ fn render_daemon_row(
     } else if is_connected {
         "Connected"
     } else {
-        "Connect"
+        crate::i18n::tr("settings.daemons.connect_btn")
     };
     let connect_bg = if is_connected { c.accent_soft } else { c.bg_base };
     let connect_border = if connect_disabled { c.border_subtle } else { c.accent };
@@ -316,14 +359,31 @@ fn render_daemon_row(
                                 .text_color(c.text_secondary)
                                 .on_click(cx.listener({
                                     let socket_c = socket_c.clone();
-                                    move |_this, _, _window, cx| {
+                                    let alias_input_c = alias_input.clone();
+                                    move |_this, _, window, cx| {
                                         let currently = ALIAS_EDITING_SOCKET.with(|s| s.borrow().clone());
                                         let next = if currently.as_deref() == Some(socket_c.as_str()) {
                                             None
                                         } else {
                                             Some(socket_c.clone())
                                         };
-                                        ALIAS_EDITING_SOCKET.with(|s| *s.borrow_mut() = next);
+                                        ALIAS_EDITING_SOCKET.with(|s| *s.borrow_mut() = next.clone());
+                                        if let Some(ref sock) = next {
+                                            if let Some(ent) = ALIAS_INPUTS
+                                                .with(|m| m.borrow().get(sock).cloned())
+                                                .or_else(|| alias_input_c.clone())
+                                            {
+                                                ent.update(cx, |st, c| {
+                                                    st.focus(window, c);
+                                                    st.select_all(window, c);
+                                                });
+                                                ALIAS_FOCUS_PENDING.with(|f| *f.borrow_mut() = None);
+                                            } else {
+                                                ALIAS_FOCUS_PENDING.with(|f| *f.borrow_mut() = Some(sock.clone()));
+                                            }
+                                        } else {
+                                            ALIAS_FOCUS_PENDING.with(|f| *f.borrow_mut() = None);
+                                        }
                                         cx.notify();
                                     }
                                 }))
@@ -368,16 +428,34 @@ fn render_daemon_row(
             |r| {
                 let socket_save = d.socket_path.clone();
                 let ent_save = alias_input.clone();
+                let socket_host = d.socket_path.clone();
                 r.child(
                     div()
                         .w_full()
                         .flex()
                         .flex_row()
                         .gap_1p5()
+                        .capture_action(cx.listener(
+                            |_this, _: &gpui_kit::component::input::Escape, _w, cx| {
+                                if cancel_daemon_alias_edit() {
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                        .capture_key_down(cx.listener(|_this, ev: &KeyDownEvent, _w, cx| {
+                            if ev.keystroke.key.as_str() == "escape" && cancel_daemon_alias_edit() {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
                         .child({
                             let mut d = div().flex_1().min_w_0();
                             if let Some(ent) = &alias_input {
-                                d = d.child(Input::new(ent).small().w_full().appearance(true).bordered(true));
+                                d = d.child(AliasInputHost {
+                                    socket: socket_host,
+                                    ent: ent.clone(),
+                                });
                             }
                             d
                         })
@@ -400,9 +478,10 @@ fn render_daemon_row(
                                     let val = ent_save.as_ref().map(|e| e.read(cx).value().to_string().trim().to_string()).unwrap_or_default();
                                     set_daemon_alias(&socket_save, &val);
                                     ALIAS_EDITING_SOCKET.with(|s| *s.borrow_mut() = None);
+                                    ALIAS_FOCUS_PENDING.with(|f| *f.borrow_mut() = None);
                                     cx.notify();
                                 }))
-                                .child("Save"),
+                                .child(crate::i18n::tr("common.save")),
                         ),
                 )
             },
@@ -415,7 +494,7 @@ fn render_daemon_row(
                 .debug_selector(|| format!("daemon-error-{}", idx))
                 .text_size(px(10.5))
                 .text_color(c.error)
-                .child(format!("Connect error: {}", err)),
+                .child(crate::i18n::tr_fmt("settings.daemons.connect_error", &[("error", err.as_str())])),
         );
     }
     row
@@ -435,20 +514,38 @@ fn ensure_alias_input(socket: &str, initial: &str, cx: &mut Context<PrimeAgentAp
             let sock_c = socket_owned.clone();
             let init_c = init_owned.clone();
             let res = h.update(app_cx, |_r, window, app_cx| {
-                let ent = app_cx.new(|cx| InputState::new(window, cx).placeholder("Alias label...").default_value(init_c));
+                let ent = app_cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(crate::i18n::tr("settings.daemons.alias_placeholder"))
+                        .default_value(init_c)
+                });
                 window
                     .subscribe(&ent, app_cx, move |emitter, ev: &InputEvent, _w, app_cx| {
                         if matches!(ev, InputEvent::PressEnter { .. }) {
                             let val = emitter.read(app_cx).value().to_string().trim().to_string();
                             set_daemon_alias(&sock_c, &val);
                             ALIAS_EDITING_SOCKET.with(|s| *s.borrow_mut() = None);
+                            ALIAS_FOCUS_PENDING.with(|f| *f.borrow_mut() = None);
                             app_cx.refresh_windows();
                         }
                     })
                     .detach();
+                let should_focus = ALIAS_EDITING_SOCKET
+                    .with(|s| s.borrow().as_deref() == Some(socket_owned.as_str()))
+                    || ALIAS_FOCUS_PENDING
+                        .with(|f| f.borrow().as_deref() == Some(socket_owned.as_str()));
+                if should_focus {
+                    ent.update(app_cx, |st, c| {
+                        st.focus(window, c);
+                        st.select_all(window, c);
+                    });
+                    ALIAS_FOCUS_PENDING.with(|f| *f.borrow_mut() = None);
+                }
                 ALIAS_INPUTS.with(|m| m.borrow_mut().insert(socket_owned.clone(), ent));
+                window.refresh();
             });
             if res.is_ok() {
+                app_cx.refresh_windows();
                 break;
             }
         }

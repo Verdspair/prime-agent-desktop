@@ -44,6 +44,19 @@ fn collect_conversation_leaves(node: &TileNode, out: &mut Vec<String>) {
     }
 }
 
+fn any_modal_overlay_open(app: &PrimeAgentApp) -> bool {
+    app.settings_open
+        || app.heartbeat_panel_open
+        || crate::components::command_palette::command_palette_is_open()
+        || crate::components::workspace_picker::is_workspace_picker_open()
+        || crate::components::session_tree_view::session_tree_view_is_open()
+        || crate::components::session_tree_view::session_fork_view_is_open()
+        || crate::components::rename_modal::rename_modal_is_open()
+        || crate::components::session_manager_modal::is_session_manager_open()
+        || crate::components::background_tasks_panel::is_background_tasks_panel_open()
+        || crate::components::image_view::OPEN_IMAGE_MODAL.with(|m| m.borrow().is_some())
+}
+
 /// Ensure Ctrl+F opens chat search even when a Textarea or Input is focused (keybindings otherwise
 /// convert Ctrl+F into an Input-context action before root `on_key_down` can run).
 pub fn ensure_chat_search_hotkeys(cx: &mut App) {
@@ -83,9 +96,16 @@ pub fn ensure_chat_search_hotkeys(cx: &mut App) {
         // Sidebar search uses Cmd/Ctrl+Shift+F so plain Cmd/Ctrl+F is dedicated to chat search.
         if ks.modifiers.secondary(cx) && ks.modifiers.shift && !ks.modifiers.alt && ks.key.as_str() == "f" {
             if let Some(main_weak) = crate::MAIN_APP.with(|m| m.borrow().clone()) {
-                if main_weak.update(cx, |app, app_cx| {
-                    crate::components::sidebar::open_and_focus_search(app, window, app_cx);
-                }).is_ok() {
+                let opened = main_weak
+                    .update(cx, |app, app_cx| {
+                        if any_modal_overlay_open(app) {
+                            return false;
+                        }
+                        crate::components::sidebar::open_and_focus_search(app, window, app_cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if opened {
                     window.refresh();
                     cx.stop_propagation();
                 }
@@ -96,7 +116,7 @@ pub fn ensure_chat_search_hotkeys(cx: &mut App) {
             let Some(main_weak) = crate::MAIN_APP.with(|m| m.borrow().clone()) else { return; };
             let leaf_opt: Option<String> = main_weak
                 .update(cx, |app, _| {
-                    if app.settings_open {
+                    if any_modal_overlay_open(app) {
                         return None;
                     }
                     if let Some(zid) = &app.zoomed_leaf {
@@ -137,6 +157,7 @@ pub fn open_chat_search_in_window(leaf_id: &str, window: &mut Window, cx: &mut A
                 s.set_value(q.clone(), window, cx_in);
             }
             s.focus(window, cx_in);
+            s.select_all(window, cx_in);
         });
     }
     CS_UI.with(|u| {
@@ -153,7 +174,7 @@ fn ensure_cs_input_in_app(window: &mut Window, cx: &mut App) -> Option<Entity<In
     if let Some(e) = CS_UI.with(|u| u.borrow().input.clone()) {
         return Some(e);
     }
-    let ent = cx.new(|cx| InputState::new(window, cx).placeholder("Search in conversation..."));
+    let ent = cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("search.placeholder")));
     cx.subscribe(&ent, |emitter, ev: &InputEvent, cx| {
         if matches!(ev, InputEvent::Change) {
             let q = emitter.read(cx).value().to_string();
@@ -217,6 +238,7 @@ pub fn open_chat_search(leaf_id: &str, cx: &mut Context<PrimeAgentApp>) {
                         s.set_value(q_c.clone(), window, cx_in);
                     }
                     s.focus(window, cx_in);
+                    s.select_all(window, cx_in);
                 });
             }).is_ok() {
                 break;
@@ -339,7 +361,7 @@ fn ensure_cs_input(cx: &mut Context<PrimeAgentApp>) -> Option<Entity<InputState>
     if let Some(e) = CS_UI.with(|u| u.borrow().input.clone()) { return Some(e); }
     let mut created = None;
     for h in cx.windows() {
-        let res = h.update(cx, |_v, window, app_cx| app_cx.new(|cx| InputState::new(window, cx).placeholder("Search in conversation...")));
+        let res = h.update(cx, |_v, window, app_cx| app_cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("search.placeholder"))));
         if let Ok(ent) = res { created = Some(ent); break; }
     }
     if let Some(ref ent) = created {
@@ -375,6 +397,7 @@ struct ChatSearchInputHost;
 impl gpui_kit::RenderOnce for ChatSearchInputHost {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         if let Some(ent) = ensure_cs_input_in_app(window, cx) {
+            crate::i18n_gpui::sync_input_placeholder(&ent, "search.placeholder", window, cx);
             div().w_full().min_w_0().child(Input::new(&ent).appearance(false).bordered(false).small().w_full())
         } else {
             div()
@@ -795,21 +818,21 @@ pub fn render_chat_search_bar(
         .child(
             div().id(SharedString::from(format!("cs-prev-{}", leaf_id))).cursor_pointer().px_1p5().py(px(2.)).rounded(px(4.))
                 .hover(move |s| s.bg(p.c(&p.bg_hover)))
-                .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Previous match (Shift+Enter)").build(w, cx))
+                .tooltip(crate::i18n_gpui::tr_tooltip("search.prev_tip"))
                 .on_click(cx.listener(move |_this, _, _, cx| { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { cx.stop_propagation(); step_match_for_leaf(&lid_prev, -1, cx); })); }))
                 .child(icon("chevron-left", 11., p.c(&p.text_secondary)))
         )
         .child(
             div().id(SharedString::from(format!("cs-next-{}", leaf_id))).cursor_pointer().px_1p5().py(px(2.)).rounded(px(4.))
                 .hover(move |s| s.bg(p.c(&p.bg_hover)))
-                .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Next match (Enter)").build(w, cx))
+                .tooltip(crate::i18n_gpui::tr_tooltip("search.next_tip"))
                 .on_click(cx.listener(move |_this, _, _, cx| { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { cx.stop_propagation(); step_match_for_leaf(&lid_next, 1, cx); })); }))
                 .child(icon("chevron-right", 11., p.c(&p.text_secondary)))
         )
         .child(
             div().id(SharedString::from(format!("cs-close-{}", leaf_id))).cursor_pointer().px_1p5().py(px(2.)).rounded(px(4.))
                 .hover(move |s| s.bg(p.c(&p.bg_hover)))
-                .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Close search (Esc)").build(w, cx))
+                .tooltip(crate::i18n_gpui::tr_tooltip("search.close_tip"))
                 .on_click(cx.listener(move |_this, _, w: &mut Window, cx| { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { close_chat_search_in_window(w, cx); cx.stop_propagation(); })); }))
                 .child(icon("x", 12., p.c(&p.text_muted)))
         )

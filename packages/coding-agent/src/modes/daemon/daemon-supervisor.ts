@@ -3066,14 +3066,24 @@ export class DaemonSupervisor {
 		let cwd: string;
 		let sessionDir: string | undefined;
 		let activeSessionId: string | undefined;
-		if ("activeSessionId" in command) {
-			const match = await this.findWorkerForClient(client, command.activeSessionId);
+		const rawSessionDir = (command as { sessionDir?: unknown }).sessionDir;
+		const explicitSessionDir =
+			typeof rawSessionDir === "string" && rawSessionDir.trim().length > 0 ? rawSessionDir : undefined;
+		const requestedActiveSessionId =
+			"activeSessionId" in command &&
+			typeof command.activeSessionId === "string" &&
+			command.activeSessionId.trim().length > 0
+				? command.activeSessionId
+				: undefined;
+		if (requestedActiveSessionId) {
+			const match = await this.findWorkerForClient(client, requestedActiveSessionId);
 			cwd = match.summary.cwd;
-			sessionDir = this.defaultSessionConfig.sessionDir;
+			sessionDir = explicitSessionDir ?? this.defaultSessionConfig.sessionDir;
 			activeSessionId = match.summary.activeSessionId ?? match.summary.id;
 		} else {
-			cwd = resolve(command.cwd);
-			sessionDir = command.sessionDir;
+			const rawCwd = (command as { cwd?: unknown }).cwd;
+			cwd = typeof rawCwd === "string" && rawCwd.trim().length > 0 ? resolve(rawCwd) : process.cwd();
+			sessionDir = explicitSessionDir;
 		}
 		const callbacks = command.id
 			? {

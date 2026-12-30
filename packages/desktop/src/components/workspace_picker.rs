@@ -11,11 +11,11 @@
 
 use std::cell::{Cell, RefCell};
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Enter, Input, InputEvent, InputState, MoveDown, MoveUp};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
-    deferred, div, prelude::*, px, AnyElement, AnyView, App, Context, Entity, FontWeight, Hsla,
-    MouseButton, SharedString, Window,
+    deferred, div, prelude::*, px, relative, AnyElement, AnyView, App, Context, Entity, FontWeight,
+    Hsla, MouseButton, SharedString, Window,
 };
 
 use crate::icons::icon;
@@ -104,6 +104,7 @@ thread_local! {
     static AUTO_FOCUS_TAB: Cell<Option<usize>> = const { Cell::new(None) };
     static WS_JUST_OPENED: Cell<bool> = const { Cell::new(false) };
     static LAST_RENDERED_TAB: Cell<usize> = const { Cell::new(0) };
+    static WS_RECENT_SELECTED: Cell<Option<usize>> = const { Cell::new(None) };
 
     // Optional host-supplied saved-session cache grouped by cwd for resume rows.
     static SAVED_SESSIONS_BY_CWD: RefCell<Vec<WorkspaceSessionSummary>> = const { RefCell::new(Vec::new()) };
@@ -127,7 +128,10 @@ pub fn set_workspace_picker_open(open: bool, cx: &mut Context<PrimeAgentApp>) {
     let prev = WORKSPACE_PICKER_OPEN.with(|o| o.replace(open));
     if open && !prev {
         WS_JUST_OPENED.with(|f| f.set(true));
+        WS_RECENT_SELECTED.with(|s| s.set(None));
         AUTO_FOCUS_TAB.with(|t| t.set(Some(WORKSPACE_PICKER_TAB.with(|t| t.get()))));
+    } else if !open {
+        WS_RECENT_SELECTED.with(|s| s.set(None));
     }
     cx.notify();
 }
@@ -163,6 +167,7 @@ pub fn open_workspace_picker_on_tab(tab: usize, cx: &mut Context<PrimeAgentApp>)
     WORKSPACE_PICKER_OPEN.with(|o| o.set(true));
     AUTO_FOCUS_TAB.with(|a| a.set(Some(t)));
     WS_JUST_OPENED.with(|f| f.set(true));
+    WS_RECENT_SELECTED.with(|s| s.set(None));
     cx.notify();
 }
 
@@ -346,6 +351,9 @@ impl SubscribeInputsOnceExt for App {
                     InputEvent::Change => {
                         // Live auto-fill of clone target directory when empty.
                         if let Some(cur) = weak_ent.upgrade() {
+                            if WS_PATH_INPUT.with(|s| s.borrow().as_ref().map(|e| e.entity_id() == cur.entity_id()).unwrap_or(false)) {
+                                WS_RECENT_SELECTED.with(|sel| sel.set(None));
+                            }
                             auto_fill_clone_dir_for(&cur, cx);
                         }
                         cx.refresh_windows();
@@ -742,7 +750,7 @@ pub fn render_workspace_picker(
         .justify_center()
         .cursor_pointer()
         .hover(move |s| s.bg(bg_hover))
-        .tooltip(tip("Close (Esc)"))
+        .tooltip(crate::i18n_gpui::tr_tooltip("workspace.close_tip"))
         .on_click(cx.listener(|this, _ev, _window, cx| {
             close_workspace_picker_action(this, cx);
         }))
@@ -778,7 +786,7 @@ pub fn render_workspace_picker(
 
     // ---- Tab strip ----
     let tab_defs: [(usize, &str, &str); 3] = [
-        (0, "Open", "folder"),
+        (0, crate::i18n::tr("common.open"), "folder"),
         (1, "New folder", "plus"),
         (2, "Clone repo", "git-fork"),
     ];
@@ -820,6 +828,7 @@ pub fn render_workspace_picker(
                     WORKSPACE_PICKER_TAB.with(|t| t.set(idx));
                     LAST_RENDERED_TAB.with(|l| l.set(idx));
                     AUTO_FOCUS_TAB.with(|a| a.set(Some(idx)));
+                    WS_RECENT_SELECTED.with(|s| s.set(None));
                     cx.notify();
                 }))
                 .child(icon(ico, 13., ico_col))
@@ -833,6 +842,19 @@ pub fn render_workspace_picker(
         );
     }
 
+    let recent_clean: Vec<String> = recent_workspaces
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if let Some(sel) = WS_RECENT_SELECTED.with(|s| s.get()) {
+        if recent_clean.is_empty() {
+            WS_RECENT_SELECTED.with(|s| s.set(None));
+        } else if sel >= recent_clean.len() {
+            WS_RECENT_SELECTED.with(|s| s.set(Some(recent_clean.len() - 1)));
+        }
+    }
+
     // ---- Body content ----
     let body = match tab {
         1 => render_new_folder_tab(p, cx).into_any_element(),
@@ -840,11 +862,16 @@ pub fn render_workspace_picker(
         _ => render_open_tab(state, recent_workspaces, p, cx).into_any_element(),
     };
 
+    let recent_len_down = recent_clean.len();
+    let recent_len_up = recent_clean.len();
+    let recent_for_enter = recent_clean.clone();
+
     let modal = div()
         .id("ws-picker-modal").debug_selector(|| "ws-picker-modal".to_string())
         .occlude()
         .w(px(MODAL_WIDTH))
-        .max_w_full()
+        .max_w(relative(0.92))
+        .max_h(relative(0.88))
         .rounded(px(8.))
         .bg(bg_elevated)
         .border_1()
@@ -853,6 +880,54 @@ pub fn render_workspace_picker(
         .flex()
         .flex_col()
         .overflow_hidden()
+        .capture_action(cx.listener(move |_this, _: &MoveDown, _w, cx| {
+            if WORKSPACE_PICKER_TAB.with(|t| t.get()) == 0 && recent_len_down > 0 {
+                let next = WS_RECENT_SELECTED.with(|s| {
+                    let cur = s.get();
+                    let next = match cur {
+                        None => 0,
+                        Some(i) => (i + 1) % recent_len_down,
+                    };
+                    s.set(Some(next));
+                    next
+                });
+                let _ = next;
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }))
+        .capture_action(cx.listener(move |_this, _: &MoveUp, _w, cx| {
+            if WORKSPACE_PICKER_TAB.with(|t| t.get()) == 0 && recent_len_up > 0 {
+                WS_RECENT_SELECTED.with(|s| {
+                    let next = match s.get() {
+                        None => recent_len_up - 1,
+                        Some(i) => (i + recent_len_up - 1) % recent_len_up,
+                    };
+                    s.set(Some(next));
+                });
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }))
+        .capture_action(cx.listener(move |_this, _: &Enter, _w, cx| {
+            if WORKSPACE_PICKER_TAB.with(|t| t.get()) == 0 {
+                let typed_empty = WS_PATH_INPUT
+                    .with(|s| s.borrow().clone())
+                    .map(|e| e.read(cx).value().trim().is_empty())
+                    .unwrap_or(true);
+                if typed_empty {
+                    if let Some(sel) = WS_RECENT_SELECTED.with(|s| s.get()) {
+                        if let Some(path) = recent_for_enter.get(sel) {
+                            enqueue(WorkspaceAction::OpenFolderPath(path.clone()));
+                            WORKSPACE_PICKER_OPEN.with(|o| o.set(false));
+                            WS_RECENT_SELECTED.with(|s| s.set(None));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+        }))
         .capture_action(cx.listener(|this, _: &gpui_kit::component::input::Escape, _w, cx| {
             cx.stop_propagation();
             close_workspace_picker_action(this, cx);
@@ -862,13 +937,14 @@ pub fn render_workspace_picker(
             if ks.key.as_str() == "escape" {
                 cx.stop_propagation();
                 close_workspace_picker_action(this, cx);
-            } else if ks.modifiers.alt {
+            } else if (ks.modifiers.alt || ks.modifiers.secondary(cx)) && !ks.modifiers.shift {
                 match ks.key.as_str() {
                     "1" => {
                         cx.stop_propagation();
                         WORKSPACE_PICKER_TAB.with(|t| t.set(0));
                         LAST_RENDERED_TAB.with(|l| l.set(0));
                         AUTO_FOCUS_TAB.with(|a| a.set(Some(0)));
+                        WS_RECENT_SELECTED.with(|s| s.set(None));
                         cx.refresh_windows();
                     }
                     "2" => {
@@ -876,6 +952,7 @@ pub fn render_workspace_picker(
                         WORKSPACE_PICKER_TAB.with(|t| t.set(1));
                         LAST_RENDERED_TAB.with(|l| l.set(1));
                         AUTO_FOCUS_TAB.with(|a| a.set(Some(1)));
+                        WS_RECENT_SELECTED.with(|s| s.set(None));
                         cx.refresh_windows();
                     }
                     "3" => {
@@ -883,6 +960,7 @@ pub fn render_workspace_picker(
                         WORKSPACE_PICKER_TAB.with(|t| t.set(2));
                         LAST_RENDERED_TAB.with(|l| l.set(2));
                         AUTO_FOCUS_TAB.with(|a| a.set(Some(2)));
+                        WS_RECENT_SELECTED.with(|s| s.set(None));
                         cx.refresh_windows();
                     }
                     _ => {}
@@ -911,9 +989,8 @@ pub fn render_workspace_picker(
         div()
             .id("ws-picker-backdrop").debug_selector(|| "ws-picker-backdrop".to_string())
             .absolute()
-            .left(px(0.))
-            .top(px(0.))
-            .size_full()
+            .inset_0()
+            .p(px(16.))
             .bg(scrim_c)
             .flex()
             .items_center()
@@ -921,12 +998,14 @@ pub fn render_workspace_picker(
             .occlude()
             .on_mouse_down(MouseButton::Left, |_ev, _window, cx: &mut App| {
                 WORKSPACE_PICKER_OPEN.with(|o| o.set(false));
+                WS_RECENT_SELECTED.with(|s| s.set(None));
                 cx.stop_propagation();
                 cx.refresh_windows();
             })
             .on_scroll(|_ev, _window, cx: &mut App| cx.stop_propagation())
             .child(modal),
     )
+    .with_priority(114)
     .into_any_element()
 }
 
@@ -991,13 +1070,13 @@ fn render_open_tab(
                         .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(text_primary)
-                        .child("Open folder..."),
+                        .child(crate::i18n::tr("workspace.open_folder")),
                 )
                 .child(
                     div()
                         .text_size(px(10.5))
                         .text_color(text_muted)
-                        .child("Switch project cwd context or start a session"),
+                        .child(crate::i18n::tr("workspace.subtitle")),
                 ),
         )
         .child(icon("chevron-right", 14., text_muted));
@@ -1038,14 +1117,14 @@ fn render_open_tab(
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(text_primary)
-                        .child("Current cwd"),
+                        .child(crate::i18n::tr("workspace.current_cwd")),
                 ),
         )
         .child(
             div()
                 .text_size(px(10.))
                 .text_color(text_muted)
-                .child("New session here"),
+                .child(crate::i18n::tr("workspace.new_here")),
         );
 
     let mut outer = div()
@@ -1093,7 +1172,7 @@ fn render_open_tab(
                 .child(icon_text_button(
                     "ws-direct-open-btn",
                     "chevron-right",
-                    "Open",
+                    crate::i18n::tr("common.open"),
                     p.c(&p.text_primary),
                     p.c(&p.bg_input),
                     bg_hover,
@@ -1124,7 +1203,7 @@ fn render_open_tab(
                 .text_size(px(11.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(text_secondary)
-                .child("Recent workspaces"),
+                .child(crate::i18n::tr("workspace.recent")),
         )
         .child(
             div()
@@ -1152,16 +1231,20 @@ fn render_open_tab(
                     div()
                         .text_size(px(11.5))
                         .text_color(text_muted)
-                        .child("No recent project folders yet"),
+                        .child(crate::i18n::tr("workspace.no_recent")),
                 ),
         );
     } else {
         let mut list = div().w_full().flex().flex_col().gap(px(3.));
+        let selected_recent = WS_RECENT_SELECTED.with(|s| s.get());
+        let mut clean_idx = 0usize;
         for (i, raw_path) in recent_workspaces.iter().enumerate() {
             let path = raw_path.trim().to_string();
             if path.is_empty() {
                 continue;
             }
+            let is_sel = selected_recent == Some(clean_idx);
+            clean_idx += 1;
             let name = workspace_display_name(&path);
             let remove_path = path.clone();
             let open_path = path.clone();
@@ -1177,7 +1260,7 @@ fn render_open_tab(
                 .justify_center()
                 .cursor_pointer()
                 .hover(move |s| s.bg(bg_active))
-                .tooltip(tip("Remove from recent list (files and sessions stay intact)"))
+                .tooltip(crate::i18n_gpui::tr_tooltip("workspace.remove_recent_tip"))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |_this, _ev, _w, cx| {
                     cx.stop_propagation();
@@ -1193,8 +1276,9 @@ fn render_open_tab(
                 .h(px(46.))
                 .px(px(9.))
                 .rounded(px(5.))
+                .when(is_sel, |d| d.bg(bg_active))
                 .border_1()
-                .border_color(with_alpha(border_subtle, 0.7))
+                .border_color(if is_sel { accent } else { with_alpha(border_subtle, 0.7) })
                 .flex()
                 .flex_row()
                 .items_center()
@@ -1261,7 +1345,7 @@ fn render_open_tab(
                         .text_size(px(11.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(text_secondary)
-                        .child("Saved sessions (resume by sessionPath)"),
+                        .child(crate::i18n::tr("workspace.saved_sessions")),
                 )
                 .child(
                     div()
@@ -1287,7 +1371,7 @@ fn render_open_tab(
                     .gap(px(8.))
                     .cursor_pointer()
                     .hover(move |s| s.bg(bg_hover))
-                    .tooltip(tip("Open saved session via bridge session.open"))
+                    .tooltip(crate::i18n_gpui::tr_tooltip("workspace.open_saved_tip"))
                     .on_click(cx.listener(move |_this, _ev, _w, cx| {
                         // Encode session.open payload as OpenFolderPath? No: use dedicated host drain hook.
                         enqueue_session_resume(sp.clone(), cx);
@@ -1396,7 +1480,11 @@ fn render_new_folder_tab(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> g
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(field_label("Parent directory", "Alt+1 / 2 / 3 switch tabs", p))
+                .child(field_label(
+                    "Parent directory",
+                    &format!("{} / 2 / 3 switch tabs", crate::platform::fmt_shortcut("Alt+1")),
+                    p,
+                ))
                 .child(parent_row),
         )
         .child(
@@ -1451,7 +1539,7 @@ fn render_new_folder_tab(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> g
                 .w_full()
                 .text_size(px(10.5))
                 .text_color(p.c(&p.text_muted))
-                .child("Creates `parent/name` recursively on disk and opens it as a workspace."),
+                .child(crate::i18n::tr("workspace.new_folder_hint")),
         );
     }
 
@@ -1466,7 +1554,7 @@ fn render_new_folder_tab(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> g
             .child(icon_text_button(
                 "ws-new-cancel-btn",
                 "x",
-                "Cancel",
+                crate::i18n::tr("common.cancel"),
                 p.c(&p.text_secondary),
                 p.c(&p.bg_input),
                 p.c(&p.bg_hover),
@@ -1601,7 +1689,7 @@ fn render_clone_tab(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> gpui_k
                 .w_full()
                 .text_size(px(10.5))
                 .text_color(p.c(&p.text_muted))
-                .child("`git clone` runs off the UI thread, then opens the cloned repository."),
+                .child(crate::i18n::tr("workspace.clone_hint")),
         );
     }
 
@@ -1616,7 +1704,7 @@ fn render_clone_tab(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> gpui_k
             .child(icon_text_button(
                 "ws-clone-cancel-btn",
                 "x",
-                "Cancel",
+                crate::i18n::tr("common.cancel"),
                 p.c(&p.text_secondary),
                 p.c(&p.bg_input),
                 p.c(&p.bg_hover),

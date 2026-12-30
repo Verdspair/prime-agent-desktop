@@ -22,13 +22,13 @@
 //! - Clicking a span bar emits `WaterfallAction::InspectSpan { agent_idx, span_id }` for
 //!   detail inspection of that model call, Python cell, or tool call.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
-    div, ease_in_out, prelude::*, px, Animation, AnimationExt, AnyElement, FontWeight, Hsla,
-    MouseButton, SharedString,
+    canvas, div, ease_in_out, prelude::*, px, relative, Animation, AnimationExt, AnyElement,
+    Bounds, FontWeight, Hsla, MouseButton, Pixels, SharedString,
 };
 
 use crate::icons::icon;
@@ -43,6 +43,7 @@ const TAIL_OFFSET_PX: f32 = 5.0;
 
 thread_local! {
     static WATERFALL_ACTIONS: RefCell<Vec<WaterfallAction>> = RefCell::new(Vec::new());
+    static WATERFALL_MEASURED_W: Cell<f32> = const { Cell::new(0.0) };
 }
 
 #[derive(Clone, Debug)]
@@ -131,7 +132,7 @@ pub fn render_activity_waterfall(
     lanes: &[AgentLane],
     window_duration_ms: i64,
     p: &ThemePalette,
-    cx: &mut gpui_kit::Context<crate::state::PrimeAgentApp>,
+    _cx: &mut gpui_kit::Context<crate::state::PrimeAgentApp>,
 ) -> gpui_kit::AnyElement {
     // Session id per lane is used to scope bars to their own lane; no cross-session spans
     // are ever injected or merged inside a lane.
@@ -148,15 +149,24 @@ pub fn render_activity_waterfall(
     let grid_col = alpha(p.c(&p.border_subtle), 0.35);
     let hover_bg = alpha(p.c(&p.bg_hover), 0.75);
 
-    // Estimate the lane area width so bar pixel widths and label truncation match
-    // actual layout closely; bars are positioned with absolute `.left(px()).w(px())`.
-    let mut vp_w = 1200.0_f32;
-    if let Some(h) = cx.windows().into_iter().next() {
-        let _ = h.update(cx, |_v, window, _cx| {
-            vp_w = f32::from(window.viewport_size().width);
-        });
-    }
-    let lane_area_w = (vp_w - LABEL_W - 44.0).max(120.0);
+    // Measure actual pane width (not window width) via canvas prepaint; bars and grid ticks
+    // use GPUI fractional `relative(frac)` layout so timelines always fit 100% inside the pane.
+    let measured_w = WATERFALL_MEASURED_W.with(|c| c.get());
+    let label_w = if measured_w > 40.0 {
+        if measured_w < 460.0 {
+            (measured_w * 0.38).clamp(112.0, LABEL_W)
+        } else {
+            LABEL_W
+        }
+    } else {
+        150.0
+    };
+    let est_track_w = if measured_w > 40.0 {
+        (measured_w - label_w - 16.0).max(96.0)
+    } else {
+        220.0
+    };
+    let compact_ruler = est_track_w < 230.0;
 
     // Shared vertical grid lines + time ruler (6 ticks = 5 equal intervals).
     let ticks: Vec<String> = (0..=5)
@@ -174,7 +184,7 @@ pub fn render_activity_waterfall(
 
     ruler_row = ruler_row.child(
         div()
-            .w(px(LABEL_W))
+            .w(px(label_w))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -199,35 +209,50 @@ pub fn render_activity_waterfall(
         .relative()
         .flex_1()
         .h_full()
-        .flex_shrink_0()
-        .min_w_0();
+        .min_w_0()
+        .overflow_hidden();
 
-    // Grid line overlay spanning ruler + lanes is drawn per-lane and on the ruler
-    // so lines never disturb flex layout.
+    // Grid line overlay spanning ruler + lanes uses fractional positioning so ticks never clip.
     for i in 0..=5 {
-        let x = lane_area_w * (i as f32 / 5.0);
-        ruler_track = ruler_track.child(
+        let frac = i as f32 / 5.0;
+        let tick_mark = if i == 5 {
             div()
                 .absolute()
-                .left(px(x))
+                .right(px(0.))
                 .bottom(px(0.))
                 .w(px(1.))
                 .h(px(5.))
-                .bg(alpha(border_subtle, 0.9)),
-        );
-        let is_last = i == 5;
-        let label_left = if is_last { (x - 44.0).max(0.0) } else { (x + 4.0).max(0.0) };
-        ruler_track = ruler_track.child(
+                .bg(alpha(border_subtle, 0.9))
+        } else {
             div()
                 .absolute()
-                .left(px(label_left))
+                .left(relative(frac))
+                .bottom(px(0.))
+                .w(px(1.))
+                .h(px(5.))
+                .bg(alpha(border_subtle, 0.9))
+        };
+        ruler_track = ruler_track.child(tick_mark);
+
+        let show_tick_label = !compact_ruler || i == 0 || i == 2 || i == 5;
+        if show_tick_label {
+            let label_el = div()
+                .absolute()
                 .top(px(2.))
                 .text_size(px(10.))
                 .font_family(MONO_FONT)
                 .text_color(muted)
                 .whitespace_nowrap()
-                .child(ticks[i].clone()),
-        );
+                .child(ticks[i].clone());
+            let label_el = if i == 0 {
+                label_el.left(px(2.))
+            } else if i == 5 {
+                label_el.right(px(2.))
+            } else {
+                label_el.left(relative(frac)).pl(px(3.))
+            };
+            ruler_track = ruler_track.child(label_el);
+        }
     }
     ruler_row = ruler_row.child(ruler_track);
 
@@ -348,7 +373,7 @@ pub fn render_activity_waterfall(
 
             let label_col = div()
                 .id(label_id)
-                .w(px(LABEL_W))
+                .w(px(label_w))
                 .h(px(LANE_H))
                 .flex_shrink_0()
                 .min_w_0()
@@ -411,24 +436,23 @@ pub fn render_activity_waterfall(
                         )),
                 );
 
-            // Right track: relative container with subtle grid lines.
+            // Right track: relative container with fractional grid lines and span bars.
             let mut track = div()
                 .id(track_id)
                 .relative()
                 .flex_1()
                 .h(px(LANE_H))
-                .flex_shrink_0()
                 .min_w_0()
                 .overflow_hidden()
                 .border_b_1()
                 .border_color(alpha(border_subtle, 0.4));
 
             for i in 1..5 {
-                let x = lane_area_w * (i as f32 / 5.0);
+                let frac = i as f32 / 5.0;
                 track = track.child(
                     div()
                         .absolute()
-                        .left(px(x))
+                        .left(relative(frac))
                         .top(px(0.))
                         .w(px(1.))
                         .h(px(LANE_H))
@@ -437,13 +461,13 @@ pub fn render_activity_waterfall(
             }
 
             if lane.spans.is_empty() {
-                // Clean empty track: only a faint baseline, no fabricated spans.
+                // Clean empty track: only a faint baseline spanning the full track width.
                 track = track.child(
                     div()
                         .absolute()
                         .left(px(0.))
+                        .right(px(0.))
                         .top(px(LANE_H * 0.5))
-                        .w(px(lane_area_w))
                         .h(px(1.))
                         .bg(alpha(border_subtle, 0.35)),
                 );
@@ -452,16 +476,15 @@ pub fn render_activity_waterfall(
                     if span.duration_ms <= 0 && !span.is_live {
                         continue;
                     }
-                    // Clamp span into visible window while keeping sub-pixel minimum visibility.
+                    // Clamp span into visible window while keeping minimum visibility.
                     let raw_left = span.start_ms.max(0) as f32 / win_ms as f32;
                     let raw_w = span.duration_ms.max(1) as f32 / win_ms as f32;
                     if raw_left >= 1.0 {
                         continue;
                     }
-                    let frac_left = raw_left.clamp(0.0, 1.0);
+                    let frac_left = raw_left.clamp(0.0, 0.985);
                     let frac_w = raw_w.clamp(0.0, 1.0 - frac_left);
-                    let left_px = frac_left * lane_area_w;
-                    let bar_w = (frac_w * lane_area_w).max(2.5);
+                    let approx_bar_w = frac_w * est_track_w;
 
                     let kind = span.kind.as_str();
                     let base_col = if span.is_error {
@@ -508,7 +531,7 @@ pub fn render_activity_waterfall(
                         if span.is_live { "\nstatus: running" } else if span.is_error { "\nstatus: error" } else { "" },
                     );
 
-                    let show_text = bar_w >= MIN_SPAN_LABEL_W && !is_message;
+                    let show_text = approx_bar_w >= MIN_SPAN_LABEL_W && !is_message;
                     let is_wait_dashed = is_wait && !span.is_error;
 
                     let mut bar = div()
@@ -516,10 +539,11 @@ pub fn render_activity_waterfall(
                             "awf-span-{}-{}-{}-{}",
                             sid_safe, lane.agent_idx, lane_pos, s_idx
                         )))
-                        .relative()
-                        .left(px(left_px))
+                        .absolute()
+                        .left(relative(frac_left))
                         .top(px(bar_top))
-                        .w(px(bar_w))
+                        .w(relative(frac_w))
+                        .min_w(px(3.))
                         .h(px(bar_h))
                         .flex()
                         .flex_row()
@@ -612,11 +636,10 @@ pub fn render_activity_waterfall(
         let total_spans: usize = lanes.iter().map(|l| l.spans.len()).sum();
         let any_live = lanes.iter().any(|l| l.is_streaming || l.spans.iter().any(|s| s.is_live));
         if total_spans == 0 || any_live {
-            let cursor_x = LABEL_W + lane_area_w - TAIL_OFFSET_PX;
             body = body.child(
                 div()
                     .absolute()
-                    .left(px(cursor_x))
+                    .right(px(TAIL_OFFSET_PX))
                     .top(px(0.))
                     .w(px(1.))
                     .h(px(LANE_H * lanes.len() as f32))
@@ -633,17 +656,39 @@ pub fn render_activity_waterfall(
         .mt(px(2.))
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .justify_end()
-        .gap(px(12.))
+        .gap_x(px(12.))
+        .gap_y(px(4.))
         .child(legend_item("model", accent, p.c(&p.text_muted)))
         .child(legend_item("python", python_col, p.c(&p.text_muted)))
         .child(legend_item("tool", tool_col, p.c(&p.text_muted)))
         .child(legend_item("error", err_col, p.c(&p.text_muted)));
 
+    let width_probe = canvas(
+        move |bounds: Bounds<Pixels>, window, _cx| {
+            let w = f32::from(bounds.size.width);
+            if w.is_finite() && w > 20.0 {
+                let prev = WATERFALL_MEASURED_W.with(|c| c.get());
+                if (prev - w).abs() > 4.0 {
+                    WATERFALL_MEASURED_W.with(|c| c.set(w));
+                    window.on_next_frame(|w, _cx| w.refresh());
+                }
+            }
+        },
+        |_b, _p, _w, _cx| {},
+    )
+    .absolute()
+    .inset_0()
+    .w_full()
+    .h_full();
+
     div()
         .id("activity-waterfall-root")
+        .relative()
         .w_full()
+        .min_w_0()
         .flex_shrink_0()
         .flex()
         .flex_col()
@@ -653,6 +698,7 @@ pub fn render_activity_waterfall(
         .border_1()
         .border_color(alpha(border_subtle, 0.8))
         .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+        .child(width_probe)
         .child(ruler_row)
         .child(body)
         .child(legend)

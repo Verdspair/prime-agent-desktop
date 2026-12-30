@@ -107,6 +107,7 @@ struct SavedSessionItem {
     summary: String,
     model: String,
     parent_session_path: String,
+    parent_session_id: String,
     created_ms: Option<i64>,
     modified_ms: Option<i64>,
     cost: Option<f64>,
@@ -170,20 +171,36 @@ fn norm_path_key(path: &str) -> String {
     }
 }
 
-/// Build parent->children index for inactive saved sessions within one project (by normalized path).
+/// Build parent->children index for inactive saved sessions (by normalized path or session id).
 fn build_saved_children_map(items: &[SavedSessionItem]) -> Vec<Vec<usize>> {
     let n = items.len();
     let mut by_path: HashMap<String, usize> = HashMap::with_capacity(n);
+    let mut by_id: HashMap<String, usize> = HashMap::with_capacity(n);
     for (i, it) in items.iter().enumerate() {
-        by_path.insert(norm_path_key(&it.path), i);
+        if !it.path.is_empty() {
+            by_path.insert(norm_path_key(&it.path), i);
+        }
+        if !it.id.is_empty() {
+            by_id.insert(it.id.clone(), i);
+        }
     }
     let mut map = vec![Vec::new(); n];
     for i in 0..n {
         let ppath = &items[i].parent_session_path;
-        if ppath.is_empty() {
-            continue;
+        let pid = &items[i].parent_session_id;
+        let parent = if !ppath.is_empty() {
+            by_path.get(&norm_path_key(ppath)).copied()
+        } else {
+            None
         }
-        if let Some(&pi) = by_path.get(&norm_path_key(ppath)) {
+        .or_else(|| {
+            if !pid.is_empty() {
+                by_id.get(pid).copied()
+            } else {
+                None
+            }
+        });
+        if let Some(pi) = parent {
             if pi != i {
                 map[pi].push(i);
             }
@@ -398,10 +415,8 @@ fn collect_projects(
         projects[pi].total_sessions += 1;
     }
     for it in inactive_saved {
-        if !it.cwd.trim().is_empty() {
-            let pi = ensure_project_entry(&mut projects, &mut index_by_key, labels, &it.cwd);
-            projects[pi].total_sessions += 1;
-        }
+        let pi = ensure_project_entry(&mut projects, &mut index_by_key, labels, &it.cwd);
+        projects[pi].total_sessions += 1;
     }
     for ph in placeholders {
         if !ph.cwd.trim().is_empty() {
@@ -561,13 +576,36 @@ struct TopologyIndex {
     subagent_state: HashMap<usize, (bool, usize, String)>,
 }
 
+enum ActiveWalkItem {
+    Active {
+        idx: usize,
+        depth: usize,
+        anc: Vec<bool>,
+        is_last: bool,
+        show_elbow: bool,
+        peers: usize,
+        expanded: bool,
+    },
+    Saved {
+        saved_idx: usize,
+        depth: usize,
+        anc: Vec<bool>,
+        is_last: bool,
+        peers: usize,
+    },
+}
+
 impl TopologyIndex {
+    #[allow(clippy::too_many_arguments)]
     fn build(
         app: &PrimeAgentApp,
         q_lower: &str,
         status_filter: &Option<AgentStatus>,
         subagent_overrides: &HashMap<String, bool>,
         active_file_by_idx: &[String],
+        attached_saved_children: &[Vec<usize>],
+        saved_subtree_query_match: &[bool],
+        saved_matches_status: bool,
     ) -> Self {
         let q_active = !q_lower.is_empty();
         let status_active = status_filter.is_some();
@@ -588,20 +626,26 @@ impl TopologyIndex {
 
         let mut subagent_state: HashMap<usize, (bool, usize, String)> = HashMap::new();
         for idx in 0..n {
+            let saved_kids = attached_saved_children.get(idx).map(|v| v.as_slice()).unwrap_or(&[]);
+            let total_direct = children_map[idx].len() + saved_kids.len();
             let mut direct_visible = children_map[idx]
                 .iter()
                 .filter(|&&c| (!q_active || matches_query(app, c, q_lower))
                     && (!status_active || status_filter.as_ref().map(|sf| &app.sessions[c].status == sf).unwrap_or(true)))
-                .count();
+                .count()
+                + saved_kids
+                    .iter()
+                    .filter(|&&si| saved_matches_status && (!q_active || saved_subtree_query_match.get(si).copied().unwrap_or(false)))
+                    .count();
             if direct_visible == 0 {
-                direct_visible = children_map[idx].len();
+                direct_visible = total_direct;
             }
             let sfile = active_file_by_idx.get(idx).cloned().unwrap_or_default();
             let skey = stable_subagent_key(&sfile, &app.sessions[idx].name, &app.sessions[idx].cwd, idx, n);
             let explicit = subagent_overrides.get(&skey).copied();
-            let expanded = is_subagent_group_expanded(explicit, children_map[idx].len(), q_active);
+            let expanded = is_subagent_group_expanded(explicit, total_direct, q_active);
             if expanded {
-                direct_visible = children_map[idx].len();
+                direct_visible = total_direct;
             }
             subagent_state.insert(idx, (expanded, direct_visible, skey));
         }
@@ -635,6 +679,16 @@ impl TopologyIndex {
                         qm = qm || subtree_query_match[c];
                         sm = sm || subtree_status_match[c];
                     }
+                    if let Some(saved_kids) = attached_saved_children.get(node) {
+                        for &si in saved_kids {
+                            if saved_subtree_query_match.get(si).copied().unwrap_or(false) {
+                                qm = true;
+                            }
+                            if saved_matches_status {
+                                sm = true;
+                            }
+                        }
+                    }
                     subtree_query_match[node] = qm;
                     subtree_status_match[node] = sm;
                     state[node] = 2;
@@ -662,7 +716,9 @@ impl TopologyIndex {
         }
     }
 
-    /// Iterative DFS of a visible active subtree into `out`.
+    /// Iterative DFS of a visible active subtree (including completed/saved subagents
+    /// attached directly beneath active parents) into `out`.
+    #[allow(clippy::too_many_arguments)]
     fn push_active_subtree(
         &self,
         out: &mut Vec<FlatRow>,
@@ -671,81 +727,145 @@ impl TopologyIndex {
         peer_count: usize,
         emitted: &mut [bool],
         filtering: bool,
+        inactive_saved: &[SavedSessionItem],
+        all_saved_children_map: &[Vec<usize>],
+        saved_subtree_query_match: &[bool],
+        attached_saved_children: &[Vec<usize>],
+        subagent_overrides: &HashMap<String, bool>,
+        visited_saved: &mut [bool],
     ) {
-        // Stack items: (idx, depth, anc_flags, is_last, show_elbow, peer_count, expanded)
-        let mut stack = vec![(root, 0usize, Vec::new(), root_is_last, false, peer_count, false)];
-        while let Some((idx, depth, anc, is_last, show_elbow, peers, expanded)) = stack.pop() {
-            if idx >= self.n || self.hidden.contains(&idx) {
-                continue;
-            }
-            let (children_expanded, _, ref skey) = self.subagent_state
-                .get(&idx)
-                .cloned()
-                .unwrap_or((true, self.children_map[idx].len(), String::new()));
-
-            if !expanded {
-                if emitted[idx] {
-                    continue;
+        let mut stack = vec![ActiveWalkItem::Active {
+            idx: root,
+            depth: 0,
+            anc: Vec::new(),
+            is_last: root_is_last,
+            show_elbow: false,
+            peers: peer_count,
+            expanded: false,
+        }];
+        while let Some(item) = stack.pop() {
+            match item {
+                ActiveWalkItem::Saved { saved_idx, depth, anc, is_last, peers } => {
+                    push_saved_subtree_filtered(
+                        out,
+                        inactive_saved,
+                        all_saved_children_map,
+                        saved_subtree_query_match,
+                        saved_idx,
+                        is_last,
+                        peers,
+                        depth,
+                        anc,
+                        true,
+                        subagent_overrides,
+                        filtering,
+                        visited_saved,
+                    );
                 }
-                emitted[idx] = true;
-                let visible_child_total = if children_expanded {
-                    self.children_map[idx]
+                ActiveWalkItem::Active { idx, depth, anc, is_last, show_elbow, peers, expanded } => {
+                    if idx >= self.n || self.hidden.contains(&idx) {
+                        continue;
+                    }
+                    let saved_kids_all = attached_saved_children.get(idx).map(|v| v.as_slice()).unwrap_or(&[]);
+                    let total_direct = self.children_map[idx].len() + saved_kids_all.len();
+                    let (children_expanded, _, ref skey) = self.subagent_state
+                        .get(&idx)
+                        .cloned()
+                        .unwrap_or((true, total_direct, String::new()));
+
+                    if !expanded {
+                        if emitted[idx] {
+                            continue;
+                        }
+                        emitted[idx] = true;
+                        let visible_child_total = if children_expanded {
+                            self.children_map[idx]
+                                .iter()
+                                .filter(|&&c| (!self.q_active || self.subtree_query_match[c]) && (!self.status_active || self.subtree_status_match[c]))
+                                .count()
+                                + saved_kids_all
+                                    .iter()
+                                    .filter(|&&si| !self.q_active || saved_subtree_query_match.get(si).copied().unwrap_or(false))
+                                    .count()
+                        } else {
+                            total_direct
+                        };
+                        out.push(FlatRow::AgentRow {
+                            session_idx: idx,
+                            depth: depth.min(MAX_INDENT_DEPTH),
+                            is_last_sibling: is_last,
+                            ancestor_last_flags: anc.clone(),
+                            show_elbow,
+                            sibling_peer_count: peers,
+                            has_subagents: total_direct > 0,
+                            subagents_expanded: children_expanded,
+                            hidden_subagent_count: if children_expanded { 0 } else { visible_child_total },
+                            subagent_key: skey.clone(),
+                        });
+                        stack.push(ActiveWalkItem::Active {
+                            idx,
+                            depth,
+                            anc,
+                            is_last,
+                            show_elbow,
+                            peers,
+                            expanded: true,
+                        });
+                        continue;
+                    }
+
+                    if !children_expanded {
+                        continue;
+                    }
+
+                    let active_children: Vec<usize> = self.children_map[idx]
                         .iter()
-                        .filter(|&&c| (!self.q_active || self.subtree_query_match[c]) && (!self.status_active || self.subtree_status_match[c]))
-                        .count()
-                } else {
-                    self.children_map[idx].len()
-                };
-                out.push(FlatRow::AgentRow {
-                    session_idx: idx,
-                    depth: depth.min(MAX_INDENT_DEPTH),
-                    is_last_sibling: is_last,
-                    ancestor_last_flags: anc.clone(),
-                    show_elbow,
-                    sibling_peer_count: peers,
-                    has_subagents: !self.children_map[idx].is_empty(),
-                    subagents_expanded: children_expanded,
-                    hidden_subagent_count: if children_expanded { 0 } else { visible_child_total },
-                    subagent_key: skey.clone(),
-                });
-                stack.push((idx, depth, anc, is_last, show_elbow, peers, true));
-                continue;
-            }
+                        .copied()
+                        .filter(|&c| {
+                            (!self.q_active || self.subtree_query_match[c])
+                                && (!self.status_active || self.subtree_status_match[c])
+                        })
+                        .collect();
+                    let saved_children: Vec<usize> = saved_kids_all
+                        .iter()
+                        .copied()
+                        .filter(|&si| !self.q_active || saved_subtree_query_match.get(si).copied().unwrap_or(false))
+                        .collect();
+                    let total = active_children.len() + saved_children.len();
+                    if total > 30 {
+                        out.push(FlatRow::FilterStrip {
+                            scope_key: format!("parent:{}", idx),
+                            label: format!("{}", total),
+                        });
+                    }
 
-            if !children_expanded {
-                continue;
-            }
+                    let child_anc = extend_ancestor_flags(&anc, depth, is_last);
+                    let n_active = active_children.len();
 
-            let children: Vec<usize> = self.children_map[idx]
-                .iter()
-                .copied()
-                .filter(|&c| {
-                    (!self.q_active || self.subtree_query_match[c])
-                        && (!self.status_active || self.subtree_status_match[c])
-                })
-                .collect();
-            let total = children.len();
-            if total > 30 {
-                out.push(FlatRow::FilterStrip {
-                    scope_key: format!("parent:{}", idx),
-                    label: format!("{}", total),
-                });
+                    // Push saved children first (in reverse) so they render neatly after active siblings.
+                    for (pos, si) in saved_children.into_iter().enumerate().rev() {
+                        stack.push(ActiveWalkItem::Saved {
+                            saved_idx: si,
+                            depth: depth + 1,
+                            anc: child_anc.clone(),
+                            is_last: n_active + pos + 1 == total,
+                            peers: total,
+                        });
+                    }
+                    // Push active children second (in reverse) so they render first in order.
+                    for (pos, ch) in active_children.into_iter().enumerate().rev() {
+                        stack.push(ActiveWalkItem::Active {
+                            idx: ch,
+                            depth: depth + 1,
+                            anc: child_anc.clone(),
+                            is_last: pos + 1 == total,
+                            show_elbow: true,
+                            peers: total,
+                            expanded: false,
+                        });
+                    }
+                }
             }
-
-            let child_anc = extend_ancestor_flags(&anc, depth, is_last);
-
-            for (pos, ch) in children.into_iter().enumerate().rev() {
-                stack.push((
-                    ch,
-                    depth + 1,
-                    child_anc.clone(),
-                    pos + 1 == total,
-                    true,
-                    total,
-                    false,
-                ));
-            }
-            let _ = filtering;
         }
     }
 }
@@ -839,6 +959,7 @@ fn parse_saved_sessions_from_value(val: &serde_json::Value) -> Vec<SavedSessionI
                 .or_else(|| item.get("modelId").and_then(|v| v.as_str()).map(str::to_string))
                 .unwrap_or_default();
             let parent_session_path = json_str_field(item, &["parentSessionPath", "parentSessionFile"]);
+            let parent_session_id = json_str_field(item, &["parentSessionId", "parentActiveSessionId", "parentId"]);
             let created_ms = item
                 .get("created")
                 .and_then(|v| v.as_str())
@@ -864,6 +985,7 @@ fn parse_saved_sessions_from_value(val: &serde_json::Value) -> Vec<SavedSessionI
                 summary,
                 model,
                 parent_session_path,
+                parent_session_id,
                 created_ms,
                 modified_ms,
                 cost,
@@ -1077,7 +1199,71 @@ fn ensure_saved_cache_poller(cx: &mut Context<PrimeAgentApp>) {
 thread_local! {
     static SAVED_OPEN_REFRESH_THROTTLE: RefCell<Option<std::time::Instant>> = const { RefCell::new(None) };
 }
+fn saved_item_matches_query(it: &SavedSessionItem, q_lower: &str) -> bool {
+    if q_lower.is_empty() {
+        return true;
+    }
+    let hay = format!(
+        "{} {} {} {} {} {}",
+        it.name, it.cwd, it.summary, it.path, it.id, it.model
+    )
+    .to_lowercase();
+    hay.contains(q_lower)
+}
+
+/// Build lookup maps from normalized active session file path & active session ids -> active session index.
+fn build_active_parent_maps(
+    app: &PrimeAgentApp,
+    active_file_by_idx: &[String],
+    hidden: &HashSet<usize>,
+) -> (HashMap<String, usize>, HashMap<String, usize>) {
+    let mut by_path: HashMap<String, usize> = HashMap::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    for i in 0..app.sessions.len() {
+        if hidden.contains(&i) {
+            continue;
+        }
+        if let Some(sf) = active_file_by_idx.get(i) {
+            if !sf.trim().is_empty() {
+                by_path.entry(norm_path_key(sf)).or_insert(i);
+            }
+        }
+        if let Some(sid) = app.session_id_for_agent(i) {
+            if !sid.trim().is_empty() {
+                by_id.entry(sid.clone()).or_insert(i);
+            }
+            if let Some(b) = app.bridge.as_ref() {
+                if let Some(sf) = b.session_file_for_id(&sid) {
+                    if !sf.trim().is_empty() {
+                        by_path.entry(norm_path_key(&sf)).or_insert(i);
+                    }
+                }
+                if let Ok(m) = b.session_list_cache.lock() {
+                    if let Some(v) = m.get(&sid) {
+                        for k in ["sessionId", "activeSessionId", "id"] {
+                            if let Some(s) = v.get(k).and_then(|x| x.as_str()) {
+                                if !s.trim().is_empty() {
+                                    by_id.entry(s.trim().to_string()).or_insert(i);
+                                }
+                            }
+                        }
+                        for k in ["sessionFile", "sessionPath", "path"] {
+                            if let Some(s) = v.get(k).and_then(|x| x.as_str()) {
+                                if !s.trim().is_empty() {
+                                    by_path.entry(norm_path_key(s)).or_insert(i);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (by_path, by_id)
+}
+
 /// Filter inactive saved sessions matching `query` (active sessions already match in the main tree).
+#[allow(dead_code)]
 fn matching_inactive_saved_items(inactive: &[SavedSessionItem], query: &str) -> Vec<SavedSessionItem> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -1217,6 +1403,14 @@ pub fn clear_optimistic_saved_open_notice() {
 }
 
 fn open_saved_session_path(this: &mut PrimeAgentApp, path: &str, cx: &mut Context<PrimeAgentApp>) {
+    open_saved_session_path_with_split(this, path, false, cx);
+}
+
+/// Retry waking a saved session from the loading view (clears any error and restarts open flow).
+pub fn retry_open_saved_session(this: &mut PrimeAgentApp, path: &str, cx: &mut Context<PrimeAgentApp>) {
+    if path.trim().is_empty() {
+        return;
+    }
     open_saved_session_path_with_split(this, path, false, cx);
 }
 
@@ -1445,14 +1639,18 @@ fn build_flat_rows_with_saved(
             &owned_saved
         }
     };
-    let inactive_saved = merge_inactive_saved_sessions(all_saved, &active_paths, &active_ids);
-    let placeholders = placeholders_for_view(app);
-
-    let projects = collect_projects(app, labels, &inactive_saved, &placeholders);
     let q_lower = query.trim().to_lowercase();
     let filtering = !q_lower.is_empty();
     let status_filter = parse_status_filter(status_label);
     let status_active = status_filter.is_some();
+    let saved_matches_status = !status_active || matches!(status_filter, Some(AgentStatus::Inactive));
+
+    let inactive_saved = if saved_matches_status {
+        merge_inactive_saved_sessions(all_saved, &active_paths, &active_ids)
+    } else {
+        Vec::new()
+    };
+    let placeholders = placeholders_for_view(app);
 
     let active_file_by_idx: Vec<String> = (0..app.sessions.len())
         .map(|i| {
@@ -1462,7 +1660,102 @@ fn build_flat_rows_with_saved(
         })
         .collect();
 
-    let topo = TopologyIndex::build(app, &q_lower, &status_filter, subagent_overrides, &active_file_by_idx);
+    let hidden_active = hidden_set(app);
+    let (active_by_path, active_by_id) = build_active_parent_maps(app, &active_file_by_idx, &hidden_active);
+
+    // Build global parent->children map across inactive saved sessions and propagate subtree query matches
+    // so text search preserves parent context and saved subagents whose parent is active attach cleanly.
+    let n_inactive = inactive_saved.len();
+    let all_saved_children_map = build_saved_children_map(&inactive_saved);
+    let mut has_saved_parent = vec![false; n_inactive];
+    for children in &all_saved_children_map {
+        for &c in children {
+            has_saved_parent[c] = true;
+        }
+    }
+
+    let mut saved_subtree_query_match = vec![!filtering; n_inactive];
+    if filtering && n_inactive > 0 {
+        let self_q: Vec<bool> = inactive_saved
+            .iter()
+            .map(|it| saved_item_matches_query(it, &q_lower))
+            .collect();
+        let mut s_state = vec![0u8; n_inactive];
+        for r in 0..n_inactive {
+            if s_state[r] == 2 {
+                continue;
+            }
+            let mut st: Vec<(usize, bool)> = vec![(r, false)];
+            while let Some((node, leaving)) = st.pop() {
+                if leaving {
+                    let mut qm = self_q[node];
+                    for &c in &all_saved_children_map[node] {
+                        qm = qm || saved_subtree_query_match[c];
+                    }
+                    saved_subtree_query_match[node] = qm;
+                    s_state[node] = 2;
+                } else if s_state[node] == 0 {
+                    s_state[node] = 1;
+                    st.push((node, true));
+                    for &c in all_saved_children_map[node].iter().rev() {
+                        if s_state[c] == 0 {
+                            st.push((c, false));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // S-01: Attach completed/saved subagents whose parent is currently active directly beneath that active parent.
+    let mut attached_saved_children: Vec<Vec<usize>> = vec![Vec::new(); app.sessions.len()];
+    let mut attached_saved_mask = vec![false; n_inactive];
+    for i in 0..n_inactive {
+        if has_saved_parent[i] {
+            continue;
+        }
+        let parent_active_idx = (!inactive_saved[i].parent_session_path.is_empty())
+            .then(|| active_by_path.get(&norm_path_key(&inactive_saved[i].parent_session_path)).copied())
+            .flatten()
+            .or_else(|| {
+                (!inactive_saved[i].parent_session_id.is_empty())
+                    .then(|| active_by_id.get(&inactive_saved[i].parent_session_id).copied())
+                    .flatten()
+            });
+        if let Some(pi) = parent_active_idx {
+            if pi < app.sessions.len() && !hidden_active.contains(&pi) {
+                attached_saved_children[pi].push(i);
+                let mut mark_stack = vec![i];
+                while let Some(cur) = mark_stack.pop() {
+                    if !attached_saved_mask[cur] {
+                        attached_saved_mask[cur] = true;
+                        for &ch in &all_saved_children_map[cur] {
+                            mark_stack.push(ch);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let standalone_saved_for_projects: Vec<SavedSessionItem> = inactive_saved
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !attached_saved_mask[*i])
+        .map(|(_, it)| it.clone())
+        .collect();
+    let projects = collect_projects(app, labels, &standalone_saved_for_projects, &placeholders);
+
+    let topo = TopologyIndex::build(
+        app,
+        &q_lower,
+        &status_filter,
+        subagent_overrides,
+        &active_file_by_idx,
+        &attached_saved_children,
+        &saved_subtree_query_match,
+        saved_matches_status,
+    );
 
     let mut out = Vec::new();
     if projects.is_empty() {
@@ -1479,18 +1772,24 @@ fn build_flat_rows_with_saved(
         return out;
     }
 
+    let mut visited_saved_global = vec![false; n_inactive];
     let mut matched_any_project = false;
     for proj in &projects {
-        let proj_all_inactive: Vec<SavedSessionItem> = inactive_saved
-            .iter()
-            .filter(|it| project_key_of(&it.cwd) == proj.key)
-            .cloned()
+        let proj_standalone_indices: Vec<usize> = (0..n_inactive)
+            .filter(|&i| {
+                if attached_saved_mask[i] {
+                    return false;
+                }
+                let it = &inactive_saved[i];
+                let in_proj = if proj.key == "(default workspace)" {
+                    it.cwd.trim().is_empty() || project_key_of(&it.cwd) == proj.key
+                } else {
+                    project_key_of(&it.cwd) == proj.key
+                };
+                in_proj && (!filtering || saved_subtree_query_match[i])
+            })
             .collect();
-        let proj_inactive: Vec<SavedSessionItem> = if filtering {
-            matching_inactive_saved_items(&proj_all_inactive, query)
-        } else {
-            proj_all_inactive
-        };
+        let proj_standalone_set: HashSet<usize> = proj_standalone_indices.iter().copied().collect();
 
         let proj_placeholders: Vec<_> = placeholders
             .iter()
@@ -1518,7 +1817,7 @@ fn build_flat_rows_with_saved(
             })
             .collect();
 
-        if (filtering || status_active) && filtered_roots.is_empty() && proj_inactive.is_empty() {
+        if (filtering || status_active) && filtered_roots.is_empty() && proj_standalone_indices.is_empty() {
             continue;
         }
         matched_any_project = true;
@@ -1539,46 +1838,47 @@ fn build_flat_rows_with_saved(
                 });
             }
 
-            // 2. Active session tree rows.
+            // 2. Active session tree rows (with attached completed/saved subagents nested directly beneath them).
             let n_roots = filtered_roots.len();
             for (pos, r_idx) in filtered_roots.iter().copied().enumerate() {
-                let mut tmp = Vec::new();
-                topo.push_active_subtree(&mut tmp, r_idx, pos + 1 == n_roots, n_roots, &mut emitted_global, filtering);
-                for row in tmp {
-                    if let FlatRow::AgentRow { session_idx, .. } = &row {
-                        // emitted_global already marked in push_active_subtree
-                        let _ = session_idx;
-                    }
-                    body_rows.push(row);
-                }
+                topo.push_active_subtree(
+                    &mut body_rows,
+                    r_idx,
+                    pos + 1 == n_roots,
+                    n_roots,
+                    &mut emitted_global,
+                    filtering,
+                    &inactive_saved,
+                    &all_saved_children_map,
+                    &saved_subtree_query_match,
+                    &attached_saved_children,
+                    subagent_overrides,
+                    &mut visited_saved_global,
+                );
             }
 
-            // 3. Inactive historical saved sessions belonging to this project.
-            if !proj_inactive.is_empty() {
-                let n_sav = proj_inactive.len();
-                let saved_children_map = build_saved_children_map(&proj_inactive);
-                // Root saved nodes: those with no parent inside proj_inactive OR whose parent path is an active session.
-                let mut by_path: HashMap<String, usize> = HashMap::with_capacity(n_sav);
-                for (i, it) in proj_inactive.iter().enumerate() {
-                    by_path.insert(norm_path_key(&it.path), i);
-                }
-                let mut roots: Vec<usize> = Vec::new();
-                for i in 0..n_sav {
-                    let ppath = &proj_inactive[i].parent_session_path;
-                    let has_internal_parent = !ppath.is_empty() && by_path.get(&norm_path_key(ppath)).map(|&pi| pi != i).unwrap_or(false);
-                    if !has_internal_parent {
-                        roots.push(i);
+            // 3. Standalone inactive historical saved sessions belonging to this project.
+            if !proj_standalone_indices.is_empty() {
+                let mut child_in_proj: HashSet<usize> = HashSet::new();
+                for &i in &proj_standalone_indices {
+                    for &c in &all_saved_children_map[i] {
+                        if proj_standalone_set.contains(&c) {
+                            child_in_proj.insert(c);
+                        }
                     }
                 }
-                // Explicit per-saved-node overrides reuse subagent_overrides with key `saved:<path>`.
-                // Default for inactive children >5 collapsed via is_subagent_group_expanded.
-                let mut visited_sav = vec![false; n_sav];
+                let roots: Vec<usize> = proj_standalone_indices
+                    .iter()
+                    .copied()
+                    .filter(|i| !child_in_proj.contains(i))
+                    .collect();
                 let n_sroots = roots.len();
                 for (pos, r_i) in roots.iter().copied().enumerate() {
-                    push_saved_subtree(
+                    push_saved_subtree_filtered(
                         &mut body_rows,
-                        &proj_inactive,
-                        &saved_children_map,
+                        &inactive_saved,
+                        &all_saved_children_map,
+                        &saved_subtree_query_match,
                         r_i,
                         pos + 1 == n_sroots,
                         n_sroots,
@@ -1587,17 +1887,22 @@ fn build_flat_rows_with_saved(
                         false,
                         subagent_overrides,
                         filtering,
-                        &mut visited_sav,
+                        &mut visited_saved_global,
                     );
                 }
                 // Any unreachable nodes (cycles) appended flat so no session is lost.
-                let leftover: Vec<usize> = (0..n_sav).filter(|&i| !visited_sav[i]).collect();
+                let leftover: Vec<usize> = proj_standalone_indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| !visited_saved_global[i])
+                    .collect();
                 let n_left = leftover.len();
                 for (pos, li) in leftover.into_iter().enumerate() {
-                    push_saved_subtree(
+                    push_saved_subtree_filtered(
                         &mut body_rows,
-                        &proj_inactive,
-                        &saved_children_map,
+                        &inactive_saved,
+                        &all_saved_children_map,
+                        &saved_subtree_query_match,
                         li,
                         pos + 1 == n_left,
                         n_left,
@@ -1606,26 +1911,32 @@ fn build_flat_rows_with_saved(
                         false,
                         subagent_overrides,
                         filtering,
-                        &mut visited_sav,
+                        &mut visited_saved_global,
                     );
                 }
             }
         }
 
-        let active_visible_count = body_rows.iter().filter(|r| matches!(r, FlatRow::AgentRow { .. })).count();
-        let body_total = body_rows.len();
+        let visible_session_rows = body_rows
+            .iter()
+            .filter(|r| matches!(r, FlatRow::AgentRow { .. } | FlatRow::SavedChildRow { .. }))
+            .count();
+        let attached_in_proj: usize = proj
+            .roots
+            .iter()
+            .map(|&r| attached_saved_children.get(r).map(|v| v.len()).unwrap_or(0))
+            .sum();
         let count_total = if filtering || status_active {
-            active_visible_count + proj_inactive.len()
+            visible_session_rows
         } else {
-            proj.total_sessions
+            proj.total_sessions + attached_in_proj
         };
         let count_visible = if effective_collapsed {
-            let hidden = hidden_set(app);
-            topo_project_visible_count(app, proj, &hidden) + if filtering || status_active { proj_inactive.len() } else { 0 }
+            topo_project_visible_count(app, proj, &hidden_active)
+                + if filtering || status_active { proj_standalone_indices.len() } else { attached_in_proj }
         } else {
             count_total
         };
-        let _ = body_total;
 
         out.push(FlatRow::ProjectHeader {
             key: proj.key.clone(),
@@ -1653,10 +1964,11 @@ fn build_flat_rows_with_saved(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_saved_subtree(
+fn push_saved_subtree_filtered(
     out: &mut Vec<FlatRow>,
     items: &[SavedSessionItem],
     children_map: &[Vec<usize>],
+    subtree_query_match: &[bool],
     idx: usize,
     is_last: bool,
     peer_count: usize,
@@ -1673,11 +1985,20 @@ fn push_saved_subtree(
         if cur >= items.len() || visited[cur] {
             continue;
         }
+        if filtering && !subtree_query_match.get(cur).copied().unwrap_or(false) {
+            continue;
+        }
         visited[cur] = true;
         let item = &items[cur];
         let node_key = format!("saved:{}", norm_path_key(&item.path));
-        let child_count = children_map[cur].len();
-        let expanded = is_subagent_group_expanded(overrides.get(&node_key).copied(), child_count, filtering);
+        let visible_children: Vec<usize> = children_map[cur]
+            .iter()
+            .copied()
+            .filter(|&c| !filtering || subtree_query_match.get(c).copied().unwrap_or(false))
+            .collect();
+        let all_child_count = children_map[cur].len();
+        let vis_count = visible_children.len();
+        let expanded = is_subagent_group_expanded(overrides.get(&node_key).copied(), all_child_count, filtering);
         out.push(FlatRow::SavedChildRow {
             node_key: node_key.clone(),
             item: item.clone(),
@@ -1686,16 +2007,16 @@ fn push_saved_subtree(
             ancestor_last_flags: anc_flags.clone(),
             show_elbow: elbow,
             peer_count: peers,
-            has_children: child_count > 0,
+            has_children: all_child_count > 0,
             children_expanded: expanded,
-            hidden_child_count: if expanded { 0 } else { child_count },
+            hidden_child_count: if expanded { 0 } else { if filtering { vis_count } else { all_child_count } },
         });
-        if !expanded || child_count == 0 {
+        if !expanded || vis_count == 0 {
             continue;
         }
         let child_anc = extend_ancestor_flags(&anc_flags, d, last_sib);
-        let total = child_count;
-        for (pos, ch) in children_map[cur].iter().copied().enumerate().rev() {
+        let total = vis_count;
+        for (pos, ch) in visible_children.into_iter().enumerate().rev() {
             stack.push((ch, d + 1, child_anc.clone(), pos + 1 == total, total, true));
         }
     }
@@ -1928,6 +2249,25 @@ fn solve_menu_position(
     (x, y)
 }
 
+fn record_menu_viewport(w: &Window) {
+    let vp = w.viewport_size();
+    let (vw, vh) = (f32::from(vp.width), f32::from(vp.height));
+    if vw > 1.0 && vh > 1.0 {
+        MENU_WINDOW_GEOM.with(|g| g.set((vw, vh)));
+    }
+}
+
+fn resolve_menu_viewport(app: &PrimeAgentApp) -> (f32, f32) {
+    let (gw, gh) = MENU_WINDOW_GEOM.with(|g| g.get());
+    if gw > 1.0 && gh > 1.0 {
+        return (gw, gh);
+    }
+    if app.last_vp_w > 1.0 && app.last_vp_h > 1.0 {
+        return (app.last_vp_w, app.last_vp_h);
+    }
+    (1440.0, 900.0)
+}
+
 fn open_context_menu(
     this: &mut PrimeAgentApp,
     key: String,
@@ -1935,6 +2275,7 @@ fn open_context_menu(
     w: &mut Window,
     cx: &mut Context<PrimeAgentApp>,
 ) {
+    record_menu_viewport(w);
     let mx: f32 = f32::from(ev.position.x);
     let my: f32 = f32::from(ev.position.y);
     // Persist real mouse coordinates in the public contract field.
@@ -2045,6 +2386,7 @@ fn render_header(
             this.sidebar_menu = None;
             cx.notify();
         }))
+        .tooltip(tip_fn("Filter sessions (Cmd/Ctrl+Shift+F)".to_string()))
         .child(icon(
             "search",
             13.,
@@ -2081,19 +2423,21 @@ fn render_header(
     let metric_menu_open_now = read_view(|v| v.metric_menu_open);
     let metric_btn = div()
         .id("sb-metric-switch-btn")
-        .w(px(26.))
-        .h(px(28.))
+        .w(px(30.))
+        .h(px(30.))
         .rounded(px(5.))
-        .bg(if metric_menu_open_now { with_alpha(accent_fg, 0.14) } else { transparent_black() })
+        .border_1()
+        .border_color(if metric_menu_open_now { accent_fg } else { border })
+        .bg(if metric_menu_open_now { with_alpha(accent_fg, 0.14) } else { p.c(&p.bg_card) })
         .hover(move |s| s.bg(hover_bg))
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| { cx.stop_propagation(); })
-        .on_click(cx.listener(|this, _ev, _w, cx| {
+        .on_click(cx.listener(|this, _ev, w, cx| {
             cx.stop_propagation();
+            record_menu_viewport(w);
             let next = sidebar_prefs::cycle_metric();
             with_view(|v| v.metric_menu_open = false);
             this.sidebar_menu = None;
@@ -2101,8 +2445,9 @@ fn render_header(
             cx.notify();
             cx.refresh_windows();
         }))
-        .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, _w, cx| {
+        .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, w, cx| {
             cx.stop_propagation();
+            record_menu_viewport(w);
             let mx: f32 = f32::from(ev.position.x) - METRIC_MENU_WIDTH + 20.0;
             let my: f32 = f32::from(ev.position.y) + 8.0;
             with_view(|v| {
@@ -2112,7 +2457,7 @@ fn render_header(
             this.sidebar_menu = None;
             cx.notify();
         }))
-        .child(icon("sliders", 12.5, if metric_menu_open_now { accent_fg } else { text_muted }))
+        .child(icon(cur_metric.icon(), 12.5, if metric_menu_open_now { accent_fg } else { text_muted }))
         .tooltip(tip_fn(format!(
             "Metric: {} ({}) - {}. Click to cycle, right-click for menu",
             cur_metric.label(),
@@ -2121,8 +2466,7 @@ fn render_header(
         )));
 
     let _ = SidebarMetric::Context;
-    // Two stacked full-width action rows (user preference: New session on row 1, Workspaces on row 2),
-    // with metric toggle + search icons kept compact on the first row's right end (search input spans full width below when open).
+    // Compact two-row header: New session + search on row 1, Workspaces + interactive metric pill on row 2.
     let new_btn_row1 = div()
         .flex_1()
         .min_w_0()
@@ -2133,24 +2477,19 @@ fn render_header(
         .px(px(10.))
         .pt(px(8.)).pb(px(4.))
         .flex().flex_row().items_center().gap(px(6.)).flex_shrink_0()
-        .child(new_btn_row1);
+        .child(new_btn_row1)
+        .child(search_btn);
 
     let row2 = div()
-        .w_full().px(px(10.)).pb(px(4.)).flex().flex_row().items_center().gap(px(6.)).flex_shrink_0()
-        .child(div().flex_1().min_w_0().flex().child(ws_btn));
-
-    let tools_row = div()
-        .w_full().px(px(10.)).pb(px(6.)).flex().flex_row().items_center().gap_1p5().flex_shrink_0()
-        .child(metric_btn)
-        .child(div().flex_1().text_size(px(10.)).text_color(text_muted).child(format!("Metric: {}", cur_metric.short_label())))
-        .child(search_btn);
+        .w_full().px(px(10.)).pb(px(6.)).flex().flex_row().items_center().gap(px(6.)).flex_shrink_0()
+        .child(div().flex_1().min_w_0().flex().child(ws_btn))
+        .child(metric_btn);
 
     let mut wrap = div()
         .w_full().flex().flex_col().flex_shrink_0()
         .border_b_1().border_color(border)
         .child(row1)
-        .child(row2)
-        .child(tools_row);
+        .child(row2);
 
     if filter_open || query_nonempty {
         if let Some(ent) = filter_input {
@@ -2171,16 +2510,14 @@ fn render_header(
 }
 
 
-fn render_metric_menu_overlay(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> Option<AnyElement> {
+fn render_metric_menu_overlay(app: &PrimeAgentApp, p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> Option<AnyElement> {
     use crate::components::sidebar_prefs::{self, SidebarMetric};
     let (open, (mx, my)) = read_view(|v| (v.metric_menu_open, v.metric_menu_pos));
     if !open {
         return None;
     }
     let cur = sidebar_prefs::metric();
-    let (win_w, win_h) = MENU_WINDOW_GEOM.with(|g| g.get());
-    let win_w = if win_w > 0.0 { win_w } else { 1200.0 };
-    let win_h = if win_h > 0.0 { win_h } else { 720.0 };
+    let (win_w, win_h) = resolve_menu_viewport(app);
     let panel_h = 4.0 * (MENU_ITEM_H + 1.0) + 38.0 + 10.0;
     let cx_pos = mx.clamp(MENU_MARGIN, (win_w - METRIC_MENU_WIDTH - MENU_MARGIN).max(MENU_MARGIN));
     let cy_pos = my.clamp(MENU_MIN_TOP, (win_h - panel_h - MENU_MARGIN).max(MENU_MIN_TOP));
@@ -2273,8 +2610,8 @@ fn render_metric_menu_overlay(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>)
         .child(
             div()
                 .id("sb-metric-menu-backdrop")
-                .w(px(win_w))
-                .h(px(win_h))
+                .w(px(win_w.max(20000.0)))
+                .h(px(win_h.max(20000.0)))
                 .on_mouse_down(MouseButton::Left, cx.listener(|_this, _ev, _w, cx| {
                     with_view(|v| v.metric_menu_open = false);
                     cx.notify();
@@ -2541,7 +2878,8 @@ fn build_gutter(
                 let elbow_x = ox + 14.0 + (d - 1) as f32 * INDENT_STEP;
                 let v_h = if is_last { mid_y - oy } else { h };
                 paint_vline(window, elbow_x, oy, v_h, elbow_color);
-                paint_hline(window, elbow_x, mid_y - 0.5, (width - 2.0 - (d - 1) as f32 * INDENT_STEP - 8.0).max(3.0), elbow_color);
+                let hline_w = (ox + width - elbow_x - 1.0).max(3.0);
+                paint_hline(window, elbow_x, mid_y - 0.5, hline_w, elbow_color);
             }
         },
     )
@@ -2656,6 +2994,10 @@ fn rich_preview_tip_fn(info: RowPreviewInfo, p: &ThemePalette) -> impl Fn(&mut W
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .pt(px(3.))
                     .border_t_1()
                     .border_color(pal_c.c(&pal_c.border_subtle))
@@ -2941,7 +3283,7 @@ fn render_meta_agent_row(
         } else {
             transparent_black()
         })
-        .hover(move |s| s.bg(hover_bg))
+        .hover(move |s| s.bg(if selected { selected_bg } else { hover_bg }))
         .cursor_pointer()
         .flex()
         .items_center()
@@ -3547,14 +3889,9 @@ if ev.keystroke.key.as_str() == "escape" {
         }
     }
 
-    // Window size: use viewport size directly; fall back to last_vp_* then safe defaults.
+    // Window size: resolve real viewport captured on menu open (or app.last_vp_* fallback).
     let est_h = estimate_menu_height(items.len(), menu_divider_count(key));
-    let (win_w, win_h) = MENU_WINDOW_GEOM.with(|g| g.get());
-    let (win_w, win_h) = if win_w > 0.0 && win_h > 0.0 {
-        (win_w, win_h)
-    } else {
-        (app.last_vp_w.max(1200.0), app.last_vp_h.max(720.0))
-    };
+    let (win_w, win_h) = resolve_menu_viewport(app);
 
     let (clamped_x, clamped_y) = solve_menu_position(mouse_x, mouse_y, MENU_WIDTH, est_h, win_w, win_h);
     MENU_LAST_POS.with(|pos| pos.set((clamped_x, clamped_y)));
@@ -3570,8 +3907,8 @@ if ev.keystroke.key.as_str() == "escape" {
         .child(
             div()
                 .id("sb-context-backdrop")
-                .w(px(win_w))
-                .h(px(win_h))
+                .w(px(win_w.max(20000.0)))
+                .h(px(win_h.max(20000.0)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _ev, _w, cx| {
@@ -3611,7 +3948,7 @@ if ev.keystroke.key.as_str() == "escape" {
 
 thread_local! {
     static MENU_LAST_POS: Cell<(f32, f32)> = const { Cell::new((0.0, 0.0)) };
-    static MENU_WINDOW_GEOM: Cell<(f32, f32)> = const { Cell::new((1200.0, 720.0)) };
+    static MENU_WINDOW_GEOM: Cell<(f32, f32)> = const { Cell::new((0.0, 0.0)) };
 }
 
 
@@ -3791,12 +4128,12 @@ pub fn render_sidebar(
     .w_full()
     .flex_1()
     .min_h_0()
-    .px(px(6.))
+    .pl(px(6.))
+    .pr(px(12.))
     .pt(px(4.))
     .pb(px(8.));
 
-    // Active status filter banner (shown when a >30-children quick filter is active).
-    let list_column = div()
+    let list_scroll_area = div()
         .relative()
         .flex_1()
         .w_full()
@@ -3806,10 +4143,17 @@ pub fn render_sidebar(
         .flex()
         .flex_col()
         .child(list_widget)
-        .child(Scrollbar::vertical(&scroll_handle).mode(ScrollbarMode::Always));
+        .child(Scrollbar::vertical(&scroll_handle).mode(ScrollbarMode::Hover));
 
-    let mut list_column = list_column;
-    let hidden_count = app.hidden_rail_agents.len();
+    let mut list_column = div()
+        .flex_1()
+        .w_full()
+        .min_h_0()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(list_scroll_area);
+    let hidden_count = app.hidden_rail_agents.len() + HIDDEN_SAVED_PATHS.with(|h| h.borrow().len());
     if hidden_count > 0 {
         let border_c = p.c(&p.border_subtle);
         let hover_c = p.c(&p.bg_hover);
@@ -3854,36 +4198,43 @@ pub fn render_sidebar(
         );
     }
     if let Some(tag) = &status_label {
-
+        let banner_hover = p.c(&p.bg_hover);
+        let accent_c = p.c(&p.accent);
         list_column = list_column.child(
             div()
                 .id("sb-status-filter-banner")
-                .absolute()
-                .bottom(px(6.))
-                .left(px(8.))
-                .right(px(16.))
-                .h(px(24.))
-                .px(px(8.))
-                .rounded(px(4.))
+                .w_full()
+                .h(px(26.))
+                .flex_shrink_0()
+                .px(px(10.))
                 .bg(p.c(&p.bg_elevated))
-                .border_1()
-                .border_color(p.c(&p.border_strong))
+                .border_t_1()
+                .border_color(p.c(&p.border_subtle))
+                .hover(move |s| s.bg(banner_hover))
                 .flex()
+                .flex_row()
                 .items_center()
                 .justify_between()
-                .text_size(px(10.))
-                .text_color(p.c(&p.accent))
+                .gap(px(6.))
+                .text_size(px(10.5))
+                .text_color(accent_c)
                 .cursor_pointer()
-                .child(SharedString::from(format!("Status filter: {}", tag)))
-                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
-                    cx.stop_propagation();
-                })
+                .tooltip(tip_fn("Clear status filter".to_string()))
                 .on_click(weak_listener(&entity, move |_, _ev, _w, cx| {
                     with_view(|v| v.status_filter_label = None);
                     cx.notify();
-                })),
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(SharedString::from(format!("Filter: {}", tag))),
+                )
+                .child(icon("x", 11., accent_c)),
         );
-
     }
 
     let mut root = div()
@@ -3895,7 +4246,7 @@ pub fn render_sidebar(
         .min_h_0()
         .flex_shrink_0()
         .overflow_hidden()
-        .bg(p.c(&p.bg_sidebar))
+        .bg(p.sidebar_bg())
         .border_r_1()
         .border_color(p.c(&p.border_subtle))
         .font_family(FONT_MONO)
@@ -3979,25 +4330,14 @@ pub fn render_sidebar(
 
     // Context menu: rendered in a deferred window-coordinate overlay so it is NOT
     // clipped by the sidebar's 240px width or `.overflow_hidden()`.
+    // Note: real viewport bounds are captured in `open_context_menu` / `metric_btn` (avoiding re-entrant window update during render).
     if let Some((key, mx, my)) = &app.sidebar_menu {
-        // Viewport size for window-level backdrop & clamping bounds.
-        for h in cx.windows() {
-            let _ = h.update(cx, |_v, window, _cx| {
-                let vp = window.viewport_size();
-                MENU_WINDOW_GEOM.with(|g| g.set((f32::from(vp.width), f32::from(vp.height))));
-            });
-            break;
-        }
-        let geom = MENU_WINDOW_GEOM.with(|g| g.get());
-        if geom.0 < 1.0 {
-            MENU_WINDOW_GEOM.with(|g| g.set((app.last_vp_w.max(1200.0), app.last_vp_h.max(720.0))));
-        }
         if let Some(menu_el) = render_context_menu(app, &p, key, *mx, *my, cx) {
             root = root.child(menu_el);
         }
     }
 
-    if let Some(mm) = render_metric_menu_overlay(&p, cx) {
+    if let Some(mm) = render_metric_menu_overlay(app, &p, cx) {
         root = root.child(mm);
     }
 
@@ -4147,6 +4487,9 @@ fn render_saved_child_row(
         .as_deref()
         .map(|k| norm_path_key(k) == norm_path_key(&item.path))
         .unwrap_or(false);
+    let selected_bg = p.c(&p.bg_selected);
+    let nested_saved = depth >= 1;
+    let label_color = if nested_saved { text_muted } else { text_secondary };
     let mut row = div()
         .id(SharedString::from(format!("sb-hist-{:016x}", stable_hash(&node_key))))
         .debug_selector({
@@ -4159,8 +4502,8 @@ fn render_saved_child_row(
         .pl(px(4.))
         .pr(px(6.))
         .rounded(px(4.))
-        .when(saved_selected, |d| d.bg(p.c(&p.bg_selected)))
-        .hover(move |s| s.bg(hover_bg))
+        .when(saved_selected, |d| d.bg(selected_bg))
+        .hover(move |s| s.bg(if saved_selected { selected_bg } else { hover_bg }))
         .cursor_pointer()
         .flex()
         .items_center()
@@ -4169,13 +4512,11 @@ fn render_saved_child_row(
         .on_mouse_down(MouseButton::Left, |_ev, _w, cx| { cx.stop_propagation(); })
         .on_click(weak_listener(&ent, move |this, ev: &ClickEvent, _w, cx| {
             cx.stop_propagation();
-            if let ClickEvent::Mouse(m) = ev {
-                if m.down.click_count >= 2 {
-                    open_saved_session_path(this, &path_for_click, cx);
-                    return;
-                }
-            }
-            open_saved_session_path(this, &path_for_click, cx);
+            let split = match ev {
+                ClickEvent::Mouse(m) => m.down.modifiers.shift || m.down.modifiers.secondary(cx),
+                _ => false,
+            };
+            open_saved_session_path_with_split(this, &path_for_click, split, cx);
         }))
         .on_mouse_down(
             MouseButton::Right,
@@ -4196,15 +4537,17 @@ fn render_saved_child_row(
             .flex()
             .items_center()
             .justify_center()
-            .child(icon("clock", 9.5, text_muted)),
+            .opacity(if nested_saved { 0.78 } else { 0.9 })
+            .child(icon(if nested_saved { "check" } else { "clock" }, 9.5, text_muted)),
     );
     row = row.child(
         div()
             .flex_1()
             .min_w_0()
+            .whitespace_nowrap()
             .truncate()
             .text_size(px(11.5))
-            .text_color(text_secondary)
+            .text_color(label_color)
             .child(SharedString::from(name)),
     );
     row = row.child(plus_n_badge(hidden_child_count, children_expanded, node_key.clone(), p));
@@ -4575,6 +4918,7 @@ mod tests {
             summary: String::new(),
             model: "anthropic/claude-sonnet-4".to_string(),
             parent_session_path: parent.to_string(),
+            parent_session_id: String::new(),
             created_ms: Some(modified_ms - 3_600_000),
             modified_ms: Some(modified_ms),
             cost,
@@ -4659,7 +5003,7 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 pub(crate) fn test_seed_saved_session_for_test(path: &str, name: &str) {
     SAVED_SESSIONS_CACHE.with(|c| {
         let mut g = c.borrow_mut();
@@ -4672,6 +5016,7 @@ pub(crate) fn test_seed_saved_session_for_test(path: &str, name: &str) {
             summary: "Saved summary".to_string(),
             model: "anthropic/claude-sonnet-4".to_string(),
             parent_session_path: String::new(),
+            parent_session_id: String::new(),
             created_ms: None,
             modified_ms: None,
             cost: None,
@@ -4684,7 +5029,7 @@ pub(crate) fn test_seed_saved_session_for_test(path: &str, name: &str) {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 pub(crate) fn open_saved_session_path_for_test(app: &mut PrimeAgentApp, path: &str, cx: &mut Context<PrimeAgentApp>) {
     open_saved_session_path(app, path, cx);
 }

@@ -38,34 +38,91 @@ pub fn reveal_in_file_manager(path: &Path, is_dir: bool) -> Result<(), String> {
         .map_err(|e| format!("failed to reveal path in Finder: {}", e))
 }
 
-pub fn system_locale() -> Option<String> {
-    if let Some(loc) = super::posix_env_locale() {
-        return Some(loc);
-    }
-    if let Ok(out) = Command::new("defaults")
-        .args(["read", "-g", "AppleLanguages"])
-        .output()
-    {
-        if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            if let Some(lang) = super::parse_apple_languages(&stdout) {
-                return Some(lang);
-            }
-        }
-    }
-    if let Ok(out) = Command::new("defaults")
-        .args(["read", "-g", "AppleLocale"])
-        .output()
-    {
-        if out.status.success() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let trimmed = stdout.trim();
-            if !trimmed.is_empty() {
+fn is_generic_posix_locale(s: &str) -> bool {
+    s.is_empty()
+        || s.eq_ignore_ascii_case("C")
+        || s.eq_ignore_ascii_case("POSIX")
+        || s.eq_ignore_ascii_case("C.UTF-8")
+        || s.eq_ignore_ascii_case("C.UTF8")
+        || s.eq_ignore_ascii_case("UTF-8")
+        || s.eq_ignore_ascii_case("UTF8")
+}
+
+fn resolve_macos_locale_with<F, G, H>(
+    env_get: F,
+    read_apple_languages: G,
+    read_apple_locale: H,
+) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+    G: Fn() -> Option<String>,
+    H: Fn() -> Option<String>,
+{
+    // Respect explicit per-process locale overrides first (`PA_LOCALE`, `LC_ALL`, `LC_MESSAGES`),
+    // ignoring generic POSIX sentinels (`C`, `POSIX`, `C.UTF-8`, `UTF-8`).
+    for var in ["PA_LOCALE", "LC_ALL", "LC_MESSAGES"] {
+        if let Some(val) = env_get(var) {
+            let trimmed = val.trim();
+            if !is_generic_posix_locale(trimmed) {
                 return Some(trimmed.to_string());
             }
         }
     }
+    // Prefer macOS System Settings UI language (`AppleLanguages` / `AppleLocale`) over shell
+    // default `LANG` (Finder/Dock launches inherit empty/`C` `LANG`, and Terminal.app often
+    // exports `LANG=en_US.UTF-8` or `UTF-8` even when macOS System Settings is set to e.g. `zh-Hans-CN`).
+    if let Some(lang) = read_apple_languages() {
+        let trimmed = lang.trim();
+        if !is_generic_posix_locale(trimmed) {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(loc) = read_apple_locale() {
+        let trimmed = loc.trim();
+        if !is_generic_posix_locale(trimmed) {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(val) = env_get("LANG") {
+        let trimmed = val.trim();
+        if !is_generic_posix_locale(trimmed) {
+            return Some(trimmed.to_string());
+        }
+    }
     None
+}
+
+pub fn system_locale() -> Option<String> {
+    resolve_macos_locale_with(
+        |k| std::env::var(k).ok(),
+        || {
+            let out = Command::new("defaults")
+                .args(["read", "-g", "AppleLanguages"])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            super::parse_apple_languages(&stdout)
+        },
+        || {
+            let out = Command::new("defaults")
+                .args(["read", "-g", "AppleLocale"])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let trimmed = stdout.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        },
+    )
 }
 
 pub fn terminate_child_gracefully(child: &mut Child) {
@@ -124,5 +181,71 @@ pub fn show_fatal_error_recovery(title: &str, detail: &str, log_dir: &Path) {
         _ => {
             eprintln!("[Prime Agent Desktop] {}\n{}\nLogs: {}", title, summary, log_dir.display());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_locale_prefers_apple_languages_over_generic_or_default_lang() {
+        // Finder launch (no env) -> AppleLanguages
+        let finder = resolve_macos_locale_with(
+            |_| None,
+            || Some("zh-Hans-CN".to_string()),
+            || Some("en_US".to_string()),
+        );
+        assert_eq!(finder.as_deref(), Some("zh-Hans-CN"));
+
+        // Finder/Terminal with LANG=C or default LANG=en_US.UTF-8 -> AppleLanguages still wins
+        let term_lang = resolve_macos_locale_with(
+            |k| match k {
+                "LC_ALL" => Some("C.UTF-8".to_string()),
+                "LANG" => Some("en_US.UTF-8".to_string()),
+                _ => None,
+            },
+            || Some("zh-Hans-CN".to_string()),
+            || Some("zh_CN".to_string()),
+        );
+        assert_eq!(term_lang.as_deref(), Some("zh-Hans-CN"));
+
+        // Explicit LC_ALL override from terminal -> respected
+        let explicit_lc = resolve_macos_locale_with(
+            |k| match k {
+                "LC_ALL" => Some("ja_JP.UTF-8".to_string()),
+                _ => None,
+            },
+            || Some("zh-Hans-CN".to_string()),
+            || Some("en_US".to_string()),
+        );
+        assert_eq!(explicit_lc.as_deref(), Some("ja_JP.UTF-8"));
+
+        // Explicit PA_LOCALE override -> highest priority
+        let explicit_pa = resolve_macos_locale_with(
+            |k| match k {
+                "PA_LOCALE" => Some("fr-FR".to_string()),
+                "LC_ALL" => Some("ja_JP.UTF-8".to_string()),
+                _ => None,
+            },
+            || Some("zh-Hans-CN".to_string()),
+            || Some("en_US".to_string()),
+        );
+        assert_eq!(explicit_pa.as_deref(), Some("fr-FR"));
+
+        // Fallback chain: AppleLanguages missing -> AppleLocale -> LANG
+        let apple_loc_fb = resolve_macos_locale_with(
+            |k| if k == "LANG" { Some("de_DE.UTF-8".to_string()) } else { None },
+            || None,
+            || Some("zh_CN".to_string()),
+        );
+        assert_eq!(apple_loc_fb.as_deref(), Some("zh_CN"));
+
+        let lang_fb = resolve_macos_locale_with(
+            |k| if k == "LANG" { Some("de_DE.UTF-8".to_string()) } else { None },
+            || None,
+            || None,
+        );
+        assert_eq!(lang_fb.as_deref(), Some("de_DE.UTF-8"));
     }
 }

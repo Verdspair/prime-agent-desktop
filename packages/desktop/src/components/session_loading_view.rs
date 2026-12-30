@@ -55,8 +55,16 @@ pub fn render_session_loading_view_ex(
             }
         });
 
-    let steps = ["Attach", "Fetching history", "Rendering"];
-    let mut step_row = div().flex().flex_row().items_center().gap(px(8.));
+    let hover_bg = p.c(&p.bg_hover);
+    let strong_border = p.c(&p.border_strong);
+    let steps = ["Attach", "Load history", "Render"];
+    let mut step_row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_center()
+        .gap(px(6.));
     for (i, step_name) in steps.iter().enumerate() {
         let done = !is_err && i < active_step;
         let current = !is_err && i == active_step;
@@ -69,22 +77,71 @@ pub fn render_session_loading_view_ex(
         } else {
             muted
         };
-        let pill = div()
+        let mut pill = div()
             .px(px(9.))
             .py(px(3.))
             .rounded_full()
             .border_1()
             .border_color(if current { accent } else { subtle_border })
             .bg(if current { card_bg } else { p.c(&p.bg_elevated) })
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
             .text_size(px(10.5))
             .font_weight(if current { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-            .text_color(if current { primary } else { step_col })
-            .child(if done { format!("Done {}", step_name) } else { step_name.to_string() });
+            .text_color(if current { primary } else { step_col });
+        if done {
+            pill = pill.child(crate::icons::icon("check", 10., step_col));
+        }
+        pill = pill.child(*step_name);
         step_row = step_row.child(pill);
         if i + 1 < steps.len() {
-            step_row = step_row.child(div().text_size(px(10.)).text_color(muted).child(">"));
+            step_row = step_row.child(crate::icons::icon("chevron-right", 10., muted));
         }
     }
+
+    let make_retry_btn = |id_str: &'static str| {
+        div()
+            .id(id_str)
+            .debug_selector(|| "session-loading-retry-btn".to_string())
+            .mt(px(4.))
+            .px(px(12.))
+            .py(px(5.))
+            .rounded(px(5.))
+            .bg(card_bg)
+            .border_1()
+            .border_color(strong_border)
+            .hover(move |s| s.bg(hover_bg).border_color(accent))
+            .cursor_pointer()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(primary)
+            .on_click(move |_ev, _w, cx: &mut gpui_kit::App| {
+                let handle = crate::MAIN_APP.with(|m| m.borrow().clone());
+                if let Some(h) = handle {
+                    let _ = h.update(cx, |this, acx| {
+                        if let Some(notice) = crate::components::sidebar::optimistic_saved_open_notice() {
+                            crate::components::sidebar::retry_open_saved_session(this, &notice.path, acx);
+                        } else if let Some(ld) = this.session_loading.clone() {
+                            if let Some(ref sp) = ld.session_path {
+                                crate::components::sidebar::retry_open_saved_session(this, sp, acx);
+                            } else {
+                                crate::components::sidebar::click_session_optimistic_with(this, ld.agent_idx, false, acx);
+                            }
+                        }
+                        acx.notify();
+                    });
+                }
+                cx.stop_propagation();
+            })
+            .child(crate::icons::icon("refresh", 12., accent))
+            .child("Retry")
+    };
 
     let mut root = div()
         .id("session-loading-view")
@@ -109,18 +166,19 @@ pub fn render_session_loading_view_ex(
             )
             .child(
                 div().max_w(px(440.)).text_size(px(10.5)).text_color(muted).text_center()
-                    .child("Try clicking the session again. Background retries continue for a few seconds while the daemon hydrates it.")
+                    .child("Background retries may still be running while the daemon hydrates this session.")
             )
+            .child(make_retry_btn("session-loading-retry-err"))
         });
 
     if !is_err {
         root = root
             .child(step_row)
             .child(
-                div().text_size(px(10.5)).text_color(muted)
+                div().max_w(px(440.)).text_size(px(10.5)).text_color(muted).text_center()
                     .child(format!("{} ({}s)", detail_text, elapsed_secs))
             );
-        if elapsed_secs >= 15 {
+        if elapsed_secs >= 10 {
             root = root.child(
                 div()
                     .max_w(px(460.))
@@ -137,9 +195,10 @@ pub fn render_session_loading_view_ex(
                     )
                     .child(
                         div().text_size(px(11.)).text_color(secondary).text_center().child(
-                            "The session may still be hydrating on the daemon, queued behind a busy Python kernel, or replaying a large transcript. Automatic retries are still running; you can also click the session again to retry."
+                            "The session may still be hydrating on the daemon, queued behind a busy Python kernel, or replaying a large transcript."
                         )
                     )
+                    .child(make_retry_btn("session-loading-retry-stall"))
             );
         }
     }

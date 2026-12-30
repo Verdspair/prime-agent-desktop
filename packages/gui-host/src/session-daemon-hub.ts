@@ -9,8 +9,10 @@ import { ensureInteractiveDaemonRunning } from "../../coding-agent/src/cli/daemo
 import {
 	daemonEnvForSocket,
 	desktopAgentDirForSocket,
+	desktopSessionDirForSocket,
 	filterSessionsForDesktopAgentDir,
 	prepareDesktopAgentHome,
+	resolveDesktopSessionDir as resolveIsolatedDesktopSessionDir,
 	resolveRealPathWithFallback,
 } from "./daemon-isolation.js";
 import {
@@ -44,6 +46,10 @@ export interface HubDeps {
 	ensureDaemon: () => Promise<void>;
 	ensureClient: () => Promise<BridgeDaemonClient>;
 	closeAllConnectionsForSwitch: () => void;
+	attachPrimaryAfterSwitch?: (options: {
+		activeSessionId?: string;
+		cwd?: string;
+	}) => Promise<{ activeSessionId?: string; cwd?: string }>;
 	detachEntryForDeletion: (entry: { key: string; connection: { dispose(): Promise<void> } }) => void;
 	entriesSnapshot: () => Iterable<{
 		sessionFile?: string;
@@ -61,6 +67,7 @@ export type DesktopPrefs = {
 	[key: string]: unknown;
 	preferredDaemonSocket?: string;
 	daemonLabels?: Record<string, string>;
+	sessionFilterScope?: string;
 };
 
 let prefsWriteQueue: Promise<unknown> = Promise.resolve();
@@ -227,8 +234,12 @@ export class HubRpcManager {
 		return inferDaemonLabel(socketPath, defaultDaemonSocketPath(), prefs);
 	}
 
+	private createAdHocClient(socketPath: string): DaemonClient {
+		return new DaemonClient(socketPath);
+	}
+
 	private async probeSocketReadOnly(socketPath: string, timeoutMs = 1200): Promise<Record<string, unknown> | undefined> {
-		const client = new DaemonClient(socketPath);
+		const client = this.createAdHocClient(socketPath);
 		try {
 			await client.connect(timeoutMs);
 			const listRes = await client.request({ type: "list" }, timeoutMs).catch(() => undefined);
@@ -388,6 +399,17 @@ export class HubRpcManager {
 			// Connected even if list timed out.
 		}
 
+		if (this.deps.attachPrimaryAfterSwitch) {
+			const attached = await this.deps.attachPrimaryAfterSwitch({ activeSessionId, cwd });
+			if (attached) {
+				activeSessionId = attached.activeSessionId;
+				if (attached.cwd) {
+					cwd = attached.cwd;
+					this.deps.setPrimaryCwd(cwd);
+				}
+			}
+		}
+
 		this.deps.push("daemon.switched", { socketPath, previousSocket: prevSocket, activeSessionId, label: label || undefined });
 		this.deps.push("roster.update", { changed: [] });
 		if (activeSessionId) {
@@ -396,49 +418,125 @@ export class HubRpcManager {
 		return { connected: true, socketPath, activeSessionId };
 	}
 
-	private async daemonsConnections(_params: Record<string, unknown>): Promise<Record<string, unknown>> {
+	private resolveSessionFilterScope(
+		params: Record<string, unknown>,
+		prefs: DesktopPrefs,
+	): "all_daemons" | "active_daemon" | "desktop_only" {
+		const raw =
+			typeof params.sessionFilterScope === "string" && params.sessionFilterScope.trim()
+				? params.sessionFilterScope.trim()
+				: typeof prefs.sessionFilterScope === "string" && prefs.sessionFilterScope.trim()
+					? prefs.sessionFilterScope.trim()
+					: "active_daemon";
+		if (raw === "all_daemons") return "all_daemons";
+		if (raw === "desktop_only") return "desktop_only";
+		return "active_daemon";
+	}
+
+	private buildDesktopKeepKeys(): Set<string> {
+		const keep = new Set<string>();
+		for (const e of this.deps.entriesSnapshot()) {
+			if (e.key) keep.add(e.key);
+			if (e.activeSessionId) keep.add(e.activeSessionId);
+			if (e.sessionId) keep.add(e.sessionId);
+			if (e.sessionFile) keep.add(e.sessionFile);
+		}
+		return keep;
+	}
+
+	private async daemonsConnections(params: Record<string, unknown>): Promise<{
+		sessions: Record<string, unknown>[];
+		activeSessions: Record<string, unknown>[];
+		daemons: Array<Record<string, unknown>>;
+		errors: Array<{ socketPath: string; error: string }>;
+	}> {
 		const list = (await this.daemonsList({})) as { daemons: Array<Record<string, unknown>> };
 		const prefs = await readDesktopPrefs().catch(() => ({}) as DesktopPrefs);
 		const activeSocket = this.deps.getSocketPath();
+		const activeKey = normalizeSocketKey(activeSocket);
+		const scope = typeof params.scope === "string" && params.scope.trim() ? params.scope.trim() : "all";
+		const explicitCwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : undefined;
 		const errors: Array<{ socketPath: string; error: string }> = [];
-		const allSaved: Record<string, unknown>[] = [];
-		const allActive: Record<string, unknown>[] = [];
-		await Promise.all(list.daemons.map(async (d) => {
+		const perDaemon = await Promise.all(list.daemons.map(async (d) => {
 			const sp = String(d.socketPath);
 			const label = this.clientLabel(sp, prefs);
-			if (normalizeSocketKey(sp) === normalizeSocketKey(activeSocket)) {
+			const isActiveDaemon = normalizeSocketKey(sp) === activeKey;
+			if (isActiveDaemon) {
+				const savedOut: Record<string, unknown>[] = [];
+				const activeOut: Record<string, unknown>[] = [];
 				try {
-					const saved = (await this.sessionsSavedAnnotated({ daemonSocket: sp })) as { sessions: Record<string, unknown>[] };
-					allSaved.push(...saved.sessions);
+					const saved = await this.sessionsSavedForSocket(sp, { scope, ...(explicitCwd ? { cwd: explicitCwd } : {}) }, prefs, {
+						forceDesktopFilter: false,
+						includeDaemons: false,
+					});
+					savedOut.push(...saved.sessions);
 					const active = (await this.sessionsListAnnotated({ daemonSocket: sp })) as { sessions: Record<string, unknown>[] };
-					allActive.push(...active.sessions);
+					activeOut.push(...active.sessions);
 				} catch (err) {
 					errors.push({ socketPath: sp, error: err instanceof Error ? err.message : String(err) });
 				}
-				return;
+				return { isActiveDaemon, saved: savedOut, active: activeOut };
 			}
-			const client = new DaemonClient(sp);
+			const savedOut: Record<string, unknown>[] = [];
+			const activeOut: Record<string, unknown>[] = [];
+			const client = this.createAdHocClient(sp);
 			try {
 				await client.connect(1500);
+				const otherIsoDir = desktopAgentDirForSocket(sp, process.env);
+				const otherIsoSessionDir = otherIsoDir ? desktopSessionDirForSocket(sp, process.env) : "";
+				const savedCmd: Record<string, unknown> = {
+					type: "list_saved_sessions",
+					scope,
+					cwd: explicitCwd || this.deps.getPrimaryCwd() || process.cwd(),
+					...(otherIsoSessionDir ? { sessionDir: otherIsoSessionDir } : {}),
+				};
 				const [lRes, sRes] = await Promise.all([
 					client.request({ type: "list" }, 3000).catch(() => undefined),
-					client.request({ type: "list_saved_sessions", scope: "all", cwd: this.deps.getPrimaryCwd() }, 3000).catch(() => undefined),
+					client.request(savedCmd as never, 3000).catch(() => undefined),
 				]);
-				const activeArr = lRes?.success && isRecord(lRes.data) && Array.isArray(lRes.data.sessions) ? lRes.data.sessions.filter(isRecord) : [];
+				const activeRaw = lRes?.success && isRecord(lRes.data) && Array.isArray(lRes.data.sessions) ? lRes.data.sessions.filter(isRecord) : [];
+				const activeArr = otherIsoDir
+					? filterSessionsForDesktopAgentDir(activeRaw, otherIsoDir, undefined, otherIsoSessionDir)
+					: activeRaw;
 				for (const s of activeArr) {
-					allActive.push({ ...s, id: s.id ?? s.sessionId, daemonSocket: sp, daemonLabel: label, isActive: true, canDelete: true });
+					activeOut.push({ ...s, id: s.id ?? s.sessionId, daemonSocket: sp, daemonLabel: label, isActive: true, canDelete: true });
 				}
-				const savedArr = sRes?.success && isRecord(sRes.data) && Array.isArray(sRes.data.sessions) ? sRes.data.sessions.filter(isRecord) : [];
+				const savedRaw = sRes?.success && isRecord(sRes.data) && Array.isArray(sRes.data.sessions) ? sRes.data.sessions.filter(isRecord) : [];
+				const savedArr = otherIsoDir
+					? filterSessionsForDesktopAgentDir(savedRaw, otherIsoDir, undefined, otherIsoSessionDir)
+					: savedRaw;
 				for (const s of savedArr) {
-					const file = typeof s.path === "string" ? s.path : "";
-					allSaved.push({ ...s, sessionFile: file, sessionPath: file, daemonSocket: sp, daemonLabel: label, isActive: false, canDelete: true });
+					const file = typeof s.path === "string" ? s.path : typeof s.sessionFile === "string" ? s.sessionFile : "";
+					const { matched, entry } = this.activeMatchForFile(activeArr, file);
+					const sid = typeof s.id === "string" ? s.id : undefined;
+					const activeSid = entry && typeof entry.activeSessionId === "string" ? entry.activeSessionId : undefined;
+					savedOut.push({
+						...s,
+						sessionFile: file,
+						sessionPath: file,
+						name: s.name ?? s.sessionName,
+						daemonSocket: sp,
+						daemonLabel: label,
+						isActive: matched || (sid !== undefined && activeArr.some((a) => a.sessionId === sid || a.id === sid)),
+						...(activeSid ? { activeSessionId: activeSid } : {}),
+						canDelete: true,
+					});
 				}
 			} catch (err) {
 				errors.push({ socketPath: sp, error: err instanceof Error ? err.message : String(err) });
 			} finally {
 				try { client.close(); } catch { /* ignore */ }
 			}
+			return { isActiveDaemon, saved: savedOut, active: activeOut };
 		}));
+		// Place active-daemon entries first so downstream deduplication prefers the active daemon.
+		perDaemon.sort((a, b) => (a.isActiveDaemon === b.isActiveDaemon ? 0 : a.isActiveDaemon ? -1 : 1));
+		const allSaved: Record<string, unknown>[] = [];
+		const allActive: Record<string, unknown>[] = [];
+		for (const item of perDaemon) {
+			allSaved.push(...item.saved);
+			allActive.push(...item.active);
+		}
 		return { sessions: allSaved, activeSessions: allActive, daemons: list.daemons, errors };
 	}
 
@@ -449,7 +547,7 @@ export class HubRpcManager {
 			const client = await this.deps.ensureClient();
 			return { client, owned: false, socketPath: currentSocket };
 		}
-		const client = new DaemonClient(daemonSocketParam);
+		const client = this.createAdHocClient(daemonSocketParam);
 		try {
 			await client.connect(3000);
 		} catch (err) {
@@ -462,18 +560,26 @@ export class HubRpcManager {
 	async sessionsListAnnotated(params: Record<string, unknown>): Promise<unknown> {
 		const spParam = typeof params.daemonSocket === "string" && params.daemonSocket.trim() ? params.daemonSocket.trim() : undefined;
 		const prefs = await readDesktopPrefs().catch(() => ({}) as DesktopPrefs);
+		const scopePref = this.resolveSessionFilterScope(params, prefs);
 		const { client, owned, socketPath } = await this.clientForTargetSocket(spParam);
 		try {
 			const activeRaw = await this.deps.listActiveSummaries(client);
-			const isoDir = desktopAgentDirForSocket(socketPath, process.env);
-			const keep = new Set<string>();
-			for (const e of this.deps.entriesSnapshot()) {
-				if (e.key) keep.add(e.key);
-				if (e.activeSessionId) keep.add(e.activeSessionId);
-				if (e.sessionId) keep.add(e.sessionId);
-				if (e.sessionFile) keep.add(e.sessionFile);
+			let isoDir = "";
+			let isoSessionDir = "";
+			if (spParam) {
+				isoDir = desktopAgentDirForSocket(socketPath, process.env);
+				isoSessionDir = isoDir ? desktopSessionDirForSocket(socketPath, process.env) : "";
+			} else if (scopePref === "desktop_only") {
+				isoDir = desktopAgentDirForSocket(socketPath, process.env) || resolveDesktopAgentDir(process.env);
+				isoSessionDir = isoDir
+					? (desktopSessionDirForSocket(socketPath, process.env) || resolveIsolatedDesktopSessionDir(process.env))
+					: "";
+			} else if (scopePref === "active_daemon") {
+				isoDir = desktopAgentDirForSocket(socketPath, process.env);
+				isoSessionDir = isoDir ? desktopSessionDirForSocket(socketPath, process.env) : "";
 			}
-			const active = isoDir ? filterSessionsForDesktopAgentDir(activeRaw, isoDir, keep) : activeRaw;
+			const keep = this.buildDesktopKeepKeys();
+			const active = isoDir ? filterSessionsForDesktopAgentDir(activeRaw, isoDir, keep, isoSessionDir) : activeRaw;
 			const currentPrimarySid = this.deps.getPrimaryActiveSessionId();
 			const targetSocket = socketPath;
 			const labelTarget = this.clientLabel(targetSocket, prefs);
@@ -508,35 +614,46 @@ export class HubRpcManager {
 		return { matched: Boolean(found), entry: found };
 	}
 
-	async sessionsSavedAnnotated(params: Record<string, unknown>): Promise<unknown> {
-		const spParam = typeof params.daemonSocket === "string" && params.daemonSocket.trim() ? params.daemonSocket.trim() : undefined;
-		const prefs = await readDesktopPrefs().catch(() => ({}) as DesktopPrefs);
+	private async sessionsSavedForSocket(
+		spParam: string | undefined,
+		params: Record<string, unknown>,
+		prefs: DesktopPrefs,
+		options: { forceDesktopFilter: boolean; includeDaemons: boolean },
+	): Promise<{ sessions: Record<string, unknown>[]; daemons?: unknown[] }> {
 		const { client, owned, socketPath } = await this.clientForTargetSocket(spParam);
 		try {
 			const label = this.clientLabel(socketPath, prefs);
 			const primarySid = this.deps.getPrimaryActiveSessionId();
+			const scope = typeof params.scope === "string" && params.scope.trim() ? params.scope.trim() : "all";
+			const explicitCwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : undefined;
+			const explicitSessionDir =
+				typeof params.sessionDir === "string" && params.sessionDir.trim() ? params.sessionDir.trim() : undefined;
+			const isoDir = options.forceDesktopFilter
+				? (desktopAgentDirForSocket(socketPath, process.env) || resolveDesktopAgentDir(process.env))
+				: desktopAgentDirForSocket(socketPath, process.env);
+			const isoSessionDir = isoDir
+				? (desktopSessionDirForSocket(socketPath, process.env) || resolveIsolatedDesktopSessionDir(process.env))
+				: "";
+			const targetSessionDir = explicitSessionDir || isoSessionDir || undefined;
 			const cmd: Record<string, unknown> = {
 				type: "list_saved_sessions",
-				scope: typeof params.scope === "string" ? params.scope : "all",
+				scope,
 			};
-			if (!spParam && primarySid) cmd.activeSessionId = primarySid;
-			else cmd.cwd = this.deps.getPrimaryCwd();
-			if (typeof params.cwd === "string" && params.cwd) cmd.cwd = params.cwd;
-			const isoDir = desktopAgentDirForSocket(socketPath, process.env);
-			if (isoDir) cmd.sessionDir = join(isoDir, "sessions");
+			// Never send activeSessionId alongside sessionDir or explicit cwd: daemon-supervisor
+			// prefers activeSessionId over sessionDir and fails if primarySid has exited.
+			if (!spParam && !targetSessionDir && !explicitCwd && primarySid) {
+				cmd.activeSessionId = primarySid;
+			} else {
+				cmd.cwd = explicitCwd || this.deps.getPrimaryCwd() || process.cwd();
+				if (targetSessionDir) cmd.sessionDir = targetSessionDir;
+			}
 			const res = await client.request(cmd as { type: string }, 25_000);
 			if (!res.success) throw new BridgeError("daemon_error", res.error ?? "list_saved_sessions failed");
 			const list: unknown[] = isRecord(res.data) && Array.isArray(res.data.sessions) ? res.data.sessions : [];
 			const active = await this.deps.listActiveSummaries(client).catch(() => [] as Record<string, unknown>[]);
-			const keep = new Set<string>();
-			for (const e of this.deps.entriesSnapshot()) {
-				if (e.key) keep.add(e.key);
-				if (e.activeSessionId) keep.add(e.activeSessionId);
-				if (e.sessionId) keep.add(e.sessionId);
-				if (e.sessionFile) keep.add(e.sessionFile);
-			}
+			const keep = this.buildDesktopKeepKeys();
 			const keptList = isoDir
-				? filterSessionsForDesktopAgentDir(list.filter(isRecord), isoDir, keep)
+				? filterSessionsForDesktopAgentDir(list.filter(isRecord), isoDir, keep, isoSessionDir)
 				: list.filter(isRecord);
 			const annotated = keptList.map((item) => {
 				const file = typeof item.path === "string" ? item.path : typeof item.sessionFile === "string" ? item.sessionFile : "";
@@ -555,11 +672,39 @@ export class HubRpcManager {
 					canDelete: true,
 				};
 			});
-			const daemonsRes = (await this.daemonsList({}).catch(() => ({ daemons: [] }))) as { daemons: unknown[] };
-			return { sessions: annotated, daemons: daemonsRes.daemons };
+			if (options.includeDaemons) {
+				const daemonsRes = (await this.daemonsList({}).catch(() => ({ daemons: [] }))) as { daemons: unknown[] };
+				return { sessions: annotated, daemons: daemonsRes.daemons };
+			}
+			return { sessions: annotated };
 		} finally {
 			if (owned) client.close();
 		}
+	}
+
+	async sessionsSavedAnnotated(params: Record<string, unknown>): Promise<unknown> {
+		const spParam = typeof params.daemonSocket === "string" && params.daemonSocket.trim() ? params.daemonSocket.trim() : undefined;
+		const prefs = await readDesktopPrefs().catch(() => ({}) as DesktopPrefs);
+		const scopePref = this.resolveSessionFilterScope(params, prefs);
+		if (!spParam && scopePref === "all_daemons") {
+			const conn = await this.daemonsConnections(params);
+			const deduped: Record<string, unknown>[] = [];
+			const seen = new Set<string>();
+			for (const item of conn.sessions) {
+				const file = typeof item.sessionFile === "string" ? item.sessionFile : typeof item.path === "string" ? item.path : "";
+				const dedupKey = file
+					? `file:${canonicalFile(file)}`
+					: `id:${String(item.daemonSocket ?? "")}:${String(item.id ?? item.sessionId ?? "")}`;
+				if (seen.has(dedupKey)) continue;
+				seen.add(dedupKey);
+				deduped.push(item);
+			}
+			return { sessions: deduped, daemons: conn.daemons };
+		}
+		return this.sessionsSavedForSocket(spParam, params, prefs, {
+			forceDesktopFilter: !spParam && scopePref === "desktop_only",
+			includeDaemons: params.includeDaemons === true,
+		});
 	}
 
 	async sessionDeleteSaved(params: Record<string, unknown>): Promise<Record<string, unknown>> {

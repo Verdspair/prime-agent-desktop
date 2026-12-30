@@ -68,33 +68,13 @@ impl Render for PrimeAgentApp {
         let sidebar_open = self.sidebar_open;
 
         div()
+            .track_focus(&self.root_focus_handle)
             .size_full().overflow_hidden()
             .bg(p.c(&p.bg_window)).text_color(p.c(&p.text_primary)).font_family("Maple Mono NF CN")
             .relative()
             .flex().flex_col()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if crate::ui_orchestrator::handle_tui_keybindings(this, ev, window, cx) { return; }
-                let ks0 = &ev.keystroke;
-                // Cmd/Ctrl+F: if focus is inside a conversation or not inside a search input, open chat search
-                if ks0.modifiers.secondary(cx) && !ks0.modifiers.shift && !ks0.modifiers.alt && ks0.key.as_str() == "f" {
-                    // Open chat search on the focused conversation pane (fallback to first conversation leaf)
-                    let tree_c = this.bundle.trees[this.preset_idx].clone();
-                    let mut conv_ids: Vec<String> = Vec::new();
-                    fn collect_convs(n: &crate::state::TileNode, out: &mut Vec<String>) {
-                        match n {
-                            crate::state::TileNode::Leaf { id, pane_type, .. } if matches!(pane_type, crate::state::PaneType::Conversation) => out.push(id.clone()),
-                            crate::state::TileNode::Leaf { .. } => {}
-                            crate::state::TileNode::Split { first, second, .. } => { collect_convs(first, out); collect_convs(second, out); }
-                        }
-                    }
-                    collect_convs(&tree_c, &mut conv_ids);
-                    if let Some(first_c) = conv_ids.first() {
-                        // Only open chat search if sidebar search is not currently focused (allow sidebar Ctrl+F when user clicked sidebar)
-                        crate::components::chat_search::open_chat_search(first_c, cx);
-                        cx.stop_propagation();
-                        return;
-                    }
-                }
                 let ks = &ev.keystroke;
                 if ks.key.as_str() == "escape" {
                     if this.escape_pane_dock(cx) {
@@ -110,7 +90,7 @@ impl Render for PrimeAgentApp {
                     cx.notify();
                     return;
                 }
-                if ks.modifiers.alt {
+                if ks.modifiers.alt && !ks.modifiers.control && !ks.modifiers.platform && !crate::ui_orchestrator::any_overlay_open(this) {
                     match ks.key.as_str() {
                         "1" => { this.apply_preset(0, cx); return; }
                         "2" => { this.apply_preset(1, cx); return; }

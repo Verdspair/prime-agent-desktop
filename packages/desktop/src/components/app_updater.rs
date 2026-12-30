@@ -32,7 +32,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -410,24 +410,54 @@ fn is_current_exe_linux_appdir() -> bool {
         .is_some()
 }
 
+fn probe_dir_writable(dir: &Path) -> std::io::Result<()> {
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".pa-update-write-probe-{}-{}", std::process::id(), seq));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
 fn check_install_dir_writable(install_dir: &Path) -> Result<(), String> {
-    // Replacing a macOS `.app` bundle requires write permission in its parent folder (e.g. `/Applications`).
-    let probe_dir = if is_macos_app_dir_path(install_dir) {
-        install_dir.parent().unwrap_or(install_dir)
-    } else {
-        install_dir
-    };
-    let probe = probe_dir.join(format!(".pa-update-write-probe-{}", std::process::id()));
-    match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
-        Ok(_) => {
-            let _ = fs::remove_file(&probe);
-            Ok(())
+    if is_macos_app_dir_path(install_dir) {
+        // Replacing a macOS `.app` bundle requires write permission in its parent folder
+        // (e.g. `/Applications`) AND write permission on the existing `.app` bundle itself
+        // (Homebrew/root-owned bundles under a sticky-bit `/Applications` fail on `mv`).
+        let parent_dir = install_dir.parent().unwrap_or(install_dir);
+        if let Err(e) = probe_dir_writable(parent_dir) {
+            return Err(format!(
+                "Install location `{}` is not writable ({e}). Move Prime Agent Desktop.app to a user-writable folder (such as ~/Applications), run `brew upgrade --cask` if installed via Homebrew, or install the update manually.",
+                install_dir.display()
+            ));
         }
-        Err(e) => Err(format!(
+        if install_dir.exists() {
+            let contents_dir = install_dir.join("Contents");
+            let bundle_probe_dir = if contents_dir.is_dir() {
+                contents_dir.as_path()
+            } else {
+                install_dir
+            };
+            if let Err(e) = probe_dir_writable(bundle_probe_dir) {
+                return Err(format!(
+                    "App bundle `{}` is not writable by the current user ({e}). If installed via Homebrew or another administrator account, run `brew upgrade --cask`, adjust bundle permissions, or move Prime Agent Desktop.app to ~/Applications.",
+                    install_dir.display()
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    if let Err(e) = probe_dir_writable(install_dir) {
+        return Err(format!(
             "Install location `{}` is not writable ({e}). Move Prime Agent Desktop to a user-writable folder or install the update manually.",
             install_dir.display()
-        )),
+        ));
     }
+    Ok(())
 }
 
 /// Directory (or macOS `.app` / Linux AppDir root) to overwrite during update;
@@ -489,23 +519,44 @@ fn parse_optional_sha256_field(obj: &Value, context: &str) -> Result<Option<Stri
     }
 }
 
-/// Parse a fixed-name `latest.json` manifest for a specific `UpdateTarget`.
-///
-/// Lookup order:
-/// 1. `v["platforms"][target.manifest_key()]` (then `target.manifest_aliases()`).
-/// 2. If `platforms` is absent or missing `target`:
-///    - On `WindowsX64`: fall back to legacy top-level `v["url"]` / `v["sha256"]`.
-///    - On macOS/Linux: return an explicit error so Unix never downloads a Windows `.zip`.
-pub fn parse_latest_json_for_target(text: &str, target: UpdateTarget) -> Result<LatestReleaseInfo, String> {
-    let v: Value = serde_json::from_str(text).map_err(|e| format!("Invalid latest.json: {e}"))?;
-    let raw_ver = v
+/// Authoritative parse outcome for a release manifest channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ManifestParseOutcome {
+    Found(LatestReleaseInfo),
+    /// Manifest parsed cleanly and explicitly enumerates target platforms/artifacts,
+    /// but intentionally omits the current `UpdateTarget` (do NOT fall through to URL guessing).
+    TargetNotPublished(String),
+    /// Transient/parse/format error; caller may fall back to the next channel.
+    FallbackEligible(String),
+}
+
+impl ManifestParseOutcome {
+    fn into_result(self) -> Result<LatestReleaseInfo, String> {
+        match self {
+            ManifestParseOutcome::Found(info) => Ok(info),
+            ManifestParseOutcome::TargetNotPublished(err)
+            | ManifestParseOutcome::FallbackEligible(err) => Err(err),
+        }
+    }
+}
+
+fn parse_latest_json_outcome_for_target(text: &str, target: UpdateTarget) -> ManifestParseOutcome {
+    let v: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(e) => return ManifestParseOutcome::FallbackEligible(format!("Invalid latest.json: {e}")),
+    };
+    let Some(raw_ver) = v
         .get("version")
         .and_then(|x| x.as_str())
         .or_else(|| v.get("tag").and_then(|x| x.as_str()))
-        .ok_or_else(|| "latest.json is missing `version`".to_string())?;
+    else {
+        return ManifestParseOutcome::FallbackEligible("latest.json is missing `version`".to_string());
+    };
     let trimmed_ver = raw_ver.trim();
     if parse_desktop_version(trimmed_ver).is_none() {
-        return Err(format!("latest.json has unparseable version `{trimmed_ver}`"));
+        return ManifestParseOutcome::FallbackEligible(format!(
+            "latest.json has unparseable version `{trimmed_ver}`"
+        ));
     }
     let version = trimmed_ver.strip_prefix('v').unwrap_or(trimmed_ver).to_string();
     let tag = v
@@ -515,43 +566,69 @@ pub fn parse_latest_json_for_target(text: &str, target: UpdateTarget) -> Result<
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| version.clone());
 
-    let platform_entry: Option<&Value> = v
-        .get("platforms")
-        .and_then(|x| x.as_object())
-        .and_then(|map| {
-            std::iter::once(target.manifest_key())
-                .chain(target.manifest_aliases().iter().copied())
-                .find_map(|key| map.get(key))
-        });
+    let platforms_map = v.get("platforms").and_then(|x| x.as_object());
+    let platform_entry: Option<&Value> = platforms_map.and_then(|map| {
+        std::iter::once(target.manifest_key())
+            .chain(target.manifest_aliases().iter().copied())
+            .find_map(|key| map.get(key))
+    });
 
     let (url, sha256) = if let Some(entry) = platform_entry {
-        let url = entry
+        let Some(url) = entry
             .get("url")
             .and_then(|x| x.as_str())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("latest.json platform `{}` is missing `url`", target.manifest_key()))?;
-        validate_https_url(&url)?;
-        let sha256 = parse_optional_sha256_field(entry, "latest.json")?;
+        else {
+            return ManifestParseOutcome::FallbackEligible(format!(
+                "latest.json platform `{}` is missing `url`",
+                target.manifest_key()
+            ));
+        };
+        if let Err(e) = validate_https_url(&url) {
+            return ManifestParseOutcome::FallbackEligible(e);
+        }
+        let sha256 = match parse_optional_sha256_field(entry, "latest.json") {
+            Ok(h) => h,
+            Err(e) => return ManifestParseOutcome::FallbackEligible(e),
+        };
         (url, sha256)
     } else if target == UpdateTarget::WindowsX64 {
-        let url = v
+        let top_url = v
             .get("url")
             .and_then(|x| x.as_str())
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "latest.json is missing `url`".to_string())?;
-        validate_https_url(&url)?;
-        let sha256 = parse_optional_sha256_field(&v, "latest.json")?;
-        (url, sha256)
+            .filter(|s| !s.is_empty());
+        if let Some(url) = top_url {
+            if let Err(e) = validate_https_url(&url) {
+                return ManifestParseOutcome::FallbackEligible(e);
+            }
+            let sha256 = match parse_optional_sha256_field(&v, "latest.json") {
+                Ok(h) => h,
+                Err(e) => return ManifestParseOutcome::FallbackEligible(e),
+            };
+            (url, sha256)
+        } else if platforms_map.is_some() {
+            return ManifestParseOutcome::TargetNotPublished(format!(
+                "No release published for {} in latest.json",
+                target.manifest_key()
+            ));
+        } else {
+            return ManifestParseOutcome::FallbackEligible("latest.json is missing `url`".to_string());
+        }
+    } else if platforms_map.is_some() {
+        return ManifestParseOutcome::TargetNotPublished(format!(
+            "No release published for {} in latest.json",
+            target.manifest_key()
+        ));
     } else {
-        return Err(format!(
+        return ManifestParseOutcome::FallbackEligible(format!(
             "No release artifact published for {} in latest.json",
             target.manifest_key()
         ));
     };
 
-    Ok(LatestReleaseInfo {
+    ManifestParseOutcome::Found(LatestReleaseInfo {
         version,
         tag,
         url,
@@ -561,25 +638,40 @@ pub fn parse_latest_json_for_target(text: &str, target: UpdateTarget) -> Result<
     })
 }
 
+/// Parse a fixed-name `latest.json` manifest for a specific `UpdateTarget`.
+///
+/// Lookup order:
+/// 1. `v["platforms"][target.manifest_key()]` (then `target.manifest_aliases()`).
+/// 2. If `platforms` is absent or missing `target`:
+///    - On `WindowsX64`: fall back to legacy top-level `v["url"]` / `v["sha256"]`.
+///    - On macOS/Linux: return an explicit error so Unix never downloads a Windows `.zip`.
+pub fn parse_latest_json_for_target(text: &str, target: UpdateTarget) -> Result<LatestReleaseInfo, String> {
+    parse_latest_json_outcome_for_target(text, target).into_result()
+}
+
 /// Parse a fixed-name `latest.json` manifest for the current runtime target.
 pub fn parse_latest_json(text: &str) -> Result<LatestReleaseInfo, String> {
     parse_latest_json_for_target(text, current_update_target()?)
 }
 
-fn parse_github_release_latest_for_target_ex(
+fn parse_github_release_latest_outcome_for_target_ex(
     text: &str,
     target: UpdateTarget,
     prefer_appdir: bool,
-) -> Result<LatestReleaseInfo, String> {
-    let v: Value = serde_json::from_str(text).map_err(|e| format!("Invalid GitHub release JSON: {e}"))?;
-    let raw_tag = v
-        .get("tag_name")
-        .and_then(|x| x.as_str())
-        .ok_or_else(|| "GitHub release JSON is missing `tag_name`".to_string())?;
+) -> ManifestParseOutcome {
+    let v: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(e) => return ManifestParseOutcome::FallbackEligible(format!("Invalid GitHub release JSON: {e}")),
+    };
+    let Some(raw_tag) = v.get("tag_name").and_then(|x| x.as_str()) else {
+        return ManifestParseOutcome::FallbackEligible("GitHub release JSON is missing `tag_name`".to_string());
+    };
     let tag = raw_tag.trim().to_string();
     let version = tag.strip_prefix('v').unwrap_or(&tag).to_string();
     if parse_desktop_version(&version).is_none() {
-        return Err(format!("Release tag `{tag}` is not a valid desktop version"));
+        return ManifestParseOutcome::FallbackEligible(format!(
+            "Release tag `{tag}` is not a valid desktop version"
+        ));
     }
 
     let suffix = target.asset_suffix();
@@ -652,7 +744,7 @@ fn parse_github_release_latest_for_target_ex(
     let url = match chosen_url {
         Some(u) => u,
         None if saw_other_archive_asset => {
-            return Err(format!(
+            return ManifestParseOutcome::TargetNotPublished(format!(
                 "Release `{tag}` does not include an artifact for {}",
                 target.manifest_key()
             ));
@@ -661,7 +753,9 @@ fn parse_github_release_latest_for_target_ex(
             "https://github.com/{GITHUB_OWNER}/{GITHUB_REPO}/releases/download/{tag}/prime-agent-desktop-{version}{suffix}"
         ),
     };
-    validate_https_url(&url)?;
+    if let Err(e) = validate_https_url(&url) {
+        return ManifestParseOutcome::FallbackEligible(e);
+    }
     let notes: String = v
         .get("body")
         .and_then(|x| x.as_str())
@@ -670,7 +764,7 @@ fn parse_github_release_latest_for_target_ex(
         .take(1500)
         .collect();
 
-    Ok(LatestReleaseInfo {
+    ManifestParseOutcome::Found(LatestReleaseInfo {
         version,
         tag,
         url,
@@ -678,6 +772,14 @@ fn parse_github_release_latest_for_target_ex(
         published_at: v.get("published_at").and_then(|x| x.as_str()).map(|s| s.to_string()),
         notes,
     })
+}
+
+fn parse_github_release_latest_for_target_ex(
+    text: &str,
+    target: UpdateTarget,
+    prefer_appdir: bool,
+) -> Result<LatestReleaseInfo, String> {
+    parse_github_release_latest_outcome_for_target_ex(text, target, prefer_appdir).into_result()
 }
 
 /// Parse GitHub `/releases/latest` API JSON and pick the asset matching `target`.
@@ -1722,10 +1824,26 @@ fn normalize_cmd_path(p: &Path) -> String {
 /// (works with localized Windows `INFO:` messages too), `robocopy /E` (exit 0..=7
 /// success) and `(goto) 2>nul & del /f /q "%~f0"` self-deletion (avoids cmd.exe
 /// "The batch file cannot be found" exit-code-1 quirk).
+/// Locate the enclosing `extracted-<version>` staging directory for a staged bundle root,
+/// bounded to 3 ancestor hops so cleanup never removes anything outside updater staging.
+fn staging_extracted_ancestor(staged_dir: &Path) -> Option<PathBuf> {
+    for ancestor in staged_dir.ancestors().take(3) {
+        if let Some(name) = ancestor.file_name().and_then(|n| n.to_str()) {
+            if name.starts_with("extracted-") {
+                return Some(ancestor.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 pub fn build_apply_update_script(gui_pid: u32, staged_dir: &Path, install_dir: &Path) -> String {
     let src = normalize_cmd_path(staged_dir);
     let dst = normalize_cmd_path(install_dir);
+    let stage_dir = staging_extracted_ancestor(staged_dir)
+        .map(|p| normalize_cmd_path(&p))
+        .unwrap_or_default();
     let vbs = format!(r"{dst}\Prime Agent Desktop.vbs");
     let exe = format!(r"{dst}\prime-agent-desktop.exe");
 
@@ -1735,6 +1853,7 @@ title Prime Agent Desktop Update
 set "GUI_PID=__PID__"
 set "SRC=__SRC__"
 set "DST=__DST__"
+set "STAGE_DIR=__STAGE_DIR__"
 set "MAX_TRIES=30"
 set "TRIES=0"
 
@@ -1754,6 +1873,7 @@ robocopy "%SRC%" "%DST%" /E /R:20 /W:1 /NFL /NDL /NJH /NJS
 if %errorlevel% GEQ 8 goto failed
 
 :restart_app
+if exist "%SRC%\runtime" robocopy "%SRC%\runtime" "%DST%\runtime" /MIR /R:10 /W:1 /NFL /NDL /NJH /NJS >nul
 cd /d "__DST__"
 if exist "__VBS__" (
   start "" wscript.exe "__VBS__"
@@ -1761,6 +1881,8 @@ if exist "__VBS__" (
   start "" "__EXE__"
 )
 if exist "%SRC%" rmdir /s /q "%SRC%"
+if not "%STAGE_DIR%"=="" if exist "%STAGE_DIR%" rmdir /s /q "%STAGE_DIR%"
+if exist "%~dpn0.launch.vbs" del /f /q "%~dpn0.launch.vbs"
 (goto) 2>nul & del /f /q "%~f0"
 exit /b 0
 
@@ -1771,6 +1893,7 @@ if exist "__VBS__" (
 ) else (
   start "" "__EXE__"
 )
+if exist "%~dpn0.launch.vbs" del /f /q "%~dpn0.launch.vbs"
 (goto) 2>nul & del /f /q "%~f0"
 exit /b 1
 "#;
@@ -1778,6 +1901,7 @@ exit /b 1
         .replace("__PID__", &gui_pid.to_string())
         .replace("__SRC__", &src)
         .replace("__DST__", &dst)
+        .replace("__STAGE_DIR__", &stage_dir)
         .replace("__VBS__", &vbs)
         .replace("__EXE__", &exe);
     script_lf.replace('\n', "\r\n")
@@ -1821,26 +1945,44 @@ fn sh_single_quote(s: &str) -> String {
     out
 }
 
-/// Generate the detached macOS `/bin/sh` script that swaps `Prime Agent Desktop.app`
-/// atomically (with cross-device `ditto` fallback & rollback), strips quarantine xattrs,
-/// relaunches via `open -n`, cleans staging, and self-deletes.
+/// Generate the detached macOS `/bin/sh` script that strips quarantine xattrs, applies an
+/// ad-hoc `codesign` signature when unsigned (preventing Apple Silicon AMFI SIGKILL),
+/// swaps `Prime Agent Desktop.app` atomically (with cross-device `ditto` fallback & rollback),
+/// logs all errors to `~/Library/Logs/prime-agent-desktop/updater.log`, alerts & exits non-zero
+/// on failure, relaunches via `open -n`, cleans staging, and self-deletes.
 #[cfg(any(target_os = "macos", test))]
 pub fn build_macos_apply_update_script(gui_pid: u32, staged_dir: &Path, install_dir: &Path) -> String {
     let src_q = sh_single_quote(&staged_dir.to_string_lossy().trim_end_matches('/'));
     let dst_q = sh_single_quote(&install_dir.to_string_lossy().trim_end_matches('/'));
+    let stage_dir_q = staging_extracted_ancestor(staged_dir)
+        .map(|p| sh_single_quote(&p.to_string_lossy().trim_end_matches('/')))
+        .unwrap_or_else(|| "''".to_string());
     let tmpl = r#"#!/bin/sh
 set -u
 GUI_PID=__PID__
 SRC=__SRC__
 DST=__DST__
+STAGE_DIR=__STAGE_DIR__
 BACKUP="${DST}.old"
 STAGE_NEW="${DST}.new"
+LOG_DIR="${HOME:-/tmp}/Library/Logs/prime-agent-desktop"
+if ! mkdir -p "$LOG_DIR" 2>/dev/null; then
+  LOG_DIR="${TMPDIR:-/tmp}"
+fi
+LOG_FILE="${LOG_DIR%/}/updater.log"
 TRIES=0
 MAX_TRIES=60
+
+log() {
+  printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo updater)" "$1" >>"$LOG_FILE" 2>/dev/null || true
+}
+
+log "Starting macOS update apply: pid=$GUI_PID src=$SRC dst=$DST"
 
 while kill -0 "$GUI_PID" 2>/dev/null; do
   TRIES=$((TRIES + 1))
   if [ "$TRIES" -ge "$MAX_TRIES" ]; then
+    log "Timed out waiting for GUI PID $GUI_PID; proceeding with swap"
     break
   fi
   sleep 0.5
@@ -1849,7 +1991,7 @@ done
 relaunch_app() {
   case "$DST" in
     *.app)
-      open -n "$DST" >/dev/null 2>&1 || open -n -a "$DST" >/dev/null 2>&1 || true
+      open -n "$DST" >>"$LOG_FILE" 2>&1 || open -n -a "$DST" >>"$LOG_FILE" 2>&1 || true
       ;;
     *)
       if [ -x "$DST/prime-agent-desktop" ]; then
@@ -1859,59 +2001,107 @@ relaunch_app() {
   esac
 }
 
-rm -rf "$BACKUP" "$STAGE_NEW" 2>/dev/null || true
+# Pre-prepare staged bundle: strip quarantine and apply ad-hoc signature when unsigned
+# so Apple Silicon AMFI never SIGKILLs the swapped app bundle.
+chmod +x "$SRC/Contents/MacOS/prime-agent-desktop" "$SRC/prime-agent-desktop" 2>/dev/null || true
+xattr -dr com.apple.quarantine "$SRC" >>"$LOG_FILE" 2>&1 || true
+if command -v codesign >/dev/null 2>&1; then
+  if ! codesign --verify --deep --strict "$SRC" >/dev/null 2>&1; then
+    codesign --force --deep --sign - "$SRC" >>"$LOG_FILE" 2>&1 || true
+  fi
+fi
+
+rm -rf "$BACKUP" "$STAGE_NEW" >>"$LOG_FILE" 2>&1 || true
 
 SWAP_OK=0
 case "$DST" in
   *.app)
-    SRC_DEV=$(stat -f '%d' "$SRC" 2>/dev/null || echo 1)
+    SRC_DEV=$(stat -f '%d' "$SRC" 2>>"$LOG_FILE" || echo 1)
     DST_PARENT=$(dirname "$DST")
-    DST_DEV=$(stat -f '%d' "$DST_PARENT" 2>/dev/null || echo 2)
+    DST_DEV=$(stat -f '%d' "$DST_PARENT" 2>>"$LOG_FILE" || echo 2)
 
     if [ "$SRC_DEV" = "$DST_DEV" ]; then
-      if mv "$DST" "$BACKUP" 2>/dev/null; then
-        if mv "$SRC" "$DST" 2>/dev/null; then
+      if mv "$DST" "$BACKUP" >>"$LOG_FILE" 2>&1; then
+        if mv "$SRC" "$DST" >>"$LOG_FILE" 2>&1; then
           SWAP_OK=1
         else
-          mv "$BACKUP" "$DST" 2>/dev/null || true
+          log "Atomic mv SRC->DST failed; rolling back from $BACKUP"
+          rm -rf "$DST" >>"$LOG_FILE" 2>&1 || true
+          mv "$BACKUP" "$DST" >>"$LOG_FILE" 2>&1 || true
         fi
+      else
+        log "Failed to move existing bundle $DST to $BACKUP"
       fi
     fi
 
     if [ "$SWAP_OK" -eq 0 ]; then
-      if ditto "$SRC" "$STAGE_NEW" 2>/dev/null; then
-        if mv "$DST" "$BACKUP" 2>/dev/null; then
-          if mv "$STAGE_NEW" "$DST" 2>/dev/null; then
+      if ditto "$SRC" "$STAGE_NEW" >>"$LOG_FILE" 2>&1; then
+        if mv "$DST" "$BACKUP" >>"$LOG_FILE" 2>&1; then
+          if mv "$STAGE_NEW" "$DST" >>"$LOG_FILE" 2>&1; then
             SWAP_OK=1
           else
-            rm -rf "$DST" 2>/dev/null || true
-            mv "$BACKUP" "$DST" 2>/dev/null || true
+            log "Cross-device mv STAGE_NEW->DST failed; rolling back from $BACKUP"
+            rm -rf "$DST" >>"$LOG_FILE" 2>&1 || true
+            mv "$BACKUP" "$DST" >>"$LOG_FILE" 2>&1 || true
           fi
+        else
+          log "Failed to move existing bundle $DST to $BACKUP during ditto swap"
         fi
+      else
+        log "ditto $SRC -> $STAGE_NEW failed"
       fi
-      rm -rf "$STAGE_NEW" 2>/dev/null || true
+      rm -rf "$STAGE_NEW" >>"$LOG_FILE" 2>&1 || true
     fi
     ;;
   *)
-    if ditto "$SRC" "$DST" 2>/dev/null || cp -a "$SRC/." "$DST/" 2>/dev/null; then
+    if ditto "$SRC" "$DST" >>"$LOG_FILE" 2>&1 || cp -a "$SRC/." "$DST/" >>"$LOG_FILE" 2>&1; then
       SWAP_OK=1
+    else
+      log "Flat bundle copy $SRC -> $DST failed"
     fi
     ;;
 esac
 
 if [ "$SWAP_OK" -eq 1 ]; then
   chmod +x "$DST/Contents/MacOS/prime-agent-desktop" "$DST/prime-agent-desktop" 2>/dev/null || true
-  xattr -dr com.apple.quarantine "$DST" 2>/dev/null || true
-  rm -rf "$BACKUP" "$SRC" 2>/dev/null || true
+  xattr -dr com.apple.quarantine "$DST" >>"$LOG_FILE" 2>&1 || true
+  if command -v codesign >/dev/null 2>&1; then
+    if ! codesign --verify --deep --strict "$DST" >/dev/null 2>&1; then
+      codesign --force --deep --sign - "$DST" >>"$LOG_FILE" 2>&1 || true
+    fi
+  fi
+  if [ ! -e "$DST" ]; then
+    SWAP_OK=0
+    log "Swap verification failed: $DST missing after swap; attempting rollback"
+    if [ -e "$BACKUP" ]; then
+      mv "$BACKUP" "$DST" >>"$LOG_FILE" 2>&1 || true
+    fi
+  fi
 fi
 
+if [ "$SWAP_OK" -eq 1 ]; then
+  log "Update swap succeeded; cleaning up staging and relaunching"
+  rm -rf "$BACKUP" "$SRC" >>"$LOG_FILE" 2>&1 || true
+  if [ -n "$STAGE_DIR" ] && [ "$STAGE_DIR" != "$DST" ]; then
+    rm -rf "$STAGE_DIR" >>"$LOG_FILE" 2>&1 || true
+  fi
+  relaunch_app
+  rm -f "$0" 2>/dev/null || true
+  exit 0
+fi
+
+log "ERROR: Update swap failed; restored previous version if available. See $LOG_FILE"
+if command -v osascript >/dev/null 2>&1; then
+  osascript -e 'display alert "Prime Agent Desktop Update Failed" message "Could not replace the application bundle. Check updater.log for details, or move the app to ~/Applications and retry." as critical giving up after 15' >/dev/null 2>&1 || true
+fi
 relaunch_app
 rm -f "$0" 2>/dev/null || true
-exit 0
+exit 1
 "#;
     tmpl.replace("__PID__", &gui_pid.to_string())
         .replace("__SRC__", &src_q)
         .replace("__DST__", &dst_q)
+        .replace("__STAGE_DIR__", &stage_dir_q)
 }
 
 #[cfg(target_os = "macos")]
@@ -2056,6 +2246,7 @@ pub fn apply_prepared_update_and_restart(cx: &mut App) {
             }
         });
     }
+    crate::bridge_state::shutdown_bridge_children();
 
     if let Err(e) = launch_script_detached_hidden(&script_path) {
         let _ = fs::remove_file(&script_path);
@@ -2088,19 +2279,36 @@ impl UpdaterShared {
 // Background check and download (non-blocking, curl + PowerShell)
 // ---------------------------------------------------------------------------
 
-fn fetch_release_metadata() -> Result<LatestReleaseInfo, String> {
+fn resolve_release_metadata_for_target<F1, F2, F3>(
+    target: UpdateTarget,
+    prefer_appdir: bool,
+    fetch_latest_json: F1,
+    fetch_github_api: F2,
+    fetch_redirect_url: F3,
+) -> Result<LatestReleaseInfo, String>
+where
+    F1: FnOnce() -> Result<String, String>,
+    F2: FnOnce() -> Result<String, String>,
+    F3: FnOnce() -> Result<String, String>,
+{
     // Channel 1: fixed-name latest.json attached to the GitHub release.
-    if let Ok(body) = curl_fetch_text(LATEST_MANIFEST_URL, 20) {
+    if let Ok(body) = fetch_latest_json() {
         if !body.trim().is_empty() {
-            if let Ok(info) = parse_latest_json(&body) {
-                return Ok(info);
+            match parse_latest_json_outcome_for_target(&body, target) {
+                ManifestParseOutcome::Found(info) => return Ok(info),
+                ManifestParseOutcome::TargetNotPublished(msg) => return Err(msg),
+                ManifestParseOutcome::FallbackEligible(_) => {}
             }
         }
     }
     // Channel 2: GitHub Releases API fallback (works when latest.json is absent).
-    if let Ok(body) = curl_fetch_text(GITHUB_LATEST_API_URL, 20) {
-        if let Ok(info) = parse_github_release_latest(&body) {
-            return Ok(info);
+    if let Ok(body) = fetch_github_api() {
+        if !body.trim().is_empty() {
+            match parse_github_release_latest_outcome_for_target_ex(&body, target, prefer_appdir) {
+                ManifestParseOutcome::Found(info) => return Ok(info),
+                ManifestParseOutcome::TargetNotPublished(msg) => return Err(msg),
+                ManifestParseOutcome::FallbackEligible(_) => {}
+            }
         }
     }
 
@@ -2108,10 +2316,22 @@ fn fetch_release_metadata() -> Result<LatestReleaseInfo, String> {
     // Unauthenticated api.github.com allows only 60 req/hr per public IP (observed
     // returning HTTP 403 on shared networks). The HTML release redirect never
     // consumes REST API quota, and github.com asset URLs are also exempt.
-    let effective = curl_effective_url("https://github.com/nkanf-dev/prime-agent-desktop/releases/latest", 20)?;
+    let effective = fetch_redirect_url()?;
     let tag = tag_from_release_redirect_url(&effective)
         .ok_or_else(|| "Could not determine the latest release tag".to_string())?;
-    release_info_for_tag(&tag)
+    release_info_for_tag_and_target(&tag, target)
+}
+
+fn fetch_release_metadata() -> Result<LatestReleaseInfo, String> {
+    let target = current_update_target()?;
+    let prefer_appdir = is_current_exe_linux_appdir();
+    resolve_release_metadata_for_target(
+        target,
+        prefer_appdir,
+        || curl_fetch_text(LATEST_MANIFEST_URL, 20),
+        || curl_fetch_text(GITHUB_LATEST_API_URL, 20),
+        || curl_effective_url("https://github.com/nkanf-dev/prime-agent-desktop/releases/latest", 20),
+    )
 }
 
 fn curl_effective_url(url: &str, max_time_secs: u64) -> Result<String, String> {
@@ -2238,6 +2458,9 @@ fn run_download_worker(release: LatestReleaseInfo) {
     let ver = release.version.clone();
     let res = (|| -> Result<PathBuf, String> {
         let target = current_update_target()?;
+        // Verify install location (and macOS `.app` bundle + parent) is writable BEFORE
+        // downloading ~150MB so non-writable / Homebrew / dev builds fail fast.
+        let _ = install_dir_for_update()?;
         let kind = archive_kind_for_url(&release.url, target);
         let root = staging_root();
         fs::create_dir_all(&root).map_err(|e| format!("Cannot create update cache directory: {e}"))?;
@@ -3350,6 +3573,9 @@ mod tests {
         assert!(s.contains(r#"if exist "C:\Users\test\AppData\Local\Programs\Prime Agent Desktop\Prime Agent Desktop.vbs""#));
         assert!(s.contains(r#"start "" wscript.exe"#));
         assert!(s.contains(r#"start "" "C:\Users\test\AppData\Local\Programs\Prime Agent Desktop\prime-agent-desktop.exe""#));
+        assert!(s.contains(r#"if exist "%SRC%\runtime" robocopy "%SRC%\runtime" "%DST%\runtime" /MIR"#));
+        assert!(s.contains(r#"set "STAGE_DIR=C:\Users\test\AppData\Local\Temp\pa-desktop-update\extracted-0.9.8-desktop-2""#));
+        assert!(s.contains(r#"if exist "%~dpn0.launch.vbs" del /f /q "%~dpn0.launch.vbs""#));
         assert!(s.contains(r#"(goto) 2>nul & del /f /q "%~f0""#));
         let stripped = s.replace("\r\n", "");
         assert!(!stripped.contains('\n') && !stripped.contains('\r'), "must use CRLF only");
@@ -3686,5 +3912,140 @@ drwxr-xr-x  0 staff  staff      0 Dec 30 12:00 ./Prime Agent Desktop.app/
         assert!(parse_latest_json_for_target(r#"{"version":"vv0.9.8-desktop-2","url":"https://example.com/a.zip"}"#, UpdateTarget::WindowsX64).is_err());
         assert!(parse_latest_json_for_target(r#"{"version":"0.9.8-desktop-2","platforms":{"macos-aarch64":{"url":"http://evil.com/a.tar.gz"}}}"#, UpdateTarget::MacosArm64).is_err());
         assert!(parse_latest_json_for_target(r#"{"version":"0.9.8-desktop-2","platforms":{"linux-x86_64":{"url":"https://example.com/a.tar.gz","sha256":"zzzz"}}}"#, UpdateTarget::LinuxX64).is_err());
+    }
+
+    #[test]
+    fn macos_apply_update_script_hardening_codesign_logging_and_cleanup() {
+        let mac_src = Path::new("/tmp/pa-desktop-update/extracted-0.9.8-desktop-5/Prime Agent Desktop.app");
+        let mac_dst = Path::new("/Applications/Prime Agent Desktop.app");
+        let s = build_macos_apply_update_script(4242, mac_src, mac_dst);
+
+        assert!(s.contains("xattr -dr com.apple.quarantine \"$SRC\""));
+        assert!(s.contains("codesign --force --deep --sign - \"$SRC\""));
+        assert!(s.contains("xattr -dr com.apple.quarantine \"$DST\""));
+        assert!(s.contains("codesign --force --deep --sign - \"$DST\""));
+        assert!(s.contains("updater.log"));
+        assert!(s.contains(">>\"$LOG_FILE\" 2>&1"));
+        assert!(!s.contains("mv \"$DST\" \"$BACKUP\" 2>/dev/null"));
+        assert!(!s.contains("ditto \"$SRC\" \"$STAGE_NEW\" 2>/dev/null"));
+        assert!(s.contains("STAGE_DIR='/tmp/pa-desktop-update/extracted-0.9.8-desktop-5'"));
+        assert!(s.contains("rm -rf \"$STAGE_DIR\""));
+        assert!(s.contains("osascript -e"));
+        assert!(s.contains("exit 1"));
+    }
+
+    #[test]
+    fn latest_json_intentional_platform_omission_stops_fallback_before_channel3() {
+        let manifest = r#"{
+            "version": "0.9.8-desktop-6",
+            "tag": "0.9.8-desktop-6",
+            "platforms": {
+                "windows-x86_64": { "url": "https://example.com/win-x64.zip" },
+                "macos-aarch64": { "url": "https://example.com/macos-arm64.tar.gz" }
+            }
+        }"#;
+
+        let mut ch2_called = false;
+        let mut ch3_called = false;
+        let err = resolve_release_metadata_for_target(
+            UpdateTarget::MacosX64,
+            false,
+            || Ok(manifest.to_string()),
+            || {
+                ch2_called = true;
+                Err("ch2 should not run".to_string())
+            },
+            || {
+                ch3_called = true;
+                Ok("https://github.com/nkanf-dev/prime-agent-desktop/releases/tag/0.9.8-desktop-6".to_string())
+            },
+        )
+        .expect_err("omitted target in multi-platform latest.json must fail without fabricating 404 URL");
+        assert!(err.contains("macos-x86_64"), "unexpected error: {err}");
+        assert!(!ch2_called, "Channel 2 must NOT run when Channel 1 authoritatively omitted target");
+        assert!(!ch3_called, "Channel 3 must NOT fabricate a URL when Channel 1 authoritatively omitted target");
+
+        // Also verify WindowsX64 omitted from a multi-platform manifest without legacy top-level url.
+        let mac_only = r#"{
+            "version": "0.9.8-desktop-6",
+            "platforms": {
+                "macos-aarch64": { "url": "https://example.com/macos-arm64.tar.gz" }
+            }
+        }"#;
+        let mut ch3_win_called = false;
+        let win_err = resolve_release_metadata_for_target(
+            UpdateTarget::WindowsX64,
+            false,
+            || Ok(mac_only.to_string()),
+            || Err("should not run".to_string()),
+            || {
+                ch3_win_called = true;
+                Ok("https://github.com/nkanf-dev/prime-agent-desktop/releases/tag/0.9.8-desktop-6".to_string())
+            },
+        )
+        .expect_err("Windows omitted from multi-platform manifest without top-level url must fail cleanly");
+        assert!(win_err.contains("windows-x86_64"), "unexpected error: {win_err}");
+        assert!(!ch3_win_called);
+
+        // When Channel 1 fails with a network/parse error, Channel 3 still works cleanly.
+        let fallback_ok = resolve_release_metadata_for_target(
+            UpdateTarget::MacosArm64,
+            false,
+            || Err("network timeout".to_string()),
+            || Err("HTTP 403 rate limit".to_string()),
+            || Ok("https://github.com/nkanf-dev/prime-agent-desktop/releases/tag/0.9.8-desktop-6".to_string()),
+        )
+        .expect("transient Channel 1/2 errors must still fall through to Channel 3");
+        assert_eq!(fallback_ok.version, "0.9.8-desktop-6");
+        assert!(fallback_ok.url.ends_with("macos-arm64.tar.gz"));
+
+        // Channel 2 authoritative omission (other archive assets present) also stops before Channel 3.
+        let gh_win_only = r#"{
+            "tag_name": "0.9.8-desktop-6",
+            "assets": [
+                {"name": "prime-agent-desktop-0.9.8-desktop-6-win-x64.zip", "browser_download_url": "https://example.com/win.zip"}
+            ]
+        }"#;
+        let mut ch3_after_ch2 = false;
+        let gh_err = resolve_release_metadata_for_target(
+            UpdateTarget::MacosX64,
+            false,
+            || Err("404".to_string()),
+            || Ok(gh_win_only.to_string()),
+            || {
+                ch3_after_ch2 = true;
+                Ok("https://github.com/nkanf-dev/prime-agent-desktop/releases/tag/0.9.8-desktop-6".to_string())
+            },
+        )
+        .expect_err("Channel 2 with other-platform assets must not fall through to Channel 3");
+        assert!(gh_err.contains("macos-x86_64"), "unexpected error: {gh_err}");
+        assert!(!ch3_after_ch2);
+    }
+
+    #[test]
+    fn check_install_dir_writable_validates_writable_dir_and_macos_app_bundle() {
+        let base = std::env::temp_dir().join(format!("pa-updater-writable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let app = base.join("Prime Agent Desktop.app");
+        fs::create_dir_all(app.join("Contents")).unwrap();
+
+        assert!(check_install_dir_writable(&base).is_ok());
+        assert!(check_install_dir_writable(&app).is_ok());
+
+        // Non-existent parent for a `.app` fails with helpful guidance.
+        let missing_app = base.join("no-such-parent").join("Prime Agent Desktop.app");
+        let err = check_install_dir_writable(&missing_app).expect_err("missing parent must fail");
+        assert!(err.contains("brew upgrade --cask") || err.contains("~/Applications"), "err: {err}");
+
+        assert_eq!(
+            staging_extracted_ancestor(Path::new("/tmp/pa-desktop-update/extracted-0.9.8-desktop-5/Prime Agent Desktop.app")),
+            Some(PathBuf::from("/tmp/pa-desktop-update/extracted-0.9.8-desktop-5"))
+        );
+        assert_eq!(
+            staging_extracted_ancestor(Path::new("/custom/stage/Prime Agent Desktop.app")),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1,4 +1,9 @@
-use gpui_kit::{KeyDownEvent, prelude::*, div, px, img, SharedString, Context, ObjectFit, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollEvent, ScrollDelta, PinchEvent};
+use gpui_kit::base::ElementExt as _;
+use gpui_kit::{
+    deferred, div, img, prelude::*, px, relative, Context, FocusHandle, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PinchEvent, ScrollDelta,
+    ScrollEvent, SharedString,
+};
 use std::path::PathBuf;
 use crate::theme::ThemePalette;
 use crate::state::PrimeAgentApp;
@@ -30,11 +35,20 @@ const VP_H: f32 = 620.0;
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 8.0;
 
+fn current_vp_size() -> (f32, f32) {
+    let (w, h) = VIEWPORT_SIZE.with(|s| s.get());
+    (
+        if w.is_finite() && w > 64.0 { w } else { VP_W },
+        if h.is_finite() && h > 64.0 { h } else { VP_H },
+    )
+}
+
 fn fit_view(img: &OpenImage) -> (f32, f32, f32) {
-    let scale = (VP_W / img.natural_w).min(VP_H / img.natural_h).min(1.5);
+    let (vp_w, vp_h) = current_vp_size();
+    let scale = (vp_w / img.natural_w).min(vp_h / img.natural_h).min(1.5);
     let disp_w = img.natural_w * scale;
     let disp_h = img.natural_h * scale;
-    (scale, (VP_W - disp_w) / 2.0, (VP_H - disp_h) / 2.0)
+    (scale, (vp_w - disp_w) / 2.0, (vp_h - disp_h) / 2.0)
 }
 
 /// Zoom keeping the given viewport-local anchor point fixed.
@@ -51,6 +65,9 @@ fn zoom_around(st: &mut ImageViewState, factor: f32, ax: f32, ay: f32) {
 
 thread_local! {
     pub static OPEN_IMAGE_MODAL: std::cell::RefCell<Option<ImageViewState>> = const { std::cell::RefCell::new(None) };
+    static LIGHTBOX_FOCUS: std::cell::RefCell<Option<FocusHandle>> = const { std::cell::RefCell::new(None) };
+    static LIGHTBOX_FOCUS_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static VIEWPORT_SIZE: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((VP_W, VP_H)) };
 }
 
 fn with_open_modal(f: impl FnOnce(&mut ImageViewState)) -> bool {
@@ -143,10 +160,12 @@ pub fn open_image_modal(path: &str, dims_label: &str) {
     OPEN_IMAGE_MODAL.with(|m| *m.borrow_mut() = Some(ImageViewState {
         image, zoom, pan_x, pan_y, dragging: false, drag_last_x: 0.0, drag_last_y: 0.0,
     }));
+    LIGHTBOX_FOCUS_PENDING.with(|f| f.set(true));
 }
 
 pub fn close_image_modal(cx: &mut gpui_kit::Context<PrimeAgentApp>) {
     OPEN_IMAGE_MODAL.with(|m| *m.borrow_mut() = None);
+    LIGHTBOX_FOCUS_PENDING.with(|f| f.set(false));
     cx.notify();
 }
 
@@ -266,193 +285,409 @@ pub fn render_image_lightbox(app: &PrimeAgentApp, cx: &mut Context<PrimeAgentApp
     let pct_label = format!("{}%", (st.zoom * 100.0).round() as i32);
     let disp_w = st.image.natural_w * st.zoom;
     let disp_h = st.image.natural_h * st.zoom;
+    let focus_handle = LIGHTBOX_FOCUS.with(|f| {
+        let mut b = f.borrow_mut();
+        if b.is_none() {
+            *b = Some(cx.focus_handle());
+        }
+        b.clone().unwrap()
+    });
+    let fh_prepaint = focus_handle.clone();
+    let hint_text = if crate::i18n::locale().starts_with("zh") {
+        "滚轮缩放 | 拖拽平移 | 双击 1:1/适应"
+    } else {
+        "Scroll to zoom | Drag to pan | Double-click 1:1/Fit"
+    };
 
     Some(
-        div()
-            .id("image-lightbox-root")
-            .absolute().left(px(0.)).top(px(0.)).size_full()
-            .on_key_down(cx.listener(|_this, ev: &KeyDownEvent, _w, cx| {
-                match ev.keystroke.key.as_str() {
-                    "escape" => close_image_modal(cx),
-                    "=" | "+" => { if with_open_modal(|s| zoom_around(s, 1.25, VP_W / 2.0, VP_H / 2.0)) { cx.notify(); } }
-                    "-" => { if with_open_modal(|s| zoom_around(s, 0.8, VP_W / 2.0, VP_H / 2.0)) { cx.notify(); } }
-                    "0" => { if with_open_modal(reset_modal_to_fit) { cx.notify(); } }
-                    _ => {}
-                }
-            }))
-            .child(
-                div()
-                    .id("image-lightbox-backdrop")
-                    .absolute().left(px(0.)).top(px(0.)).size_full()
-                    .bg(gpui_kit::hsla(0., 0., 0.04, 0.85))
-                    .flex().items_center().justify_center()
-                    .on_click(cx.listener(|_this, _, _, cx| close_image_modal(cx)))
-                    .child(
-                        div()
-                            .id("image-lightbox-card")
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .rounded(px(8.)).bg(p.c(&p.bg_card)).border_1().border_color(p.c(&p.border_strong))
-                            .overflow_hidden().flex().flex_col()
-                            // Header: name + natural size + close
-                            .child(
-                                div().w(px(VP_W)).px_3().py_2().flex().items_center().justify_between()
-                                    .child(
-                                        div().flex().items_center().gap_2().min_w_0().overflow_hidden()
-                                            .child(icon("image", 13., p.c(&p.text_secondary)))
-                                            .child(div().text_size(px(12.)).text_color(p.c(&p.text_primary)).child(st.image.name.clone()))
-                                            .child(div().text_size(px(11.)).text_color(p.c(&p.text_muted)).child(format!("{} × {} px", st.image.natural_w as u32, st.image.natural_h as u32)))
-                                    )
-                                    .child(
-                                        div().id("image-lightbox-close").cursor_pointer().px_2().py_1().rounded(px(4.)).bg(p.c(&p.bg_hover))
-                                            .on_click(cx.listener(|_this, _, _, cx| close_image_modal(cx)))
-                                            .child(icon("x", 14., p.c(&p.text_primary)))
-                                    )
-                            )
-                            // Viewport: wheel zoom to cursor, drag to pan, pinch to zoom, double click 1:1/fit
-                            .child(
-                                div()
-                                    .id("image-viewport")
-                                    .w(px(VP_W)).h(px(VP_H))
-                                    .relative().overflow_hidden()
-                                    .bg(p.c(&p.bg_base))
-                                    .cursor(gpui_kit::CursorStyle::OpenHand)
-                                    .on_scroll(cx.listener(|_this, ev: &ScrollEvent, _w, cx| {
-                                        let delta_y = match &ev.delta {
-                                            ScrollDelta::Pixels(pt) => f32::from(pt.y),
-                                            ScrollDelta::Lines(pt) => pt.y * 48.0,
-                                        };
-                                        if delta_y.abs() < 0.001 { return; }
-                                        let step = 1.0 + (delta_y.abs() / 900.0).min(0.45);
-                                        let factor = if delta_y > 0.0 { step } else { 1.0 / step };
-                                        // Compute viewport-local mouse coords from window position
-                                        with_open_modal(|s| {
-                                            let win_pos = ev.position;
-                                            let origin = ORIGIN_VP.with(|o| o.get());
-                                            let ax = (f32::from(win_pos.x) - f32::from(origin.0)).clamp(0.0, VP_W);
-                                            let ay = (f32::from(win_pos.y) - f32::from(origin.1)).clamp(0.0, VP_H);
-                                            zoom_around(s, factor, ax, ay);
-                                        });
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }))
-                                    .on_pinch(cx.listener(|_this, ev: &PinchEvent, _w, cx| {
-                                        with_open_modal(|s| {
-                                            let origin = ORIGIN_VP.with(|o| o.get());
-                                            let ax = (f32::from(ev.position.x) - f32::from(origin.0)).clamp(0.0, VP_W);
-                                            let ay = (f32::from(ev.position.y) - f32::from(origin.1)).clamp(0.0, VP_H);
-                                            zoom_around(s, (1.0 + ev.delta).max(0.5), ax, ay);
-                                        });
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }))
-                                    .on_mouse_down(MouseButton::Left, cx.listener(|_this, ev: &MouseDownEvent, _w, cx| {
-                                        cx.stop_propagation();
-                                        if ev.click_count == 2 {
-                                            // Toggle 100% natural size vs Fit
+        deferred(
+            div()
+                .id("image-lightbox-root")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .track_focus(&focus_handle)
+                .on_prepaint(move |_bounds, window, app_cx| {
+                    if LIGHTBOX_FOCUS_PENDING.with(|f| f.replace(false)) {
+                        fh_prepaint.focus(window, app_cx);
+                    }
+                })
+                .on_scroll(|_ev, _w, cx| cx.stop_propagation())
+                .capture_action(cx.listener(
+                    |_this, _: &gpui_kit::component::input::Escape, _w, cx| {
+                        close_image_modal(cx);
+                        cx.stop_propagation();
+                    },
+                ))
+                .capture_key_down(cx.listener(|_this, ev: &KeyDownEvent, _w, cx| {
+                    let (vp_w, vp_h) = current_vp_size();
+                    match ev.keystroke.key.as_str() {
+                        "escape" => {
+                            close_image_modal(cx);
+                            cx.stop_propagation();
+                        }
+                        "=" | "+" => {
+                            if with_open_modal(|s| zoom_around(s, 1.25, vp_w / 2.0, vp_h / 2.0)) {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }
+                        "-" => {
+                            if with_open_modal(|s| zoom_around(s, 0.8, vp_w / 2.0, vp_h / 2.0)) {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }
+                        "0" => {
+                            if with_open_modal(reset_modal_to_fit) {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }
+                        _ => {}
+                    }
+                }))
+                .child(
+                    div()
+                        .id("image-lightbox-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .p(px(24.))
+                        .bg(gpui_kit::hsla(0., 0., 0.04, 0.85))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_scroll(|_ev, _w, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|_this, _, _, cx| close_image_modal(cx)))
+                        .child(
+                            div()
+                                .id("image-lightbox-card")
+                                .w(px(VP_W))
+                                .max_w(relative(0.92))
+                                .h(px(VP_H + 84.))
+                                .max_h(relative(0.86))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_scroll(|_ev, _w, cx| cx.stop_propagation())
+                                .rounded(px(8.))
+                                .bg(p.c(&p.bg_card))
+                                .border_1()
+                                .border_color(p.c(&p.border_strong))
+                                .shadow_lg()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                // Header: name + natural size + close
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .px_3()
+                                        .py_2()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .child(icon("image", 13., p.c(&p.text_secondary)))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(12.))
+                                                        .text_color(p.c(&p.text_primary))
+                                                        .child(st.image.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(11.))
+                                                        .text_color(p.c(&p.text_muted))
+                                                        .child(format!(
+                                                            "{} × {} px",
+                                                            st.image.natural_w as u32,
+                                                            st.image.natural_h as u32
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("image-lightbox-close")
+                                                .flex_shrink_0()
+                                                .cursor_pointer()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded(px(4.))
+                                                .bg(p.c(&p.bg_hover))
+                                                .tooltip(crate::i18n_gpui::tr_tooltip("common.close"))
+                                                .on_click(cx.listener(|_this, _, _, cx| close_image_modal(cx)))
+                                                .child(icon("x", 14., p.c(&p.text_primary))),
+                                        ),
+                                )
+                                // Viewport: wheel zoom to cursor, drag to pan, pinch to zoom, double click 1:1/fit
+                                .child(
+                                    div()
+                                        .id("image-viewport")
+                                        .w_full()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .relative()
+                                        .overflow_hidden()
+                                        .bg(p.c(&p.bg_base))
+                                        .cursor(gpui_kit::CursorStyle::OpenHand)
+                                        .on_scroll(cx.listener(|_this, ev: &ScrollEvent, _w, cx| {
+                                            let delta_y = match &ev.delta {
+                                                ScrollDelta::Pixels(pt) => f32::from(pt.y),
+                                                ScrollDelta::Lines(pt) => pt.y * 48.0,
+                                            };
+                                            if delta_y.abs() < 0.001 {
+                                                return;
+                                            }
+                                            let step = 1.0 + (delta_y.abs() / 900.0).min(0.45);
+                                            let factor = if delta_y > 0.0 { step } else { 1.0 / step };
+                                            let (vp_w, vp_h) = current_vp_size();
+                                            // Compute viewport-local mouse coords from window position
                                             with_open_modal(|s| {
-                                                if (s.zoom - 1.0).abs() < 0.02 {
-                                                    reset_modal_to_fit(s);
-                                                } else {
-                                                    let f = 1.0 / s.zoom;
-                                                    zoom_around(s, f, VP_W / 2.0, VP_H / 2.0);
-                                                }
+                                                let win_pos = ev.position;
+                                                let origin = ORIGIN_VP.with(|o| o.get());
+                                                let ax = (f32::from(win_pos.x) - f32::from(origin.0)).clamp(0.0, vp_w);
+                                                let ay = (f32::from(win_pos.y) - f32::from(origin.1)).clamp(0.0, vp_h);
+                                                zoom_around(s, factor, ax, ay);
                                             });
+                                            cx.stop_propagation();
                                             cx.notify();
-                                            return;
-                                        }
-                                        with_open_modal(|s| {
-                                            s.dragging = true;
-                                            s.drag_last_x = f32::from(ev.position.x);
-                                            s.drag_last_y = f32::from(ev.position.y);
-                                        });
-                                        cx.notify();
-                                    }))
-                                    .on_mouse_move(cx.listener(|_this, ev: &MouseMoveEvent, _w, cx| {
-                                        let mut moved = false;
-                                        with_open_modal(|s| {
-                                            if s.dragging {
-                                                s.pan_x += f32::from(ev.position.x) - s.drag_last_x;
-                                                s.pan_y += f32::from(ev.position.y) - s.drag_last_y;
+                                        }))
+                                        .on_pinch(cx.listener(|_this, ev: &PinchEvent, _w, cx| {
+                                            let (vp_w, vp_h) = current_vp_size();
+                                            with_open_modal(|s| {
+                                                let origin = ORIGIN_VP.with(|o| o.get());
+                                                let ax = (f32::from(ev.position.x) - f32::from(origin.0)).clamp(0.0, vp_w);
+                                                let ay = (f32::from(ev.position.y) - f32::from(origin.1)).clamp(0.0, vp_h);
+                                                zoom_around(s, (1.0 + ev.delta).max(0.5), ax, ay);
+                                            });
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }))
+                                        .on_mouse_down(MouseButton::Left, cx.listener(|_this, ev: &MouseDownEvent, _w, cx| {
+                                            cx.stop_propagation();
+                                            if ev.click_count == 2 {
+                                                let (vp_w, vp_h) = current_vp_size();
+                                                // Toggle 100% natural size vs Fit
+                                                with_open_modal(|s| {
+                                                    if (s.zoom - 1.0).abs() < 0.02 {
+                                                        reset_modal_to_fit(s);
+                                                    } else {
+                                                        let f = 1.0 / s.zoom;
+                                                        zoom_around(s, f, vp_w / 2.0, vp_h / 2.0);
+                                                    }
+                                                });
+                                                cx.notify();
+                                                return;
+                                            }
+                                            with_open_modal(|s| {
+                                                s.dragging = true;
                                                 s.drag_last_x = f32::from(ev.position.x);
                                                 s.drag_last_y = f32::from(ev.position.y);
-                                                moved = true;
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .on_mouse_move(cx.listener(|_this, ev: &MouseMoveEvent, _w, cx| {
+                                            let mut moved = false;
+                                            with_open_modal(|s| {
+                                                if s.dragging {
+                                                    s.pan_x += f32::from(ev.position.x) - s.drag_last_x;
+                                                    s.pan_y += f32::from(ev.position.y) - s.drag_last_y;
+                                                    s.drag_last_x = f32::from(ev.position.x);
+                                                    s.drag_last_y = f32::from(ev.position.y);
+                                                    moved = true;
+                                                }
+                                            });
+                                            if moved {
+                                                cx.stop_propagation();
+                                                cx.notify();
                                             }
-                                        });
-                                        if moved { cx.stop_propagation(); cx.notify(); }
-                                    }))
-                                    .on_mouse_up(MouseButton::Left, cx.listener(|_this, _ev: &MouseUpEvent, _w, cx| {
-                                        with_open_modal(|s| s.dragging = false);
-                                        cx.notify();
-                                    }))
-                                    .on_mouse_up_out(MouseButton::Left, cx.listener(|_this, _ev: &MouseUpEvent, _w, cx| {
-                                        with_open_modal(|s| s.dragging = false);
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .left(px(st.pan_x))
-                                            .top(px(st.pan_y))
-                                            .w(px(disp_w))
-                                            .h(px(disp_h))
-                                            .child(img(path_buf).w(px(disp_w)).h(px(disp_h)).object_fit(ObjectFit::Contain))
-                                    )
-                                    // Origin probe canvas: tracks viewport top-left window coordinates
-                                    .child(
-                                        div().absolute().left(px(0.)).top(px(0.)).w(px(1.)).h(px(1.))
-                                            .child(gpui_kit::canvas(
-                                                |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, _w, _cx| (bounds.origin.x, bounds.origin.y),
-                                                |_, (ox, oy), _w, _cx| { ORIGIN_VP.with(|o| o.set((ox, oy))); },
-                                            ).w_full().h_full())
-                                    )
-                            )
-                            // Bottom toolbar: - | pct (reset) | + | 1:1 | fit | hints
-                            .child(
-                                div().w(px(VP_W)).px_3().py_1p5().border_t_1().border_color(p.c(&p.border_subtle))
-                                    .flex().items_center().justify_between()
-                                    .child(
-                                        div().flex().items_center().gap_1()
-                                            .child(tool_btn("z-out", "minus", p.c(&p.bg_hover), cx, |_, cx| {
-                                                with_open_modal(|s| zoom_around(s, 0.8, VP_W / 2.0, VP_H / 2.0));
-                                                cx.notify();
-                                            }, p.c(&p.text_primary)))
-                                            .child(
-                                                div().id("zoom-pct-reset").cursor_pointer().px_2().py_1().rounded(px(4.)).bg(p.c(&p.bg_hover))
-                                                    .on_click(cx.listener(|_this, _, _, cx| {
-                                                        with_open_modal(reset_modal_to_fit);
-                                                        cx.notify();
-                                                    }))
-                                                    .child(div().w(px(46.)).text_size(px(11.)).text_color(p.c(&p.text_primary)).flex().justify_center().child(pct_label))
-                                            )
-                                            .child(tool_btn("z-in", "plus", p.c(&p.bg_hover), cx, |_, cx| {
-                                                with_open_modal(|s| zoom_around(s, 1.25, VP_W / 2.0, VP_H / 2.0));
-                                                cx.notify();
-                                            }, p.c(&p.text_primary)))
-                                            .child(
-                                                div().id("zoom-100").cursor_pointer().px_2().py_1().rounded(px(4.)).bg(p.c(&p.bg_hover))
-                                                    .on_click(cx.listener(|_this, _, _, cx| {
+                                        }))
+                                        .on_mouse_up(MouseButton::Left, cx.listener(|_this, _ev: &MouseUpEvent, _w, cx| {
+                                            with_open_modal(|s| s.dragging = false);
+                                            cx.notify();
+                                        }))
+                                        .on_mouse_up_out(MouseButton::Left, cx.listener(|_this, _ev: &MouseUpEvent, _w, cx| {
+                                            with_open_modal(|s| s.dragging = false);
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left(px(st.pan_x))
+                                                .top(px(st.pan_y))
+                                                .w(px(disp_w))
+                                                .h(px(disp_h))
+                                                .child(
+                                                    img(path_buf)
+                                                        .w(px(disp_w))
+                                                        .h(px(disp_h))
+                                                        .object_fit(ObjectFit::Contain),
+                                                ),
+                                        )
+                                        // Bounds probe canvas: tracks live viewport origin and responsive dimensions
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .child(
+                                                    gpui_kit::canvas(
+                                                        |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, _w, _cx| {
+                                                            (
+                                                                bounds.origin.x,
+                                                                bounds.origin.y,
+                                                                f32::from(bounds.size.width),
+                                                                f32::from(bounds.size.height),
+                                                            )
+                                                        },
+                                                        |_, (ox, oy, vw, vh), _w, _cx| {
+                                                            ORIGIN_VP.with(|o| o.set((ox, oy)));
+                                                            if vw > 64.0 && vh > 64.0 {
+                                                                VIEWPORT_SIZE.with(|s| s.set((vw, vh)));
+                                                            }
+                                                        },
+                                                    )
+                                                    .w_full()
+                                                    .h_full(),
+                                                ),
+                                        ),
+                                )
+                                // Bottom toolbar: - | pct (reset) | + | 1:1 | fit | hints
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .px_3()
+                                        .py_1p5()
+                                        .border_t_1()
+                                        .border_color(p.c(&p.border_subtle))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .flex_shrink_0()
+                                                .child(tool_btn(
+                                                    "z-out",
+                                                    "minus",
+                                                    p.c(&p.bg_hover),
+                                                    cx,
+                                                    |_, cx| {
+                                                        let (vp_w, vp_h) = current_vp_size();
                                                         with_open_modal(|s| {
-                                                            let f = 1.0 / s.zoom;
-                                                            zoom_around(s, f, VP_W / 2.0, VP_H / 2.0);
+                                                            zoom_around(s, 0.8, vp_w / 2.0, vp_h / 2.0)
                                                         });
                                                         cx.notify();
-                                                    }))
-                                                    .child(div().text_size(px(11.)).text_color(p.c(&p.text_secondary)).child("1:1"))
-                                            )
-                                            .child(
-                                                div().id("zoom-fit").cursor_pointer().px_2().py_1().rounded(px(4.)).bg(p.c(&p.bg_hover))
-                                                    .on_click(cx.listener(|_this, _, _, cx| {
-                                                        with_open_modal(reset_modal_to_fit);
+                                                    },
+                                                    p.c(&p.text_primary),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .id("zoom-pct-reset")
+                                                        .cursor_pointer()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded(px(4.))
+                                                        .bg(p.c(&p.bg_hover))
+                                                        .on_click(cx.listener(|_this, _, _, cx| {
+                                                            with_open_modal(reset_modal_to_fit);
+                                                            cx.notify();
+                                                        }))
+                                                        .child(
+                                                            div()
+                                                                .w(px(46.))
+                                                                .text_size(px(11.))
+                                                                .text_color(p.c(&p.text_primary))
+                                                                .flex()
+                                                                .justify_center()
+                                                                .child(pct_label),
+                                                        ),
+                                                )
+                                                .child(tool_btn(
+                                                    "z-in",
+                                                    "plus",
+                                                    p.c(&p.bg_hover),
+                                                    cx,
+                                                    |_, cx| {
+                                                        let (vp_w, vp_h) = current_vp_size();
+                                                        with_open_modal(|s| {
+                                                            zoom_around(s, 1.25, vp_w / 2.0, vp_h / 2.0)
+                                                        });
                                                         cx.notify();
-                                                    }))
-                                                    .child(div().text_size(px(11.)).text_color(p.c(&p.text_secondary)).child("Fit"))
-                                            )
-                                    )
-                                    .child(div().text_size(px(10.5)).text_color(p.c(&p.text_muted)).child("滚轮缩放 | 拖拽平移 | 双击 1:1/适应"))
-                            )
-                    )
-            )
-            .into_any_element()
+                                                    },
+                                                    p.c(&p.text_primary),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .id("zoom-100")
+                                                        .cursor_pointer()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded(px(4.))
+                                                        .bg(p.c(&p.bg_hover))
+                                                        .on_click(cx.listener(|_this, _, _, cx| {
+                                                            let (vp_w, vp_h) = current_vp_size();
+                                                            with_open_modal(|s| {
+                                                                let f = 1.0 / s.zoom;
+                                                                zoom_around(s, f, vp_w / 2.0, vp_h / 2.0);
+                                                            });
+                                                            cx.notify();
+                                                        }))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.))
+                                                                .text_color(p.c(&p.text_secondary))
+                                                                .child("1:1"),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("zoom-fit")
+                                                        .cursor_pointer()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .rounded(px(4.))
+                                                        .bg(p.c(&p.bg_hover))
+                                                        .on_click(cx.listener(|_this, _, _, cx| {
+                                                            with_open_modal(reset_modal_to_fit);
+                                                            cx.notify();
+                                                        }))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.))
+                                                                .text_color(p.c(&p.text_secondary))
+                                                                .child("Fit"),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(10.5))
+                                                .text_color(p.c(&p.text_muted))
+                                                .child(hint_text),
+                                        ),
+                                ),
+                        ),
+                ),
+        )
+        .with_priority(140)
+        .into_any_element(),
     )
 }
 

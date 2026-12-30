@@ -16,9 +16,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use gpui_kit::component::input::{Enter, Escape, Input, InputState, MoveDown, MoveUp};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
-    deferred, div, prelude::*, point, px, AnyElement, AnyView, App, Context, Entity, Focusable, FontWeight,
+    deferred, div, prelude::*, point, px, relative, AnyElement, App, Context, Entity, Focusable, FontWeight,
     HighlightStyle, Hsla, MouseButton, ScrollHandle, SharedString, StyledText, Window,
 };
 
@@ -76,14 +75,14 @@ impl PaletteItemKind {
         }
     }
 
-    fn tooltip_label(self) -> &'static str {
+    fn tooltip_key(self) -> &'static str {
         match self {
-            Self::Action => "Filter: Actions",
-            Self::Session => "Filter: Sessions",
-            Self::Model => "Filter: Models",
-            Self::Slash => "Filter: Slash commands",
-            Self::Theme => "Filter: Themes",
-            Self::Workspace => "Filter: Workspaces",
+            Self::Action => "palette.filter.actions",
+            Self::Session => "palette.filter.sessions",
+            Self::Model => "palette.filter.models",
+            Self::Slash => "palette.filter.slash",
+            Self::Theme => "palette.filter.themes",
+            Self::Workspace => "palette.filter.workspaces",
         }
     }
 }
@@ -498,7 +497,7 @@ thread_local! {
 
 fn builtin_inputs_key(app: &PrimeAgentApp, recent_workspaces: &[String]) -> String {
     let mut s = String::new();
-    s.push_str(&format!("{}|{}|{}|{}|{}", app.sessions.len(), app.available_models.len(), app.themes.len(), app.model_name, app.theme_idx));
+    s.push_str(&format!("{}|{}|{}|{}|{}|{}", crate::i18n::locale(), app.sessions.len(), app.available_models.len(), app.themes.len(), app.model_name, app.theme_idx));
     for sess in &app.sessions {
         s.push('|');
         s.push_str(&sess.name);
@@ -549,24 +548,25 @@ fn builtin_palette_items_uncached(app: &PrimeAgentApp, recent_workspaces: &[Stri
     let mut out: Vec<PaletteItem> = Vec::new();
 
     let fmt_k = crate::platform::fmt_shortcut;
+    let tr = crate::i18n::tr;
     let actions: [(&str, &str, String); 17] = [
-        ("new_session", "New session in current workspace", fmt_k("Ctrl+N")),
-        ("open_workspace", "Open folder as workspace...", "Workspace".to_string()),
-        ("new_folder_workspace", "New project folder and open...", "Workspace".to_string()),
-        ("clone_repo", "Clone git repository into workspace...", "Workspace".to_string()),
-        ("open_settings", "Open Settings", fmt_k("Ctrl+,")),
-        ("toggle_sidebar", "Toggle workspace sidebar", fmt_k("Alt+/")),
-        ("switch_model", "Select model for focused session", app.model_name.clone()),
-        ("cycle_thinking", "Cycle reasoning effort (thinking level)", app.thinking_level.clone()),
-        ("abort_agent", "Interrupt current agent turn", "Esc".to_string()),
-        ("fork_session", "Fork session from a user message", "/fork".to_string()),
-        ("compact_context", "Compact current session context", "/compact".to_string()),
-        ("switch_theme", "Switch color theme", fmt_k("Ctrl+Shift+T")),
-        ("split_right", "Split focused pane horizontally", fmt_k("Alt+D")),
-        ("split_down", "Split focused pane vertically", fmt_k("Alt+Shift+D")),
-        ("close_pane", "Close focused pane (detach only, keeps agent alive)", fmt_k("Ctrl+Shift+W")),
-        ("undo_close_pane", "Undo last pane close", fmt_k("Ctrl+Alt+Z")),
-        ("clear_palette_filter", "Show all command types", "Esc".to_string()),
+        ("new_session", tr("palette.action.new_session"), fmt_k("Ctrl+N")),
+        ("open_workspace", tr("palette.action.open_workspace"), "Workspace".to_string()),
+        ("new_folder_workspace", tr("palette.action.new_folder_workspace"), "Workspace".to_string()),
+        ("clone_repo", tr("palette.action.clone_repo"), "Workspace".to_string()),
+        ("open_settings", tr("palette.action.open_settings"), fmt_k("Ctrl+,")),
+        ("toggle_sidebar", tr("palette.action.toggle_sidebar"), fmt_k("Alt+/")),
+        ("switch_model", tr("palette.action.switch_model"), app.model_name.clone()),
+        ("cycle_thinking", tr("palette.action.cycle_thinking"), app.thinking_level.clone()),
+        ("abort_agent", tr("palette.action.abort_agent"), "Esc".to_string()),
+        ("fork_session", tr("palette.action.fork_session"), "/fork".to_string()),
+        ("compact_context", tr("palette.action.compact_context"), "/compact".to_string()),
+        ("switch_theme", tr("palette.action.switch_theme"), fmt_k("Ctrl+Shift+T")),
+        ("split_right", tr("palette.action.split_right"), fmt_k("Alt+D")),
+        ("split_down", tr("palette.action.split_down"), fmt_k("Alt+Shift+D")),
+        ("close_pane", tr("palette.action.close_pane"), fmt_k("Ctrl+Shift+W")),
+        ("undo_close_pane", tr("palette.action.undo_close_pane"), fmt_k("Ctrl+Alt+Z")),
+        ("clear_palette_filter", tr("palette.action.clear_filter"), "Esc".to_string()),
     ];
     for (payload, label, hint) in actions {
         out.push(PaletteItem {
@@ -599,13 +599,14 @@ fn builtin_palette_items_uncached(app: &PrimeAgentApp, recent_workspaces: &[Stri
         ("system-prompt", "Show exact system prompt sent to model", "session"),
     ];
     for (cmd, desc, tag) in session_slashes {
+        let localized_desc = crate::i18n::slash_description(cmd, desc);
         out.push(PaletteItem {
             id: format!("slash:{}", cmd),
             label: format!("/{}", cmd),
             hint: if cmd == "compact" || cmd == "refine" || cmd == "goal" || cmd == "autonomous" {
-                desc.to_string()
+                localized_desc.into_owned()
             } else {
-                format!("{} | {}", desc, tag)
+                format!("{} | {}", localized_desc, tag)
             },
             kind: PaletteItemKind::Slash,
             payload: format!("/{}", cmd),
@@ -683,9 +684,28 @@ fn last_path_component(path: &str) -> String {
     t.rsplit(['\\', '/']).next().unwrap_or(t).to_string()
 }
 
-fn tip(label: &str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-    let s = label.to_string();
-    move |window, cx| Tooltip::new(s.clone()).build(window, cx)
+#[derive(gpui_kit::IntoElement)]
+struct PaletteInputHost {
+    input: Entity<InputState>,
+    bg_input: Hsla,
+    text_primary: Hsla,
+    text_muted: Hsla,
+}
+
+impl RenderOnce for PaletteInputHost {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        crate::i18n_gpui::sync_input_placeholder(&self.input, "palette.placeholder", window, cx);
+        Input::new(&self.input)
+            .w_full()
+            .h(px(INPUT_HEIGHT - 2.))
+            .appearance(true)
+            .bordered(false)
+            .cleanable(true)
+            .bg(self.bg_input)
+            .text_size(px(13.5))
+            .text_color(self.text_primary)
+            .prefix(icon("search", 15., self.text_muted))
+    }
 }
 
 fn with_alpha(mut c: Hsla, a: f32) -> Hsla {
@@ -786,7 +806,7 @@ pub fn render_command_palette(
                 .bg(bg)
                 .cursor_pointer()
                 .hover(move |s| s.bg(bg_hover))
-                .tooltip(tip(kind.tooltip_label()))
+                .tooltip(crate::i18n_gpui::tr_tooltip(kind.tooltip_key()))
                 .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |_this, _ev, _w, cx| {
                     KIND_FILTER.with(|kf| {
@@ -802,16 +822,12 @@ pub fn render_command_palette(
     }
 
     // Search input row: 44px height, clean 1px border, no heavy inner input chrome.
-    let input_inner = Input::new(query_input)
-        .w_full()
-        .h(px(INPUT_HEIGHT - 2.))
-        .appearance(true)
-        .bordered(false)
-        .cleanable(true)
-        .bg(bg_input)
-        .text_size(px(13.5))
-        .text_color(text_primary)
-        .prefix(icon("search", 15., text_muted));
+    let input_inner = PaletteInputHost {
+        input: query_input.clone(),
+        bg_input,
+        text_primary,
+        text_muted,
+    };
 
     let search_row = div()
         .id("palette-search-row")
@@ -877,7 +893,7 @@ pub fn render_command_palette(
                 .justify_center()
                 .text_size(px(12.))
                 .text_color(text_muted)
-                .child("No matching commands"),
+                .child(crate::i18n::tr("palette.empty")),
         )
     } else {
         let mut spacer = results_inner.p(px(0.));
@@ -1012,7 +1028,7 @@ pub fn render_command_palette(
                             div()
                                 .text_size(px(10.))
                                 .text_color(text_faint)
-                                .child("Select"),
+                                .child(crate::i18n::tr("palette.select")),
                         ),
                 )
                 .child(
@@ -1038,7 +1054,8 @@ pub fn render_command_palette(
     let card = div()
         .id("command-palette-card").debug_selector(|| "command-palette-card".to_string())
         .w(px(PALETTE_WIDTH))
-        .max_w_full()
+        .max_w(relative(0.92))
+        .max_h(relative(0.84))
         .rounded(px(8.))
         .bg(bg_elevated)
         .border_1()
@@ -1113,8 +1130,8 @@ pub fn render_command_palette(
             move |_this, ev: &gpui_kit::KeyDownEvent, _w, cx| {
                 let ks = &ev.keystroke;
                 // Support VS Code / Emacs-style Ctrl+n / Ctrl+p and PageUp/PageDown.
-                let is_ctrl_n = ks.modifiers.control && ks.key.as_str() == "n";
-                let is_ctrl_p = ks.modifiers.control && ks.key.as_str() == "p";
+                let is_ctrl_n = ks.modifiers.control && !ks.modifiers.platform && !ks.modifiers.alt && ks.key.as_str() == "n";
+                let is_ctrl_p = ks.modifiers.control && !ks.modifiers.platform && !ks.modifiers.alt && ks.key.as_str() == "p";
                 if is_ctrl_n || ks.key.as_str() == "pagedown" {
                     cx.stop_propagation();
                     let q = LAST_QUERY_SNAPSHOT.with(|q| q.borrow().clone());
@@ -1160,20 +1177,21 @@ pub fn render_command_palette(
             .occlude()
             .on_scroll(|_ev, _window, cx: &mut App| cx.stop_propagation())
             .absolute()
-            .left(px(0.))
-            .top(px(0.))
-            .size_full()
+            .inset_0()
             .bg(scrim)
             .flex()
             .flex_col()
             .items_center()
+            .px(px(16.))
             .pt(px(96.))
+            .pb(px(24.))
             .on_click(|_ev, _window, cx: &mut App| {
                 set_command_palette_open(false);
                 cx.refresh_windows();
             })
             .child(card),
     )
+    .with_priority(120)
     .into_any_element()
 }
 

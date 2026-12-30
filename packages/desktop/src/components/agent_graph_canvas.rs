@@ -346,6 +346,7 @@ fn render_node_card(
     idx: usize,
     element_key: &str,
     selection_key: &str,
+    session_path: &str,
     force_focus: bool,
     x: f32,
     y: f32,
@@ -398,8 +399,16 @@ fn render_node_card(
     let node_tip = format!("{} - Click to select, double-click to Focus", s.name);
     let role_icon = match s.role {
         AgentRole::Root => "prime-butterfly",
-        AgentRole::Child | AgentRole::Sibling => "cpu",
+        AgentRole::Child => "cpu",
+        AgentRole::Sibling => "sibling",
     };
+    let role_badge = match s.role {
+        AgentRole::Root => "Root",
+        AgentRole::Child => "Child",
+        AgentRole::Sibling => "Sibling",
+    };
+    let card_hover_bg = p.c(&p.bg_hover);
+    let card_hover_border = accent.alpha(0.65);
 
     let mut bar_track = div()
         .w(px(bar_w))
@@ -418,8 +427,10 @@ fn render_node_card(
     }
 
     let element_key_owned = element_key.to_string();
+    let status_dot_id = SharedString::from(format!("{}-status-dot", element_key_owned));
     let selection_key_click = selection_key.to_string();
     let selection_key_menu = selection_key.to_string();
+    let sp_dbl = session_path.to_string();
     let node_dbg_sel = element_key_owned.clone();
     div()
         .id(SharedString::from(node_dbg_sel.clone()))
@@ -429,27 +440,27 @@ fn render_node_card(
         .top(px(top))
         .w(px(w))
         .h(px(h))
+        .overflow_hidden()
         .rounded(px(8.0 * zoom))
         .bg(p.c(&p.bg_card))
         .border(px(if is_focus { 1.5 } else { 1.0 } * zoom))
         .border_color(border_col)
+        .hover(move |st| st.bg(card_hover_bg).border_color(card_hover_border))
         .px(px(pad_x))
         .py(px(pad_y))
         .flex()
         .flex_col()
         .justify_between()
         .cursor_pointer()
-        .tooltip(tooltip_for(node_tip))
+        .tooltip(tooltip_for(format!("{} ({})", node_tip, role_badge)))
         .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
             cx.stop_propagation();
         })
         .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _w, cx| {
             cx.stop_propagation();
-            if idx < this.sessions.len() {
-                this.open_session_in_main_pane(idx, cx);
-                if this.sidebar_open {
-                    this.sidebar_menu = Some((format!("agent:{}", idx), f32::from(ev.position.x), f32::from(ev.position.y)));
-                }
+            // Do not hijack main conversation pane focus on right-click; select node to show actions.
+            if idx < this.sessions.len() && this.sidebar_open {
+                this.sidebar_menu = Some((format!("agent:{}", idx), f32::from(ev.position.x), f32::from(ev.position.y)));
             }
             write_selected(Some(selection_key_menu.clone()));
             cx.notify();
@@ -458,7 +469,12 @@ fn render_node_card(
             cx.stop_propagation();
             if ev.click_count() >= 2 {
                 write_selected(None);
-                this.open_session_in_main_pane(idx, cx);
+                if idx < this.sessions.len() {
+                    this.open_session_in_main_pane(idx, cx);
+                } else if !sp_dbl.is_empty() {
+                    open_session_path_in(this, &sp_dbl, false, cx);
+                }
+                cx.notify();
             } else {
                 write_selected(Some(selection_key_click.clone()));
                 cx.notify();
@@ -480,6 +496,8 @@ fn render_node_card(
                     div()
                         .min_w_0()
                         .flex_1()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .truncate()
                         .text_size(px(name_fs))
                         .font_weight(FontWeight::SEMIBOLD)
@@ -488,7 +506,7 @@ fn render_node_card(
                 )
                 .child(
                     div()
-                    .id(SharedString::from(format!("ag-tip-{}", line!())))
+                        .id(status_dot_id)
                         .w(px(dot_sz))
                         .h(px(dot_sz))
                         .rounded_full()
@@ -500,10 +518,32 @@ fn render_node_card(
         .child(
             div()
                 .w_full()
-                .truncate()
-                .text_size(px(meta_fs))
-                .text_color(text_muted)
-                .child(model_short),
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px((4.0 * zoom).max(2.0)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .truncate()
+                        .text_size(px(meta_fs))
+                        .text_color(text_muted)
+                        .child(model_short),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px((3.5 * zoom).max(2.0)))
+                        .rounded(px((3.0 * zoom).max(1.5)))
+                        .bg(p.c(&p.border_subtle).alpha(0.45))
+                        .text_size(px((8.5 * zoom).max(6.5)))
+                        .text_color(text_muted)
+                        .child(role_badge),
+                ),
         )
         .child(
             div()
@@ -531,37 +571,47 @@ fn render_detail_popover(
     idx: usize,
     element_key: &str,
     session_path: &str,
+    vp_w: f32,
     p: &ThemePalette,
     cx: &mut Context<PrimeAgentApp>,
 ) -> AnyElement {
     let _ = element_key;
     let sp_focus = session_path.to_string();
     let sp_beside = session_path.to_string();
+    let is_live = idx != usize::MAX;
     let accent = p.c(&p.accent);
     let text_primary = p.c(&p.text_primary);
     let text_muted = p.c(&p.text_muted);
     let hover_bg = p.c(&p.bg_hover);
     let status_dot_col = status_color(p, &s.status);
     let status_text = status_word(&s.status).to_string();
-    let ctx_pct = s.ctx_percent.unwrap_or(0).min(100) as f32 / 100.0;
+    let ctx_pct = s.ctx_percent.map(|v| v.min(100) as f32 / 100.0);
     let ctx_text = if s.ctx_label.trim().is_empty() {
-        format!("{}%", s.ctx_percent.unwrap_or(0))
+        match s.ctx_percent {
+            Some(v) => format!("{}%", v),
+            None => "--%".to_string(),
+        }
     } else {
         s.ctx_label.clone()
     };
-
+    let pop_w = if vp_w > 40.0 {
+        (vp_w - 24.0).clamp(220.0, 292.0)
+    } else {
+        292.0
+    };
 
     div()
         .id("agent-graph-detail-popover")
         .debug_selector(|| "agent-graph-detail-popover".to_string())
         .absolute()
         .left(px(12.0))
-        .bottom(px(12.0))
-        .w(px(292.0))
+        .bottom(px(52.0))
+        .w(px(pop_w))
         .rounded(px(8.0))
         .bg(p.c(&p.bg_elevated).alpha(0.96))
         .border_1()
         .border_color(p.c(&p.border_strong))
+        .shadow_lg()
         .p(px(11.0))
         .flex()
         .flex_col()
@@ -581,7 +631,7 @@ fn render_detail_popover(
                 .gap(px(7.0))
                 .child(
                     div()
-                    .id(SharedString::from(format!("ag-tip-{}", line!())))
+                        .id("ag-pop-status-dot")
                         .w(px(8.0))
                         .h(px(8.0))
                         .rounded_full()
@@ -601,7 +651,7 @@ fn render_detail_popover(
                 )
                 .child(
                     div()
-                    .id(SharedString::from(format!("ag-tip-{}", line!())))
+                        .id("ag-pop-close")
                         .w(px(22.0))
                         .h(px(22.0))
                         .rounded(px(5.0))
@@ -648,7 +698,7 @@ fn render_detail_popover(
                 .child(icon("folder", 12.0, text_muted))
                 .child(
                     div()
-                    .id(SharedString::from(format!("ag-tip-{}", line!())))
+                        .id("ag-pop-cwd")
                         .min_w_0()
                         .flex_1()
                         .truncate()
@@ -673,13 +723,15 @@ fn render_detail_popover(
                         .rounded(px(2.0))
                         .bg(p.c(&p.border_subtle).alpha(0.7))
                         .overflow_hidden()
-                        .child(
-                            div()
-                                .w(px(76.0 * ctx_pct))
-                                .h(px(3.5))
-                                .rounded(px(2.0))
-                                .bg(accent),
-                        ),
+                        .when_some(ctx_pct, |d, frac| {
+                            d.child(
+                                div()
+                                    .w(px(76.0 * frac))
+                                    .h(px(3.5))
+                                    .rounded(px(2.0))
+                                    .bg(if frac >= 0.85 { p.c(&p.warning) } else { accent }),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -719,12 +771,40 @@ fn render_detail_popover(
                         open_session_path_in(this, &sp_beside, true, cx);
                     }
                 }))
-                .child(popover_btn("graph-pop-inspect", "lock", "Inspect", "Lock Inspect to this agent", false, p, cx, move |this, cx| {
-                    if idx < this.sessions.len() {
-                        lock_inspect_on(this, idx, 0);
-                        cx.notify();
-                    }
-                })),
+                .child(if is_live {
+                    popover_btn("graph-pop-inspect", "lock", "Inspect", "Lock Inspect to this agent", false, p, cx, move |this, cx| {
+                        if idx < this.sessions.len() {
+                            lock_inspect_on(this, idx, 0);
+                            cx.notify();
+                        }
+                    })
+                } else {
+                    div()
+                        .id("graph-pop-inspect")
+                        .debug_selector(|| "graph-pop-inspect".to_string())
+                        .flex_1()
+                        .h(px(28.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .bg(p.c(&p.bg_input).alpha(0.55))
+                        .border_1()
+                        .border_color(p.c(&p.border_subtle).alpha(0.6))
+                        .opacity(0.55)
+                        .tooltip(tooltip_for("Open session first to inspect its Python kernel"))
+                        .child(icon("lock", 12.0, p.c(&p.text_faint)))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.c(&p.text_faint))
+                                .child("Inspect"),
+                        )
+                        .into_any_element()
+                }),
         )
         .into_any_element()
 }
@@ -2080,8 +2160,9 @@ fn scope_segment_btn(scope: GraphScope, active: bool, p: &ThemePalette, cx: &mut
     div()
         .id(SharedString::from(sel_id.clone()))
         .debug_selector(move || sel_id.clone())
+        .flex_shrink_0()
         .h(px(24.0))
-        .px(px(10.0))
+        .px(px(7.0))
         .rounded(px(5.0))
         .flex()
         .items_center()
@@ -2399,6 +2480,7 @@ pub fn render_agent_graph_canvas(
                 let active = focus_key_for_paint == Some(ch)
                     || selected_local_for_paint == Some(par)
                     || selected_local_for_paint == Some(ch);
+                let ah = (5.0 * vp_zoom).clamp(2.5, 6.5);
                 if active {
                     pb_active.move_to(point(px(x1), px(y1)));
                     pb_active.cubic_bezier_to(
@@ -2406,6 +2488,9 @@ pub fn render_agent_graph_canvas(
                         point(px(mx), px(y1)),
                         point(px(mx), px(y2)),
                     );
+                    pb_active.move_to(point(px(x2 - ah), px(y2 - ah * 0.6)));
+                    pb_active.line_to(point(px(x2), px(y2)));
+                    pb_active.line_to(point(px(x2 - ah), px(y2 + ah * 0.6)));
                     any_active = true;
                 } else {
                     pb_normal.move_to(point(px(x1), px(y1)));
@@ -2414,6 +2499,9 @@ pub fn render_agent_graph_canvas(
                         point(px(mx), px(y1)),
                         point(px(mx), px(y2)),
                     );
+                    pb_normal.move_to(point(px(x2 - ah), px(y2 - ah * 0.6)));
+                    pb_normal.line_to(point(px(x2), px(y2)));
+                    pb_normal.line_to(point(px(x2 - ah), px(y2 + ah * 0.6)));
                 }
             }
             if let Ok(path) = pb_normal.build() {
@@ -2431,6 +2519,7 @@ pub fn render_agent_graph_canvas(
     .w_full()
     .h_full();
 
+    let is_dragging_now = VIEW_STATE.with(|cell| cell.borrow().dragging);
     let mut viewport = div()
         .id(SharedString::from(format!("agent-graph-viewport-{}", agent_idx)))
         .relative()
@@ -2440,24 +2529,45 @@ pub fn render_agent_graph_canvas(
         .min_h_0()
         .overflow_hidden()
         .bg(p_bg)
-        .cursor_grab()
+        .when(is_dragging_now, |d| d.cursor_grabbing())
+        .when(!is_dragging_now, |d| d.cursor_grab())
         .on_scroll(cx.listener(move |_this, ev: &gpui_kit::ScrollEvent, _w, cx| {
             let (origin_x, origin_y, old_zoom) = VIEW_STATE.with(|cell| {
                 let st = cell.borrow();
                 (st.origin_x, st.origin_y, st.zoom)
             });
-            let dy = f32::from(ev.delta.pixel_delta(px(48.0)).y);
-            if !dy.is_finite() {
+            let delta = ev.delta.pixel_delta(px(48.0));
+            let dx = f32::from(delta.x);
+            let dy = f32::from(delta.y);
+            if !dx.is_finite() || !dy.is_finite() {
                 return;
             }
-            let raw_factor = (dy * 0.0018).exp();
-            let factor = if raw_factor.is_finite() { raw_factor.clamp(0.7, 1.4) } else { 1.0 };
-            let ax = f32::from(ev.position.x) - origin_x;
-            let ay = f32::from(ev.position.y) - origin_y;
-            VIEW_STATE.with(|cell| {
-                let mut st = cell.borrow_mut();
-                zoom_around(&mut st, sanitize_zoom(old_zoom) * factor, ax, ay);
-            });
+            let is_zoom = ev.modifiers.control
+                || ev.modifiers.platform
+                || matches!(ev.delta, gpui_kit::ScrollDelta::Lines(_));
+            if is_zoom {
+                let raw_factor = (dy * 0.0018).exp();
+                let factor = if raw_factor.is_finite() { raw_factor.clamp(0.7, 1.4) } else { 1.0 };
+                let ax = f32::from(ev.position.x) - origin_x;
+                let ay = f32::from(ev.position.y) - origin_y;
+                VIEW_STATE.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    zoom_around(&mut st, sanitize_zoom(old_zoom) * factor, ax, ay);
+                });
+            } else {
+                VIEW_STATE.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    let nx = st.pan_x + dx;
+                    let ny = st.pan_y + dy;
+                    if nx.is_finite() {
+                        st.pan_x = nx;
+                    }
+                    if ny.is_finite() {
+                        st.pan_y = ny;
+                    }
+                    st.fit_pending = false;
+                });
+            }
             cx.stop_propagation();
             cx.notify();
         }))
@@ -2482,6 +2592,7 @@ pub fn render_agent_graph_canvas(
                 st.last_my = f32::from(ev.position.y);
             });
             cx.stop_propagation();
+            cx.notify();
         }))
         .on_mouse_move(cx.listener(|_this, ev: &gpui_kit::MouseMoveEvent, _w, cx| {
             let mut changed = false;
@@ -2506,15 +2617,27 @@ pub fn render_agent_graph_canvas(
                 cx.notify();
             }
         }))
-        .on_mouse_up(MouseButton::Left, cx.listener(|_this, _ev, _w, _cx| {
-            VIEW_STATE.with(|cell| {
-                cell.borrow_mut().dragging = false;
+        .on_mouse_up(MouseButton::Left, cx.listener(|_this, _ev, _w, cx| {
+            let was_dragging = VIEW_STATE.with(|cell| {
+                let mut st = cell.borrow_mut();
+                let was = st.dragging;
+                st.dragging = false;
+                was
             });
+            if was_dragging {
+                cx.notify();
+            }
         }))
-        .on_mouse_up_out(MouseButton::Left, cx.listener(|_this, _ev, _w, _cx| {
-            VIEW_STATE.with(|cell| {
-                cell.borrow_mut().dragging = false;
+        .on_mouse_up_out(MouseButton::Left, cx.listener(|_this, _ev, _w, cx| {
+            let was_dragging = VIEW_STATE.with(|cell| {
+                let mut st = cell.borrow_mut();
+                let was = st.dragging;
+                st.dragging = false;
+                was
             });
+            if was_dragging {
+                cx.notify();
+            }
         }))
         .child(lines_canvas);
 
@@ -2556,15 +2679,61 @@ pub fn render_agent_graph_canvas(
     let mut content = viewport;
 
     if node_count == 0 {
-        content = content.child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon("git-fork", 56.0, p.c(&p.text_faint))),
-        );
+        let empty_msg = match scope {
+            GraphScope::Workspace => "No sessions in this workspace",
+            GraphScope::Session => "No active session to graph",
+            GraphScope::All => "No sessions found",
+        };
+        let empty_hover = p.c(&p.bg_hover);
+        let mut empty_box = div()
+            .absolute()
+            .inset_0()
+            .px(px(24.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(8.0))
+            .child(icon("git-fork", 40.0, p.c(&p.text_faint)))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.c(&p.text_secondary))
+                    .child(empty_msg),
+            );
+        if scope != GraphScope::All {
+            empty_box = empty_box.child(
+                div()
+                    .id("agent-graph-empty-show-all")
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(p.c(&p.bg_card))
+                    .border_1()
+                    .border_color(border_sub)
+                    .cursor_pointer()
+                    .hover(move |st| st.bg(empty_hover))
+                    .text_size(px(11.0))
+                    .text_color(accent)
+                    .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|_this, _ev, _w, cx| {
+                        cx.stop_propagation();
+                        write_scope(GraphScope::All);
+                        write_selected(None);
+                        VIEW_STATE.with(|cell| {
+                            let mut st = cell.borrow_mut();
+                            st.fit_pending = true;
+                        });
+                        if let Ok(mut g) = inventory_cache().lock() {
+                            g.last_fetch = None;
+                        }
+                        cx.notify();
+                    }))
+                    .child("Show All sessions"),
+            );
+        }
+        content = content.child(empty_box);
     } else {
         match lod {
             RenderLod::FullCards => {
@@ -2578,6 +2747,7 @@ pub fn render_agent_graph_canvas(
                         node.slot_idx.unwrap_or(usize::MAX),
                         &node.element_id,
                         &node.key,
+                        &node.session_path,
                         node.slot_idx == Some(focus_slot) || is_sel,
                         x,
                         y,
@@ -2634,6 +2804,7 @@ pub fn render_agent_graph_canvas(
                             node.slot_idx.unwrap_or(usize::MAX),
                             &node.element_id,
                             &node.key,
+                            &node.session_path,
                             true,
                             wx,
                             wy,
@@ -2749,9 +2920,12 @@ pub fn render_agent_graph_canvas(
         }
     }
 
-    // 2. Compact top toolbar: Scope switch + Workspace indicator + Refresh/Fit + legend.
-    let legend_root_color = accent;
+    // 2. Responsive top toolbar: constrained within pane width so controls never clip at 376px.
     let legend_running_color = p.c(&p.running);
+    let legend_idle_color = p.c(&p.idle);
+    let legend_saved_color = p.c(&p.text_faint);
+    let show_legend_labels = vp_w >= 560.0;
+    let show_legend_dots = vp_w >= 340.0;
     let ws_short = if scope == GraphScope::Workspace { workspace_label.clone() } else { scope.label().to_string() };
     let ws_tip = if scope == GraphScope::Workspace && !workspace_full_path.is_empty() {
         format!("Workspace: {}", workspace_full_path)
@@ -2764,100 +2938,117 @@ pub fn render_agent_graph_canvas(
         RenderLod::BatchRects => format!("{} sessions (batch)", node_count),
         RenderLod::Clusters => format!("{} sessions (clusters)", node_count),
     };
-    content = content.child(
-        div()
-            .id("agent-graph-top-toolbar")
-            .absolute()
-            .left(px(10.0))
-            .top(px(10.0))
-            .h(px(36.0))
-            .px(px(8.0))
-            .rounded(px(8.0))
-            .bg(p.c(&p.bg_card).alpha(0.94))
-            .border_1()
-            .border_color(border_sub)
+    let legend_chip = |id: &'static str, label: &'static str, dot_col: Hsla, tip_txt: &'static str| {
+        let mut chip = div()
+            .id(SharedString::from(id))
+            .flex_shrink_0()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
-            .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(|_ev, _w, cx: &mut gpui_kit::App| {
-                cx.stop_propagation();
-            })
-            .child(scope_segment_btn(GraphScope::Workspace, scope == GraphScope::Workspace, p, cx))
-            .child(scope_segment_btn(GraphScope::All, scope == GraphScope::All, p, cx))
-            .child(scope_segment_btn(GraphScope::Session, scope == GraphScope::Session, p, cx))
-            .child(
+            .gap(px(4.0))
+            .px(px(2.0))
+            .tooltip(tooltip_for(tip_txt))
+            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().flex_shrink_0().bg(dot_col));
+        if show_legend_labels {
+            chip = chip.child(
                 div()
-                    .id("agent-graph-scope-context-label")
-                    .debug_selector(|| "agent-graph-scope-context-label".to_string())
-                    .max_w(px(260.0))
-                    .truncate()
-                    .px(px(4.0))
-                    .font_family(MONO_FONT)
-                    .text_size(px(10.5))
+                    .text_size(px(9.5))
                     .text_color(text_muted)
-                    .tooltip(tooltip_for(ws_tip.clone()))
-                    .child(if scope == GraphScope::Workspace { format!("Workspace: {}", ws_short) } else { lod_label }),
-            )
-            .child(
-                div()
-                    .id("agent-graph-fit-top")
-                    .w(px(26.0))
-                    .h(px(24.0))
-                    .rounded(px(5.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(move |st| st.bg(p.c(&p.bg_hover)))
-                    .tooltip(tooltip_for("Refresh topology and fit to screen"))
-                    .on_click(cx.listener(|this, _ev, _w, cx| {
-                        cx.stop_propagation();
-                        if let Ok(mut g) = inventory_cache().lock() {
-                            g.last_fetch = None;
+                    .whitespace_nowrap()
+                    .child(label),
+            );
+        }
+        chip
+    };
+    let mut top_toolbar = div()
+        .id("agent-graph-top-toolbar")
+        .absolute()
+        .left(px(10.0))
+        .right(px(10.0))
+        .top(px(10.0))
+        .min_h(px(34.0))
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(px(8.0))
+        .bg(p.c(&p.bg_card).alpha(0.94))
+        .border_1()
+        .border_color(border_sub)
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(6.0))
+        .gap_y(px(4.0))
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(|_ev, _w, cx: &mut gpui_kit::App| {
+            cx.stop_propagation();
+        })
+        .child(scope_segment_btn(GraphScope::Workspace, scope == GraphScope::Workspace, p, cx))
+        .child(scope_segment_btn(GraphScope::All, scope == GraphScope::All, p, cx))
+        .child(scope_segment_btn(GraphScope::Session, scope == GraphScope::Session, p, cx))
+        .child(
+            div()
+                .id("agent-graph-scope-context-label")
+                .debug_selector(|| "agent-graph-scope-context-label".to_string())
+                .flex_1()
+                .min_w(px(64.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .truncate()
+                .px(px(2.0))
+                .font_family(MONO_FONT)
+                .text_size(px(10.5))
+                .text_color(text_muted)
+                .tooltip(tooltip_for(ws_tip.clone()))
+                .child(if scope == GraphScope::Workspace {
+                    if vp_w < 440.0 { ws_short } else { format!("Workspace: {}", ws_short) }
+                } else {
+                    lod_label
+                }),
+        )
+        .child(
+            div()
+                .id("agent-graph-fit-top")
+                .flex_shrink_0()
+                .w(px(26.0))
+                .h(px(24.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(move |st| st.bg(p.c(&p.bg_hover)))
+                .tooltip(tooltip_for("Refresh topology and fit to screen"))
+                .on_click(cx.listener(|this, _ev, _w, cx| {
+                    cx.stop_propagation();
+                    if let Ok(mut g) = inventory_cache().lock() {
+                        g.last_fetch = None;
+                    }
+                    let target = match read_scope() {
+                        GraphScope::All => InventoryTarget::All,
+                        _ => InventoryTarget::Workspace,
+                    };
+                    request_graph_inventory(this, target, true);
+                    VIEW_STATE.with(|cell| {
+                        let mut st = cell.borrow_mut();
+                        if st.viewport_measured {
+                            apply_fit(&mut st);
                         }
-                        let target = match read_scope() {
-                            GraphScope::All => InventoryTarget::All,
-                            _ => InventoryTarget::Workspace,
-                        };
-                        request_graph_inventory(this, target, true);
-                        VIEW_STATE.with(|cell| {
-                            let mut st = cell.borrow_mut();
-                            if st.viewport_measured {
-                                apply_fit(&mut st);
-                            }
-                            st.fit_pending = !st.viewport_measured;
-                        });
-                        cx.notify();
-                    }))
-                    .child(icon("refresh", 13.0, text_muted)),
-            )
-            .child(
-                div()
-                    .id(SharedString::from("ag-tip-legend-root"))
-                    .w(px(10.0))
-                    .h(px(10.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .tooltip(tooltip_for("Root agent"))
-                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(legend_root_color)),
-            )
-            .child(
-                div()
-                    .id(SharedString::from("ag-tip-legend-running"))
-                    .w(px(10.0))
-                    .h(px(10.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .tooltip(tooltip_for("Running agent"))
-                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(legend_running_color)),
-            ),
-    );
+                        st.fit_pending = !st.viewport_measured;
+                    });
+                    cx.notify();
+                }))
+                .child(icon("refresh", 13.0, text_muted)),
+        );
+    if show_legend_dots {
+        top_toolbar = top_toolbar
+            .child(legend_chip("ag-tip-legend-running", "Running", legend_running_color, "Running agent"))
+            .child(legend_chip("ag-tip-legend-idle", "Idle", legend_idle_color, "Idle active agent"))
+            .child(legend_chip("ag-tip-legend-saved", "Saved", legend_saved_color, "Saved / historical session"));
+    }
+    content = content.child(top_toolbar);
 
     // 3. Zoom toolbar (bottom right).
     let zoom_pct = format!("{}%", (zoom * 100.0).round() as u32);
@@ -2959,6 +3150,7 @@ pub fn render_agent_graph_canvas(
                 node.slot_idx.unwrap_or(usize::MAX),
                 &node.element_id,
                 &node.session_path,
+                vp_w,
                 p,
                 cx,
             ));

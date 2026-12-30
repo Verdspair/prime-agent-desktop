@@ -33,7 +33,6 @@ import {
 import {
 	daemonEnvForSocket,
 	desktopAgentDirForSocket,
-	filterSessionsForDesktopAgentDir,
 	prepareDesktopAgentHome,
 	resolveDesktopSessionDir as resolveIsolatedDesktopSessionDir,
 	resolveRealPathWithFallback,
@@ -52,7 +51,7 @@ import {
 	writeJsonAtomic,
 } from "./settings-store.js";
 import { SessionManager } from "../../coding-agent/src/core/session-manager.js";
-import { HubRpcManager, readDesktopPrefs } from "./session-daemon-hub.js";
+import { HubRpcManager } from "./session-daemon-hub.js";
 import { findExactModelReferenceMatch } from "../../coding-agent/src/core/model-resolver.js";
 import {
 	BUILTIN_SLASH_COMMANDS,
@@ -90,7 +89,11 @@ export interface BridgeDaemonClient {
 	supportsWorkerToken?(): boolean;
 	onClose(listener: (error: Error) => void): () => void;
 	onMessage?(listener: (message: unknown) => void): () => void;
-	enableAutoReconnect?(options: { recoverDaemon: () => Promise<void>; timeoutMs?: number }): void;
+	enableAutoReconnect?(options: {
+		recoverDaemon: () => Promise<void>;
+		timeoutMs?: number;
+		onStatus?: (status: { status: "reconnecting" | "connected" | "failed"; error?: string }) => void;
+	}): void;
 }
 
 /** Structural subset of DaemonAgentConnection used by the bridge. */
@@ -186,8 +189,9 @@ export function resolveStreamingBehavior(params: Record<string, unknown>): "stee
 	return "steer";
 }
 
-function canonicalPath(p: string): string {
-	return resolveRealPathWithFallback(p);
+export function canonicalPath(p: string, platform: NodeJS.Platform = process.platform): string {
+	const resolved = resolveRealPathWithFallback(p, platform);
+	return platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
 function parseModelRef(model: string): { provider?: string; modelId: string } {
@@ -319,6 +323,7 @@ export class DaemonBridge {
 			ensureDaemon: () => this.ensureDaemon(this.primaryCwd),
 			ensureClient: () => this.ensureClient(),
 			closeAllConnectionsForSwitch: () => this.closeAllConnectionsForSwitch(),
+			attachPrimaryAfterSwitch: (options) => this.attachPrimaryAfterSwitch(options),
 			detachEntryForDeletion: (entry) => {
 				const real = [...new Set(this.sessions.values())].find((s) => s === entry || s.key === entry.key);
 				if (real) {
@@ -341,6 +346,8 @@ export class DaemonBridge {
 			this.rosterClientUnsub = undefined;
 		}
 		this.rosterClient = undefined;
+		this.rosterActiveOnClient = undefined;
+		this.rosterResubscribeInFlight = undefined;
 	}
 
 	private closeWatcherRecord(key: string, watcher: WatchedSession): void {
@@ -456,10 +463,6 @@ export class DaemonBridge {
 				return this.daemonRaw(params);
 			case "daemon.roster":
 				return this.daemonRoster(params);
-			case "sessions.list":
-				return this.sessionsList(params);
-			case "sessions.saved":
-				return this.savedSessions(params);
 			case "session.open":
 				return this.sessionOpen(params);
 			case "session.new":
@@ -576,6 +579,9 @@ export class DaemonBridge {
 		const connectPromise = (async (): Promise<BridgeDaemonClient> => {
 			const client = this.deps.createClient(targetSocket);
 			client.onClose(() => {
+				if (this.rosterActiveOnClient === client) {
+					this.rosterActiveOnClient = undefined;
+				}
 				if (this.client !== client) return;
 				this.daemonReady = false;
 				this.push("daemon.disconnected", { socketPath: targetSocket });
@@ -591,9 +597,23 @@ export class DaemonBridge {
 				try { client.close(); } catch { /* ignore */ }
 				return this.ensureClient();
 			}
-			client.enableAutoReconnect?.({ recoverDaemon: () => this.ensureDaemon(), timeoutMs: 30_000 });
+			client.enableAutoReconnect?.({
+				recoverDaemon: () => this.ensureDaemon(),
+				timeoutMs: 30_000,
+				onStatus: (status) => {
+					if (this.rosterActiveOnClient === client) {
+						this.rosterActiveOnClient = undefined;
+					}
+					if (status.status === "connected" && this.client === client && this.rosterSubscribed) {
+						void this.resubscribeRoster(client);
+					}
+				},
+			});
 			this.client = client;
 			this.clientSocketPath = targetSocket;
+			if (this.rosterSubscribed) {
+				void this.resubscribeRoster(client);
+			}
 			return client;
 		})();
 		const flight = { socketPath: targetSocket, promise: connectPromise };
@@ -630,6 +650,7 @@ export class DaemonBridge {
 		let targetActiveSessionId = activeSessionId;
 		if (sessionPath) {
 			const active = await this.listActiveSummaries(client);
+			const resolvedSessionPath = resolveRealPathWithFallback(sessionPath);
 			const canon = canonicalPath(sessionPath);
 			summary = active.find((s) => s.sessionFile && canonicalPath(s.sessionFile) === canon && s.activeSessionId);
 			if (summary) {
@@ -639,7 +660,7 @@ export class DaemonBridge {
 				const created = unwrapDaemonData(
 					await client.request({
 						type: "create",
-						sessionPath: canon,
+						sessionPath: resolvedSessionPath,
 						config: {
 							cwd,
 							...(createAgentDir ? { agentDir: createAgentDir } : {}),
@@ -682,6 +703,15 @@ export class DaemonBridge {
 			throw new BridgeError("daemon_error", "No activeSessionId available to attach");
 		}
 
+		const { state, reused } = await this.attachPrimarySession(client, targetActiveSessionId);
+		this.push("daemon.ready", { activeSessionId: state.activeSessionId, cwd: state.cwd, socketPath: this.socketPath }, state.activeSessionId);
+		return { state, reused };
+	}
+
+	private async attachPrimarySession(
+		client: BridgeDaemonClient,
+		targetActiveSessionId: string,
+	): Promise<{ state: AgentConnectionState; reused: boolean }> {
 		// Reuse an existing primary connection when attaching to the same activeSessionId.
 		if (this.primary && (this.primary.activeSessionId === targetActiveSessionId || this.primary.key === targetActiveSessionId)) {
 			this.closeWatchersForSession(targetActiveSessionId, this.primary.sessionId);
@@ -689,7 +719,6 @@ export class DaemonBridge {
 			this.daemonReady = true;
 			const state = await this.primary.connection.getState();
 			this.updateEntryMetadata(this.primary, state);
-			this.push("daemon.ready", { activeSessionId: state.activeSessionId, cwd: state.cwd, socketPath: this.socketPath }, state.activeSessionId);
 			return { state, reused: true };
 		}
 		// If a non-primary attached entry already streams this session, promote it instead
@@ -703,7 +732,6 @@ export class DaemonBridge {
 			this.daemonReady = true;
 			const state = await alreadyAttached.connection.getState();
 			this.updateEntryMetadata(alreadyAttached, state);
-			this.push("daemon.ready", { activeSessionId: state.activeSessionId, cwd: state.cwd, socketPath: this.socketPath }, state.activeSessionId);
 			return { state, reused: true };
 		}
 
@@ -719,8 +747,34 @@ export class DaemonBridge {
 		await this.initialSync(entry);
 		this.daemonReady = true;
 		const state = await entry.connection.getState();
-		this.push("daemon.ready", { activeSessionId: state.activeSessionId, cwd: state.cwd, socketPath: this.socketPath }, state.activeSessionId);
+		this.updateEntryMetadata(entry, state);
 		return { state, reused: false };
+	}
+
+	private async attachPrimaryAfterSwitch(options: {
+		activeSessionId?: string;
+		cwd?: string;
+	}): Promise<{ activeSessionId?: string; cwd?: string }> {
+		const client = await this.ensureClient();
+		let resolvedActiveSessionId = options.activeSessionId;
+		let resolvedCwd = options.cwd;
+		if (resolvedActiveSessionId) {
+			try {
+				const { state } = await this.attachPrimarySession(client, resolvedActiveSessionId);
+				resolvedActiveSessionId = state.activeSessionId ?? resolvedActiveSessionId;
+				if (state.cwd) {
+					resolvedCwd = state.cwd;
+					this.primaryCwd = state.cwd;
+				}
+			} catch {
+				// Target session may have exited right as we switched; keep client connected.
+				resolvedActiveSessionId = undefined;
+			}
+		}
+		if (this.rosterSubscribed) {
+			await this.resubscribeRoster(client);
+		}
+		return { activeSessionId: resolvedActiveSessionId, cwd: resolvedCwd };
 	}
 
 	private async initialSync(entry: SessionEntry): Promise<void> {
@@ -1009,8 +1063,64 @@ export class DaemonBridge {
 		return unwrapDaemonData(res);
 	}
 
+	private rosterSubscribed = false;
 	private rosterClientUnsub?: () => void;
 	private rosterClient?: BridgeDaemonClient;
+	private rosterActiveOnClient?: BridgeDaemonClient;
+	private rosterResubscribeInFlight?: { client: BridgeDaemonClient; promise: Promise<void> };
+
+	private attachRosterMessageListener(client: BridgeDaemonClient): void {
+		if (this.rosterClientUnsub && this.rosterClient === client) return;
+		if (this.rosterClientUnsub) {
+			try { this.rosterClientUnsub(); } catch { /* ignore */ }
+			this.rosterClientUnsub = undefined;
+		}
+		this.rosterClient = undefined;
+		const rawClient = client as unknown as { onMessage?: (listener: (msg: unknown) => void) => () => void };
+		if (rawClient.onMessage) {
+			this.rosterClient = client;
+			this.rosterClientUnsub = rawClient.onMessage((msg: unknown) => {
+				if (this.rosterClient !== client) return;
+				if (isRecord(msg) && (msg.type === "event" || msg.type === "roster_update")) {
+					const inner = isRecord(msg.event) ? msg.event : msg;
+					if (isRecord(inner) && inner.type === "roster_update") {
+						this.push("roster.update", inner.data ?? inner, this.primary?.activeSessionId);
+					}
+				}
+			});
+		}
+	}
+
+	private resubscribeRoster(client: BridgeDaemonClient): Promise<void> {
+		if (!this.rosterSubscribed || this.client !== client || !client.isConnected) {
+			return Promise.resolve();
+		}
+		if (this.rosterActiveOnClient === client) {
+			this.attachRosterMessageListener(client);
+			return Promise.resolve();
+		}
+		if (this.rosterResubscribeInFlight?.client === client) {
+			return this.rosterResubscribeInFlight.promise;
+		}
+		const promise = (async () => {
+			try {
+				const res = await client.request({ type: "roster_subscribe" }, 10_000);
+				if (!res.success) return;
+				if (!this.rosterSubscribed || this.client !== client) return;
+				this.attachRosterMessageListener(client);
+				this.rosterActiveOnClient = client;
+			} catch {
+				// Best-effort resubscribe; a later reconnect or explicit daemon.roster call can retry.
+			}
+		})();
+		const flight = { client, promise };
+		this.rosterResubscribeInFlight = flight;
+		return promise.finally(() => {
+			if (this.rosterResubscribeInFlight === flight) {
+				this.rosterResubscribeInFlight = undefined;
+			}
+		});
+	}
 
 	private async daemonRoster(params: Record<string, unknown>): Promise<unknown> {
 		await this.ensureDaemon(this.primaryCwd);
@@ -1019,24 +1129,12 @@ export class DaemonBridge {
 		if (action === "subscribe") {
 			const res = await client.request({ type: "roster_subscribe" });
 			unwrapDaemonData(res);
-			if (!this.rosterClientUnsub || this.rosterClient !== client) {
-				this.clearRosterSubscription();
-				const rawClient = client as unknown as { onMessage?: (listener: (msg: unknown) => void) => () => void };
-				if (rawClient.onMessage) {
-					this.rosterClient = client;
-					this.rosterClientUnsub = rawClient.onMessage((msg: unknown) => {
-						if (this.rosterClient !== client) return;
-						if (isRecord(msg) && (msg.type === "event" || msg.type === "roster_update")) {
-							const inner = isRecord(msg.event) ? msg.event : msg;
-							if (isRecord(inner) && inner.type === "roster_update") {
-								this.push("roster.update", inner.data ?? inner, this.primary?.activeSessionId);
-							}
-						}
-					});
-				}
-			}
+			this.rosterSubscribed = true;
+			this.attachRosterMessageListener(client);
+			this.rosterActiveOnClient = client;
 			return { subscribed: true, result: res.data };
 		}
+		this.rosterSubscribed = false;
 		const res = await client.request({ type: "roster_unsubscribe" });
 		unwrapDaemonData(res);
 		this.clearRosterSubscription();
@@ -1049,121 +1147,6 @@ export class DaemonBridge {
 			return data.sessions.filter(isRecord).map((s) => s as unknown as SessionSummary);
 		}
 		return [];
-	}
-
-	private keepKeysForDesktopIsolation(extra?: Iterable<string | undefined>): Set<string> {
-		const keys = new Set<string>();
-		for (const e of new Set(this.sessions.values())) {
-			if (e.key) keys.add(e.key);
-			if (e.activeSessionId) keys.add(e.activeSessionId);
-			if (e.sessionId) keys.add(e.sessionId);
-			if (e.sessionFile) keys.add(e.sessionFile);
-		}
-		for (const value of extra ?? []) {
-			if (typeof value === "string" && value) keys.add(value);
-		}
-		return keys;
-	}
-
-	private desktopAgentDirForCurrentSocket(): string {
-		return desktopAgentDirForSocket(this.socketPath, process.env);
-	}
-
-	private async savedSessions(params: Record<string, unknown> = {}): Promise<unknown> {
-		const prefs = await readDesktopPrefs().catch(() => ({} as Record<string, unknown>));
-		const scopePref = typeof params.sessionFilterScope === "string"
-			? params.sessionFilterScope
-			: typeof prefs.sessionFilterScope === "string"
-				? prefs.sessionFilterScope
-				: "active_daemon";
-		const targetSocket = typeof params.daemonSocket === "string" && params.daemonSocket.trim()
-			? params.daemonSocket.trim()
-			: undefined;
-		// Aggregate across discovered daemons only when the user explicitly chose "All daemons"
-		// or explicitly requested a different daemonSocket (handled by the hub).
-		const wantsAllDaemons = scopePref === "all_daemons" || (targetSocket && normalizeSocketKey(targetSocket) !== normalizeSocketKey(this.socketPath));
-		if (wantsAllDaemons) {
-			return this.hub.handle("sessions.saved", { ...params, scope: "all" });
-		}
-
-		// Active daemon only: query strictly the current socket's daemon. "all" is the valid protocol
-		// scope meaning all projects under that daemon's sessionDir (vs "current" = cwd only).
-		await this.ensureDaemon(this.primaryCwd);
-		const client = await this.ensureClient();
-		const activeSessionId = this.primary?.activeSessionId;
-		const desktopDir = this.desktopAgentDirForCurrentSocket();
-		const isolatedSessionDir = desktopDir ? joinPath(desktopDir, "sessions") : undefined;
-		const data = unwrapDaemonData(await client.request({
-			type: "list_saved_sessions",
-			...(activeSessionId ? { activeSessionId } : { cwd: this.primaryCwd }),
-			...(isolatedSessionDir ? { sessionDir: isolatedSessionDir } : {}),
-			scope: "all",
-		} as { type: "list_saved_sessions"; activeSessionId: string; scope: "all" }, 25_000)) as { sessions?: unknown[] } | unknown[];
-		const rawList = Array.isArray(data) ? data : Array.isArray(data?.sessions) ? data.sessions : [];
-		const active = await this.listActiveSummaries(client).catch(() => [] as SessionSummary[]);
-		const keepKeys = this.keepKeysForDesktopIsolation([
-			this.primary?.activeSessionId,
-			this.primary?.sessionId,
-			this.primary?.key,
-			this.primary?.sessionFile,
-		]);
-		const normalized = rawList.filter(isRecord).map((item) => {
-			const file = typeof item.path === "string" ? item.path : typeof item.sessionFile === "string" ? item.sessionFile : "";
-			const activeMatch = file ? active.find((s) => s.sessionFile && canonicalPath(s.sessionFile) === canonicalPath(file)) : undefined;
-			return {
-				...item,
-				...(file ? { sessionFile: file, sessionPath: file } : {}),
-				name: item.name ?? item.sessionName,
-				isActive: Boolean(activeMatch),
-				...(activeMatch?.activeSessionId ? { activeSessionId: activeMatch.activeSessionId } : {}),
-				daemonSocket: this.socketPath,
-			};
-		});
-		const filtered = desktopDir ? filterSessionsForDesktopAgentDir(normalized, desktopDir, keepKeys) : normalized;
-		return Array.isArray(data)
-			? filtered
-			: { ...(isRecord(data) ? data : {}), sessions: filtered, daemonSocket: this.socketPath };
-	}
-
-	private async sessionsList(params: Record<string, unknown> = {}): Promise<unknown> {
-		await this.ensureDaemon(this.primaryCwd);
-		const client = await this.ensureClient();
-		const active = await this.listActiveSummaries(client);
-		const desktopDir = this.desktopAgentDirForCurrentSocket();
-		const keepKeys = this.keepKeysForDesktopIsolation([this.primary?.activeSessionId, this.primary?.sessionId]);
-		const visible = desktopDir ? filterSessionsForDesktopAgentDir(active, desktopDir, keepKeys) : active;
-		void params;
-		return {
-			activeSessionId: this.primary?.activeSessionId,
-			sessions: visible.map((s) => ({
-				...s,
-				id: s.id,
-				sessionId: s.sessionId,
-				activeSessionId: s.activeSessionId,
-				parentSessionId: s.parentSessionId,
-				parentActiveSessionId: s.parentActiveSessionId,
-				parentSessionPath: s.parentSessionPath,
-				sessionFile: s.sessionFile,
-				sessionName: s.sessionName,
-				name: s.sessionName,
-				cwd: s.cwd,
-				model: s.model,
-				thinkingLevel: s.thinkingLevel,
-				lifecycle: s.lifecycle,
-				activity: s.activity,
-				runtimeKind: s.runtimeKind,
-				rlmDepth: s.rlmDepth,
-				isStreaming: s.isStreaming,
-				isCompacting: s.isCompacting,
-				isRunningTools: s.isRunningTools,
-				messageCount: s.messageCount,
-				firstMessage: s.firstMessage,
-				created: s.created,
-				modified: s.modified,
-				summary: s.summary,
-				workerState: s.workerState,
-			})),
-		};
 	}
 
 	private requireEntry(sessionId?: unknown): SessionEntry {
@@ -1214,14 +1197,20 @@ export class DaemonBridge {
 	private async sessionOpen(params: Record<string, unknown>): Promise<unknown> {
 		const sessionPathParam = typeof params.sessionPath === "string" && params.sessionPath.trim() ? params.sessionPath.trim() : undefined;
 		const activeIdParam = (typeof params.activeSessionId === "string" && params.activeSessionId.trim() ? params.activeSessionId.trim() : undefined)
-			?? (typeof params.sessionId === "string" && params.sessionId.trim() ? params.sessionId.trim() : undefined);
+			?? (typeof params.sessionId === "string" && params.sessionId.trim() ? params.sessionId.trim() : undefined)
+			?? (typeof params.rlmChildId === "string" && params.rlmChildId.trim() ? params.rlmChildId.trim() : undefined);
 		await this.ensureDaemon(this.primaryCwd);
 		const client = await this.ensureClient();
 		// Check if already active in daemon.
 		const active = await this.listActiveSummaries(client);
 		let summary: SessionSummary | undefined;
 		if (activeIdParam) {
-			summary = active.find((s) => s.activeSessionId === activeIdParam || s.sessionId === activeIdParam || s.id === activeIdParam);
+			summary = active.find((s) =>
+				s.activeSessionId === activeIdParam ||
+				s.sessionId === activeIdParam ||
+				s.id === activeIdParam ||
+				s.rlmChildId === activeIdParam,
+			);
 			if (!summary && !sessionPathParam) {
 				throw new BridgeError("session_not_found", `Active session ${activeIdParam} was not found on the connected daemon.`);
 			}
@@ -1231,9 +1220,9 @@ export class DaemonBridge {
 			summary = active.find((s) => s.sessionFile && canonicalPath(s.sessionFile) === canonTmp);
 		}
 		const sessionPath = sessionPathParam ?? summary?.sessionFile ?? "";
-		const canon = sessionPath ? canonicalPath(sessionPath) : "";
+		const resolvedSessionPath = sessionPath ? resolveRealPathWithFallback(sessionPath) : "";
 		const paramCwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : undefined;
-		const headerCwd = canon ? this.readSessionOriginalCwd(canon) : undefined;
+		const headerCwd = resolvedSessionPath ? this.readSessionOriginalCwd(resolvedSessionPath) : undefined;
 		// For an existing session file, its own recorded cwd wins; never substitute this.primaryCwd.
 		const originalCwd = summary?.cwd ?? headerCwd ?? paramCwd;
 		if (!sessionPath && summary) {
@@ -1242,23 +1231,24 @@ export class DaemonBridge {
 			if (!targetActiveId) throw new BridgeError("daemon_error", "Active session summary has no activeSessionId");
 			const existing = this.findEntryByAnySessionId(targetActiveId);
 			if (existing) {
+				if (summary.rlmChildId) this.sessionAliases.set(summary.rlmChildId, existing);
 				if (params.setPrimary !== false) {
 					this.primary = existing;
-					
 				}
 				return { state: await existing.connection.getState(), activeSessionId: targetActiveId, reused: true };
 			}
 			const connection = await this.deps.attach(client, targetActiveId);
 			const entry = this.registerSessionEntry(connection, targetActiveId);
+			if (summary.rlmChildId) this.sessionAliases.set(summary.rlmChildId, entry);
 			await this.initialSync(entry);
 			if (params.setPrimary !== false) {
 				this.primary = entry;
-				
 			}
 			return { state: await entry.connection.getState(), activeSessionId: targetActiveId, attached: true };
 		}
 		const summaryActiveId = summary?.activeSessionId;
 		if (summaryActiveId && this.primary && (this.primary.activeSessionId === summaryActiveId || this.primary.key === summaryActiveId)) {
+			if (summary?.rlmChildId) this.sessionAliases.set(summary.rlmChildId, this.primary);
 			this.closeWatchersForSession(summaryActiveId, this.primary.sessionId);
 			return { state: await this.primary.connection.getState(), activeSessionId: summaryActiveId, openedInPlace: true };
 		}
@@ -1269,7 +1259,7 @@ export class DaemonBridge {
 			summary = unwrapDaemonData(
 				await client.request({
 					type: "create",
-					sessionPath: canon,
+					sessionPath: resolvedSessionPath,
 					config: {
 						...(originalCwd ? { cwd: originalCwd } : {}),
 						...(createAgentDir ? { agentDir: createAgentDir } : {}),
@@ -1286,9 +1276,9 @@ export class DaemonBridge {
 		// If already attached (primary or secondary), reuse its single subscription.
 		const existing = this.findEntryByAnySessionId(targetActiveId) ?? this.findEntryByAnySessionId(sessionPath);
 		if (existing) {
+			if (summary?.rlmChildId) this.sessionAliases.set(summary.rlmChildId, existing);
 			if (params.setPrimary !== false) {
 				this.primary = existing;
-				
 			}
 			const state = await existing.connection.getState();
 			this.updateEntryMetadata(existing, state);
@@ -1297,10 +1287,10 @@ export class DaemonBridge {
 		}
 		const connection = await this.deps.attach(client, targetActiveId);
 		const entry = this.registerSessionEntry(connection, targetActiveId);
+		if (summary?.rlmChildId) this.sessionAliases.set(summary.rlmChildId, entry);
 		await this.initialSync(entry);
 		if (params.setPrimary !== false) {
 			this.primary = entry;
-			
 		}
 		const state = await entry.connection.getState();
 		this.updateEntryMetadata(entry, state);
@@ -1461,7 +1451,7 @@ export class DaemonBridge {
 		let targetActiveId = sessionId;
 		try {
 			const summaries = await this.listActiveSummaries(await this.ensureClient());
-			const match = summaries.find((s) => s.activeSessionId === sessionId || s.sessionId === sessionId);
+			const match = summaries.find((s) => s.activeSessionId === sessionId || s.sessionId === sessionId || s.rlmChildId === sessionId);
 			if (match?.activeSessionId) targetActiveId = match.activeSessionId;
 		} catch { /* keep raw sessionId */ }
 		// Re-check after async lookup in case an entry or watcher was attached concurrently.
@@ -1838,7 +1828,7 @@ export class DaemonBridge {
 				}
 				return { handled: "rpc", command: "fork", result: await entry.connection.fork(argsStr) };
 			case "resume": {
-				if (!argsStr) return { handled: "rpc", command: "resume", result: await this.sessionsList() };
+				if (!argsStr) return { handled: "rpc", command: "resume", result: await this.hub.handle("sessions.list", {}) };
 				return { handled: "rpc", command: "resume", result: await this.sessionOpen({ sessionPath: argsStr }) };
 			}
 			case "name":
@@ -2261,25 +2251,51 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 	private async resolveTargetActiveSessionId(params: Record<string, unknown>): Promise<string> {
 		await this.ensureDaemon(this.primaryCwd);
 		const client = await this.ensureClient();
-		const sessionPath = typeof params.sessionPath === "string" && params.sessionPath ? params.sessionPath : undefined;
-		const sidParam = (typeof params.activeSessionId === "string" && params.activeSessionId ? params.activeSessionId : undefined)
-			?? (typeof params.sessionId === "string" && params.sessionId ? params.sessionId : undefined);
+		const sessionPath = typeof params.sessionPath === "string" && params.sessionPath.trim() ? params.sessionPath.trim() : undefined;
+		const sidParam = (typeof params.activeSessionId === "string" && params.activeSessionId.trim() ? params.activeSessionId.trim() : undefined)
+			?? (typeof params.sessionId === "string" && params.sessionId.trim() ? params.sessionId.trim() : undefined)
+			?? (typeof params.rlmChildId === "string" && params.rlmChildId.trim() ? params.rlmChildId.trim() : undefined)
+			?? (typeof params.agentId === "string" && params.agentId.trim() ? params.agentId.trim() : undefined);
+		const explicitTarget = Boolean(sessionPath || sidParam);
 		const active = await this.listActiveSummaries(client);
+		const looksLikePath = (value: string) => value.includes("/") || value.includes("\\");
+		const matchesSummaryTarget = (s: SessionSummary, target: string): boolean => {
+			const rec = s as unknown as Record<string, unknown>;
+			if (
+				s.activeSessionId === target ||
+				s.sessionId === target ||
+				s.id === target ||
+				s.rlmChildId === target ||
+				(typeof rec.childId === "string" && rec.childId === target) ||
+				(typeof rec.agentId === "string" && rec.agentId === target)
+			) {
+				return true;
+			}
+			if (s.sessionFile) {
+				if (s.sessionFile === target) return true;
+				if (looksLikePath(target) && canonicalPath(s.sessionFile) === canonicalPath(target)) return true;
+			}
+			return false;
+		};
 		if (sidParam && !sessionPath) {
-			const hit = active.find((s) => s.activeSessionId === sidParam || s.sessionId === sidParam || s.id === sidParam);
+			const hit = active.find((s) => matchesSummaryTarget(s, sidParam));
 			if (hit?.activeSessionId) return hit.activeSessionId;
 		}
 		if (sessionPath) {
+			const resolvedSessionPath = resolveRealPathWithFallback(sessionPath);
 			const canon = canonicalPath(sessionPath);
 			const found = active.find((s) => s.sessionFile && canonicalPath(s.sessionFile) === canon && s.activeSessionId);
 			if (found?.activeSessionId) return found.activeSessionId;
+			const paramCwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : undefined;
+			// Preserve original workspace cwd from the session header; never overwrite with primaryCwd.
+			const originalCwd = this.readSessionOriginalCwd(resolvedSessionPath) ?? paramCwd;
 			const createAgentDir = this.resolveSessionCreateAgentDir();
 			const created = unwrapDaemonData(
 				await client.request({
 					type: "create",
-					sessionPath: canon,
+					sessionPath: resolvedSessionPath,
 					config: {
-						cwd: this.primaryCwd,
+						...(originalCwd ? { cwd: originalCwd } : {}),
 						...(createAgentDir ? { agentDir: createAgentDir } : {}),
 						executionMode: "interactive",
 					},
@@ -2291,15 +2307,27 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 			if (created.activeSessionId) return created.activeSessionId;
 		}
 		if (sidParam) {
-			for (const entry of this.sessions.values()) {
-				if (entry.activeSessionId === sidParam || entry.sessionId === sidParam || entry.sessionFile === sidParam || entry.key === sidParam) {
-					if (entry.activeSessionId) return entry.activeSessionId;
+			const attached = this.findEntryByAnySessionId(sidParam);
+			if (attached?.activeSessionId) return attached.activeSessionId;
+			for (const entry of new Set(this.sessions.values())) {
+				if (!entry.active || !entry.activeSessionId) continue;
+				if (
+					entry.activeSessionId === sidParam ||
+					entry.sessionId === sidParam ||
+					entry.key === sidParam ||
+					(entry.sessionFile && (entry.sessionFile === sidParam || (looksLikePath(sidParam) && canonicalPath(entry.sessionFile) === canonicalPath(sidParam))))
+				) {
+					return entry.activeSessionId;
 				}
 			}
-			const found = active.find((s) =>
-				s.activeSessionId === sidParam || s.id === sidParam || s.sessionId === sidParam || s.sessionFile === sidParam,
-			);
+			const found = active.find((s) => matchesSummaryTarget(s, sidParam));
 			if (found?.activeSessionId) return found.activeSessionId;
+		}
+		if (explicitTarget) {
+			throw new BridgeError(
+				"session_not_found",
+				`Target session ${sidParam ?? sessionPath} was not found on the connected daemon.`,
+			);
 		}
 		if (this.primary?.activeSessionId) return this.primary.activeSessionId;
 		if (active.length > 0 && active[0]?.activeSessionId) return active[0].activeSessionId;
@@ -2752,6 +2780,7 @@ print("__PA_JSON_BEGIN__" + __pa_pg__() + "__PA_JSON_END__")`;
 	}
 
 	async dispose(): Promise<void> {
+		this.rosterSubscribed = false;
 		this.clearRosterSubscription();
 		for (const [k, w] of [...this.watchers.entries()]) {
 			this.watchers.delete(k);

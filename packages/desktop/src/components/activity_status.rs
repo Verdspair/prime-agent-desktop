@@ -495,20 +495,75 @@ pub fn render_activity_status_strip(agent_idx: usize, p: &ThemePalette) -> Optio
     let accent = p.c(&p.accent);
     let text = p.c(&p.text_secondary);
     let muted = p.c(&p.text_muted);
+    let err_col = p.c(&p.error);
+    let pill_bg = p.c(&p.bg_elevated);
+    let pill_border = p.c(&p.border_subtle);
+    let pill_hover = p.c(&p.bg_hover);
     let elapsed = info.started_at.elapsed().as_secs_f32();
 
     let phase_text = info.phase.label();
+    let stop_btn = div()
+        .id(SharedString::from(format!("activity-stop-btn-{}", agent_idx)))
+        .debug_selector(move || format!("activity-stop-btn-{}", agent_idx))
+        .flex_shrink_0()
+        .px(px(7.))
+        .py(px(1.5))
+        .rounded_full()
+        .bg(pill_bg)
+        .border_1()
+        .border_color(pill_border)
+        .hover(move |s| s.bg(pill_hover).border_color(err_col))
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.))
+        .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Stop current run (Esc)").build(w, cx))
+        .on_click(move |_ev, _w, cx: &mut gpui_kit::App| {
+            let handle = crate::MAIN_APP.with(|m| m.borrow().clone());
+            if let Some(h) = handle {
+                let _ = h.update(cx, |this, acx| {
+                    this.abort_agent(agent_idx, acx);
+                    acx.notify();
+                });
+            }
+            cx.stop_propagation();
+        })
+        .child(crate::icons::icon("square", 8.5, err_col))
+        .child(div().text_size(px(10.)).text_color(text).whitespace_nowrap().child("Esc to stop"));
+
     Some(
         div()
             .id(SharedString::from(format!("activity-strip-{}", agent_idx)))
             .debug_selector(move || format!("activity-strip-{}", agent_idx))
-            .w_full().px_4().py(px(4.))
+            .w_full().min_w_0().px_4().py(px(4.))
             .flex().flex_row().items_center().gap_2()
-            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(accent))
-            .child(gpui_kit::base::TestTextExt::test_text(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(accent).child(phase_text.clone()), phase_text))
-            .child(div().flex_1())
-            .child(div().text_size(px(10.5)).font_family("Maple Mono NF CN").text_color(muted).child(format!("{:.1}s", elapsed)))
-            .child(div().text_size(px(10.)).text_color(text).child("Esc to stop"))
+            .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(accent).flex_shrink_0())
+            .child(
+                gpui_kit::base::TestTextExt::test_text(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(accent)
+                        .child(phase_text.clone()),
+                    phase_text,
+                )
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(10.5))
+                    .font_family("Maple Mono NF CN")
+                    .text_color(muted)
+                    .whitespace_nowrap()
+                    .child(format!("{:.1}s", elapsed))
+            )
+            .child(stop_btn)
             .into_any_element()
     )
 }

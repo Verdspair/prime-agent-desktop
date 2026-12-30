@@ -10,21 +10,33 @@ Examples:
         --binary target/release/prime-agent-desktop.exe --out-dir dist \
         --emit-manifest dist/latest.json
 
-  macOS (.app bundle inside a tar.gz; preserves +x bit on binary):
+  macOS (.app bundle inside a tar.gz; preserves +x bit and ad-hoc signs on macOS):
     python scripts/pack_cross.py --platform macos --arch arm64 --version 0.9.8-desktop-5 \
-        --binary target/release/prime-agent-desktop --out-dir dist --bundle-app \
+        --binary target/release/prime-agent-desktop --out-dir dist --bundle-app --adhoc-sign \
         --emit-manifest dist/latest.json
 
   Linux (portable tar.gz with top-level folder or AppDir layout):
     python scripts/pack_cross.py --platform linux --arch x64 --version 0.9.8-desktop-5 \
         --binary target/release/prime-agent-desktop --out-dir dist --format appdir \
         --emit-manifest dist/latest.json
+
+macOS Artifact Architecture (.tar.gz canonical + optional --dmg):
+  `pack_macos --bundle-app` produces `prime-agent-desktop-<ver>-macos-<arch>.tar.gz`
+  containing `prime-agent-desktop-<ver>-macos-<arch>/Prime Agent Desktop.app`.
+  Using `.tar.gz` as the canonical macOS release artifact lets BOTH the in-app
+  auto-updater (`app_updater.rs` Layout B, pure tar.gz extraction with no volume
+  mounting) and the Homebrew Tap Cask (`generate_homebrew_cask.py`, using
+  `app "prime-agent-desktop-#{version}-macos-#{arch}/Prime Agent Desktop.app"`)
+  share the exact same GitHub Release asset URL and SHA-256 from `latest.json`
+  with zero duplicate upload bloat or checksum drift. Pass `--dmg` on macOS if an
+  additional standalone drag-to-Applications UDZO `.dmg` disk image is desired.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections import deque
+import contextlib
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -33,6 +45,7 @@ from pathlib import Path
 import platform as std_platform
 import re
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -42,6 +55,10 @@ import zipfile
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_PROJECT_DIR = SCRIPT_DIR.parent
 DEFAULT_RELEASE_REPO = "nkanf-dev/prime-agent-desktop"
+APP_DISPLAY_NAME = "Prime Agent Desktop"
+DEFAULT_BUNDLE_ID = "dev.nkanf.prime-agent-desktop"
+DEFAULT_MACOS_MIN_VERSION = "13.0"
+DEFAULT_APP_CATEGORY = "public.app-category.developer-tools"
 
 SKIP_ASSETS = {
     "gui_prefs.json",
@@ -95,6 +112,12 @@ def canonical_target_key(platform_name: str, arch: str) -> str:
     return f"{platform_name}-{ARCH_TO_CANONICAL[arch]}"
 
 
+def _write_text_lf(path: Path, content: str) -> None:
+    """Write UTF-8 text with LF newlines (compatible with Python 3.9+ including macOS /usr/bin/python3)."""
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(content)
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -106,6 +129,57 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _fs_path(path: Path | str) -> str:
+    """Return an extended-length path on Windows when needed to bypass MAX_PATH (260 chars)."""
+    raw = str(path)
+    if os.name != "nt":
+        return raw
+    if raw.startswith("\\\\?\\"):
+        return raw
+    abs_path = os.path.abspath(raw)
+    if len(abs_path) < 240:
+        return abs_path
+    if abs_path.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + abs_path[2:]
+    return "\\\\?\\" + abs_path
+
+
+@contextlib.contextmanager
+def _temp_staging_dir(out_dir: Path, short_tag: str):
+    """Create a short-prefixed staging directory and clean it up safely even with >260-char paths on Windows."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix=f".stg-{short_tag}-", dir=out_dir)
+    try:
+        yield Path(tmp)
+    finally:
+        shutil.rmtree(_fs_path(tmp), ignore_errors=True)
+
+
+def _walk_entries_sorted(root: Path) -> list[tuple[Path, str]]:
+    """Walk `root` recursively (Windows long-path safe) and return sorted `(entry_path, rel_posix)` pairs."""
+    root_abs = os.path.abspath(str(root))
+    results: list[tuple[Path, str]] = []
+    for dirpath, dirnames, filenames in os.walk(_fs_path(root_abs), followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        clean_dir = dirpath
+        if os.name == "nt" and clean_dir.startswith("\\\\?\\UNC\\"):
+            clean_dir = "\\\\" + clean_dir[8:]
+        elif os.name == "nt" and clean_dir.startswith("\\\\?\\"):
+            clean_dir = clean_dir[4:]
+        rel_dir = os.path.relpath(clean_dir, root_abs)
+        for name in dirnames:
+            full = Path(clean_dir) / name
+            rel = name if rel_dir == "." else f"{rel_dir}/{name}"
+            results.append((full, rel.replace("\\", "/")))
+        for name in filenames:
+            full = Path(clean_dir) / name
+            rel = name if rel_dir == "." else f"{rel_dir}/{name}"
+            results.append((full, rel.replace("\\", "/")))
+    results.sort(key=lambda item: item[1])
+    return results
+
+
 def copy_tree_filtered(
     src: Path,
     dst: Path,
@@ -113,7 +187,8 @@ def copy_tree_filtered(
     skip_dirs: set[str] | frozenset[str] = DEFAULT_SKIP_DIRS,
     _seen_dirs: frozenset[Path] = frozenset(),
 ) -> None:
-    if not src.is_dir():
+    src_fs = _fs_path(src)
+    if not os.path.isdir(src_fs):
         return
     try:
         resolved_src = src.resolve()
@@ -123,28 +198,38 @@ def copy_tree_filtered(
         return
     next_seen = _seen_dirs | {resolved_src}
 
-    dst.mkdir(parents=True, exist_ok=True)
-    for entry in sorted(src.iterdir()):
-        name = entry.name
+    os.makedirs(_fs_path(dst), exist_ok=True)
+    for name in sorted(os.listdir(src_fs)):
         if name in skip_names:
             continue
-        if entry.is_symlink() and not entry.exists():
+        entry = src / name
+        entry_fs = _fs_path(entry)
+        if os.path.islink(entry_fs) and not os.path.exists(entry_fs):
             continue
-        if entry.is_dir():
+        if os.path.isdir(entry_fs):
             if name in skip_dirs:
                 continue
             copy_tree_filtered(entry, dst / name, skip_names=skip_names, skip_dirs=skip_dirs, _seen_dirs=next_seen)
-        elif entry.is_file():
-            shutil.copy2(entry, dst / name)
+        elif os.path.isfile(entry_fs):
+            shutil.copy2(entry_fs, _fs_path(dst / name))
 
 
 def make_plist(
     version: str,
     executable_name: str = "prime-agent-desktop",
     icon_name: str | None = None,
+    *,
+    bundle_id: str = DEFAULT_BUNDLE_ID,
+    display_name: str = APP_DISPLAY_NAME,
+    min_system_version: str = DEFAULT_MACOS_MIN_VERSION,
+    category_type: str = DEFAULT_APP_CATEGORY,
 ) -> str:
     ver_xml = xml_escape(version)
     exe_xml = xml_escape(executable_name)
+    name_xml = xml_escape(display_name)
+    bundle_id_xml = xml_escape(bundle_id)
+    min_ver_xml = xml_escape(min_system_version)
+    cat_xml = xml_escape(category_type)
     icon_block = ""
     if icon_name:
         icon_block = (
@@ -156,12 +241,14 @@ def make_plist(
         '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
         '<plist version="1.0">\n'
         "<dict>\n"
+        "    <key>CFBundleInfoDictionaryVersion</key>\n"
+        "    <string>6.0</string>\n"
         "    <key>CFBundleName</key>\n"
-        "    <string>Prime Agent Desktop</string>\n"
+        f"    <string>{name_xml}</string>\n"
         "    <key>CFBundleDisplayName</key>\n"
-        "    <string>Prime Agent Desktop</string>\n"
+        f"    <string>{name_xml}</string>\n"
         "    <key>CFBundleIdentifier</key>\n"
-        "    <string>ai.primeagent.desktop</string>\n"
+        f"    <string>{bundle_id_xml}</string>\n"
         "    <key>CFBundleExecutable</key>\n"
         f"    <string>{exe_xml}</string>\n"
         f"{icon_block}"
@@ -171,10 +258,16 @@ def make_plist(
         f"    <string>{ver_xml}</string>\n"
         "    <key>CFBundleVersion</key>\n"
         f"    <string>{ver_xml}</string>\n"
+        "    <key>LSApplicationCategoryType</key>\n"
+        f"    <string>{cat_xml}</string>\n"
+        "    <key>LSMinimumSystemVersion</key>\n"
+        f"    <string>{min_ver_xml}</string>\n"
+        "    <key>NSPrincipalClass</key>\n"
+        "    <string>NSApplication</string>\n"
         "    <key>NSHighResolutionCapable</key>\n"
         "    <true/>\n"
-        "    <key>LSMinimumSystemVersion</key>\n"
-        "    <string>11.0</string>\n"
+        "    <key>NSSupportsAutomaticGraphicsSwitching</key>\n"
+        "    <true/>\n"
         "</dict>\n"
         "</plist>\n"
     )
@@ -223,29 +316,41 @@ def _is_tar_executable(entry: Path) -> bool:
 
 
 def write_tar_gz(src_dir: Path, out_tar: Path, arc_root_name: str) -> Path:
-    """Create .tar.gz with `<arc_root_name>/...` prefix, preserving executable mode."""
+    """Create .tar.gz with `<arc_root_name>/...` prefix, preserving symlinks, mtimes, and executable mode."""
     out_tar.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(out_tar, "w:gz") as tf:
-        for entry in sorted(src_dir.rglob("*")):
-            rel_posix = entry.relative_to(src_dir).as_posix()
+        for entry, rel_posix in _walk_entries_sorted(src_dir):
+            entry_fs = _fs_path(entry)
             arc = f"{arc_root_name}/{rel_posix}" if arc_root_name else rel_posix
-            if entry.is_dir():
-                info = tarfile.TarInfo(arc + "/")
-                info.type = tarfile.DIRTYPE
-                info.mode = 0o755
+            if os.path.islink(entry_fs):
+                info = tarfile.TarInfo(arc)
+                info.type = tarfile.SYMTYPE
+                info.linkname = os.readlink(entry_fs)
+                info.mode = 0o777
+                info.mtime = int(os.lstat(entry_fs).st_mtime)
                 info.uid = 0
                 info.gid = 0
                 info.uname = ""
                 info.gname = ""
                 tf.addfile(info)
-            elif entry.is_file():
-                info = tf.gettarinfo(str(entry), arcname=arc)
-                info.mode = 0o755 if _is_tar_executable(entry) else 0o644
+            elif os.path.isdir(entry_fs):
+                info = tarfile.TarInfo(arc + "/")
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                info.mtime = int(os.lstat(entry_fs).st_mtime)
                 info.uid = 0
                 info.gid = 0
                 info.uname = ""
                 info.gname = ""
-                with entry.open("rb") as fh:
+                tf.addfile(info)
+            elif os.path.isfile(entry_fs):
+                info = tf.gettarinfo(entry_fs, arcname=arc)
+                info.mode = 0o755 if _is_tar_executable(Path(entry_fs)) else 0o644
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                with open(entry_fs, "rb") as fh:
                     tf.addfile(info, fh)
     return out_tar
 
@@ -463,7 +568,7 @@ def write_bundle_manifest(
         "runtime_deps_count": int(runtime_info.get("deps_count", 0)),
     }
     out = dest_dir / "bundle-manifest.json"
-    out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
+    _write_text_lf(out, json.dumps(manifest, indent=2) + "\n")
     return out
 
 
@@ -490,6 +595,101 @@ def stage_common(project_dir: Path, binary_path: Path, dest_root: Path, exe_name
     return dest_root
 
 
+def adhoc_sign_app_bundle(
+    app_dir: Path,
+    *,
+    adhoc_sign: bool | None = None,
+) -> bool:
+    """Apply an ad-hoc Mach-O signature (`codesign --force --deep --sign -`) to a `.app` bundle.
+
+    - `adhoc_sign=False`: never sign.
+    - `adhoc_sign=True`: require macOS `codesign` and fail loudly if unavailable or verification fails.
+    - `adhoc_sign=None` (default): automatically ad-hoc sign when running on macOS with `codesign`
+      available (required on Apple Silicon for sealed `.app` execution), and skip when cross-packaging
+      on Windows or Linux.
+    """
+    if adhoc_sign is False:
+        return False
+
+    is_macos_host = sys.platform == "darwin"
+    codesign_bin = shutil.which("codesign") if is_macos_host else None
+    if not is_macos_host or not codesign_bin:
+        if adhoc_sign is True:
+            raise RuntimeError(
+                f"--adhoc-sign requires macOS with 'codesign' on PATH (host={sys.platform!r})"
+            )
+        return False
+
+    sign_proc = subprocess.run(
+        [codesign_bin, "--force", "--deep", "--sign", "-", str(app_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if sign_proc.returncode != 0:
+        detail = (sign_proc.stderr or sign_proc.stdout or "").strip()
+        raise RuntimeError(f"Ad-hoc codesign failed for {app_dir}: {detail}")
+
+    verify_proc = subprocess.run(
+        [codesign_bin, "--verify", "--deep", "--strict", str(app_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if verify_proc.returncode != 0:
+        detail = (verify_proc.stderr or verify_proc.stdout or "").strip()
+        raise RuntimeError(f"Ad-hoc codesign verification failed for {app_dir}: {detail}")
+
+    print(f"[pack_cross] ad-hoc signed and verified {app_dir.name}")
+    return True
+
+
+def build_macos_dmg(
+    app_dir: Path,
+    out_dmg: Path,
+    *,
+    volume_name: str = APP_DISPLAY_NAME,
+) -> Path:
+    """Create an optional compressed UDZO `.dmg` containing `<App>.app` and an `/Applications` link."""
+    if not app_dir.is_dir():
+        raise FileNotFoundError(f"App bundle directory not found: {app_dir}")
+    if sys.platform != "darwin":
+        raise RuntimeError(f"--dmg requires macOS 'hdiutil' (host={sys.platform!r})")
+    hdiutil_bin = shutil.which("hdiutil")
+    if not hdiutil_bin:
+        raise RuntimeError("--dmg requires 'hdiutil' on PATH")
+
+    out_dmg.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".dmg-stage-", dir=out_dmg.parent) as dmg_tmp:
+        dmg_root = Path(dmg_tmp) / "root"
+        dmg_root.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(app_dir, dmg_root / app_dir.name, symlinks=True)
+        (dmg_root / "Applications").symlink_to("/Applications")
+
+        proc = subprocess.run(
+            [
+                hdiutil_bin,
+                "create",
+                "-volname",
+                volume_name,
+                "-srcfolder",
+                str(dmg_root),
+                "-ov",
+                "-format",
+                "UDZO",
+                str(out_dmg),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise RuntimeError(f"hdiutil create failed for {out_dmg}: {detail}")
+
+    return out_dmg
+
+
 def pack_macos(
     project_dir: Path,
     repo_root: Path,
@@ -503,13 +703,20 @@ def pack_macos(
     runtime_dir: Path | None,
     icns_path: Path | None,
     packaged_at: str,
+    bundle_id: str = DEFAULT_BUNDLE_ID,
+    min_macos_version: str = DEFAULT_MACOS_MIN_VERSION,
+    adhoc_sign: bool | None = None,
+    build_dmg: bool = False,
 ) -> Path:
+    if build_dmg and not bundle_app:
+        raise ValueError("--dmg requires --bundle-app so the disk image contains Prime Agent Desktop.app")
+
     exe = "prime-agent-desktop"
     stage_name = f"prime-agent-desktop-{version}-macos-{arch}"
-    with tempfile.TemporaryDirectory(prefix=f".staging-{stage_name}-", dir=out_dir) as tmp:
-        work = Path(tmp)
+    with _temp_staging_dir(out_dir, f"mac-{arch}") as work:
+        app_dir: Path | None = None
         if bundle_app:
-            app_dir = work / "Prime Agent Desktop.app"
+            app_dir = work / f"{APP_DISPLAY_NAME}.app"
             macos_bin = app_dir / "Contents" / "MacOS"
             resources = app_dir / "Contents" / "Resources"
             macos_bin.mkdir(parents=True)
@@ -524,10 +731,15 @@ def pack_macos(
                 shutil.copy2(found_icns, resources / "AppIcon.icns")
                 icon_key = "AppIcon"
 
-            (app_dir / "Contents" / "Info.plist").write_text(
-                make_plist(version, executable_name=exe, icon_name=icon_key),
-                encoding="utf-8",
-                newline="\n",
+            _write_text_lf(
+                app_dir / "Contents" / "Info.plist",
+                make_plist(
+                    version,
+                    executable_name=exe,
+                    icon_name=icon_key,
+                    bundle_id=bundle_id,
+                    min_system_version=min_macos_version,
+                ),
             )
             if (project_dir / "assets").is_dir():
                 copy_tree_filtered(project_dir / "assets", resources / "assets")
@@ -548,6 +760,9 @@ def pack_macos(
                 packaged_at=packaged_at,
                 runtime_info=runtime_info,
             )
+            # Sign LAST after all Contents/Resources files (including bundle-manifest.json)
+            # are finalized so `Contents/_CodeSignature/CodeResources` remains valid.
+            adhoc_sign_app_bundle(app_dir, adhoc_sign=adhoc_sign)
         else:
             base = stage_common(project_dir, binary_path, work, exe)
             os.chmod(base / exe, 0o755)
@@ -570,7 +785,16 @@ def pack_macos(
             )
 
         out_tar = out_dir / f"{stage_name}.tar.gz"
-        return write_tar_gz(work, out_tar, stage_name)
+        tar_result = write_tar_gz(work, out_tar, stage_name)
+
+        if build_dmg and app_dir is not None:
+            out_dmg = out_dir / f"{stage_name}.dmg"
+            build_macos_dmg(app_dir, out_dmg)
+            dmg_sha256 = sha256_file(out_dmg)
+            print(f"[pack_cross] wrote {out_dmg} ({out_dmg.stat().st_size} bytes)")
+            print(f"[pack_cross] dmg sha256: {dmg_sha256}")
+
+        return tar_result
 
 
 def pack_linux(
@@ -588,8 +812,7 @@ def pack_linux(
 ) -> Path:
     exe = "prime-agent-desktop"
     stage_name = f"prime-agent-desktop-{version}-linux-{arch}"
-    with tempfile.TemporaryDirectory(prefix=f".staging-{stage_name}-", dir=out_dir) as tmp:
-        work = Path(tmp)
+    with _temp_staging_dir(out_dir, f"lin-{arch}") as work:
         if fmt == "appdir":
             appdir = work / f"{stage_name}.AppDir"
             usr_bin = appdir / "usr" / "bin"
@@ -633,11 +856,11 @@ def pack_linux(
             )
 
             run_sh = appdir / "AppRun"
-            run_sh.write_text(make_appdir_launcher(), encoding="utf-8", newline="\n")
+            _write_text_lf(run_sh, make_appdir_launcher())
             os.chmod(run_sh, 0o755)
             desktop_entry = make_desktop_entry()
-            (appdir / "prime-agent-desktop.desktop").write_text(desktop_entry, encoding="utf-8", newline="\n")
-            (usr_apps / "prime-agent-desktop.desktop").write_text(desktop_entry, encoding="utf-8", newline="\n")
+            _write_text_lf(appdir / "prime-agent-desktop.desktop", desktop_entry)
+            _write_text_lf(usr_apps / "prime-agent-desktop.desktop", desktop_entry)
 
             out_tar = out_dir / f"{stage_name}-AppDir.tar.gz"
             return write_tar_gz(work, out_tar, "")
@@ -679,8 +902,7 @@ def pack_windows(
 ) -> Path:
     exe = "prime-agent-desktop.exe"
     stage_name = f"prime-agent-desktop-{version}-win-{arch}"
-    with tempfile.TemporaryDirectory(prefix=f".staging-{stage_name}-", dir=out_dir) as tmp:
-        work = Path(tmp)
+    with _temp_staging_dir(out_dir, f"win-{arch}") as work:
         base = stage_common(project_dir, binary_path, work, exe)
         runtime_info = stage_gui_runtime(
             repo_root,
@@ -702,9 +924,10 @@ def pack_windows(
         out_zip = out_dir / f"{stage_name}.zip"
         out_zip.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-            for entry in sorted(work.rglob("*")):
-                if entry.is_file():
-                    zf.write(entry, arcname=f"{stage_name}/{entry.relative_to(work).as_posix()}")
+            for entry, rel_posix in _walk_entries_sorted(work):
+                entry_fs = _fs_path(entry)
+                if os.path.isfile(entry_fs):
+                    zf.write(entry_fs, arcname=f"{stage_name}/{rel_posix}")
         return out_zip
 
 
@@ -719,6 +942,7 @@ def emit_or_merge_latest_manifest(
     published_at: str,
     download_url: str | None = None,
     release_url_base: str | None = None,
+    release_repo: str = DEFAULT_RELEASE_REPO,
     tag: str | None = None,
     notes: str | None = None,
 ) -> dict[str, object]:
@@ -726,6 +950,8 @@ def emit_or_merge_latest_manifest(
 
     Preserves top-level Windows x64 `url`/`sha256` for legacy Windows auto-updaters
     while populating `platforms["<os>-<arch>"] = { url, sha256, format }`.
+    Release tags in `nkanf-dev/prime-agent-desktop` match bare `<version>` by default
+    (e.g. `0.9.8-desktop-5`, `0.9.9`), unless `--tag` or an existing manifest overrides it.
     """
     existing: dict[str, object] = {}
     if manifest_path.is_file():
@@ -736,7 +962,7 @@ def emit_or_merge_latest_manifest(
         except Exception:
             existing = {}
 
-    default_tag = version if version.startswith("v") else f"v{version}"
+    default_tag = version
     resolved_tag = (
         tag.strip()
         if isinstance(tag, str) and tag.strip()
@@ -748,6 +974,7 @@ def emit_or_merge_latest_manifest(
         else str(existing.get("notes") or "")
     )
     resolved_published = str(existing.get("published_at") or published_at)
+    resolved_repo = (release_repo or DEFAULT_RELEASE_REPO).strip().strip("/")
 
     if download_url and download_url.strip():
         resolved_url = download_url.strip()
@@ -755,7 +982,7 @@ def emit_or_merge_latest_manifest(
         resolved_url = f"{release_url_base.strip().rstrip('/')}/{archive_path.name}"
     else:
         resolved_url = (
-            f"https://github.com/{DEFAULT_RELEASE_REPO}/releases/download/"
+            f"https://github.com/{resolved_repo}/releases/download/"
             f"{resolved_tag}/{archive_path.name}"
         )
 
@@ -816,6 +1043,35 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--binary", default=None, help="Override path to prebuilt prime-agent-desktop binary")
     p.add_argument("--out-dir", default=None, help="Output directory (default: <project-dir>/release)")
     p.add_argument("--bundle-app", action="store_true", help="macOS: wrap binary inside Prime Agent Desktop.app")
+    p.add_argument(
+        "--bundle-id",
+        default=DEFAULT_BUNDLE_ID,
+        help=f"macOS: CFBundleIdentifier for Info.plist (default: {DEFAULT_BUNDLE_ID})",
+    )
+    p.add_argument(
+        "--min-macos-version",
+        default=DEFAULT_MACOS_MIN_VERSION,
+        help=f"macOS: LSMinimumSystemVersion for Info.plist (default: {DEFAULT_MACOS_MIN_VERSION})",
+    )
+    sign_group = p.add_mutually_exclusive_group()
+    sign_group.add_argument(
+        "--adhoc-sign",
+        dest="adhoc_sign",
+        action="store_true",
+        default=None,
+        help="macOS: run ad-hoc `codesign --force --deep --sign -` on the .app bundle (auto on macOS host by default)",
+    )
+    sign_group.add_argument(
+        "--no-adhoc-sign",
+        dest="adhoc_sign",
+        action="store_false",
+        help="macOS: disable automatic ad-hoc code signing even when running on macOS",
+    )
+    p.add_argument(
+        "--dmg",
+        action="store_true",
+        help="macOS: also build an optional UDZO .dmg via hdiutil (requires macOS + --bundle-app; latest.json stays .tar.gz)",
+    )
     p.add_argument("--format", default="tar", choices=["tar", "appdir"], help="Linux package layout (default: tar)")
     p.add_argument("--icns", default=None, help="macOS: optional path to .icns icon file for Contents/Resources/AppIcon.icns")
 
@@ -846,7 +1102,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--download-url", default=None, help="Explicit HTTPS download URL for --emit-manifest")
     p.add_argument("--release-url-base", default=None, help="Base HTTPS URL joined with archive filename for --emit-manifest")
-    p.add_argument("--tag", default=None, help="Release tag for --emit-manifest (default: v<version>)")
+    p.add_argument(
+        "--repo",
+        default=DEFAULT_RELEASE_REPO,
+        help=f"GitHub owner/repo for default --emit-manifest URLs (default: {DEFAULT_RELEASE_REPO})",
+    )
+    p.add_argument("--tag", default=None, help="Release tag for --emit-manifest (default: <version>)")
     p.add_argument("--notes", default=None, help="Release notes for --emit-manifest")
     args = p.parse_args(argv)
 
@@ -891,6 +1152,10 @@ def main(argv: list[str] | None = None) -> int:
             runtime_dir=runtime_dir,
             icns_path=icns_path,
             packaged_at=packaged_at,
+            bundle_id=args.bundle_id,
+            min_macos_version=args.min_macos_version,
+            adhoc_sign=args.adhoc_sign,
+            build_dmg=args.dmg,
         )
     else:
         result = pack_linux(
@@ -922,6 +1187,7 @@ def main(argv: list[str] | None = None) -> int:
             published_at=packaged_at,
             download_url=args.download_url,
             release_url_base=args.release_url_base,
+            release_repo=args.repo,
             tag=args.tag,
             notes=args.notes,
         )

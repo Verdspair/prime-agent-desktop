@@ -363,8 +363,11 @@ pub(crate) fn render_queue_panel(
     let is_collapsed = sid.as_ref().and_then(|s| QUEUE_STORE.with(|m| m.borrow().get(s).map(|st| st.collapsed))).unwrap_or(false);
 
     let accent = p.c(&p.accent);
+    let accent_soft = p.c(&p.accent_soft);
     let panel_bg = p.c(&p.bg_base);
     let header_bg = p.c(&p.bg_card);
+    let elevated_bg = p.c(&p.bg_elevated);
+    let hover_bg = p.c(&p.bg_hover);
     let border_col = p.c(&p.border_subtle);
     let text_muted = p.c(&p.text_muted);
     let text_sec = p.c(&p.text_secondary);
@@ -379,6 +382,7 @@ pub(crate) fn render_queue_panel(
         .w_full()
         .h(px(30.))
         .px_2p5()
+        .bg(header_bg)
         .flex()
         .items_center()
         .gap_2()
@@ -408,7 +412,9 @@ pub(crate) fn render_queue_panel(
                 .px_1p5()
                 .py(px(1.))
                 .rounded(px(4.))
-                .bg(p.c(&p.bg_elevated))
+                .bg(elevated_bg)
+                .border_1()
+                .border_color(border_col)
                 .text_size(px(10.5))
                 .text_color(text_sec)
                 .child(format!("Queue {}", queue_count)),
@@ -420,7 +426,9 @@ pub(crate) fn render_queue_panel(
                 .px_1p5()
                 .py(px(1.))
                 .rounded(px(4.))
-                .bg(p.c(&p.bg_elevated))
+                .bg(accent_soft)
+                .border_1()
+                .border_color(accent.alpha(0.35))
                 .text_size(px(10.5))
                 .text_color(accent)
                 .child(format!("Steer {}", steer_count)),
@@ -440,7 +448,7 @@ pub(crate) fn render_queue_panel(
                 .justify_center()
                 .rounded(px(4.))
                 .cursor_pointer()
-                .hover(move |s| s.bg(p.c(&p.bg_elevated)))
+                .hover(move |s| s.bg(hover_bg))
                 .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("Refresh pending queue").build(w, cx))
                 .on_click(cx.listener(move |this, _ev, _w, cx| {
                     if let Some(ref s) = refresh_sid {
@@ -507,8 +515,8 @@ pub(crate) fn render_queue_panel(
                 .rounded(px(4.))
                 .border_1()
                 .border_color(border_col)
-                .bg(p.c(&p.bg_elevated))
-                .hover(move |s| s.bg(header_bg))
+                .bg(elevated_bg)
+                .hover(move |s| s.bg(hover_bg))
                 .cursor_pointer()
                 .flex()
                 .items_center()
@@ -539,7 +547,7 @@ pub(crate) fn render_queue_panel(
                 .h(px(22.))
                 .flex_shrink_0()
                 .rounded(px(4.))
-                .hover(move |s| s.bg(p.c(&p.bg_elevated)))
+                .hover(move |s| s.bg(hover_bg))
                 .cursor_pointer()
                 .flex()
                 .items_center()
@@ -570,7 +578,10 @@ pub(crate) fn render_queue_panel(
                         .h(px(20.))
                         .flex_shrink_0()
                         .rounded(px(4.))
-                        .bg(p.c(&p.bg_elevated))
+                        .bg(if is_steer { accent_soft } else { elevated_bg })
+                        .border_1()
+                        .border_color(if is_steer { accent.alpha(0.35) } else { border_col })
+                        .hover(move |s| s.bg(hover_bg))
                         .cursor_pointer()
                         .flex()
                         .items_center()
@@ -622,7 +633,15 @@ pub(crate) fn render_queue_panel(
                     .child(e),
             );
         }
-        panel = panel.child(list_col);
+        let list_wrap = div()
+            .relative()
+            .w_full()
+            .child(list_col)
+            .child(
+                gpui_kit::component::scroll::Scrollbar::vertical(&scroll_handle)
+                    .mode(gpui_kit::component::scroll::ScrollbarMode::Hover),
+            );
+        panel = panel.child(list_wrap);
     }
 
     Some(panel.into_any_element())

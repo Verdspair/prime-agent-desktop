@@ -2,7 +2,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 
 use gpui_kit::{
 
-    div, prelude::*, px, relative, AnyElement, Context, FontWeight, Hsla, MouseButton, SharedString,
+    deferred, div, prelude::*, px, relative, AnyElement, Context, FontWeight, Hsla, MouseButton, SharedString,
 
 };
 
@@ -1734,35 +1734,32 @@ fn render_sidebar_click_card(c: &PaletteColors, cx: &mut Context<PrimeAgentApp>)
 
 fn render_shortcuts(c: &PaletteColors) -> gpui_kit::Div {
 
-    let rows = [
-
-        ("Ctrl+F", crate::i18n::tr("settings.shortcut.search_conversation")),
-
-        ("Ctrl+Shift+F", crate::i18n::tr("settings.shortcut.search_sidebar_sessions")),
-
-        ("Ctrl+Shift+P / Ctrl+K", crate::i18n::tr("settings.shortcut.open_command_palette")),
-
-        ("Ctrl+Shift+W", crate::i18n::tr("settings.shortcut.close_pane")),
-
-        ("Ctrl+Alt+Z", crate::i18n::tr("settings.shortcut.undo_close_only")),
-
-        ("Ctrl+O", crate::i18n::tr("settings.shortcut.cycle_chat_verbosity")),
-
+    let mut rows: Vec<(&'static str, &'static str)> = vec![
+        ("Enter / Ctrl+Enter", crate::i18n::tr("settings.shortcut.send")),
+        ("Shift+Enter", crate::i18n::tr("settings.shortcut.newline")),
         ("Ctrl+N", crate::i18n::tr("settings.shortcut.new_session")),
-
-        ("Alt+D / Alt+Shift+D", crate::i18n::tr("settings.shortcut.split_pane_right_down")),
-
-        ("Alt+/", crate::i18n::tr("settings.shortcut.toggle_sidebar")),
-
-        ("Alt+1 / 2 / 3", crate::i18n::tr("settings.shortcut.switch_layout_preset")),
-
         ("Ctrl+,", crate::i18n::tr("settings.shortcut.toggle_settings")),
-
+        ("Ctrl+Shift+P / Ctrl+K", crate::i18n::tr("settings.shortcut.open_command_palette")),
+        ("Ctrl+F", crate::i18n::tr("settings.shortcut.search_conversation")),
+        ("Ctrl+Shift+F", crate::i18n::tr("settings.shortcut.search_sidebar_sessions")),
+        ("Ctrl+R", crate::i18n::tr("slash.cmd.heartbeats.description")),
+        ("Ctrl+L", crate::i18n::tr("palette.action.switch_model")),
+        ("Ctrl+O", crate::i18n::tr("settings.shortcut.cycle_chat_verbosity")),
+        ("Alt+S", crate::i18n::tr("composer.steer_tip")),
+        ("Esc Esc", crate::i18n::tr("slash.cmd.tree.description")),
+        ("Ctrl+Shift+W", crate::i18n::tr("settings.shortcut.close_pane")),
+        ("Ctrl+Alt+Z", crate::i18n::tr("settings.shortcut.undo_close_only")),
+        ("Alt+D / Alt+Shift+D", crate::i18n::tr("settings.shortcut.split_pane_right_down")),
+        ("Alt+/", crate::i18n::tr("settings.shortcut.toggle_sidebar")),
+        ("Alt+1 / 2 / 3", crate::i18n::tr("settings.shortcut.switch_layout_preset")),
         ("Ctrl+Shift+T", crate::i18n::tr("settings.shortcut.cycle_theme")),
-
         ("Esc", crate::i18n::tr("settings.shortcut.close_dialog_or_interrupt")),
-
     ];
+    if crate::platform::current_os() == crate::platform::TargetOs::MacOs {
+        let is_zh = crate::i18n::locale().starts_with("zh");
+        rows.push(("Cmd+W", if is_zh { "关闭窗口" } else { "Close window" }));
+        rows.push(("Cmd+Q", if is_zh { "退出 Prime Agent" } else { "Quit Prime Agent" }));
+    }
 
 
 
@@ -2081,13 +2078,10 @@ pub fn render_settings_modal(
         })
 
         .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-
+            let _ = crate::components::daemon_manager_panel::cancel_daemon_alias_edit();
             this.settings_open = false;
-
             cx.notify();
-
             cx.stop_propagation();
-
         }))
 
         .on_scroll(|_, _, cx| cx.stop_propagation())
@@ -2153,25 +2147,17 @@ pub fn render_settings_modal(
 
 
     let mut sidebar = div()
-
+        .id("settings-sidebar-rail")
         .w(px(168.))
-
         .h_full()
-
         .p_2()
-
+        .overflow_y_scroll()
         .flex()
-
         .flex_col()
-
         .gap_1()
-
         .flex_shrink_0()
-
         .bg(c.bg_sidebar)
-
         .border_r_1()
-
         .border_color(c.border_subtle);
 
 
@@ -2309,84 +2295,43 @@ pub fn render_settings_modal(
         .shadow_md()
 
         .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
-
             cx.stop_propagation();
-
         })
-
-        .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
-
-            cx.stop_propagation();
-
-        }))
-
         .on_scroll(|_, _, cx| cx.stop_propagation())
-
         .child(titlebar)
-
         .child(body);
 
-
-
-    div()
-
-        .id("settings-backdrop")
-
-        .debug_selector(|| "settings-backdrop".to_string())
-
-        .occlude()
-
-        .absolute()
-
-        .left(px(0.))
-
-        .top(px(0.))
-
-        .size_full()
-
-        .bg(backdrop_for_theme(app.theme()))
-
-        .flex()
-
-        .items_center()
-
-        .justify_center()
-
-        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-
-            this.settings_open = false;
-
-            cx.notify();
-
-        }))
-
-        .child(
-
-            gpui_kit::canvas(
-
-                |_bounds, _w, _cx| (),
-
-                |_bounds, _state, window, _cx| {
-
-                    window.set_window_cursor_style(gpui_kit::CursorStyle::Arrow);
-
-                },
-
-            )
-
+    deferred(
+        div()
+            .id("settings-backdrop")
+            .debug_selector(|| "settings-backdrop".to_string())
+            .occlude()
             .absolute()
-
-            .left(px(0.))
-
-            .top(px(0.))
-
-            .size_full(),
-
-        )
-
-        .child(modal)
-
-        .into_any_element()
+            .inset_0()
+            .bg(backdrop_for_theme(app.theme()))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                let _ = crate::components::daemon_manager_panel::cancel_daemon_alias_edit();
+                this.settings_open = false;
+                cx.notify();
+            }))
+            .child(
+                gpui_kit::canvas(
+                    |_bounds, _w, _cx| (),
+                    |_bounds, _state, window, _cx| {
+                        window.set_window_cursor_style(gpui_kit::CursorStyle::Arrow);
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(modal),
+    )
+    .with_priority(100)
+    .into_any_element()
 
 }
 

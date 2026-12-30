@@ -3,8 +3,41 @@
 use std::collections::HashMap;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
+
+/// Process-global handle for the spawned `gui-host` child process so app quit
+/// hooks (`cx.on_app_quit`), updater swaps, and `BridgeController::drop` can all
+/// cleanly terminate it without leaking an orphaned `node` process.
+static GLOBAL_GUI_HOST_CHILD: Mutex<Option<Child>> = Mutex::new(None);
+/// Weak references to active `BridgeController::stop` flags so `shutdown_bridge_children`
+/// halts reconnect/respawn loops before terminating the tracked `gui-host` child.
+static ACTIVE_BRIDGE_STOPS: Mutex<Vec<Weak<AtomicBool>>> = Mutex::new(Vec::new());
+
+const SESSION_REFRESH_THROTTLE: Duration = Duration::from_secs(2);
+const SESSION_REFRESH_LEASE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Gracefully terminate any `gui-host` child process spawned by this desktop process
+/// and signal active bridge worker threads to stop respawning.
+pub fn shutdown_bridge_children() {
+    if let Ok(mut stops) = ACTIVE_BRIDGE_STOPS.lock() {
+        stops.retain(|w| {
+            if let Some(flag) = w.upgrade() {
+                flag.store(true, Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        });
+    }
+    let child_opt = GLOBAL_GUI_HOST_CHILD
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Some(mut child) = child_opt {
+        crate::platform::terminate_child_gracefully(&mut child);
+    }
+}
 
 use serde_json::{json, Value};
 
@@ -75,6 +108,11 @@ pub struct BridgeController {
     pub needs_full_sync: Arc<Mutex<bool>>,
     pub last_list_refresh: Arc<Mutex<Instant>>,
     pub list_refresh_in_flight: Arc<Mutex<bool>>,
+    /// Trailing-edge dirty flag set when a `sessions.list` refresh (e.g. from `roster.update`)
+    /// is skipped while another refresh is in flight or within the 2s throttle window.
+    pub pending_sessions_refresh: Arc<AtomicBool>,
+    /// Timestamp when the current `sessions.list.refresh` RPC started (stale-lease guard).
+    pub session_refresh_started_at: Arc<Mutex<Option<Instant>>>,
     pub last_stats_refresh: Arc<Mutex<Instant>>,
     pub last_history_refresh: Arc<Mutex<HashMap<String, Instant>>>,
     /// Maps persistent sessionId (or any alias) -> activeSessionId for exact stream routing.
@@ -105,6 +143,8 @@ impl BridgeController {
             needs_full_sync: Arc::new(Mutex::new(false)),
             last_list_refresh: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(60))),
             list_refresh_in_flight: Arc::new(Mutex::new(false)),
+            pending_sessions_refresh: Arc::new(AtomicBool::new(false)),
+            session_refresh_started_at: Arc::new(Mutex::new(None)),
             last_stats_refresh: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(60))),
             last_history_refresh: Arc::new(Mutex::new(HashMap::new())),
             session_alias_ids: Arc::new(Mutex::new(HashMap::new())),
@@ -155,11 +195,15 @@ impl BridgeController {
     /// Kill only the gui-host child processes spawned by this controller.
     pub fn kill_spawned_children_now(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Ok(mut children) = self.spawned_children.lock() {
-            for mut c in children.drain(..) {
-                crate::platform::terminate_child_gracefully(&mut c);
-            }
+        let drained: Vec<Child> = self
+            .spawned_children
+            .lock()
+            .map(|mut children| children.drain(..).collect())
+            .unwrap_or_default();
+        for mut c in drained {
+            crate::platform::terminate_child_gracefully(&mut c);
         }
+        shutdown_bridge_children();
     }
 
     pub fn session_id_for(&self, idx: usize) -> Option<String> {
@@ -397,6 +441,10 @@ impl BridgeController {
         if self.worker_started.swap(true, Ordering::SeqCst) {
             return;
         }
+        if let Ok(mut stops) = ACTIVE_BRIDGE_STOPS.lock() {
+            stops.retain(|w| w.strong_count() > 0);
+            stops.push(Arc::downgrade(&self.stop));
+        }
         self.set_state(BridgeConnectionState::Connecting);
         let ctrl = Arc::clone(self);
         let spawned_children: Arc<Mutex<Vec<Child>>> = self.spawned_children.clone();
@@ -408,35 +456,24 @@ impl BridgeController {
                 run_connection_loop(&ctrl_for_thread, &child_handle);
             })
             .ok();
-        // Keep child handles in a background reaper thread so they are killed only when this controller stops.
+        // Keep child handles reaped in a background thread and ensure termination on stop.
         std::thread::Builder::new()
             .name("pa-bridge-child-guard".into())
             .spawn(move || {
                 loop {
                     std::thread::sleep(Duration::from_millis(500));
                     let stopped = ctrl.stop.load(Ordering::Relaxed);
-                    let mut has_running = false;
-                    if let Ok(mut children) = spawned_children.lock() {
-                        let mut i = 0;
-                        while i < children.len() {
-                            match children[i].try_wait() {
-                                Ok(Some(_)) => { children.remove(i); }
-                                _ => { has_running = true; i += 1; }
-                            }
-                        }
-                        if stopped || !has_running && ctrl.stop.load(Ordering::Relaxed) {
-                            for mut c in children.drain(..) {
-                                crate::platform::terminate_child_gracefully(&mut c);
-                            }
-                            break;
-                        }
-                    }
+                    // Reap exited child handles so zombies are cleaned promptly.
+                    let _ = has_live_gui_host_child(&spawned_children);
                     if stopped {
-                        if let Ok(mut children) = spawned_children.lock() {
-                            for mut c in children.drain(..) {
-                                crate::platform::terminate_child_gracefully(&mut c);
-                            }
+                        let drained: Vec<Child> = spawned_children
+                            .lock()
+                            .map(|mut children| children.drain(..).collect())
+                            .unwrap_or_default();
+                        for mut c in drained {
+                            crate::platform::terminate_child_gracefully(&mut c);
                         }
+                        shutdown_bridge_children();
                         break;
                     }
                 }
@@ -445,7 +482,152 @@ impl BridgeController {
     }
 }
 
-fn spawn_gui_host_child(children: &Arc<Mutex<Vec<Child>>>) -> Result<(), String> {
+impl Drop for BridgeController {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let drained: Vec<Child> = self
+            .spawned_children
+            .lock()
+            .map(|mut children| children.drain(..).collect())
+            .unwrap_or_default();
+        for mut c in drained {
+            crate::platform::terminate_child_gracefully(&mut c);
+        }
+        if self.worker_started.load(Ordering::Relaxed) {
+            shutdown_bridge_children();
+        }
+    }
+}
+
+/// Build an augmented macOS `PATH` for `gui-host` and its spawned daemons so
+/// Finder/Dock launches (which inherit only `/usr/bin:/bin:/usr/sbin:/sbin`)
+/// still discover Homebrew, `uv`, `node`, and user-installed CLI tools.
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_augmented_path(
+    existing_path: Option<&str>,
+    home_dir: Option<&std::path::Path>,
+    node_dir: Option<&std::path::Path>,
+) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let normalized = if trimmed.len() > 1 {
+            trimmed.trim_end_matches('/')
+        } else {
+            trimmed
+        };
+        if !entries.iter().any(|e| e == normalized) {
+            entries.push(normalized.to_string());
+        }
+    };
+
+    if let Some(existing) = existing_path {
+        for part in existing.split(':') {
+            push_unique(part);
+        }
+    }
+    if let Some(nd) = node_dir {
+        let s = nd.to_string_lossy();
+        push_unique(&s);
+    }
+    push_unique("/opt/homebrew/bin");
+    push_unique("/opt/homebrew/sbin");
+    push_unique("/usr/local/bin");
+    if let Some(home) = home_dir {
+        let home_s = home.to_string_lossy();
+        let home_trimmed = home_s.trim_end_matches('/');
+        if !home_trimmed.is_empty() {
+            push_unique(&format!("{}/.local/bin", home_trimmed));
+            push_unique(&format!("{}/.cargo/bin", home_trimmed));
+        }
+    }
+    push_unique("/usr/bin");
+    push_unique("/bin");
+    push_unique("/usr/sbin");
+    push_unique("/sbin");
+
+    entries.join(":")
+}
+
+/// Return `true` if a spawned `gui-host` child process is still running, pruning any exited handles.
+fn has_live_gui_host_child(children: &Arc<Mutex<Vec<Child>>>) -> bool {
+    let mut alive = false;
+    if let Ok(mut slot) = GLOBAL_GUI_HOST_CHILD.lock() {
+        if let Some(child) = slot.as_mut() {
+            match child.try_wait() {
+                Ok(None) => alive = true,
+                Ok(Some(_)) | Err(_) => {
+                    *slot = None;
+                }
+            }
+        }
+    }
+    if let Ok(mut list) = children.lock() {
+        let mut i = 0;
+        while i < list.len() {
+            match list[i].try_wait() {
+                Ok(None) => {
+                    alive = true;
+                    i += 1;
+                }
+                Ok(Some(_)) | Err(_) => {
+                    list.remove(i);
+                }
+            }
+        }
+    }
+    alive
+}
+
+/// Exponential backoff controller for `gui-host` respawn attempts after unexpected exits.
+struct RespawnBackoff {
+    consecutive_attempts: u32,
+    next_allowed_at: Option<Instant>,
+}
+
+impl RespawnBackoff {
+    fn new() -> Self {
+        Self {
+            consecutive_attempts: 0,
+            next_allowed_at: None,
+        }
+    }
+
+    fn can_attempt_at(&self, now: Instant) -> bool {
+        self.next_allowed_at.map(|t| now >= t).unwrap_or(true)
+    }
+
+    fn record_attempt(&mut self, now: Instant, spawn_succeeded: bool) {
+        self.consecutive_attempts = self.consecutive_attempts.saturating_add(1);
+        let delay_secs = if spawn_succeeded {
+            match self.consecutive_attempts {
+                1 => 3,
+                2 => 5,
+                3 => 10,
+                4 => 15,
+                _ => 30,
+            }
+        } else {
+            match self.consecutive_attempts {
+                1 => 5,
+                2 => 10,
+                3 => 20,
+                _ => 30,
+            }
+        };
+        self.next_allowed_at = Some(now + Duration::from_secs(delay_secs));
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_attempts = 0;
+        self.next_allowed_at = None;
+    }
+}
+
+fn spawn_gui_host_child() -> Result<(), String> {
     let bridge_endpoint = crate::platform::default_bridge_endpoint();
     // Avoid spawning duplicates if a gui-host endpoint is already listening.
     // On Unix, intentionally do NOT unlink a stale socket here; gui-host handles
@@ -471,6 +653,7 @@ fn spawn_gui_host_child(children: &Arc<Mutex<Vec<Child>>>) -> Result<(), String>
     let mut cmd = Command::new(&node_bin);
     cmd.arg(&script);
     cmd.env("PA_DESKTOP_MODE", "1")
+        .env("PA_DESKTOP_PARENT_PID", std::process::id().to_string())
         .env("PA_DESKTOP_HOME", &desktop_home)
         .env("PA_DESKTOP_RUNTIME_DIR", &desktop_runtime)
         .env("PA_DESKTOP_AGENT_DIR", &desktop_agent_dir)
@@ -483,8 +666,22 @@ fn spawn_gui_host_child(children: &Arc<Mutex<Vec<Child>>>) -> Result<(), String>
         .env("PRIME_AGENT_SESSION_DIR", &desktop_session_dir)
         .env("PRIME_AGENT_KERNEL_VENV", &kernel_venv)
         .env("PYTHONUTF8", "1")
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+
+    #[cfg(target_os = "macos")]
+    {
+        let existing_path = std::env::var("PATH").ok();
+        let home_dir = crate::platform::home_dir();
+        let node_dir = node_bin.parent().filter(|p| !p.as_os_str().is_empty());
+        let augmented = build_macos_augmented_path(
+            existing_path.as_deref(),
+            home_dir.as_deref(),
+            node_dir,
+        );
+        cmd.env("PATH", augmented);
+    }
 
     // Only set PRIME_AGENT_KERNEL_PYTHON when the venv executable already exists so
     // first-run bootstrap can create the isolated venv cleanly under PRIME_AGENT_KERNEL_VENV.
@@ -510,15 +707,21 @@ fn spawn_gui_host_child(children: &Arc<Mutex<Vec<Child>>>) -> Result<(), String>
         script.display(),
         bridge_endpoint
     ));
-    if let Ok(mut guard) = children.lock() {
-        guard.push(child);
+    let previous = GLOBAL_GUI_HOST_CHILD
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.replace(child));
+    if let Some(mut old_child) = previous {
+        if !matches!(old_child.try_wait(), Ok(Some(_))) {
+            crate::platform::terminate_child_gracefully(&mut old_child);
+        }
     }
     Ok(())
 }
 
 fn run_connection_loop(ctrl: &Arc<BridgeController>, children: &Arc<Mutex<Vec<Child>>>) {
-    let mut attempts: u32 = 0;
-    let mut spawned_once = false;
+    let mut respawn_backoff = RespawnBackoff::new();
+    let mut last_spawn_error: Option<String> = None;
     while !ctrl.stop.load(Ordering::Relaxed) {
         if let Some(client) = ctrl.get_client() {
             if ctrl.current_state().is_connected() {
@@ -528,15 +731,29 @@ fn run_connection_loop(ctrl: &Arc<BridgeController>, children: &Arc<Mutex<Vec<Ch
             }
         }
 
-        if attempts % 5 == 0 && !spawned_once {
-            let _ = spawn_gui_host_child(children);
-            spawned_once = true;
+        let now = Instant::now();
+        if !has_live_gui_host_child(children) && respawn_backoff.can_attempt_at(now) {
+            match spawn_gui_host_child() {
+                Ok(()) => {
+                    last_spawn_error = None;
+                    respawn_backoff.record_attempt(Instant::now(), true);
+                }
+                Err(err) => {
+                    log_bridge(&format!("spawn_gui_host_child failed: {}", err));
+                    last_spawn_error = Some(err.clone());
+                    ctrl.set_state(BridgeConnectionState::Error(err));
+                    respawn_backoff.record_attempt(Instant::now(), false);
+                }
+            }
         }
-        attempts += 1;
-        ctrl.set_state(BridgeConnectionState::Connecting);
+        if last_spawn_error.is_none() {
+            ctrl.set_state(BridgeConnectionState::Connecting);
+        }
         let bridge_endpoint = crate::platform::default_bridge_endpoint();
         match BridgeClient::connect(&bridge_endpoint) {
             Ok(client) => {
+                last_spawn_error = None;
+                respawn_backoff.reset();
                 log_bridge(&format!("connected to gui-host endpoint {}", bridge_endpoint));
                 // Register this bridge connection with GuiCommandRelay so Python `gui` commands
                 // are pushed to this Rust desktop client (`gui.command` notifications).
@@ -618,7 +835,11 @@ fn run_connection_loop(ctrl: &Arc<BridgeController>, children: &Arc<Mutex<Vec<Ch
                 }
             }
             Err(_) => {
-                ctrl.set_state(BridgeConnectionState::OfflineMock);
+                if let Some(err) = last_spawn_error.as_ref() {
+                    ctrl.set_state(BridgeConnectionState::Error(err.clone()));
+                } else {
+                    ctrl.set_state(BridgeConnectionState::OfflineMock);
+                }
                 std::thread::sleep(Duration::from_millis(1500));
             }
         }
@@ -2841,10 +3062,13 @@ fn clear_deferred_events() {
 }
 
 fn handle_bridge_disconnect(app: &mut PrimeAgentApp, reason: Option<&str>) {
+    app.session_refresh_in_flight = false;
     if let Some(ctrl) = app.bridge.as_ref() {
         if let Ok(mut slot) = ctrl.client.lock() { *slot = None; }
         ctrl.set_state(BridgeConnectionState::OfflineMock);
         if let Ok(mut f) = ctrl.list_refresh_in_flight.lock() { *f = false; }
+        ctrl.pending_sessions_refresh.store(false, Ordering::SeqCst);
+        if let Ok(mut started) = ctrl.session_refresh_started_at.lock() { *started = None; }
         if let Ok(mut t) = ctrl.last_list_refresh.lock() {
             *t = std::time::Instant::now() - std::time::Duration::from_secs(20);
         }
@@ -3320,8 +3544,11 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                     } else if tag.starts_with("session.export:") {
                         crate::components::session_manager_modal::handle_session_mgmt_rpc_result(app, "session.export", ok, &result, error.as_deref());
                         __ev_changed = true;
-                    } else if tag == "daemons.list" || tag.starts_with("daemons.connect:") {
+                    } else if tag == "daemons.list" || tag == "daemons.connect" || tag.starts_with("daemons.connect:") {
                         crate::components::settings_real::on_settings_rpc_response(&tag, ok, &result, error.clone());
+                        if ok && (tag == "daemons.connect" || tag.starts_with("daemons.connect:")) {
+                            trigger_daemon_switch_resync(app, Some(&result));
+                        }
                         __ev_changed = true;
                     } else if tag.starts_with("inspect.detail.sid:") || tag.starts_with("inspect.detail:") {
                         // Parse optional sid: our tag is `inspect.detail.sid:<sid>:<name>`; C group uses `inspect.detail:<name>`.
@@ -3624,15 +3851,29 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                             }
                         }
                     } else if tag == "sessions.list.refresh" {
+                        app.session_refresh_in_flight = false;
+                        if let Some(ctrl) = app.bridge.as_ref() {
+                            if let Ok(mut started) = ctrl.session_refresh_started_at.lock() {
+                                *started = None;
+                            }
+                        }
                         if ok {
-                            app.session_refresh_in_flight = false;
                             if let Some(ctrl) = app.bridge.as_ref() {
                                 if let Ok(mut t) = ctrl.last_list_refresh.lock() { *t = Instant::now(); }
                             }
                             apply_sessions_list_result(app, &result, cx);
                             __ev_changed = true;
-                        } else {
-                            app.session_refresh_in_flight = false;
+                        }
+                        // If a `roster.update` arrived while this refresh was in flight,
+                        // flush immediately if throttle allows; otherwise `sync_app_connection`
+                        // will dispatch one trailing refresh as soon as the 2s window expires.
+                        let has_pending = app
+                            .bridge
+                            .as_ref()
+                            .map(|c| c.pending_sessions_refresh.load(Ordering::SeqCst))
+                            .unwrap_or(false);
+                        if has_pending {
+                            request_sessions_refresh(app, false);
                         }
                     } else if tag == "models.list" {
                         if ok {
@@ -3928,14 +4169,21 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                     handle_bridge_disconnect(app, None);
                     __ev_changed = true;
                 } else if event == "daemon.ready" {
-                    if let Some(sid) = data.get("activeSessionId").and_then(Value::as_str).map(|s| s.to_string()) {
+                    app.session_refresh_in_flight = false;
+                    if let Some(ctrl) = app.bridge.as_ref() {
+                        if let Ok(mut started) = ctrl.session_refresh_started_at.lock() { *started = None; }
+                        ctrl.set_state(BridgeConnectionState::Connected);
+                        if let Ok(mut ns) = ctrl.needs_full_sync.lock() { *ns = true; }
+                    }
+                    if let Some(sid) = data.get("activeSessionId").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| s.to_string()) {
                         app.active_session_id = Some(sid.clone());
                         if let Some(ctrl) = app.bridge.as_ref() {
                             if let Ok(mut g) = ctrl.active_session_id.lock() { *g = Some(sid); }
-                            ctrl.set_state(BridgeConnectionState::Connected);
-                            if let Ok(mut ns) = ctrl.needs_full_sync.lock() { *ns = true; }
                         }
                     }
+                    __ev_changed = true;
+                } else if event == "daemon.switched" {
+                    trigger_daemon_switch_resync(app, Some(&data));
                     __ev_changed = true;
                 } else if event == "roster.update" {
                     request_sessions_refresh(app, false);
@@ -4026,18 +4274,87 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
     (changed, stats)
 }
 
+fn trigger_daemon_switch_resync(app: &mut PrimeAgentApp, payload: Option<&Value>) {
+    app.session_refresh_in_flight = false;
+    if let Some(sid) = payload
+        .and_then(|v| {
+            v.get("activeSessionId")
+                .and_then(Value::as_str)
+                .or_else(|| v.get("state").and_then(|s| s.get("activeSessionId")).and_then(Value::as_str))
+        })
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+    {
+        app.active_session_id = Some(sid.clone());
+        if let Some(ctrl) = app.bridge.as_ref() {
+            if let Ok(mut g) = ctrl.active_session_id.lock() {
+                *g = Some(sid);
+            }
+        }
+    }
+    if let Some(ctrl) = app.bridge.as_ref() {
+        if let Ok(mut f) = ctrl.list_refresh_in_flight.lock() {
+            *f = false;
+        }
+        ctrl.pending_sessions_refresh.store(false, Ordering::SeqCst);
+        if let Ok(mut started) = ctrl.session_refresh_started_at.lock() {
+            *started = None;
+        }
+        if let Ok(mut t) = ctrl.last_list_refresh.lock() {
+            *t = Instant::now() - Duration::from_secs(60);
+        }
+        if let Ok(mut ns) = ctrl.needs_full_sync.lock() {
+            *ns = true;
+        }
+        if let Some(client) = ctrl.get_client() {
+            let _ = client.send_request("daemon.roster", json!({ "action": "subscribe" }));
+        }
+    }
+    request_sessions_refresh(app, true);
+}
+
 fn request_sessions_refresh(app: &mut PrimeAgentApp, force: bool) {
     let Some(ctrl) = app.bridge.as_ref() else { return; };
     if !ctrl.current_state().is_connected() { return; }
-    if app.session_refresh_in_flight { return; }
-    if !force {
-        if let Ok(t) = ctrl.last_list_refresh.lock() {
-            if t.elapsed() < Duration::from_secs(2) { return; }
+    if app.session_refresh_in_flight {
+        let lease_expired = ctrl
+            .session_refresh_started_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|started| started.elapsed() >= SESSION_REFRESH_LEASE_TIMEOUT)
+            .unwrap_or(false);
+        if lease_expired {
+            app.session_refresh_in_flight = false;
+            if let Ok(mut started) = ctrl.session_refresh_started_at.lock() {
+                *started = None;
+            }
+        } else {
+            // Coalesce into one trailing-edge refresh once the in-flight RPC settles.
+            ctrl.pending_sessions_refresh.store(true, Ordering::SeqCst);
+            return;
         }
     }
+    if !force {
+        if let Ok(t) = ctrl.last_list_refresh.lock() {
+            if t.elapsed() < SESSION_REFRESH_THROTTLE {
+                // Remember that a refresh was requested during the 2s throttle window
+                // so `sync_app_connection` dispatches one trailing refresh on expiry.
+                ctrl.pending_sessions_refresh.store(true, Ordering::SeqCst);
+                return;
+            }
+        }
+    }
+    ctrl.pending_sessions_refresh.store(false, Ordering::SeqCst);
     app.session_refresh_in_flight = true;
+    if let Ok(mut started) = ctrl.session_refresh_started_at.lock() {
+        *started = Some(Instant::now());
+    }
     if ctrl.send_rpc_tracked("sessions.list", json!({}), Some("sessions.list.refresh".into())).is_none() {
         app.session_refresh_in_flight = false;
+        if let Ok(mut started) = ctrl.session_refresh_started_at.lock() {
+            *started = None;
+        }
     }
 }
 
@@ -4124,9 +4441,29 @@ fn apply_daemon_state_to_app(app: &mut PrimeAgentApp, state: &Value) {
     }
 }
 
+/// Filter raw `sessions.list` JSON entries to those with a non-empty `activeSessionId` or `sessionId`,
+/// ensuring sequential 0..N slot indices never drift when malformed items are skipped.
+fn extract_valid_session_items(arr: &[Value]) -> Vec<(&Value, String)> {
+    arr.iter()
+        .filter_map(|item| {
+            let sid = item
+                .get("activeSessionId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    item.get("sessionId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })?;
+            Some((item, sid.to_string()))
+        })
+        .collect()
+}
+
 /// Map `sessions.list` result into `app.sessions`, preserving blocks/vars already fetched by activeSessionId.
 pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &mut gpui_kit::Context<PrimeAgentApp>) {
     let Some(arr) = result.get("sessions").and_then(Value::as_array) else { return; };
+    let valid_items = extract_valid_session_items(arr);
     let old_idx_to_sid_map: HashMap<usize, String> = (0..app.sessions.len())
         .filter_map(|i| app.session_id_for_agent(i).map(|sid| (i, sid)))
         .collect();
@@ -4148,15 +4485,14 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
         }
     }
     let new_vars_by_sid: HashMap<String, Vec<VarNode>> = HashMap::new();
-    let mut new_sessions: Vec<AgentSessionData> = Vec::with_capacity(arr.len());
+    let mut new_sessions: Vec<AgentSessionData> = Vec::with_capacity(valid_items.len());
     let mut new_ids: HashMap<usize, String> = HashMap::new();
     let mut sid_to_idx: HashMap<String, usize> = HashMap::new();
 
-    for (idx, item) in arr.iter().enumerate() {
-        let Some(sid) = item.get("activeSessionId").and_then(Value::as_str)
-            .or_else(|| item.get("sessionId").and_then(Value::as_str)).map(|s| s.to_string()) else { continue; };
+    for &(item, ref sid) in &valid_items {
+        let slot_idx = new_sessions.len();
         let mut s = crate::mock::AgentSessionData::from_session_summary(item, &fallback_model);
-        let prev_opt = old_by_sid.get(&sid).or_else(|| {
+        let prev_opt = old_by_sid.get(sid).or_else(|| {
             item.get("sessionId").and_then(Value::as_str).and_then(|psid| old_by_sid.get(psid))
         });
         if let Some(prev) = prev_opt {
@@ -4174,21 +4510,20 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
                 s.model = prev.model.clone();
             }
         }
-        if let Some(vs) = app.vars_by_session.get(&sid) { s.vars = vs.clone(); }
-        sid_to_idx.insert(sid.clone(), idx);
+        if let Some(vs) = app.vars_by_session.get(sid) { s.vars = vs.clone(); }
+        sid_to_idx.insert(sid.clone(), slot_idx);
         if let Some(psid) = item.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            sid_to_idx.entry(psid.to_string()).or_insert(idx);
+            sid_to_idx.entry(psid.to_string()).or_insert(slot_idx);
         }
         if let Some(path_s) = item.get("sessionFile").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            sid_to_idx.entry(path_s.to_string()).or_insert(idx);
+            sid_to_idx.entry(path_s.to_string()).or_insert(slot_idx);
         }
-        new_ids.insert(idx, sid);
+        new_ids.insert(slot_idx, sid.clone());
         new_sessions.push(s);
     }
 
     // Resolve parent_idx by parentActiveSessionId / parentSessionId / parentSessionPath.
-    for (idx, item) in arr.iter().enumerate() {
-        if idx >= new_sessions.len() { break; }
+    for (slot_idx, &(item, _)) in valid_items.iter().enumerate() {
         let parent_keys: Vec<&str> = ["parentActiveSessionId", "parentSessionId", "parentSessionPath"]
             .into_iter()
             .filter_map(|k| item.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
@@ -4199,7 +4534,7 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
                 .find_map(|pk| sid_to_idx.get(*pk).copied())
                 .or_else(|| {
                     parent_keys.iter().find_map(|pk| {
-                        arr.iter().position(|other| {
+                        valid_items.iter().position(|(other, _)| {
                             ["activeSessionId", "sessionId", "sessionFile"]
                                 .into_iter()
                                 .filter_map(|ok| other.get(ok).and_then(Value::as_str))
@@ -4207,14 +4542,14 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
                         })
                     })
                 })
-                .filter(|&p| p < new_sessions.len() && p != idx);
+                .filter(|&p| p < new_sessions.len() && p != slot_idx);
             if let Some(pi) = resolved_parent {
-                new_sessions[idx].parent_idx = Some(pi);
-                new_sessions[idx].role = AgentRole::Child;
+                new_sessions[slot_idx].parent_idx = Some(pi);
+                new_sessions[slot_idx].role = AgentRole::Child;
             }
         } else {
-            new_sessions[idx].parent_idx = None;
-            new_sessions[idx].role = AgentRole::Root;
+            new_sessions[slot_idx].parent_idx = None;
+            new_sessions[slot_idx].role = AgentRole::Root;
         }
     }
 
@@ -4487,8 +4822,16 @@ pub fn sync_app_connection(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<P
             cx.notify();
         }
 
-        // Periodic lightweight sync: refresh sessions list every ~10s, stats & inspect every ~8s, retry missing history.
-        let should_list = ctrl.last_list_refresh.lock().map(|t| t.elapsed() >= Duration::from_secs(10)).unwrap_or(false);
+        // Periodic lightweight sync (~10s) plus trailing-edge flush for throttled `roster.update`
+        // notifications as soon as the 2s throttle window expires.
+        let has_pending_refresh = ctrl.pending_sessions_refresh.load(Ordering::SeqCst);
+        let list_elapsed = ctrl
+            .last_list_refresh
+            .lock()
+            .map(|t| t.elapsed())
+            .unwrap_or(Duration::from_secs(60));
+        let should_list = list_elapsed >= Duration::from_secs(10)
+            || (has_pending_refresh && list_elapsed >= SESSION_REFRESH_THROTTLE);
         if should_list {
             request_sessions_refresh(app, false);
         }
@@ -6544,6 +6887,185 @@ mod refinement_outcome_tests {
         t2.join().unwrap();
         assert_eq!(ctrl.active_session_id_for_slot(0).as_deref(), Some("act-0"));
         assert_eq!(ctrl.session_index_for_id("act-0"), Some(0));
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod regression_gpui_tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+
+    fn setup_gpui(cx: &mut TestAppContext) {
+        cx.update(|cx: &mut gpui_kit::App| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+            crate::bind_global_keys(cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn apply_sessions_list_result_skips_invalid_items_without_slot_drift(cx: &mut TestAppContext) {
+        setup_gpui(cx);
+        let ctrl = Arc::new(BridgeController::new());
+        let (entity, _vcx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        let ctrl_c = ctrl.clone();
+        entity.update(cx, |app, cx| {
+            app.bridge = Some(ctrl_c);
+            let payload = json!({
+                "activeSessionId": "act-parent",
+                "sessions": [
+                    { "name": "invalid-missing-id" },
+                    { "activeSessionId": "", "sessionId": "" },
+                    {
+                        "activeSessionId": "act-parent",
+                        "sessionId": "pers-parent",
+                        "sessionFile": "/tmp/parent.jsonl",
+                        "name": "Parent",
+                        "cwd": "/tmp"
+                    },
+                    {
+                        "activeSessionId": "act-child",
+                        "sessionId": "pers-child",
+                        "sessionFile": "/tmp/child.jsonl",
+                        "parentActiveSessionId": "act-parent",
+                        "name": "Child",
+                        "cwd": "/tmp"
+                    }
+                ]
+            });
+            apply_sessions_list_result(app, &payload, cx);
+            assert_eq!(app.sessions.len(), 2, "invalid entries must be skipped cleanly");
+            assert_eq!(app.sessions[0].role, AgentRole::Root);
+            assert_eq!(app.sessions[0].parent_idx, None);
+            assert_eq!(app.sessions[1].role, AgentRole::Child);
+            assert_eq!(app.sessions[1].parent_idx, Some(0));
+            assert_eq!(app.session_id_to_index.get("act-parent"), Some(&0));
+            assert_eq!(app.session_id_to_index.get("act-child"), Some(&1));
+        });
+        assert_eq!(ctrl.session_id_for(0).as_deref(), Some("act-parent"));
+        assert_eq!(ctrl.session_id_for(1).as_deref(), Some("act-child"));
+    }
+
+    #[gpui_kit::test]
+    fn disconnect_resets_refresh_in_flight_and_roster_throttle_marks_pending(cx: &mut TestAppContext) {
+        setup_gpui(cx);
+        let ctrl = Arc::new(BridgeController::new());
+        ctrl.set_state(BridgeConnectionState::Connected);
+        let (entity, _vcx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        let ctrl_c = ctrl.clone();
+        entity.update(cx, |app, _| {
+            app.bridge = Some(ctrl_c);
+
+            // 1. In-flight refresh + roster.update -> sets trailing pending flag.
+            app.session_refresh_in_flight = true;
+            if let Ok(mut started) = ctrl.session_refresh_started_at.lock() {
+                *started = Some(Instant::now());
+            }
+            request_sessions_refresh(app, false);
+            assert!(ctrl.pending_sessions_refresh.load(Ordering::SeqCst));
+
+            // 2. Disconnect resets BOTH session_refresh_in_flight and pending_sessions_refresh.
+            handle_bridge_disconnect(app, Some("test disconnect"));
+            assert!(!app.session_refresh_in_flight);
+            assert!(!ctrl.pending_sessions_refresh.load(Ordering::SeqCst));
+            assert!(ctrl.session_refresh_started_at.lock().unwrap().is_none());
+
+            // 3. Within 2s throttle window after reconnect, non-forced refresh sets pending flag.
+            ctrl.set_state(BridgeConnectionState::Connected);
+            if let Ok(mut t) = ctrl.last_list_refresh.lock() {
+                *t = Instant::now();
+            }
+            request_sessions_refresh(app, false);
+            assert!(
+                ctrl.pending_sessions_refresh.load(Ordering::SeqCst),
+                "throttled roster.update must set pending_sessions_refresh for trailing flush"
+            );
+
+            // 4. Daemon switch resync resets stale flags and marks needs_full_sync.
+            app.session_refresh_in_flight = true;
+            trigger_daemon_switch_resync(app, Some(&json!({ "activeSessionId": "act-switched" })));
+            assert!(!app.session_refresh_in_flight);
+            assert_eq!(app.active_session_id.as_deref(), Some("act-switched"));
+            assert!(*ctrl.needs_full_sync.lock().unwrap());
+        });
+    }
+}
+
+#[cfg(test)]
+mod regression_unit_tests {
+    use super::*;
+
+    #[test]
+    fn macos_augmented_path_preserves_existing_and_adds_homebrew_deduped() {
+        let finder_path = build_macos_augmented_path(
+            Some("/usr/bin:/bin:/usr/sbin:/sbin"),
+            Some(std::path::Path::new("/Users/alice")),
+            Some(std::path::Path::new("/opt/homebrew/bin")),
+        );
+        let parts: Vec<&str> = finder_path.split(':').collect();
+        assert_eq!(parts[0], "/usr/bin");
+        assert!(parts.contains(&"/opt/homebrew/bin"));
+        assert!(parts.contains(&"/opt/homebrew/sbin"));
+        assert!(parts.contains(&"/usr/local/bin"));
+        assert!(parts.contains(&"/Users/alice/.local/bin"));
+        assert!(parts.contains(&"/Users/alice/.cargo/bin"));
+        // Deduplicated: `/opt/homebrew/bin` appears exactly once.
+        assert_eq!(parts.iter().filter(|&&p| p == "/opt/homebrew/bin").count(), 1);
+        assert_eq!(parts.iter().filter(|&&p| p == "/usr/bin").count(), 1);
+
+        // Existing custom PATH entries (e.g. nvm/fnm) remain ahead of fallback dirs.
+        let custom = build_macos_augmented_path(
+            Some("/Users/alice/.nvm/bin:/opt/homebrew/bin/:/usr/bin"),
+            Some(std::path::Path::new("/Users/alice/")),
+            None,
+        );
+        let custom_parts: Vec<&str> = custom.split(':').collect();
+        assert_eq!(custom_parts[0], "/Users/alice/.nvm/bin");
+        assert_eq!(custom_parts[1], "/opt/homebrew/bin");
+        assert_eq!(custom_parts.iter().filter(|&&p| p == "/opt/homebrew/bin").count(), 1);
+    }
+
+    #[test]
+    fn respawn_backoff_backs_off_caps_and_resets() {
+        let mut backoff = RespawnBackoff::new();
+        let t0 = Instant::now();
+        assert!(backoff.can_attempt_at(t0));
+
+        backoff.record_attempt(t0, true);
+        assert!(!backoff.can_attempt_at(t0 + Duration::from_secs(1)));
+        assert!(backoff.can_attempt_at(t0 + Duration::from_secs(3)));
+
+        // Repeated failures escalate up to 30s cap.
+        for _ in 0..8 {
+            backoff.record_attempt(t0, false);
+        }
+        assert!(!backoff.can_attempt_at(t0 + Duration::from_secs(29)));
+        assert!(backoff.can_attempt_at(t0 + Duration::from_secs(30)));
+
+        // Reset restores immediate respawn eligibility after a successful reconnect + later crash.
+        backoff.reset();
+        assert!(backoff.can_attempt_at(t0));
+    }
+
+    #[test]
+    fn shutdown_bridge_children_is_safe_and_idempotent() {
+        shutdown_bridge_children();
+        shutdown_bridge_children();
+    }
+
+    #[test]
+    fn extract_valid_session_items_skips_missing_or_empty_ids() {
+        let items = vec![
+            json!({ "name": "no-id" }),
+            json!({ "activeSessionId": "", "sessionId": "" }),
+            json!({ "activeSessionId": "a1", "sessionId": "s1" }),
+            json!({ "sessionId": "s2" }),
+        ];
+        let valid = extract_valid_session_items(&items);
+        assert_eq!(valid.len(), 2);
+        assert_eq!(valid[0].1, "a1");
+        assert_eq!(valid[1].1, "s2");
     }
 }
 

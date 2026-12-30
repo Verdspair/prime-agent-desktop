@@ -78,6 +78,58 @@ export function resolveDesktopSessionDir(
 	return pathFor(platform).join(agentDir, "sessions");
 }
 
+/**
+ * Desktop sessions directory applicable to a specific daemon socket, honoring `PA_DESKTOP_SESSION_DIR`.
+ * Returns "" when the target socket is not an isolated desktop daemon socket.
+ */
+export function desktopSessionDirForSocket(
+	socketPath: string | undefined,
+	env: NodeJS.ProcessEnv = process.env,
+	options?: DesktopIsolationOptions,
+): string {
+	const agentDir = desktopAgentDirForSocket(socketPath, env, options);
+	if (!agentDir) return "";
+	const explicitSession = env.PA_DESKTOP_SESSION_DIR?.trim();
+	if (explicitSession) return explicitSession;
+	const platform = options?.platform ?? process.platform;
+	return pathFor(platform).join(agentDir, "sessions");
+}
+
+/**
+ * Augment a POSIX `PATH` on macOS with standard user/Homebrew/Cargo/local tool directories
+ * while preserving existing entries and deduplicating. Ensures `ensureUv()` and Python kernel
+ * bootstrap succeed when launched from Finder/Dock with Apple's minimal `/usr/bin:/bin:/usr/sbin:/sbin`.
+ */
+export function augmentDarwinPath(
+	currentPath: string | undefined,
+	homeDir: string = homedir(),
+): string {
+	const standardDirs = [
+		"/opt/homebrew/bin",
+		"/opt/homebrew/sbin",
+		"/usr/local/bin",
+		posixPath.join(homeDir, ".local", "bin"),
+		posixPath.join(homeDir, ".cargo", "bin"),
+	];
+	const merged: string[] = [];
+	const seen = new Set<string>();
+	const add = (dir: string) => {
+		const trimmed = dir.trim();
+		if (!trimmed) return;
+		const normalized = trimmed.length > 1 ? trimmed.replace(/\/+$/, "") : trimmed;
+		if (!normalized || seen.has(normalized)) return;
+		seen.add(normalized);
+		merged.push(normalized);
+	};
+	for (const part of (currentPath ?? "").split(":")) {
+		add(part);
+	}
+	for (const dir of standardDirs) {
+		add(dir);
+	}
+	return merged.join(":");
+}
+
 function resolveDesktopVenvPython(
 	desktopVenv: string,
 	platform: NodeJS.Platform,
@@ -138,6 +190,12 @@ export function desktopDaemonEnv(
 		env.PRIME_AGENT_KERNEL_PYTHON = desktopPy;
 	} else {
 		delete env.PRIME_AGENT_KERNEL_PYTHON;
+	}
+	if (platform === "darwin") {
+		const resolvedHome = options?.homeDir !== undefined
+			? options.homeDir
+			: (baseEnv.HOME?.trim() || homedir());
+		env.PATH = augmentDarwinPath(env.PATH, resolvedHome);
 	}
 	return env;
 }
@@ -221,7 +279,7 @@ export function prepareDesktopAgentHome(
 	const agentDir = resolveDesktopAgentDir(env);
 	if (!agentDir) return "";
 	const isPosix = process.platform !== "win32";
-	const sessionsDir = join(agentDir, "sessions");
+	const sessionsDir = resolveDesktopSessionDir(env) || join(agentDir, "sessions");
 	mkdirSync(agentDir, { recursive: true, ...(isPosix ? { mode: 0o700 } : {}) });
 	mkdirSync(sessionsDir, { recursive: true, ...(isPosix ? { mode: 0o700 } : {}) });
 	if (isPosix) {
@@ -356,10 +414,13 @@ export function filterSessionsForDesktopAgentDir<T>(
 	items: T[],
 	desktopAgentDir: string,
 	keepKeys?: Set<string>,
+	desktopSessionDir?: string,
 ): T[] {
 	if (!desktopAgentDir || !desktopAgentDir.trim() || !Array.isArray(items)) return items;
 	const resolvedAgentDir = resolve(desktopAgentDir);
-	const sessionsRoot = join(resolvedAgentDir, "sessions");
+	const explicitSessionDir = desktopSessionDir?.trim() || process.env.PA_DESKTOP_SESSION_DIR?.trim();
+	const defaultSessionsRoot = join(resolvedAgentDir, "sessions");
+	const sessionsRoot = explicitSessionDir ? resolve(explicitSessionDir) : defaultSessionsRoot;
 	const artifactsRoot = join(resolvedAgentDir, "session-artifacts");
 
 	return items.filter((raw) => {
@@ -368,6 +429,10 @@ export function filterSessionsForDesktopAgentDir<T>(
 		const file = itemFile(item);
 		if (keepKeys && isKeptByKeys(item, file, keepKeys)) return true;
 		if (!file) return true;
-		return isPathInside(file, sessionsRoot) || isPathInside(file, artifactsRoot);
+		return (
+			isPathInside(file, sessionsRoot) ||
+			isPathInside(file, defaultSessionsRoot) ||
+			isPathInside(file, artifactsRoot)
+		);
 	});
 }

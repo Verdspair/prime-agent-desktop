@@ -341,7 +341,7 @@ fn qa_selection_code_exact_and_block_isolation(cx: &mut TestAppContext) {
 
     cx.write_to_clipboard(ClipboardItem::new_string("SENTINEL_CODE".into()));
 
-    cx.simulate_keystrokes("ctrl-c");
+    cx.simulate_keystrokes("secondary-c");
 
     cx.run_until_parked();
 
@@ -447,7 +447,7 @@ fn qa_markdown_selection_copy_reply_and_context_menu(cx: &mut TestAppContext) {
 
     cx.write_to_clipboard(ClipboardItem::new_string("P1_ONLY".into()));
 
-    cx.simulate_keystrokes("ctrl-c");
+    cx.simulate_keystrokes("secondary-c");
 
     cx.run_until_parked();
 
@@ -483,7 +483,7 @@ fn qa_markdown_selection_copy_reply_and_context_menu(cx: &mut TestAppContext) {
 
     cx.write_to_clipboard(ClipboardItem::new_string("P12_CROSS".into()));
 
-    cx.simulate_keystrokes("ctrl-c");
+    cx.simulate_keystrokes("secondary-c");
 
     cx.run_until_parked();
 

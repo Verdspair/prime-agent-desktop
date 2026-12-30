@@ -116,6 +116,8 @@ thread_local! {
     static SELECT_SEQ: Cell<u64> = const { Cell::new(0) };
     static POPOVER_APP: RefCell<Option<gpui_kit::WeakEntity<PrimeAgentApp>>> = const { RefCell::new(None) };
     static PRIMARY_TEXTAREA_INPUT: RefCell<Option<Entity<gpui_kit::component::input::TextareaState>>> = const { RefCell::new(None) };
+    static LAST_VP_SIZE: Cell<(f32, f32)> = const { Cell::new((1440.0, 900.0)) };
+    static LAST_LIST_H: Cell<f32> = const { Cell::new(LIST_H) };
 }
 
 pub fn set_models_catalog_cache(models: Vec<ModelOption>) {
@@ -945,8 +947,10 @@ impl gpui_kit::RenderOnce for ModelSearchHost {
             .flex()
             .items_center()
             .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
+                FOCUS_ZONE.with(|z| z.set(SelectorFocusZone::Models));
                 click_ent.update(cx, |st, cx| st.focus(window, cx));
                 cx.stop_propagation();
+                cx.refresh_windows();
             })
             .child(
                 Input::new(&ent)
@@ -1004,7 +1008,8 @@ fn scroll_selected_into_view(sh: &ScrollHandle, idx: usize, total: usize, list_h
 }
 
 fn scroll_provider_into_view(sh: &ScrollHandle, idx: usize, total: usize) {
-    scroll_selected_into_view(sh, idx, total, LIST_H, PROVIDER_ROW_H);
+    let list_h = LAST_LIST_H.with(|h| h.get());
+    scroll_selected_into_view(sh, idx, total, list_h, PROVIDER_ROW_H);
 }
 
 fn move_provider_selection(delta: isize, catalog: &[ModelOption]) {
@@ -1038,12 +1043,32 @@ fn current_query_for_popover(cx: &App) -> String {
         .unwrap_or_else(|| LAST_QUERY.with(|q| q.borrow().clone()))
 }
 
-fn handle_selector_key(key: &str, this: &mut PrimeAgentApp, cx: &mut Context<PrimeAgentApp>) -> bool {
+fn handle_selector_key(
+    key: &str,
+    this: &mut PrimeAgentApp,
+    window: &mut Window,
+    cx: &mut Context<PrimeAgentApp>,
+) -> bool {
     if !is_model_selector_open() {
         return false;
     }
     let catalog = models_catalog_cache();
     match key {
+        "tab" => {
+            handle_tab_zone(window, cx);
+            true
+        }
+        "right" => {
+            if FOCUS_ZONE.with(|z| z.get()) == SelectorFocusZone::Providers {
+                FOCUS_ZONE.with(|z| z.set(SelectorFocusZone::Models));
+                if let Some(fh) = model_selector_search_focus_handle() {
+                    fh.focus(window, cx);
+                }
+                cx.notify();
+                return true;
+            }
+            false
+        }
         "up" | "down" | "pageup" | "pagedown" => {
             let zone = FOCUS_ZONE.with(|z| z.get());
             if zone == SelectorFocusZone::Providers {
@@ -1081,11 +1106,22 @@ fn handle_selector_key(key: &str, this: &mut PrimeAgentApp, cx: &mut Context<Pri
             SELECTED_IDX.with(|s| s.set(next));
             KEYBOARD_NAV_DIRTY.with(|k| k.set(true));
             let sh = SCROLL_HANDLE.with(|s| s.borrow().clone());
-            scroll_selected_into_view(&sh, next, n, LIST_H, ROW_H);
+            let list_h = LAST_LIST_H.with(|h| h.get());
+            scroll_selected_into_view(&sh, next, n, list_h, ROW_H);
             cx.notify();
             true
         }
         "enter" => {
+            // Confirming a highlighted provider switches focus into its filtered Models list
+            // instead of abruptly selecting a model and closing the popover.
+            if FOCUS_ZONE.with(|z| z.get()) == SelectorFocusZone::Providers {
+                FOCUS_ZONE.with(|z| z.set(SelectorFocusZone::Models));
+                if let Some(fh) = model_selector_search_focus_handle() {
+                    fh.focus(window, cx);
+                }
+                cx.notify();
+                return true;
+            }
             let q_now = current_query_for_popover(cx);
             let cur_snap = CURRENT_MODEL_SNAPSHOT.with(|c| c.borrow().clone());
             let sel_prov = SELECTED_PROVIDER.with(|p| p.borrow().clone());
@@ -1205,12 +1241,26 @@ pub fn render_model_selector_popover(
     if total > 0 {
         SELECTED_IDX.with(|s| s.set(sel_idx));
     }
+    let (vp_w, vp_h) = LAST_VP_SIZE.with(|s| s.get());
+    let base_width = if anchor_width >= 560.0 { anchor_width.min(680.0) } else { POPOVER_WIDTH };
+    let width = if vp_w > 100.0 {
+        base_width.min((vp_w - 24.0).max(320.0))
+    } else {
+        base_width
+    };
+    let panel_h = if vp_h > 100.0 {
+        MAX_H.min((vp_h * 0.72).max(260.0))
+    } else {
+        MAX_H
+    };
+    let list_h = (panel_h - SEARCH_H - FOOTER_H).max(160.0);
+    let provider_col_w = if width < 480.0 { 136.0 } else { PROVIDER_COL_W };
+    LAST_LIST_H.with(|h| h.set(list_h));
+
     let scroll_handle = SCROLL_HANDLE.with(|s| s.borrow().clone());
     if total > 0 && KEYBOARD_NAV_DIRTY.with(|k| k.replace(false)) {
-        scroll_selected_into_view(&scroll_handle, sel_idx, total, LIST_H, ROW_H);
+        scroll_selected_into_view(&scroll_handle, sel_idx, total, list_h, ROW_H);
     }
-
-    let width = if anchor_width >= 560.0 { anchor_width.min(680.0) } else { POPOVER_WIDTH };
 
     let bg_input = p.c(&p.bg_input);
     let bg_hover = p.c(&p.bg_hover);
@@ -1221,6 +1271,7 @@ pub fn render_model_selector_popover(
     let text_muted = p.c(&p.text_muted);
     let text_faint = p.c(&p.text_faint);
     let accent = p.c(&p.accent);
+    let prov_focused = FOCUS_ZONE.with(|z| z.get()) == SelectorFocusZone::Providers;
 
     // ---- 1. Global search header ----
     let search_row = div()
@@ -1235,7 +1286,10 @@ pub fn render_model_selector_popover(
         .gap(px(6.))
         .bg(bg_input)
         .border_b_1()
-        .border_color(border_subtle)
+        .border_color(if !prov_focused { accent.alpha(0.35) } else { border_subtle })
+        .on_mouse_down(MouseButton::Left, |_ev, _w, _cx| {
+            FOCUS_ZONE.with(|z| z.set(SelectorFocusZone::Models));
+        })
         .child(
             ModelSearchHost {
                 text_muted,
@@ -1265,6 +1319,8 @@ pub fn render_model_selector_popover(
         .cursor_pointer()
         .rounded(px(4.))
         .bg(if all_active { bg_active } else { transparent_black() })
+        .border_1()
+        .border_color(if all_active && prov_focused { accent.alpha(0.65) } else { transparent_black() })
         .hover(move |s| s.bg(bg_hover))
         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _w, cx| {
             SELECTED_PROVIDER.with(|p| *p.borrow_mut() = None);
@@ -1305,6 +1361,8 @@ pub fn render_model_selector_popover(
             .cursor_pointer()
             .rounded(px(4.))
             .bg(if active { bg_active } else { transparent_black() })
+            .border_1()
+            .border_color(if active && prov_focused { accent.alpha(0.65) } else { transparent_black() })
             .hover(move |s| s.bg(bg_hover))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _w, cx| {
                 SELECTED_PROVIDER.with(|p| *p.borrow_mut() = Some(prov_for_click.clone()));
@@ -1340,7 +1398,7 @@ pub fn render_model_selector_popover(
     let provider_viewport = div()
         .id("model-selector-provider-list")
         .debug_selector(|| "model-selector-provider-list".to_string())
-        .w(px(PROVIDER_COL_W))
+        .w(px(provider_col_w))
         .h_full()
         .p(px(4.))
         .overflow_y_scroll()
@@ -1351,17 +1409,19 @@ pub fn render_model_selector_popover(
 
     let provider_col = div()
         .relative()
-        .w(px(PROVIDER_COL_W))
+        .w(px(provider_col_w))
         .flex_shrink_0()
         .h_full()
+        .bg(if prov_focused { accent.alpha(0.04) } else { transparent_black() })
         .border_r_1()
-        .border_color(border_subtle)
-        .child(provider_viewport);
+        .border_color(if prov_focused { accent.alpha(0.50) } else { border_subtle })
+        .child(provider_viewport)
+        .child(Scrollbar::vertical(&provider_sh).mode(ScrollbarMode::Hover));
 
     // ---- 3. Right column: models ----
     let offset_y = (-scroll_handle.offset().y.to_f64() as f32).max(0.0);
     let first_visible = ((offset_y / ROW_H).floor() as usize).min(total);
-    let visible_span = (LIST_H / ROW_H).ceil() as usize + 1;
+    let visible_span = (list_h / ROW_H).ceil() as usize + 1;
     let window_start = first_visible.saturating_sub(OVERSCAN);
     let window_end = (first_visible + visible_span + OVERSCAN).min(total);
 
@@ -1560,16 +1620,31 @@ pub fn render_model_selector_popover(
 
     let body = div()
         .w_full()
-        .h(px(LIST_H))
+        .h(px(list_h))
         .flex()
         .flex_row()
         .child(provider_col)
         .child(list_viewport);
 
+    let count_text = if total == total_catalog {
+        format!("{} models", total_catalog)
+    } else {
+        format!("{} of {} models", total, total_catalog)
+    };
+    let mod_key = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+    let hint_text = if width < 470.0 {
+        "Up/Dn  Tab  Enter  Esc".to_string()
+    } else if prov_focused {
+        "Up/Dn providers  Enter/Right models  Tab  Esc".to_string()
+    } else {
+        format!("Up/Dn nav  Tab providers  Enter pick  {}+L / Esc", mod_key)
+    };
+
     let footer = div()
         .w_full()
         .h(px(FOOTER_H))
         .px(px(10.))
+        .gap(px(8.))
         .flex()
         .flex_row()
         .items_center()
@@ -1578,10 +1653,17 @@ pub fn render_model_selector_popover(
         .border_color(border_subtle)
         .font_family(FONT_MONO)
         .text_size(px(9.5))
-        .text_color(text_faint)
+        .text_color(text_muted)
         .on_scroll(|_ev, _w, cx| cx.stop_propagation())
-        .child(format!("{} models", total))
-        .child(format!("{}", total_catalog));
+        .child(div().flex_shrink_0().whitespace_nowrap().child(count_text))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .whitespace_nowrap()
+                .text_color(text_faint)
+                .child(hint_text),
+        );
 
     let tb_now = textarea_ent
         .as_ref()
@@ -1589,10 +1671,10 @@ pub fn render_model_selector_popover(
     if let Some(tb) = tb_now {
         TRIGGER_BOUNDS.with(|t| *t.borrow_mut() = Some(tb));
     }
-    let (pos_x, pos_y) = initial_panel_top_left(width, tb_now.or_else(|| model_selector_trigger_bounds()));
+    let (pos_x, pos_y) = initial_panel_top_left(width, panel_h, tb_now.or_else(|| model_selector_trigger_bounds()));
 
     popover_box_from_parts(
-        width, p, popover_fh_for_popover(cx), cx, search_row, body, footer, pos_x, pos_y, textarea_ent,
+        width, panel_h, p, popover_fh_for_popover(cx), cx, search_row, body, footer, pos_x, pos_y, textarea_ent,
     )
 }
 
@@ -1629,6 +1711,7 @@ thread_local! {
 
 fn popover_box_from_parts(
     width: f32,
+    panel_h: f32,
     _p: &ThemePalette,
     panel_fh: FocusHandle,
     cx: &mut Context<PrimeAgentApp>,
@@ -1645,7 +1728,7 @@ fn popover_box_from_parts(
         .debug_selector(|| "model-selector-popover".to_string())
         .occlude()
         .w(px(width))
-        .h(px(MAX_H))
+        .h(px(panel_h))
         .rounded(px(7.))
         .bg(p.c(&p.bg_elevated))
         .border_1()
@@ -1657,29 +1740,29 @@ fn popover_box_from_parts(
         .track_focus(&panel_fh)
         .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
         .on_scroll(|_ev, _w, cx| cx.stop_propagation())
-        .on_action::<InputMoveUp>(cx.listener(|_this, _ev: &InputMoveUp, _w, cx| {
-            if handle_selector_key("up", _this, cx) {
+        .on_action::<InputMoveUp>(cx.listener(|this, _ev: &InputMoveUp, window, cx| {
+            if handle_selector_key("up", this, window, cx) {
                 cx.stop_propagation();
             } else {
                 cx.propagate();
             }
         }))
-        .on_action::<InputMoveDown>(cx.listener(|_this, _ev: &InputMoveDown, _w, cx| {
-            if handle_selector_key("down", _this, cx) {
+        .on_action::<InputMoveDown>(cx.listener(|this, _ev: &InputMoveDown, window, cx| {
+            if handle_selector_key("down", this, window, cx) {
                 cx.stop_propagation();
             } else {
                 cx.propagate();
             }
         }))
-        .on_action::<InputEnter>(cx.listener(|_this, _ev: &InputEnter, _w, cx| {
-            if handle_selector_key("enter", _this, cx) {
+        .on_action::<InputEnter>(cx.listener(|this, _ev: &InputEnter, window, cx| {
+            if handle_selector_key("enter", this, window, cx) {
                 cx.stop_propagation();
             } else {
                 cx.propagate();
             }
         }))
-        .on_action::<InputEscape>(cx.listener(|_this, _ev: &InputEscape, _w, cx| {
-            if handle_selector_key("escape", _this, cx) {
+        .on_action::<InputEscape>(cx.listener(|this, _ev: &InputEscape, window, cx| {
+            if handle_selector_key("escape", this, window, cx) {
                 cx.stop_propagation();
             } else {
                 cx.propagate();
@@ -1693,21 +1776,35 @@ fn popover_box_from_parts(
                 cx.propagate();
             }
         }))
-        .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, _w, cx| {
+        .on_action::<gpui_kit::component::input::OutdentInline>(cx.listener(|_this, _ev, window, cx| {
+            if is_model_selector_open() {
+                handle_tab_zone(window, cx);
+                cx.stop_propagation();
+            } else {
+                cx.propagate();
+            }
+        }))
+        .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
             if !is_model_selector_open() {
                 return;
             }
             let key = ev.keystroke.key.as_str();
-            if matches!(key, "up" | "down" | "enter" | "escape") {
-                // Handled by on_action above when keybindings dispatch them; this
-                // covers the case where focus is on a non-Input element.
-                if handle_selector_key(key, this, cx) {
+            if key == "tab" {
+                // Covers Tab / Shift+Tab when focus is outside the search Input (e.g. Providers column).
+                handle_tab_zone(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key == "right" && FOCUS_ZONE.with(|z| z.get()) == SelectorFocusZone::Providers {
+                if handle_selector_key("right", this, window, cx) {
                     cx.stop_propagation();
                 }
                 return;
             }
-            if matches!(key, "pageup" | "pagedown") {
-                if handle_selector_key(key, this, cx) {
+            if matches!(key, "up" | "down" | "enter" | "escape" | "pageup" | "pagedown") {
+                // Handled by on_action above when keybindings dispatch them; this
+                // covers the case where focus is on a non-Input element.
+                if handle_selector_key(key, this, window, cx) {
                     cx.stop_propagation();
                 }
             }
@@ -1757,7 +1854,7 @@ fn popover_box_from_parts(
         .child(
             div()
                 .w(px(width))
-                .h(px(MAX_H))
+                .h(px(panel_h))
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_ev, _w, cx| cx.stop_propagation())
@@ -1766,10 +1863,20 @@ fn popover_box_from_parts(
         );
 
     // Tracker records the trigger bounds from the composer textarea's fresh
-    // prepaint `input_bounds()` during canvas prepaint (window is available here
-    // directly; never call `cx.windows()`).
+    // prepaint `input_bounds()` and live window viewport size during canvas prepaint
+    // (window is available here directly; never call `cx.windows()`).
     let tracker = canvas(
-        move |_b: Bounds<Pixels>, _window: &mut Window, app_cx: &mut App| {
+        move |_b: Bounds<Pixels>, window: &mut Window, app_cx: &mut App| {
+            let vp = window.viewport_size();
+            let nw = f32::from(vp.width);
+            let nh = f32::from(vp.height);
+            if nw.is_finite() && nh.is_finite() && nw > 100.0 && nh > 100.0 {
+                let (pw, ph) = LAST_VP_SIZE.with(|s| s.get());
+                if (pw - nw).abs() > 4.0 || (ph - nh).abs() > 4.0 {
+                    LAST_VP_SIZE.with(|s| s.set((nw, nh)));
+                    window.on_next_frame(|w, _cx| w.refresh());
+                }
+            }
             if let Some(ref ent) = textarea_ent {
                 let ib = ent.read(app_cx).input_bounds();
                 if let Some(tb) = trigger_bounds_from_textarea_ib(ib) {
@@ -1800,11 +1907,11 @@ fn popover_box_from_parts(
         .into_any_element()
 }
 
-fn initial_panel_top_left(width: f32, tb: Option<Bounds<Pixels>>) -> (f32, f32) {
+fn initial_panel_top_left(width: f32, panel_h: f32, tb: Option<Bounds<Pixels>>) -> (f32, f32) {
     if let Some(tb) = tb {
         let x = f32::from(tb.origin.x);
         let bottom = f32::from(tb.origin.y) - ANCHOR_GAP;
-        let top = bottom - MAX_H;
+        let top = bottom - panel_h;
         return (x, top);
     }
     let _ = width;

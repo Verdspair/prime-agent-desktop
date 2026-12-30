@@ -9,6 +9,64 @@ fn conv_scroll_handle_for(leaf_id: &str) -> ScrollHandle {
     pls::scroll_handle_for(leaf_id)
 }
 
+thread_local! {
+    /// Active focused pane `(leaf_id, focus_agent_idx_snapshot)` so at most one pane
+    /// (conversation or tool pane) shows the active focus border at a time.
+    static FOCUSED_LEAF_STATE: std::cell::RefCell<Option<(String, usize)>> =
+        const { std::cell::RefCell::new(None) };
+    /// Per-leaf scroll-to-bottom pill state `(downward_wheel_dismissed, last_off_y)`.
+    static SCROLL_PILL_STATE: std::cell::RefCell<std::collections::HashMap<String, (bool, f32)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn set_focused_leaf_state(leaf_id: &str, focus_agent_idx: usize) -> bool {
+    FOCUSED_LEAF_STATE.with(|f| {
+        let mut guard = f.borrow_mut();
+        let changed = guard.as_ref().map(|(id, idx)| id != leaf_id || *idx != focus_agent_idx).unwrap_or(true);
+        *guard = Some((leaf_id.to_string(), focus_agent_idx));
+        changed
+    })
+}
+
+fn resolve_focused_leaf_id(app: &PrimeAgentApp) -> Option<String> {
+    let tree = &app.bundle.trees[app.preset_idx];
+    let live_ids = crate::tile_ops::all_leaf_ids(tree);
+    if let Some(ref open_id) = app.open_dropdown {
+        if live_ids.iter().any(|id| id == open_id) {
+            return Some(open_id.clone());
+        }
+    }
+    if let Some((fid, saved_agent_idx)) = FOCUSED_LEAF_STATE.with(|f| f.borrow().clone()) {
+        if saved_agent_idx == app.focus_agent_idx && live_ids.iter().any(|id| id == &fid) {
+            return Some(fid);
+        }
+    }
+    let mut convs: Vec<(String, usize)> = Vec::new();
+    collect_conversation_leaves(tree, &mut convs);
+    if let Some((id, _)) = convs.iter().find(|(id, idx)| app.bound_agent(id, *idx) == app.focus_agent_idx) {
+        return Some(id.clone());
+    }
+    first_conversation_leaf_of(tree).or_else(|| live_ids.into_iter().next())
+}
+
+fn get_scroll_pill_state(leaf_id: &str) -> (bool, f32) {
+    SCROLL_PILL_STATE.with(|m| m.borrow().get(leaf_id).copied().unwrap_or((false, 0.0)))
+}
+
+fn set_scroll_pill_state(leaf_id: &str, dismissed: bool, last_off_y: f32) {
+    SCROLL_PILL_STATE.with(|m| {
+        m.borrow_mut().insert(leaf_id.to_string(), (dismissed, last_off_y));
+    });
+}
+
+fn set_downward_dismissed(leaf_id: &str, dismissed: bool) {
+    SCROLL_PILL_STATE.with(|m| {
+        let mut map = m.borrow_mut();
+        let entry = map.entry(leaf_id.to_string()).or_insert((false, 0.0));
+        entry.0 = dismissed;
+    });
+}
+
 /// Compute whether the viewport is currently at (or very near) the bottom of the content.
 
 #[allow(dead_code)]
@@ -83,13 +141,10 @@ pub(crate) fn render_leaf(app: &PrimeAgentApp, id: &str, pane_type: &PaneType, d
     let effective_agent_idx = bound_session
         .and_then(|target| app.sessions.iter().position(|s| std::ptr::eq(s, target)))
         .unwrap_or(agent_idx);
-    // A conversation leaf is the active input target when its session is focused or it owns the main-focus leaf slot.
+    // Exactly one pane (conversation OR tool pane) receives the active focus highlight at a time.
     let main_conv_leaf = first_conversation_leaf_of(&app.bundle.trees[app.preset_idx]);
-    let is_focused = is_conv && bound_session.is_some() && (
-        app.focus_agent_idx == effective_agent_idx
-            || app.open_dropdown.as_deref() == Some(id)
-            || main_conv_leaf.as_deref() == Some(id)
-    );
+    let active_focused_leaf = resolve_focused_leaf_id(app);
+    let is_focused = active_focused_leaf.as_deref() == Some(id);
 
     let props = PaneFrameProps {
         leaf_id: id.to_string(),
@@ -103,12 +158,28 @@ pub(crate) fn render_leaf(app: &PrimeAgentApp, id: &str, pane_type: &PaneType, d
     };
     let sel_id = id.to_string();
     let radius = pane_frame::pane_radius_px();
+    let focus_leaf_id = id.to_string();
+    let focus_is_conv = is_conv;
+    let focus_eff_idx = effective_agent_idx;
 
     let mut pane = div().id(SharedString::from(format!("leaf-{}", id)))
         .h_full().min_w_0().min_h_0().overflow_hidden()
         .bg(p.pane_bg()).rounded(px(radius)).border_1()
         .border_color(pane_frame::pane_border_color(&p, is_focused))
         .debug_selector(move || sel_id.clone())
+        .capture_any_mouse_down(cx.listener(move |this, _ev: &gpui_kit::MouseDownEvent, _w, cx| {
+            let mut changed = false;
+            if focus_is_conv && focus_eff_idx < this.sessions.len() && this.focus_agent_idx != focus_eff_idx {
+                this.focus_agent_idx = focus_eff_idx;
+                changed = true;
+            }
+            if set_focused_leaf_state(&focus_leaf_id, this.focus_agent_idx) {
+                changed = true;
+            }
+            if changed {
+                cx.notify();
+            }
+        }))
         .flex().flex_col()
         .child(pane_frame::render_pane_header(app, &props, cx));
 
@@ -118,10 +189,15 @@ pub(crate) fn render_leaf(app: &PrimeAgentApp, id: &str, pane_type: &PaneType, d
                 render_conversation_blocks(app, id, effective_agent_idx, cx).into_any_element()
             }
             _ => {
-                if let Some(notice) = crate::components::sidebar::optimistic_saved_open_notice() {
-                    crate::components::session_loading_view::render_session_loading_view(
-                        &notice.name, notice.error.as_deref(), notice.started_at.elapsed().as_secs(), &p,
-                    )
+                let show_optimistic_loading = is_focused || main_conv_leaf.as_deref() == Some(id);
+                if show_optimistic_loading {
+                    if let Some(notice) = crate::components::sidebar::optimistic_saved_open_notice() {
+                        crate::components::session_loading_view::render_session_loading_view(
+                            &notice.name, notice.error.as_deref(), notice.started_at.elapsed().as_secs(), &p,
+                        )
+                    } else {
+                        render_conversation_empty_state(app).into_any_element()
+                    }
                 } else {
                     render_conversation_empty_state(app).into_any_element()
                 }
@@ -204,6 +280,8 @@ fn render_conversation_empty_state(app: &PrimeAgentApp) -> impl IntoElement {
         )
         .child(
             div()
+                .max_w(px(360.))
+                .text_center()
                 .text_size(px(11.5))
                 .text_color(p.c(&p.text_muted))
                 .child(subtitle),
@@ -369,6 +447,7 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
         pls::set_scroll_follow_bottom(leaf_id, true);
         pls::set_scroll_up_intent(leaf_id, false);
         pls::set_scroll_jump_requested(leaf_id, false);
+        set_downward_dismissed(leaf_id, false);
     }
 
     // If Ctrl+F selected a match that is far outside our current pixel position, center the
@@ -384,6 +463,7 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
             pls::set_scroll_follow_bottom(leaf_id, false);
             pls::set_scroll_up_intent(leaf_id, false);
             pls::set_scroll_jump_requested(leaf_id, false);
+            set_downward_dismissed(leaf_id, false);
         }
     }
 
@@ -692,13 +772,25 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
     let off_y = f32::from(handle.offset().y);
     let live_max_y = f32::from(handle.max_offset().y);
     let est_max_y = (model_total_h - viewport_h).max(0.0);
-    let max_y_after = live_max_y.max(est_max_y);
-    let near_bottom_after = max_y_after <= 1.0 || (off_y + max_y_after).abs() <= 32.0;
+    let effective_max_y = if live_max_y > 1.0 { live_max_y } else { est_max_y };
+    let distance_from_bottom = (effective_max_y + off_y).max(0.0);
+    let near_bottom_after = effective_max_y <= 1.0 || distance_from_bottom <= 32.0;
+    let (mut downward_dismissed, prev_off_y) = get_scroll_pill_state(leaf_id);
+    // Detect scrollbar-thumb drag upward (moves offset away from bottom without wheel events).
+    if live_max_y > 48.0 && distance_from_bottom > 48.0 && off_y > prev_off_y + 4.0 {
+        pls::set_scroll_follow_bottom(leaf_id, false);
+        downward_dismissed = false;
+    }
     if near_bottom_after && !pls::scroll_up_intent(leaf_id) {
         pls::set_scroll_follow_bottom(leaf_id, true);
+        downward_dismissed = false;
     }
-    let up_intent = pls::scroll_up_intent(leaf_id);
-    let show_jump_btn = max_y_after > 32.0 && !near_bottom_after && up_intent;
+    set_scroll_pill_state(leaf_id, downward_dismissed, off_y);
+    let show_jump_btn = effective_max_y > 48.0
+        && distance_from_bottom > 48.0
+        && !pls::scroll_follow_bottom(leaf_id)
+        && !downward_dismissed;
+    let is_streaming_session = matches!(s.status, AgentStatus::Running);
 
     // Prepaint callback on `col`: measures every rendered block wrapper's exact height into
     // HeightModel and (when Ctrl+F is open) centers + outlines the selected block.
@@ -768,6 +860,7 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
                             pls::set_scroll_follow_bottom(&search_leaf, false);
                             pls::set_scroll_up_intent(&search_leaf, false);
                             pls::set_scroll_jump_requested(&search_leaf, false);
+                            set_downward_dismissed(&search_leaf, false);
                             window.on_next_frame(|w, _cx| w.refresh());
                         }
 
@@ -834,14 +927,25 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
         .overflow_y_scroll()
         .track_scroll(&handle)
         .on_scroll(move |ev: &gpui_kit::ScrollEvent, window, cx| {
-            let dy = ev.delta.pixel_delta(window.line_height()).y;
+            let dy = f32::from(ev.delta.pixel_delta(window.line_height()).y);
             if !pls::is_divider_resize_active(&lid_scroll) {
-                if f32::from(dy) > 0.5 {
+                if dy > 0.5 {
                     pls::set_scroll_follow_bottom(&lid_scroll, false);
                     pls::set_scroll_jump_requested(&lid_scroll, false);
                     pls::set_scroll_up_intent(&lid_scroll, true);
-                } else if f32::from(dy) < -0.5 {
-                    pls::set_scroll_up_intent(&lid_scroll, false);
+                    set_downward_dismissed(&lid_scroll, false);
+                } else if dy < -0.5 {
+                    let h = conv_scroll_handle_for(&lid_scroll);
+                    let my = f32::from(h.max_offset().y).max(0.0);
+                    let oy = f32::from(h.offset().y);
+                    let near_bot = my <= 1.0 || (my + oy).max(0.0) <= 48.0;
+                    if dy <= -120.0 {
+                        pls::set_scroll_up_intent(&lid_scroll, false);
+                        set_downward_dismissed(&lid_scroll, true);
+                    } else if near_bot {
+                        pls::set_scroll_up_intent(&lid_scroll, false);
+                        set_downward_dismissed(&lid_scroll, false);
+                    }
                 }
             }
             // Stop wheel propagation to enclosing panels/modals AFTER our own scroll intent handling.
@@ -904,11 +1008,21 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
                         h.scroll_to_bottom();
                         pls::set_scroll_follow_bottom(&lid_c, true);
                         pls::set_scroll_up_intent(&lid_c, false);
+                        set_downward_dismissed(&lid_c, false);
                         cx.notify();
                         cx.stop_propagation();
                     }))
+                    .when(is_streaming_session, |b| {
+                        b.child(div().w(px(6.)).h(px(6.)).rounded_full().bg(p.c(&p.accent)).flex_shrink_0())
+                    })
                     .child(icon("chevron-down", 12., p.c(&p.accent)))
-                    .child(div().text_size(px(11.)).line_height(px(14.)).text_color(p.c(&p.accent)).child("Bottom"))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(14.))
+                            .text_color(p.c(&p.accent))
+                            .child(if is_streaming_session { "New output" } else { "Bottom" }),
+                    )
             )
         })
         .into_any_element()
@@ -1368,17 +1482,31 @@ pub fn collect_conversation_leaves(node: &TileNode, out: &mut Vec<(String, usize
 /// Render the fixed 24px connection status row pinned to the bottom of the sidebar column.
 pub fn render_bridge_status_bar(app: &PrimeAgentApp, cx: &mut Context<PrimeAgentApp>) -> impl IntoElement {
     let p = app.theme();
-    let (label, dot_color) = if app.bridge_connected {
-        ("connected", 0x34d399)
+    let (label, dot_color, status_tip) = if app.bridge_connected {
+        ("connected", p.c(&p.success), "Daemon bridge connected".to_string())
     } else {
         let lbl = app.bridge_state_label.to_lowercase();
-        if lbl.contains("connecting") || lbl.contains("daemon start") {
-            ("connecting", 0xfbbf24)
+        if lbl.contains("error") || lbl.contains("fail") || lbl.contains("disconnect") {
+            (
+                "disconnected",
+                p.c(&p.error),
+                format!("Daemon bridge status: {}", app.bridge_state_label),
+            )
+        } else if lbl.contains("connecting") || lbl.contains("daemon start") {
+            (
+                "connecting",
+                p.c(&p.warning),
+                format!("Daemon bridge status: {}", app.bridge_state_label),
+            )
         } else {
-            ("pending", 0x94a3b8)
+            (
+                "pending",
+                p.c(&p.idle),
+                format!("Daemon bridge status: {}", app.bridge_state_label),
+            )
         }
     };
-let settings_hover_bg = p.c(&p.bg_hover);
+    let settings_hover_bg = p.c(&p.bg_hover);
     div()
         .id("bridge-status-bar")
         .w_full()
@@ -1389,15 +1517,24 @@ let settings_hover_bg = p.c(&p.bg_hover);
         .items_center()
         .gap_2()
         .flex_shrink_0()
-        .bg(p.c(&p.bg_sidebar))
+        .bg(p.sidebar_bg())
         .border_t_1()
         .border_color(p.c(&p.border_subtle))
-        .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(gpui_kit::rgb(dot_color)).flex_shrink_0())
         .child(
             div()
-                .text_size(px(10.))
-                .text_color(p.c(&p.text_muted))
-                .child(label)
+                .id("bridge-status-indicator")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(status_tip.clone()).build(w, cx))
+                .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(dot_color).flex_shrink_0())
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(p.c(&p.text_muted))
+                        .child(label),
+                ),
         )
         .child(div().flex_1())
         .child(
@@ -1468,6 +1605,17 @@ impl PrimeAgentApp {
             }
         }
         pls::retain_live_leaves(&live);
+        FOCUSED_LEAF_STATE.with(|f| {
+            let mut g = f.borrow_mut();
+            if let Some((ref id, _)) = *g {
+                if !live.contains(id) {
+                    *g = None;
+                }
+            }
+        });
+        SCROLL_PILL_STATE.with(|m| {
+            m.borrow_mut().retain(|k, _| live.contains(k));
+        });
     }
 
     pub fn close_focus_pane_real(&mut self, cx: &mut Context<Self>) {

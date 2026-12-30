@@ -282,7 +282,7 @@ const guiHostCmd = [
 	'set "PRIME_AGENT_KERNEL_VENV=%USERPROFILE%\\.local\\share\\prime-agent-desktop\\kernel-venv"',
 
 	'if defined PA_KERNEL_PYTHON set "PRIME_AGENT_KERNEL_PYTHON=%PA_KERNEL_PYTHON%"',
-	'if not defined PRIME_AGENT_KERNEL_PYTHON set "PRIME_AGENT_KERNEL_PYTHON=%PRIME_AGENT_KERNEL_VENV%\\Scripts\\python.exe"',
+	'if not defined PRIME_AGENT_KERNEL_PYTHON if exist "%PRIME_AGENT_KERNEL_VENV%\\Scripts\\python.exe" set "PRIME_AGENT_KERNEL_PYTHON=%PRIME_AGENT_KERNEL_VENV%\\Scripts\\python.exe"',
 
 	'node "%~dp0prime-agent-gui-host.mjs"',
 
@@ -340,10 +340,10 @@ const vbsLines = [
 	"sh.Environment(\"PROCESS\").Item(\"PRIME_AGENT_SESSION_DIR\") = agentHome & \"\\sessions\"",
 	"sh.Environment(\"PROCESS\").Item(\"PA_DESKTOP_MODE\") = \"1\"",
 	"sh.Environment(\"PROCESS\").Item(\"PRIME_AGENT_KERNEL_VENV\") = kvVenv",
-	"sh.Environment(\"PROCESS\").Item(\"PRIME_AGENT_KERNEL_PYTHON\") = kvPy",
+	"if fso.FileExists(kvPy) then",
+	"\tsh.Environment(\"PROCESS\").Item(\"PRIME_AGENT_KERNEL_PYTHON\") = kvPy",
+	"end if",
 	"sh.Environment(\"PROCESS\").Item(\"PYTHONUTF8\") = \"1\"",
-	"sh.Run \"cmd /c node \" & Chr(34) & appDir & \"\\prime-agent-gui-host.mjs\" & Chr(34), 0, False",
-	"WScript.Sleep 1500",
 	"sh.Run Chr(34) & appDir & \"\\prime-agent-desktop.exe\" & Chr(34), 1, False",
 	"",
 ].join("\r\n");

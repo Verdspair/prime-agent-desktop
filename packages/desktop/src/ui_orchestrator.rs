@@ -82,6 +82,7 @@ thread_local! {
     static HEARTBEAT_LAST_REFRESH: Cell<Option<Instant>> = const { Cell::new(None) };
     static HEARTBEAT_WAS_OPEN: Cell<bool> = const { Cell::new(false) };
     static PALETTE_INPUT: RefCell<Option<Entity<InputState>>> = const { RefCell::new(None) };
+    static PALETTE_INPUT_WINDOW_ID: Cell<Option<u64>> = const { Cell::new(None) };
     static PALETTE_WAS_OPEN: Cell<bool> = const { Cell::new(false) };
     static PALETTE_PENDING_FOCUS: Cell<bool> = const { Cell::new(false) };
     static LAST_ESC_MS: Cell<u64> = const { Cell::new(0) };
@@ -586,6 +587,7 @@ fn handle_context_card_actions(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAg
                 open_session_tree_real(app, false);
             }
             ContextCardAction::ExportHtml => {
+                context_card::set_context_card_open(false);
                 export_session_html(app, cx);
             }
         }
@@ -772,7 +774,11 @@ async fn resolve_folder_prompt_result<E: std::fmt::Display, C>(
                 eprintln!(
                     "[ui_orchestrator] native folder dialog failed ({err}); fallback picker returned none"
                 );
-                Err("Native folder picker unavailable. Type a folder path directly, or install xdg-desktop-portal / zenity / kdialog.".to_string())
+                #[cfg(target_os = "macos")]
+                let msg = "Native folder picker was cancelled or unavailable. Type a folder path directly.".to_string();
+                #[cfg(not(target_os = "macos"))]
+                let msg = "Native folder picker unavailable. Type a folder path directly, or install xdg-desktop-portal / zenity / kdialog.".to_string();
+                Err(msg)
             }
             #[cfg(target_os = "windows")]
             {
@@ -1526,6 +1532,9 @@ pub fn tick_ui_orchestrator(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgent
     let cc_open = context_card::context_card_is_open();
     let cc_was = CONTEXT_CARD_WAS_OPEN.with(|c| c.replace(cc_open));
     if cc_open {
+        if !cc_was && session_tree_view::session_tree_view_is_open() {
+            session_tree_view::set_session_tree_view_open(false);
+        }
         request_context_card_stats(app, !cc_was);
     }
 }
@@ -1541,10 +1550,12 @@ fn ensure_palette_input_entity(cx: &mut Context<PrimeAgentApp>) {
             let _ = h.update(app_inner, |_v, window, inner_app| {
                 let existing = PALETTE_INPUT.with(|s| s.borrow().clone());
                 if existing.is_none() {
+                    let win_id = window.window_handle().window_id().as_u64();
                     let ent = inner_app.new(|c| {
                         InputState::new(window, c).placeholder("Search commands, sessions, models...")
                     });
                     PALETTE_INPUT.with(|s| *s.borrow_mut() = Some(ent));
+                    PALETTE_INPUT_WINDOW_ID.with(|w| w.set(Some(win_id)));
                 }
             });
         }
@@ -1608,14 +1619,63 @@ fn build_context_card_data(app: &PrimeAgentApp) -> ContextCardData {
 // Public entry point 2: modal overlays
 // ---------------------------------------------------------------------------
 
-fn any_overlay_open(app: &PrimeAgentApp) -> bool {
+pub fn any_overlay_open(app: &PrimeAgentApp) -> bool {
     app.settings_open
         || app.open_dropdown.is_some()
         || app.heartbeat_panel_open
         || command_palette::command_palette_is_open()
         || workspace_picker::is_workspace_picker_open()
         || session_tree_view::session_tree_view_is_open()
+        || session_tree_view::session_fork_view_is_open()
         || context_card::context_card_is_open()
+        || crate::components::rename_modal::rename_modal_is_open()
+        || crate::components::session_manager_modal::is_session_manager_open()
+        || crate::components::background_tasks_panel::is_background_tasks_panel_open()
+        || crate::components::image_view::OPEN_IMAGE_MODAL.with(|m| m.borrow().is_some())
+        || crate::components::verbosity_pill::is_verbosity_menu_open()
+}
+
+/// Check whether any modal overlay (or active chat search) is open using an already-borrowed
+/// `PrimeAgentApp`. Safe to call inside `cx.listener` / `render` without double-leasing `MAIN_APP`.
+pub fn any_modal_overlay_open_for_app(app: &PrimeAgentApp) -> bool {
+    app.settings_open
+        || app.heartbeat_panel_open
+        || command_palette::command_palette_is_open()
+        || workspace_picker::is_workspace_picker_open()
+        || crate::components::rename_modal::rename_modal_is_open()
+        || crate::components::session_manager_modal::is_session_manager_open()
+        || crate::components::background_tasks_panel::is_background_tasks_panel_open()
+        || session_tree_view::session_tree_view_is_open()
+        || session_tree_view::session_fork_view_is_open()
+        || crate::components::image_view::OPEN_IMAGE_MODAL.with(|m| m.borrow().is_some())
+        || crate::components::chat_search::active_chat_search_leaf().is_some()
+}
+
+/// Check whether any modal overlay (or active chat search) is currently open from an `&App`
+/// context (e.g. keystroke interceptors or deferred callbacks).
+pub fn any_modal_overlay_open(cx: &gpui_kit::App) -> bool {
+    if command_palette::command_palette_is_open()
+        || workspace_picker::is_workspace_picker_open()
+        || crate::components::rename_modal::rename_modal_is_open()
+        || crate::components::session_manager_modal::is_session_manager_open()
+        || crate::components::background_tasks_panel::is_background_tasks_panel_open()
+        || session_tree_view::session_tree_view_is_open()
+        || session_tree_view::session_fork_view_is_open()
+        || crate::components::image_view::OPEN_IMAGE_MODAL.with(|m| m.borrow().is_some())
+        || crate::components::chat_search::active_chat_search_leaf().is_some()
+    {
+        return true;
+    }
+    crate::MAIN_APP.with(|m| {
+        m.borrow()
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .map(|e| {
+                let app = e.read(cx);
+                app.settings_open || app.heartbeat_panel_open
+            })
+            .unwrap_or(false)
+    })
 }
 
 fn overlay_scrim(color: gpui_kit::Hsla, alpha: f32) -> gpui_kit::Hsla {
@@ -1733,7 +1793,7 @@ pub fn render_ui_orchestrator_overlays(
 
         out.push(
             gpui_kit::deferred(overlay_root)
-                .with_priority(30)
+                .with_priority(95)
                 .into_any_element(),
         );
     }
@@ -1746,6 +1806,8 @@ pub fn render_ui_orchestrator_overlays(
         let modal = div()
             .id("orch-heartbeat-modal")
             .w(px(540.))
+            .max_w(gpui_kit::relative(0.92))
+            .max_h(gpui_kit::relative(0.86))
             .flex()
             .flex_col()
             .bg(p.c(&p.bg_card))
@@ -1753,40 +1815,50 @@ pub fn render_ui_orchestrator_overlays(
             .border_1()
             .border_color(p.c(&p.border_strong))
             .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+            .on_click(|_ev, _w, cx: &mut App| cx.stop_propagation())
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
                 if ev.keystroke.key.as_str() == "escape" {
                     this.heartbeat_panel_open = false;
                     cx.stop_propagation();
                     cx.notify();
+                    crate::components::composer::request_composer_focus(cx);
                 }
             }))
             .child(card);
 
         out.push(
-            div()
-                .id("orch-heartbeat-scrim")
-                .absolute()
-                .left(px(0.))
-                .top(px(0.))
-                .size_full()
-                .bg(scrim)
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(cx.listener(|this, _ev, _w, cx| {
-                    this.heartbeat_panel_open = false;
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
-                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
-                    if ev.keystroke.key.as_str() == "escape" {
+            gpui_kit::deferred(
+                div()
+                    .id("orch-heartbeat-scrim")
+                    .occlude()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .size_full()
+                    .bg(scrim)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_scroll(|_ev, _w, cx: &mut App| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _ev, _w, cx| {
                         this.heartbeat_panel_open = false;
                         cx.stop_propagation();
                         cx.notify();
-                    }
-                }))
-                .child(modal)
-                .into_any_element(),
+                        crate::components::composer::request_composer_focus(cx);
+                    }))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
+                        if ev.keystroke.key.as_str() == "escape" {
+                            this.heartbeat_panel_open = false;
+                            cx.stop_propagation();
+                            cx.notify();
+                            crate::components::composer::request_composer_focus(cx);
+                        }
+                    }))
+                    .child(modal),
+            )
+            .with_priority(105)
+            .into_any_element(),
         );
     }
 
@@ -1843,12 +1915,12 @@ pub fn handle_tui_keybindings(
 ) -> bool {
     let ks = &ev.keystroke;
     let key = ks.key.as_str();
-    let ctrl = ks.modifiers.control || ks.modifiers.platform;
+    let ctrl = ks.modifiers.secondary(cx);
     let shift = ks.modifiers.shift;
     let alt = ks.modifiers.alt;
 
     // Esc handling for our overlays runs first and stops propagation before app.rs fallback.
-    if key == "escape" && !ctrl && !shift && !alt {
+    if key == "escape" && !ks.modifiers.control && !ks.modifiers.platform && !shift && !alt {
         if app.escape_pane_dock(cx) {
             cx.stop_propagation();
             cx.notify();
@@ -1957,48 +2029,84 @@ pub fn handle_tui_keybindings(
 /// Optional hook for `lib.rs` global key bindings (`actions!`) so shortcuts that
 /// `TextareaState` would otherwise swallow (Ctrl+O, Ctrl+R, Ctrl+L, Ctrl+Shift+P,
 /// Ctrl+Shift+W) still fire through GPUI's action dispatch.
-pub fn dispatch_named_ui_action(
+/// Dispatch a named global UI action, returning `true` if handled or `false` if declined
+/// (e.g. because another overlay is open, so the caller can `cx.propagate()` to local handlers
+/// such as Session Tree's `Cmd/Ctrl+L`).
+pub fn try_dispatch_named_ui_action(
     app: &mut PrimeAgentApp,
     action_name: &str,
     cx: &mut Context<PrimeAgentApp>,
-) {
+) -> bool {
     match action_name {
         "verbosity" => {
             if !any_overlay_open(app) {
                 app.verbosity = app.verbosity.next();
             } else {
-                return;
+                return false;
             }
         }
         "heartbeat" => {
-            app.heartbeat_panel_open = !app.heartbeat_panel_open;
             if app.heartbeat_panel_open {
+                app.heartbeat_panel_open = false;
+                crate::components::composer::request_composer_focus(cx);
+            } else if !any_overlay_open(app) {
+                app.heartbeat_panel_open = true;
                 start_heartbeat_refresh(app, true);
+            } else {
+                return false;
             }
         }
         "model_dropdown" => {
             if !any_overlay_open(app) {
                 open_model_dropdown_real(app, cx);
             } else {
-                return;
+                return false;
             }
         }
         "palette" => {
             command_palette::toggle_command_palette(cx);
             if command_palette::command_palette_is_open() {
                 clear_palette_input_via_window(cx);
+            } else {
+                crate::components::composer::request_composer_focus(cx);
             }
         }
         "close_pane" => {
-            app.close_focus_pane_real(cx);
+            if !any_overlay_open(app) {
+                app.close_focus_pane_real(cx);
+            } else {
+                return false;
+            }
         }
-        _ => return,
+        _ => return false,
     }
     cx.notify();
+    true
+}
+
+pub fn dispatch_named_ui_action(
+    app: &mut PrimeAgentApp,
+    action_name: &str,
+    cx: &mut Context<PrimeAgentApp>,
+) {
+    let _ = try_dispatch_named_ui_action(app, action_name, cx);
+}
+
+/// Clear window-bound input entity caches when the last window closes (macOS reopen safety).
+pub fn clear_window_input_caches() {
+    PALETTE_INPUT.with(|s| *s.borrow_mut() = None);
+    PALETTE_INPUT_WINDOW_ID.with(|w| w.set(None));
+    PALETTE_WAS_OPEN.with(|f| f.set(false));
+    PALETTE_PENDING_FOCUS.with(|f| f.set(false));
 }
 
 pub fn ensure_palette_input_in_window(window: &mut Window, cx: &mut Context<PrimeAgentApp>) {
-    if PALETTE_INPUT.with(|s| s.borrow().is_some()) { return; }
+    let win_id = window.window_handle().window_id().as_u64();
+    let matches_window = PALETTE_INPUT_WINDOW_ID.with(|w| w.get() == Some(win_id));
+    if matches_window && PALETTE_INPUT.with(|s| s.borrow().is_some()) {
+        return;
+    }
     let ent = cx.new(|cx| InputState::new(window, cx).placeholder("Search commands, sessions, models..."));
     PALETTE_INPUT.with(|s| *s.borrow_mut() = Some(ent));
+    PALETTE_INPUT_WINDOW_ID.with(|w| w.set(Some(win_id)));
 }

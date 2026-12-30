@@ -28,8 +28,6 @@ use gpui_kit::{
 
 };
 
-use gpui_kit::component::input::Copy as InputCopyAction;
-
 use gpui_kit::component::tooltip::Tooltip;
 
 use gpui_kit::prelude::*;
@@ -320,70 +318,43 @@ pub fn ensure_chat_interaction_hooks(cx: &mut App) {
 
 
 
-    // Intercept Ctrl+C directly before Input/Textarea keymap converts it to an action.
-
+    // Intercept secondary+C and Escape only when no modal overlay is open and focus is not in a text input.
     cx.intercept_keystrokes(move |ev, window, cx| {
-
+        if crate::ui_orchestrator::any_modal_overlay_open(cx) {
+            return;
+        }
         let ks = &ev.keystroke;
-
         let key = ks.key.as_str();
-
-        if (ks.modifiers.control || ks.modifiers.platform) && !ks.modifiers.alt && key == "c" {
-
-            if let Some(text) = active_selection_text() {
-
-                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
-
-                cx.stop_propagation();
-
-                window.refresh();
-
-                return;
-
+        let in_text_input = window.context_stack().iter().any(|kc| {
+            kc.contains("Input") || kc.contains("TextInput") || kc.contains("NumberInput")
+        });
+        if ks.modifiers.secondary(cx) && !ks.modifiers.shift && !ks.modifiers.alt && key == "c" {
+            if !in_text_input {
+                if let Some(text) = active_selection_text() {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                    cx.stop_propagation();
+                    window.refresh();
+                    return;
+                }
             }
-
         }
-
         if key == "escape" {
-
             let had_menu = CHAT_MENU.with(|m| m.borrow_mut().take().is_some());
-
-            let had_sel = ACTIVE_SELECTION.with(|s| s.borrow().is_some());
-
+            let had_sel = if !in_text_input {
+                ACTIVE_SELECTION.with(|s| s.borrow().is_some())
+            } else {
+                false
+            };
             if had_sel {
-
                 clear_selection();
-
             }
-
             if had_menu || had_sel {
-
                 window.refresh();
-
                 cx.stop_propagation();
-
             }
-
         }
-
     })
-
     .detach();
-
-
-
-    cx.on_action(move |_: &InputCopyAction, cx: &mut App| {
-
-        if let Some(t) = active_selection_text() {
-
-            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t));
-
-            cx.stop_propagation();
-
-        }
-
-    });
-
 }
 
 
@@ -849,6 +820,38 @@ fn hit_test_group(group_key: &str, pos: Point<Pixels>, preferred_seg: Option<&st
 }
 
 
+
+fn word_bounds_at(text: &str, byte_idx: usize) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let idx = snap_char_boundary(text, byte_idx.min(text.len()));
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let pos = match chars.binary_search_by_key(&idx, |&(b, _)| b) {
+        Ok(p) => p.min(chars.len() - 1),
+        Err(p) => p.saturating_sub(1),
+    };
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let target = chars[pos].1;
+    let classify = |c: char| -> u8 {
+        if c.is_whitespace() { 0 } else if is_word(c) { 1 } else { 2 }
+    };
+    let kind = classify(target);
+    let mut start_i = pos;
+    while start_i > 0 && classify(chars[start_i - 1].1) == kind {
+        start_i -= 1;
+    }
+    let mut end_i = pos + 1;
+    while end_i < chars.len() && classify(chars[end_i].1) == kind {
+        end_i += 1;
+    }
+    let start_b = chars[start_i].0;
+    let end_b = if end_i < chars.len() { chars[end_i].0 } else { text.len() };
+    (start_b, end_b)
+}
 
 fn apply_drag_selection(drag: &mut ActiveDrag, focus_seg: &SegmentEntry, focus_byte: usize) {
 
@@ -1431,63 +1434,72 @@ window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx: &mut App|
                 match event.button {
 
                     MouseButton::Left => {
-
                         if !vb.is_empty() && !vb.contains(&event.position) {
-
                             return;
-
                         }
-
+                        // Unfocus any text input (e.g. composer) so subsequent Cmd/Ctrl+C targets chat selection.
+                        window.blur(cx);
                         let idx = index_at(&layout, &text, event.position);
-
                         CHAT_MENU.with(|m| *m.borrow_mut() = None);
-
+                        if event.click_count >= 2 && !text.is_empty() {
+                            let (sel_start, sel_end) = if event.click_count == 2 {
+                                word_bounds_at(&text, idx)
+                            } else {
+                                (0, text.len())
+                            };
+                            ACTIVE_DRAG.with(|d| *d.borrow_mut() = None);
+                            if sel_end > sel_start {
+                                let selected_slice = text[sel_start..sel_end].to_string();
+                                SEL_ENDPOINTS.with(|ep| {
+                                    *ep.borrow_mut() = Some(SelEndpoints {
+                                        group_key: group_key.clone(),
+                                        start_seg: seg_id_down.clone(),
+                                        start_ord: seg_ord_down,
+                                        start_byte: sel_start,
+                                        end_seg: seg_id_down.clone(),
+                                        end_ord: seg_ord_down,
+                                        end_byte: sel_end,
+                                    });
+                                });
+                                ACTIVE_SELECTION.with(|s| {
+                                    *s.borrow_mut() = Some(TextSelection {
+                                        leaf_id: leaf_id.clone(),
+                                        block_key: block_key.clone(),
+                                        start_byte: sel_start,
+                                        end_byte: sel_end,
+                                        selected_text: selected_slice,
+                                    });
+                                });
+                            } else {
+                                clear_selection();
+                            }
+                            window.refresh();
+                            cx.stop_propagation();
+                            return;
+                        }
                         clear_selection();
-
                         ACTIVE_DRAG.with(|d| {
-
                             *d.borrow_mut() = Some(ActiveDrag {
-
                                 group_key: group_key.clone(),
-
                                 start_x: f32::from(event.position.x),
-
                                 start_y: f32::from(event.position.y),
-
                                 leaf_id: leaf_id.clone(),
-
                                 block_key: block_key.clone(),
-
                                 anchor_seg: seg_id_down.clone(),
-
                                 anchor_ord: seg_ord_down,
-
                                 anchor_byte: idx,
-
                                 focus_seg: seg_id_down.clone(),
-
                                 focus_ord: seg_ord_down,
-
                                 focus_byte: idx,
-
                                 moved: false,
-
                                 agent_idx,
-
                                 peer_agent_idx,
-
                             });
-
                         });
-
                         window.capture_pointer(hitbox.id);
-
                         window.refresh();
-
                         cx.stop_propagation();
-
                     }
-
                     MouseButton::Right => {
 
                         if right_menu_passthrough {
@@ -1618,56 +1630,31 @@ window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx: &mut App|
 
 
 
-        // Mouse release anywhere finishes the drag and auto-copies non-empty selection.
-
+        // Mouse release anywhere finishes the drag without overwriting the system clipboard.
+        // Users copy explicitly via Cmd/Ctrl+C or the context menu Copy action.
         {
-
             let group_key = self.group_key.clone();
-
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx: &mut App| {
-
-                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
-
-                    return;
-
-                }
-
-                let ended = ACTIVE_DRAG.with(|d| {
-
-                    let mut b = d.borrow_mut();
-
-                    if b.as_ref().map(|a| a.group_key == group_key).unwrap_or(false) {
-
-                        b.take()
-
-                    } else {
-
-                        None
-
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx: &mut App| {
+                    if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                        return;
                     }
-
-                });
-
-                if let Some(drag) = ended {
-
-                    window.release_pointer();
-
-                    if !drag.moved || (drag.anchor_ord == drag.focus_ord && drag.anchor_byte == drag.focus_byte) {
-
-                        clear_selection();
-
-                    } else if let Some(t) = active_selection_text() {
-
-                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(t));
-
+                    let ended = ACTIVE_DRAG.with(|d| {
+                        let mut b = d.borrow_mut();
+                        if b.as_ref().map(|a| a.group_key == group_key).unwrap_or(false) {
+                            b.take()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(drag) = ended {
+                        window.release_pointer();
+                        if !drag.moved || (drag.anchor_ord == drag.focus_ord && drag.anchor_byte == drag.focus_byte) {
+                            clear_selection();
+                        }
+                        window.refresh();
+                        cx.stop_propagation();
                     }
-
-                    window.refresh();
-
-                    cx.stop_propagation();
-
-                }
 
             });
             }));
@@ -1885,80 +1872,78 @@ fn thin_action_btn(
 
 
 pub fn copy_block_button(
-
     block_key: &str,
-
     text_to_copy: &str,
-
     p: &ThemePalette,
-
     cx: &mut Context<PrimeAgentApp>,
-
 ) -> Stateful<gpui_kit::Div> {
-
     let recently_copied = COPIED_AT.with(|m| {
-
         m.borrow()
-
             .get(block_key)
-
-            .map(|t| t.elapsed() < Duration::from_millis(1200))
-
+            .map(|t| t.elapsed() < Duration::from_millis(1500))
             .unwrap_or(false)
-
     });
-
     let icon_name = if recently_copied { "check" } else { "copy" };
-
     let icon_color = if recently_copied {
-
         p.c(&p.success)
-
     } else {
-
         p.c(&p.text_muted).opacity(0.8)
-
     };
-
+    let hover_bg = p.c(&p.bg_hover);
     let tip = if recently_copied { "Copied" } else { "Copy text" };
-
     let copy_id = format!("copy-{}", block_key);
-
+    let dbg_id = copy_id.clone();
     let btn_key = block_key.to_string();
-
     let text_owned = text_to_copy.to_string();
-
-    thin_action_btn(copy_id, icon_name, icon_color, p.c(&p.bg_hover), tip, cx, move |_this, _w, cx| {
-
-        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text_owned.clone()));
-
-        COPIED_AT.with(|m| m.borrow_mut().insert(btn_key.clone(), Instant::now()));
-
-        let task_key = btn_key.clone();
-
-        cx.spawn(async move |_weak, async_cx| {
-
-            async_cx.background_executor().timer(Duration::from_millis(1250)).await;
-
-            async_cx.update(|app_cx: &mut App| {
-
-                COPIED_AT.with(|m| m.borrow_mut().remove(&task_key));
-
-                app_cx.refresh_windows();
-
-            });
-
+    let mut btn = div()
+        .debug_selector(move || format!("btn-{}", dbg_id))
+        .id(SharedString::from(copy_id))
+        .h(px(20.))
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(3.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+        .on_mouse_down(MouseButton::Left, cx.listener(move |_this, _ev, _window, cx| {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text_owned.clone()));
+            COPIED_AT.with(|m| m.borrow_mut().insert(btn_key.clone(), Instant::now()));
+            let task_key = btn_key.clone();
+            cx.spawn(async move |_weak, async_cx| {
+                async_cx.background_executor().timer(Duration::from_millis(1550)).await;
+                async_cx.update(|app_cx: &mut App| {
+                    COPIED_AT.with(|m| m.borrow_mut().remove(&task_key));
+                    app_cx.refresh_windows();
+                });
+            })
+            .detach();
+            cx.notify();
+            cx.stop_propagation();
+        }))
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
         })
-
-        .detach();
-
-        cx.notify();
-
-    })
-
+        .child(icon(icon_name, 11.5, icon_color));
+    if recently_copied {
+        btn = btn
+            .px(px(6.))
+            .bg(p.c(&p.success).alpha(0.12))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(icon_color)
+                    .child("Copied"),
+            );
+    } else {
+        btn = btn.w(px(22.));
+    }
+    btn
 }
-
-
 
 pub fn reply_block_button(
 
@@ -2175,27 +2160,16 @@ pub fn render_chat_context_menu(
     let menu_sel_id = menu.block_key.clone();
 
     let mut panel = div()
-
         .debug_selector(move || format!("chat-context-menu-{}", menu_sel_id))
-
         .w(px(width))
-
         .p(px(4.))
-
-        .rounded(px(6.))
-
+        .rounded(px(8.))
         .bg(p.c(&p.bg_elevated))
-
         .border_1()
-
-        .border_color(p.c(&p.border_subtle))
-
-        .shadow_md()
-
+        .border_color(p.c(&p.border_strong))
+        .shadow_lg()
         .flex()
-
         .flex_col()
-
         .gap(px(2.));
 
 
@@ -2206,7 +2180,7 @@ pub fn render_chat_context_menu(
             panel = panel.child(menu_action_row(
                 format!("cm-copy-sel-{}", menu.block_key),
                 "copy",
-                "Copy Selection",
+                "Copy selection",
                 p,
                 cx,
                 move |_this, _w, cx| {
@@ -2219,7 +2193,7 @@ pub fn render_chat_context_menu(
         panel = panel.child(menu_action_row(
             format!("cm-copy-all-{}", menu.block_key),
             "copy",
-            "Copy All",
+            "Copy all",
             p,
             cx,
             move |_this, _w, cx| {
@@ -2229,7 +2203,7 @@ pub fn render_chat_context_menu(
         panel = panel.child(menu_action_row(
             format!("cm-copy-plain-{}", menu.block_key),
             "code",
-            "Copy as Plain Text",
+            "Copy as plain text",
             p,
             cx,
             move |_this, _w, cx| {
@@ -2375,10 +2349,8 @@ pub fn render_chat_context_menu(
             div()
 
                 .id(SharedString::from(format!("cm-backdrop-{}", leaf_id)))
-
-                .w(px(win_w))
-
-                .h(px(win_h))
+                .w(px(win_w.max(20000.0)))
+                .h(px(win_h.max(20000.0)))
 
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
 
@@ -2411,16 +2383,11 @@ pub fn render_chat_context_menu(
 
 
     let panel_anchored = anchored()
-
         .position_mode(AnchoredPositionMode::Window)
-
         .anchor(Anchor::TopLeft)
-
         .position(point(px(x), px(y)))
-
+        .snap_to_window_with_margin(px(8.))
         .child(div().w(px(width)).child(panel));
-
-
 
     let root = div()
 
@@ -2901,11 +2868,11 @@ mod selectable_block_tests {
         assert!(sel.contains("alpha first line"), "drag selection must contain line 1, got {:?}", sel);
         assert!(sel.contains("beta"), "cross-line drag must reach line 2, got {:?}", sel);
         let clip_after_drag = pcx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
-        assert_eq!(clip_after_drag, sel, "drag end auto-copies selection");
+        assert_eq!(clip_after_drag, "BEFORE_DRAG", "drag end must not overwrite system clipboard");
 
         // Ctrl+C writes active selection to clipboard via hooks.
         pcx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("CLEARED".into()));
-        pcx.simulate_keystrokes("ctrl-c");
+        pcx.simulate_keystrokes("secondary-c");
         pcx.run_until_parked();
         let clip_ctrl_c = pcx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
         assert_eq!(clip_ctrl_c, sel, "Ctrl+C copies selected text");

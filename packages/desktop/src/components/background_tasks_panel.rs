@@ -19,10 +19,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
-    div, prelude::*, px, AnyElement, Context, FontWeight, Hsla, MouseButton,
-    ScrollHandle, SharedString, Window,
+    deferred, div, prelude::*, px, relative, AnyElement, Context, FocusHandle, FontWeight, Hsla,
+    KeyDownEvent, MouseButton, ScrollHandle, SharedString, Window,
 };
 use serde_json::{json, Value};
 
@@ -48,6 +49,8 @@ const RPC_TIMEOUT_SECS: u64 = 15;
 
 thread_local! {
     static BG_PANEL_OPEN: Cell<bool> = const { Cell::new(false) };
+    static BG_OVERLAY_FOCUS: RefCell<Option<FocusHandle>> = const { RefCell::new(None) };
+    static BG_FOCUS_PENDING: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn is_background_tasks_panel_open() -> bool {
@@ -55,15 +58,18 @@ pub fn is_background_tasks_panel_open() -> bool {
 }
 
 pub fn set_background_tasks_panel_open(open: bool) {
-    BG_PANEL_OPEN.with(|c| c.set(open));
+    let was = BG_PANEL_OPEN.with(|c| c.replace(open));
+    BG_FOCUS_PENDING.with(|f| f.set(open && !was));
 }
 
 pub fn toggle_background_tasks_panel() -> bool {
-    BG_PANEL_OPEN.with(|c| {
+    let next = BG_PANEL_OPEN.with(|c| {
         let next = !c.get();
         c.set(next);
         next
-    })
+    });
+    BG_FOCUS_PENDING.with(|f| f.set(next));
+    next
 }
 
 // ---------------------------------------------------------------------------
@@ -1064,9 +1070,9 @@ pub fn render_background_tasks_panel(
         if refreshing { p.c(&p.accent) } else { p.c(&p.text_secondary) },
         p.c(&p.bg_hover),
         if refreshing {
-            "Refreshing..."
+            crate::i18n::tr("common.loading")
         } else {
-            "Refresh background tasks"
+            crate::i18n::tr("common.refresh")
         },
         26.,
         13.,
@@ -1090,7 +1096,7 @@ pub fn render_background_tasks_panel(
         "x",
         p.c(&p.text_muted),
         p.c(&p.bg_hover),
-        "Close background tasks panel",
+        crate::i18n::tr("common.close"),
         26.,
         12.,
     )
@@ -1761,31 +1767,75 @@ pub fn render_background_tasks_overlay(
     p: &ThemePalette,
     cx: &mut Context<PrimeAgentApp>,
 ) -> AnyElement {
-    div()
-        .id("bg-tasks-overlay-root")
-        .w_full()
-        .h_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(with_alpha(p.c(&p.bg_window), 0.62))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            set_background_tasks_panel_open(false);
-            cx.refresh_windows();
-        })
-        .child(
-            div()
-                .id("bg-tasks-overlay-card")
-                .w(px(560.))
-                .h(px(540.))
-                .rounded(px(10.))
-                .border_1()
-                .border_color(p.c(&p.border_strong))
-                .overflow_hidden()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(render_background_tasks_panel(app, agent_idx, p, cx)),
-        )
-        .into_any_element()
+    let focus_handle = BG_OVERLAY_FOCUS.with(|f| {
+        let mut b = f.borrow_mut();
+        if b.is_none() {
+            *b = Some(cx.focus_handle());
+        }
+        b.clone().unwrap()
+    });
+    let fh_prepaint = focus_handle.clone();
+
+    deferred(
+        div()
+            .id("bg-tasks-overlay-root")
+            .debug_selector(|| "bg-tasks-overlay-root".to_string())
+            .absolute()
+            .inset_0()
+            .occlude()
+            .p(px(24.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(with_alpha(p.c(&p.bg_window), 0.62))
+            .track_focus(&focus_handle)
+            .on_prepaint(move |_bounds, window, app_cx| {
+                if BG_FOCUS_PENDING.with(|f| f.replace(false)) {
+                    fh_prepaint.focus(window, app_cx);
+                }
+            })
+            .on_scroll(|_ev, _w, cx| cx.stop_propagation())
+            .capture_action(cx.listener(
+                |_this, _: &gpui_kit::component::input::Escape, _w, cx| {
+                    set_background_tasks_panel_open(false);
+                    cx.stop_propagation();
+                    cx.notify();
+                    cx.refresh_windows();
+                },
+            ))
+            .capture_key_down(cx.listener(|_this, ev: &KeyDownEvent, _w, cx| {
+                if ev.keystroke.key.as_str() == "escape" {
+                    set_background_tasks_panel_open(false);
+                    cx.stop_propagation();
+                    cx.notify();
+                    cx.refresh_windows();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                set_background_tasks_panel_open(false);
+                cx.stop_propagation();
+                cx.refresh_windows();
+            })
+            .child(
+                div()
+                    .id("bg-tasks-overlay-card")
+                    .debug_selector(|| "bg-tasks-overlay-card".to_string())
+                    .w_full()
+                    .max_w(px(560.))
+                    .h(px(520.))
+                    .max_h(relative(0.86))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(p.c(&p.border_strong))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_scroll(|_ev, _w, cx| cx.stop_propagation())
+                    .child(render_background_tasks_panel(app, agent_idx, p, cx)),
+            ),
+    )
+    .with_priority(112)
+    .into_any_element()
 }
 
 // ---------------------------------------------------------------------------

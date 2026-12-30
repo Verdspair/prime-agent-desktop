@@ -22,14 +22,15 @@
 //!   enforced by `parseAgentCronSchedule` is 10 seconds) and pass it to
 //!   `connection.setHeartbeat(schedule, label)` or `connection.prompt("/heartbeat ...")`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Sizable;
 use gpui_kit::{
-    div, prelude::*, px, AnyElement, Context, Entity, FontWeight, Hsla, MouseButton, SharedString,
+    deferred, div, prelude::*, px, AnyElement, App, Context, Entity, FocusHandle, FontWeight, Hsla,
+    KeyDownEvent, MouseButton, SharedString, Window,
 };
 
 use crate::icons::icon;
@@ -69,6 +70,37 @@ thread_local! {
         form_open: false,
     });
     static HB_ACTIONS: RefCell<Vec<HeartbeatAction>> = const { RefCell::new(Vec::new()) };
+    static HB_FOCUS: RefCell<Option<FocusHandle>> = const { RefCell::new(None) };
+    static HB_FORM_FOCUS_PENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+#[derive(gpui_kit::IntoElement)]
+struct HeartbeatInputHost {
+    ent: Entity<InputState>,
+    placeholder_key: &'static str,
+    cleanable: bool,
+    focus_when_pending: bool,
+    bg: Hsla,
+    border_color: Hsla,
+}
+
+impl RenderOnce for HeartbeatInputHost {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        crate::i18n_gpui::sync_input_placeholder(&self.ent, self.placeholder_key, window, cx);
+        if self.focus_when_pending && HB_FORM_FOCUS_PENDING.with(|f| f.replace(false)) {
+            self.ent.update(cx, |s, c| s.focus(window, c));
+        }
+        Input::new(&self.ent)
+            .xsmall()
+            .w_full()
+            .h(px(25.))
+            .appearance(true)
+            .bordered(true)
+            .cleanable(self.cleanable)
+            .bg(self.bg)
+            .border_color(self.border_color)
+            .text_size(px(11.))
+    }
 }
 
 pub fn take_heartbeat_actions() -> Vec<HeartbeatAction> {
@@ -114,6 +146,36 @@ fn reset_label_to_default(ent: &Entity<InputState>, cx: &mut Context<PrimeAgentA
     }
 }
 
+fn ensure_inputs_with_window(
+    window: &mut Window,
+    cx: &mut Context<PrimeAgentApp>,
+) -> (Entity<InputState>, Entity<InputState>) {
+    if let Some(existing) = HB_UI.with(|u| u.borrow().inputs.clone()) {
+        return existing;
+    }
+    let label_ent = cx.new(|cx| {
+        InputState::new(window, cx).placeholder(crate::i18n::tr("heartbeat.placeholder"))
+    });
+    let interval_ent = cx.new(|cx| {
+        let mut s = InputState::new(window, cx)
+            .placeholder(crate::i18n::tr("heartbeat.minutes_placeholder"));
+        s.set_value("5", window, cx);
+        s
+    });
+    for ent in [&label_ent, &interval_ent] {
+        let l_ent = label_ent.clone();
+        let i_ent = interval_ent.clone();
+        cx.subscribe(ent, move |this, _emitter, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                submit_create_form(&l_ent, &i_ent, this, cx);
+            }
+        })
+        .detach();
+    }
+    HB_UI.with(|u| u.borrow_mut().inputs = Some((label_ent.clone(), interval_ent.clone())));
+    (label_ent, interval_ent)
+}
+
 fn ensure_inputs(cx: &mut Context<PrimeAgentApp>) -> Option<(Entity<InputState>, Entity<InputState>)> {
     if let Some(existing) = HB_UI.with(|u| u.borrow().inputs.clone()) {
         return Some(existing);
@@ -121,10 +183,11 @@ fn ensure_inputs(cx: &mut Context<PrimeAgentApp>) -> Option<(Entity<InputState>,
     for h in cx.windows() {
         let created = h.update(cx, |_v, window, cx_app| {
             let label = cx_app.new(|cx| {
-                InputState::new(window, cx).placeholder("Heartbeat instruction or prompt")
+                InputState::new(window, cx).placeholder(crate::i18n::tr("heartbeat.placeholder"))
             });
             let interval = cx_app.new(|cx| {
-                let mut s = InputState::new(window, cx).placeholder("Minutes (e.g. 5)");
+                let mut s = InputState::new(window, cx)
+                    .placeholder(crate::i18n::tr("heartbeat.minutes_placeholder"));
                 s.set_value("5", window, cx);
                 s
             });
@@ -345,7 +408,7 @@ fn render_row(item: &HeartbeatItem, p: &ThemePalette) -> gpui_kit::Div {
         "x",
         del_icon_col,
         with_alpha(err_col, 0.18),
-        "Delete heartbeat",
+        crate::i18n::tr("common.delete"),
         22.,
         12.,
     )
@@ -444,15 +507,23 @@ pub fn render_heartbeat_panel(
         .bg(if form_open { p.c(&p.bg_active) } else { p.c(&p.bg_card) })
         .hover(move |s| s.bg(bg_hover))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(|_this, _, _, cx| {
+        .on_click(cx.listener(|_this, _, window, cx| {
             cx.stop_propagation();
-            HB_UI.with(|u| {
+            let now_open = HB_UI.with(|u| {
                 let mut u = u.borrow_mut();
                 u.form_open = !u.form_open;
+                u.form_open
             });
+            if now_open {
+                let (label_ent, _) = ensure_inputs_with_window(window, cx);
+                label_ent.update(cx, |s, c| s.focus(window, c));
+                HB_FORM_FOCUS_PENDING.with(|f| f.set(true));
+            } else {
+                HB_FORM_FOCUS_PENDING.with(|f| f.set(false));
+            }
             cx.notify();
         }))
-        .tooltip(tip("New heartbeat".to_string()))
+        .tooltip(crate::i18n_gpui::tr_tooltip("heartbeat.new"))
         .child(icon("plus", 13., if form_open { accent } else { muted }));
 
     let refresh_btn = icon_btn(
@@ -460,7 +531,7 @@ pub fn render_heartbeat_panel(
         "refresh",
         muted,
         bg_hover,
-        "Refresh heartbeats",
+        crate::i18n::tr("common.refresh"),
         24.,
         12.5,
     )
@@ -541,7 +612,7 @@ pub fn render_heartbeat_panel(
                     cx.stop_propagation();
                     submit_create_form(&label_for_btn, &interval_for_btn, this, cx);
                 }))
-                .tooltip(tip("Create heartbeat".to_string()))
+                .tooltip(crate::i18n_gpui::tr_tooltip("heartbeat.create"))
                 .child(icon("check", 12., p.c(&p.bg_base)));
 
             let cancel_btn = div()
@@ -558,9 +629,10 @@ pub fn render_heartbeat_panel(
                 .on_click(cx.listener(|_this, _, _, cx| {
                     cx.stop_propagation();
                     HB_UI.with(|u| u.borrow_mut().form_open = false);
+                    HB_FORM_FOCUS_PENDING.with(|f| f.set(false));
                     cx.notify();
                 }))
-                .tooltip(tip("Cancel".to_string()))
+                .tooltip(crate::i18n_gpui::tr_tooltip("common.cancel"))
                 .child(icon("x", 12., muted));
 
             // Compact inline create block: label row + interval row with "min" suffix + confirm.
@@ -575,18 +647,14 @@ pub fn render_heartbeat_panel(
                     .bg(p.c(&p.bg_elevated))
                     .border_1()
                     .border_color(border_str)
-                    .child(
-                        Input::new(&label_ent)
-                            .xsmall()
-                            .w_full()
-                            .h(px(25.))
-                            .appearance(true)
-                            .bordered(true)
-                            .cleanable(true)
-                            .bg(input_bg)
-                            .border_color(border_subtle)
-                            .text_size(px(11.)),
-                    )
+                    .child(HeartbeatInputHost {
+                        ent: label_ent,
+                        placeholder_key: "heartbeat.placeholder",
+                        cleanable: true,
+                        focus_when_pending: true,
+                        bg: input_bg,
+                        border_color: border_subtle,
+                    })
                     .child(
                         div()
                             .w_full()
@@ -598,18 +666,14 @@ pub fn render_heartbeat_panel(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(
-                                        Input::new(&interval_ent)
-                                            .xsmall()
-                                            .w_full()
-                                            .h(px(25.))
-                                            .appearance(true)
-                                            .bordered(true)
-                                            .cleanable(false)
-                                            .bg(input_bg)
-                                            .border_color(border_subtle)
-                                            .text_size(px(11.)),
-                                    ),
+                                    .child(HeartbeatInputHost {
+                                        ent: interval_ent,
+                                        placeholder_key: "heartbeat.minutes_placeholder",
+                                        cleanable: false,
+                                        focus_when_pending: false,
+                                        bg: input_bg,
+                                        border_color: border_subtle,
+                                    }),
                             )
                             .child(
                                 div()
@@ -640,7 +704,7 @@ pub fn render_heartbeat_panel(
                     div()
                         .text_size(px(11.))
                         .text_color(muted)
-                        .child("Loading"),
+                        .child(crate::i18n::tr("common.loading")),
                 ),
         );
     } else if items.is_empty() {
@@ -658,7 +722,7 @@ pub fn render_heartbeat_panel(
                     div()
                         .text_size(px(11.5))
                         .text_color(muted)
-                        .child("No heartbeats"),
+                        .child(crate::i18n::tr("heartbeat.empty")),
                 ),
         );
     } else {
@@ -677,18 +741,75 @@ pub fn render_heartbeat_panel(
         body = body.child(list);
     }
 
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .p(px(8.))
-        .rounded(px(8.))
-        .bg(p.c(&p.bg_base))
-        .border_1()
-        .border_color(border_subtle)
-        .child(toolbar)
-        .child(body)
-        .into_any_element()
+    let hb_fh = HB_FOCUS.with(|f| {
+        let mut b = f.borrow_mut();
+        if b.is_none() {
+            *b = Some(cx.focus_handle());
+        }
+        b.clone().unwrap()
+    });
+
+    deferred(
+        div()
+            .id("heartbeat-panel-card")
+            .occlude()
+            .w_full()
+            .flex()
+            .flex_col()
+            .p(px(8.))
+            .rounded(px(8.))
+            .bg(p.c(&p.bg_base))
+            .border_1()
+            .border_color(border_subtle)
+            .track_focus(&hb_fh)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .capture_action(cx.listener(
+                |this, _: &gpui_kit::component::input::Escape, _w, cx| {
+                    let closed_form = HB_UI.with(|u| {
+                        let mut u = u.borrow_mut();
+                        if u.form_open {
+                            u.form_open = false;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if closed_form {
+                        HB_FORM_FOCUS_PENDING.with(|f| f.set(false));
+                    } else {
+                        this.heartbeat_panel_open = false;
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                },
+            ))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| {
+                if ev.keystroke.key.as_str() == "escape" {
+                    let closed_form = HB_UI.with(|u| {
+                        let mut u = u.borrow_mut();
+                        if u.form_open {
+                            u.form_open = false;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if closed_form {
+                        HB_FORM_FOCUS_PENDING.with(|f| f.set(false));
+                    } else {
+                        this.heartbeat_panel_open = false;
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(toolbar)
+            .child(body),
+    )
+    .with_priority(110)
+    .into_any_element()
 }
 
 #[cfg(test)]

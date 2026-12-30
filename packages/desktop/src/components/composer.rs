@@ -142,7 +142,7 @@ pub fn subscribe_leaf_input_events_for_window(
                     this.composer_drafts.insert(live_leaf, text);
                 }
             }
-            InputEvent::PressEnter { shift: false, secondary: false, .. } => {
+            InputEvent::PressEnter { shift: false, .. } => {
                 submit_leaf_input(this, emitter, &live_leaf, w, cx);
             }
             _ => {}
@@ -181,7 +181,7 @@ pub fn subscribe_leaf_input_events_for(
                     this.composer_drafts.insert(leaf_c.clone(), text);
                 }
             }
-            InputEvent::PressEnter { shift: false, secondary: false, .. } => {
+            InputEvent::PressEnter { shift: false, .. } => {
                 // Defer outside the current App lease so we can resolve a live Window cleanly.
                 cx.defer(move |app_cx| {
                     let Some(h) = app_cx.windows().into_iter().next() else { return; };
@@ -233,7 +233,8 @@ pub fn submit_leaf_input(
     cx: &mut Context<crate::state::PrimeAgentApp>,
 ) {
     let text = emitter.read(cx).value().to_string();
-    if text.trim().is_empty() { return; }
+    let has_attachments = !this.attachments_for_leaf(leaf_id).is_empty();
+    if text.trim().is_empty() && !has_attachments { return; }
     let target_agent = if leaf_id.is_empty() {
         this.focus_agent_idx
     } else {
@@ -242,7 +243,7 @@ pub fn submit_leaf_input(
         this.bound_agent(leaf_id, default_idx)
     };
     if let Some((_, entries)) = slash_matches(&text) {
-        if !entries.is_empty() {
+        if !entries.is_empty() && menu_is_open_for_leaf(leaf_id, &text, &entries) {
             let idx = slash_menu_selected_for(leaf_id, entries.len());
             let entry_name = entries[idx].name.clone();
             let is_exact = entry_name.eq_ignore_ascii_case(&text[1..]) || text.contains(char::is_whitespace);
@@ -264,7 +265,8 @@ pub fn submit_leaf_input(
         if let Some(ref sid) = sid_hint {
             crate::components::queue_panel::note_slot_session_id(target_agent, sid);
             if target_agent < this.sessions.len() && matches!(this.sessions[target_agent].status, crate::mock::AgentStatus::Running) {
-                crate::components::queue_panel::note_local_submission(target_agent, Some(sid), &text, mode);
+                let preview = if text.trim().is_empty() { "[Attachment]" } else { text.as_str() };
+                crate::components::queue_panel::note_local_submission(target_agent, Some(sid), preview, mode);
             }
             crate::components::queue_panel::schedule_queue_refresh_after_submit(target_agent, sid.clone());
         }
@@ -321,6 +323,43 @@ pub fn set_primary_leaf_hint(leaf_id: Option<String>) {
 
 pub fn primary_leaf_hint() -> Option<String> {
     PRIMARY_LEAF_HINT.with(|p| p.borrow().clone())
+}
+
+/// Clear all thread-local composer input caches bound to a closed window (macOS reopen safety).
+pub fn clear_window_input_caches() {
+    LEAF_INPUTS.with(|m| m.borrow_mut().clear());
+    LEAF_INPUT_SUBSCRIPTIONS.with(|s| s.borrow_mut().clear());
+    LEAF_ID_FOR_INPUT.with(|m| m.borrow_mut().clear());
+    PREBUILT_NON_PRIMARY_IDS.with(|ids| ids.borrow_mut().clear());
+    PRIMARY_LEAF_HINT.with(|p| *p.borrow_mut() = None);
+    MODEL_DROPDOWN_OPEN.with(|o| o.set(false));
+    MODEL_DROPDOWN_LEAF.with(|l| *l.borrow_mut() = None);
+}
+
+/// Restore keyboard focus to the active conversation pane's composer input.
+pub fn restore_composer_focus(window: &mut Window, cx: &mut gpui_kit::App) {
+    let app_ent = crate::MAIN_APP.with(|m| m.borrow().as_ref().and_then(|w| w.upgrade()));
+    if let Some(app_ent) = app_ent {
+        app_ent.update(cx, |this, wcx| {
+            let idx = this.focus_agent_idx.min(this.sessions.len().saturating_sub(1));
+            this.focus_composer_agent_in_window(idx, window, wcx);
+        });
+    }
+}
+
+/// Defer restoring focus to the active composer input once the current dispatch cycle completes
+/// and no modal overlay remains open. Safe to call from global action handlers and modal close paths.
+pub fn request_composer_focus(cx: &mut gpui_kit::App) {
+    cx.defer(|app_cx| {
+        if crate::ui_orchestrator::any_modal_overlay_open(app_cx) {
+            return;
+        }
+        if let Some(win) = app_cx.active_window().or_else(|| app_cx.windows().into_iter().next()) {
+            let _ = win.update(app_cx, |_root, window, cx| {
+                restore_composer_focus(window, cx);
+            });
+        }
+    });
 }
 
 /// Resolve the dedicated input entity for a composer leaf.
@@ -1142,11 +1181,40 @@ pub fn render_composer(
         });
 
     let send_leaf_c = props.leaf_id.clone();
+    let stop_leaf_c = props.leaf_id.clone();
     let send_agent_c = props.agent_idx;
-    let send_btn = if props.is_running {
+    let stop_agent_c = props.agent_idx;
+    let accent = p.c(&p.accent);
+    let send_btn = div()
+        .id(SharedString::from(format!("composer-send-btn-{}", send_leaf_c)))
+        .w(px(28.))
+        .h(px(28.))
+        .flex_shrink_0()
+        .rounded(px(6.))
+        .bg(accent)
+        .opacity(0.9)
+        .hover(move |s| s.opacity(1.0))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_click(cx.listener(move |this, _, window, cx| {
+            let leaf_input = input_entity_for_leaf(&send_leaf_c, send_agent_c, &this.composer, cx);
+            submit_leaf_input(this, &leaf_input, &send_leaf_c, window, cx);
+            if this.last_prompt_send_accepted {
+                this.clear_attachments_for_leaf(&send_leaf_c);
+                leaf_input.update(cx, |st, cx| {
+                    st.focus(window, cx);
+                });
+            }
+            cx.notify();
+        }))
+        .child(icon("send", 13.0, p.c(&p.bg_base)));
+
+    let action_btns = if props.is_running {
         let stop_hover_bg = p.c(&p.bg_hover);
-        div()
-            .id("composer-stop-btn")
+        let stop_btn = div()
+            .id(SharedString::from(format!("composer-stop-btn-{}", stop_leaf_c)))
             .w(px(28.))
             .h(px(28.))
             .flex_shrink_0()
@@ -1157,37 +1225,23 @@ pub fn render_composer(
             .flex()
             .items_center()
             .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.abort_current(cx);
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.abort_agent(stop_agent_c, cx);
             }))
-            .child(icon("square", 12.0, p.c(&p.text_primary)))
-    } else {
-        let accent = p.c(&p.accent);
+            .child(icon("square", 12.0, p.c(&p.text_primary)));
         div()
-            .id(SharedString::from(format!("composer-send-btn-{}", send_leaf_c)))
-            .w(px(28.))
-            .h(px(28.))
-            .flex_shrink_0()
-            .rounded(px(6.))
-            .bg(accent)
-            .opacity(0.9)
-            .hover(move |s| s.opacity(1.0))
-            .cursor_pointer()
             .flex()
             .items_center()
-            .justify_center()
-            .on_click(cx.listener(move |this, _, window, cx| {
-                let leaf_input = input_entity_for_leaf(&send_leaf_c, send_agent_c, &this.composer, cx);
-                submit_leaf_input(this, &leaf_input, &send_leaf_c, window, cx);
-                if this.last_prompt_send_accepted {
-                    this.clear_attachments_for_leaf(&send_leaf_c);
-                    leaf_input.update(cx, |st, cx| {
-                        st.focus(window, cx);
-                    });
-                }
-                cx.notify();
-            }))
-            .child(icon("send", 13.0, p.c(&p.bg_base)))
+            .gap_1()
+            .flex_shrink_0()
+            .child(stop_btn)
+            .child(send_btn)
+    } else {
+        div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .child(send_btn)
     };
 
     let input_row = div()
@@ -1205,7 +1259,7 @@ pub fn render_composer(
                 .min_w_0()
                 .child(textarea_el),
         )
-        .child(send_btn);
+        .child(action_btns);
 
     let drop_leaf_id = props.leaf_id.clone();
     card = card
@@ -1233,11 +1287,20 @@ pub fn render_composer(
         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, window, cx| {
             this.focus_composer_agent_in_window(outer_agent_idx, window, cx);
         }))
-        .on_key_down(cx.listener(|_this, ev: &gpui_kit::KeyDownEvent, _w, cx| {
+        .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _w, cx| {
             let ks = &ev.keystroke;
-            if ks.modifiers.alt && !ks.modifiers.control && !ks.modifiers.shift && ks.key.eq_ignore_ascii_case("s") {
+            let alt_s = ks.modifiers.alt
+                && !ks.modifiers.control
+                && !ks.modifiers.shift
+                && !ks.modifiers.platform
+                && ks.key.eq_ignore_ascii_case("s");
+            let sec_shift_s = ks.modifiers.secondary(cx)
+                && ks.modifiers.shift
+                && !ks.modifiers.alt
+                && ks.key.eq_ignore_ascii_case("s");
+            if alt_s || sec_shift_s {
                 let next = cycle_delivery_mode();
-                _this.bridge_state_label = format!("Delivery mode: {}", delivery_mode_short_label(next));
+                this.bridge_state_label = format!("Delivery mode: {}", delivery_mode_short_label(next));
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -1317,6 +1380,10 @@ pub fn render_composer(
             }
         }))
         .capture_action(cx.listener(move |this, _: &Escape, window, cx| {
+            if crate::ui_orchestrator::any_modal_overlay_open_for_app(this) {
+                cx.propagate();
+                return;
+            }
             let leaf_input = input_entity_for_leaf(&esc_leaf_id, outer_agent_idx, &this.composer, cx);
             let text = leaf_input.read(cx).value().to_string();
             let mut handled = false;
@@ -1348,6 +1415,7 @@ pub fn render_composer(
             }
             if !handled && this.py_mode {
                 this.py_mode = false;
+                cx.stop_propagation();
                 cx.notify();
             }
         }));
@@ -1429,9 +1497,15 @@ pub fn delivery_mode_badge(
     let idle_fg = p.c(&p.text_secondary);
     let bg = if is_steer { accent.opacity(0.18) } else { idle_bg };
     let fg = if is_steer { accent } else { idle_fg };
+    let delivery_shortcut = if cfg!(target_os = "macos") {
+        format!("{} / {}", crate::platform::fmt_shortcut("Ctrl+Shift+S"), crate::platform::fmt_shortcut("Alt+S"))
+    } else {
+        crate::platform::fmt_shortcut("Alt+S")
+    };
     let tooltip_text: SharedString = format!(
-        "Prompt delivery while agent is running: {} (click to switch, Alt+S, or /steer /queue)",
-        if is_steer { "Steer (interrupt current turn)" } else { "Queue (follow up after current turn)" }
+        "Prompt delivery while agent is running: {} (click to switch, {}, or /steer /queue)",
+        if is_steer { "Steer (interrupt current turn)" } else { "Queue (follow up after current turn)" },
+        delivery_shortcut,
     )
     .into();
     let mut el = div()

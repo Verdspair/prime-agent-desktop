@@ -58,6 +58,7 @@ thread_local! {
     static CONTEXT_CARD_QUEUE: RefCell<VecDeque<ContextCardAction>> = const { RefCell::new(VecDeque::new()) };
     /// Window-coordinate bounds of the composer `3%` capsule, captured in prepaint.
     static CTX_PILL_BOUNDS: RefCell<Option<gpui_kit::Bounds<gpui_kit::Pixels>>> = const { RefCell::new(None) };
+    static CONTEXT_CARD_FH: RefCell<Option<gpui_kit::FocusHandle>> = const { RefCell::new(None) };
 }
 
 pub fn set_ctx_pill_bounds(bounds: Option<gpui_kit::Bounds<gpui_kit::Pixels>>) {
@@ -652,10 +653,19 @@ pub fn render_context_card(
             ContextCardAction::ExportHtml,
         ));
 
+    let card_fh = CONTEXT_CARD_FH.with(|f| {
+        let mut b = f.borrow_mut();
+        if b.is_none() {
+            *b = Some(cx.focus_handle());
+        }
+        b.clone().unwrap()
+    });
+
     let mut card = div()
         .id("context-card-root")
         .debug_selector(|| "context-card-root".to_string())
         .w(px(340.))
+        .overflow_hidden()
         .flex()
         .flex_col()
         .gap(px(8.))
@@ -667,6 +677,12 @@ pub fn render_context_card(
         .border_color(border_strong)
         .shadow_lg()
         .occlude()
+        .track_focus(&card_fh)
+        .on_action::<crate::EscapeGlobal>(cx.listener(|_this, _ev: &crate::EscapeGlobal, _w, cx| {
+            context_card_set_closed_and_push();
+            cx.stop_propagation();
+            cx.refresh_windows();
+        }))
         .on_key_down(cx.listener(|_this, ev: &KeyDownEvent, _w, cx| {
             if ev.keystroke.key.as_str() == "escape" {
                 context_card_set_closed_and_push();
@@ -675,6 +691,8 @@ pub fn render_context_card(
             }
         }))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         // Header row: small "Context" label + exact percent + close x
         .child(
             div()
@@ -769,14 +787,14 @@ pub fn render_context_card(
                             div()
                                 .text_size(px(10.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(text_faint)
+                                .text_color(text_muted)
                                 .whitespace_nowrap()
                                 .child("Session usage"),
                         )
                         .child(
                             div()
                                 .text_size(px(9.5))
-                                .text_color(text_faint)
+                                .text_color(with_alpha(text_muted, 0.85))
                                 .whitespace_nowrap()
                                 .child("cumulative"),
                         ),
@@ -790,7 +808,7 @@ pub fn render_context_card(
                 .w_full()
                 .text_size(px(10.))
                 .font_family(MONO_FONT)
-                .text_color(text_faint)
+                .text_color(text_muted)
                 .whitespace_nowrap()
                 .truncate()
                 .child(fs),

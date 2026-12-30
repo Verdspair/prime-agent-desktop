@@ -919,6 +919,32 @@ fn close_tree_overlay(cx: &mut gpui_kit::Context<PrimeAgentApp>) {
     set_status_msg(String::new());
     cx.notify();
     cx.refresh_windows();
+    crate::components::composer::request_composer_focus(cx);
+}
+
+/// Handle Escape for the Session Tree / Fork modal from `EscapeGlobal`.
+/// Returns `(handled, closed_overlay)`: clears an active search query before closing.
+pub fn handle_session_tree_escape(cx: &mut gpui_kit::Context<PrimeAgentApp>) -> (bool, bool) {
+    if !session_tree_view_is_open() && !session_fork_view_is_open() {
+        return (false, false);
+    }
+    let cleared_search = TREE_SEARCH.with(|q| {
+        let mut b = q.borrow_mut();
+        if b.is_empty() {
+            false
+        } else {
+            b.clear();
+            true
+        }
+    });
+    if cleared_search {
+        TREE_LOCAL_SEL.with(|s| s.set(0));
+        reset_tree_scroll_offsets();
+        cx.notify();
+        return (true, false);
+    }
+    close_tree_overlay(cx);
+    (true, true)
 }
 
 fn select_row_fields(
@@ -1892,20 +1918,15 @@ pub fn render_session_tree_view(
             move |_this, ev: &gpui_kit::KeyDownEvent, _window, cx| {
             let ks = &ev.keystroke;
             let key = ks.key.as_str();
-            let ctrl = ks.modifiers.control || ks.modifiers.platform;
+            let secondary = ks.modifiers.secondary(cx);
 
             if key == "escape" {
                 cx.stop_propagation();
-                if !TREE_SEARCH.with(|q| q.borrow().is_empty()) {
-                    TREE_SEARCH.with(|q| q.borrow_mut().clear());
-                } else {
-                    close_tree_overlay(cx);
-                }
-                cx.notify();
+                let _ = handle_session_tree_escape(cx);
                 return;
             }
 
-            if ctrl {
+            if secondary && !ks.modifiers.alt {
                 match key {
                     "t" => {
                         cx.stop_propagation();
@@ -2017,7 +2038,7 @@ pub fn render_session_tree_view(
                 }
                 _ => {
                     // TUI `Type to search`: append printable characters directly to searchQuery
-                    if !ks.modifiers.alt {
+                    if !ks.modifiers.alt && !ks.modifiers.control && !ks.modifiers.platform {
                         if let Some(ch_str) = ks.key_char.as_ref().or_else(|| if key.chars().count() == 1 { Some(&ks.key) } else { None }) {
                             if ch_str.chars().all(|c| !c.is_control()) && !ch_str.is_empty() {
                                 cx.stop_propagation();
@@ -2056,13 +2077,18 @@ pub fn render_session_tree_view(
             .flex_col()
             .items_center()
             .justify_center()
+            .on_scroll(|_ev, _window, cx: &mut App| {
+                cx.stop_propagation();
+            })
             .on_click(|_ev, _window, cx: &mut App| {
                 set_session_tree_view_open(false);
                 push_action(SessionTreeAction::Close);
                 cx.refresh_windows();
+                crate::components::composer::request_composer_focus(cx);
             })
             .child(card),
     )
+    .with_priority(115)
     .into_any_element()
 }
 

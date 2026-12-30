@@ -56,13 +56,61 @@ fn toggle_zoom_real(window: &mut gpui_kit::Window) {
     let _ = window;
 }
 
+fn titlebar_double_click_real(window: &mut gpui_kit::Window) {
+    #[cfg(all(target_os = "macos", not(test)))]
+    window.titlebar_double_click();
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos"), not(test)))]
+    window.zoom_window();
+    #[cfg(any(target_os = "windows", test))]
+    let _ = window;
+}
+
 fn toggle_zoom(_this: &mut PrimeAgentApp, _ev: &gpui_kit::ClickEvent, window: &mut Window, _cx: &mut Context<PrimeAgentApp>) {
     toggle_zoom_real(window);
 }
 
-thread_local! { pub static MAX_STATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+thread_local! {
+    pub static MAX_STATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TITLEBAR_DRAG_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn not_windows() -> bool { !cfg!(target_os = "windows") }
+
+/// On macOS (paired with `app_owns_titlebar_drag: true` in `WindowOptions`) and Linux CSD,
+/// start moving the window only once pointer drag actually begins, and dispatch double-clicks
+/// via `window.titlebar_double_click()` (macOS) or `window.zoom_window()` (Linux).
+/// Never attached on Windows, where native `HTCAPTION` (`WindowControlArea::Drag`) handles both.
+fn attach_non_windows_drag(el: gpui_kit::Stateful<gpui_kit::Div>) -> gpui_kit::Stateful<gpui_kit::Div> {
+    el.on_mouse_down_out(|_ev, _window, _cx| {
+        TITLEBAR_DRAG_ARMED.with(|f| f.set(false));
+    })
+    .on_mouse_down(MouseButton::Left, |ev, window, _cx| {
+        if ev.click_count == 1 {
+            TITLEBAR_DRAG_ARMED.with(|f| f.set(!window.default_prevented()));
+        } else {
+            TITLEBAR_DRAG_ARMED.with(|f| f.set(false));
+        }
+    })
+    .on_mouse_up(MouseButton::Left, |_ev, _window, _cx| {
+        TITLEBAR_DRAG_ARMED.with(|f| f.set(false));
+    })
+    .on_mouse_move(|ev: &gpui_kit::MouseMoveEvent, window, cx| {
+        if ev.pressed_button != Some(MouseButton::Left) {
+            TITLEBAR_DRAG_ARMED.with(|f| f.set(false));
+            return;
+        }
+        if TITLEBAR_DRAG_ARMED.with(|f| f.replace(false)) {
+            cx.stop_active_drag(window);
+            start_window_move_real(window);
+        }
+    })
+    .on_click(|ev, window, _cx| {
+        if ev.click_count() == 2 {
+            TITLEBAR_DRAG_ARMED.with(|f| f.set(false));
+            titlebar_double_click_real(window);
+        }
+    })
+}
 
 fn macos_left_inset(is_fullscreen: bool) -> Pixels {
     if is_fullscreen {
@@ -86,8 +134,8 @@ fn should_show_window_controls(os: crate::platform::TargetOs, decorations: Decor
 /// `WindowControlArea::Drag` hitbox. Buttons and other clickable children do NOT
 /// carry `Drag`, so their hitboxes win and clicks never start window dragging.
 /// On Windows, HTCAPTION drag strips toggle maximize/restore natively on double-click.
-/// On non-Windows (Linux CSD / macOS), single-click initiates `start_window_move()`
-/// and double-click triggers `zoom_window()`.
+/// On macOS (`app_owns_titlebar_drag: true`) and Linux CSD, drag starts on mouse-move
+/// after left press and double-click dispatches `titlebar_double_click()` / `zoom_window()`.
 pub fn render_titlebar(p: &ThemePalette, window: &Window, cx: &mut Context<PrimeAgentApp>) -> AnyElement {
     let is_maximized_now = MAX_STATE.with(|m| m.get());
     let show_window_controls = should_show_window_controls(
@@ -135,56 +183,48 @@ pub fn render_titlebar(p: &ThemePalette, window: &Window, cx: &mut Context<Prime
         .id("titlebar-brand-drag")
         .debug_selector(|| "titlebar-brand-drag".to_string())
         .h_full()
+        .min_w_0()
+        .overflow_hidden()
         .flex()
         .items_center()
         .gap(px(7.))
         .window_control_area(WindowControlArea::Drag)
-        .when(not_windows(), |d| d.on_mouse_down(MouseButton::Left, |ev, window, _cx| {
-            if ev.click_count == 1 {
-                start_window_move_real(window);
-            } else if ev.click_count == 2 {
-                toggle_zoom_real(window);
-            }
-        }))
+        .when(not_windows(), attach_non_windows_drag)
         .child(
             div()
+                .min_w_0()
+                .overflow_hidden()
                 .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(text_secondary)
                 .whitespace_nowrap()
+                .truncate()
                 .child("Prime Agent Desktop"),
         );
 
-
     let left_cluster = div()
         .h_full()
+        .min_w_0()
+        .overflow_hidden()
         .flex()
         .items_center()
-        .flex_shrink_0()
         .child(sidebar_btn)
         .child(brand_drag)
         .child(
             div()
+                .id("titlebar-brand-spacer")
                 .h_full()
                 .w(px(10.))
+                .flex_shrink_0()
                 .window_control_area(WindowControlArea::Drag)
-                .when(not_windows(), |d| {
-                    d.on_mouse_down(MouseButton::Left, |ev, window, _cx| {
-                        if ev.click_count == 1 {
-                            start_window_move_real(window);
-                        } else if ev.click_count == 2 {
-                            toggle_zoom_real(window);
-                        }
-                    })
-                }),
+                .when(not_windows(), attach_non_windows_drag),
         );
 
     // Middle: clean flexible drag strip. On Windows, WindowControlArea::Drag maps to
     // HTCAPTION, and gpui_platform_windows handle_nc_mouse_down_msg returns None for
     // HTCAPTION on WM_NCLBUTTONDBLCLK so DefWindowProcW toggles maximize/restore once.
-    // Keeping a manual click_count == 2 handler here used to fire a second SC_MAXIMIZE /
-    // SC_RESTORE on top of the native one, making the window only flash (maximize then
-    // immediately restore). Non-Windows platforms have no HTCAPTION, so keep manual drag/zoom there.
+    // On macOS (`app_owns_titlebar_drag: true`) and Linux CSD, drag/double-click are
+    // handled cleanly via `attach_non_windows_drag`.
     let middle_drag = div()
         .id("titlebar-middle-drag")
         .debug_selector(|| "titlebar-middle-drag".to_string())
@@ -192,15 +232,7 @@ pub fn render_titlebar(p: &ThemePalette, window: &Window, cx: &mut Context<Prime
         .h_full()
         .min_w(px(24.))
         .window_control_area(WindowControlArea::Drag)
-        .when(not_windows(), |d| {
-            d.on_mouse_down(MouseButton::Left, |ev, window, _cx| {
-                if ev.click_count == 1 {
-                    start_window_move_real(window);
-                } else if ev.click_count == 2 {
-                    toggle_zoom_real(window);
-                }
-            })
-        });
+        .when(not_windows(), attach_non_windows_drag);
 
     // Right: window control buttons (40x36 hit targets, adjacent, zero gap).
         let minimize_btn = div()

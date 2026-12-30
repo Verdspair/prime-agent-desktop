@@ -524,6 +524,13 @@ fn is_windows_drive_prefix(s: &str) -> bool {
 
 pub(crate) fn file_url_to_local_path(url: &str) -> String {
     let rest = strip_prefix_ci(url, "file://").unwrap_or(url);
+    // Strip `?query` and `#fragment` suffixes before percent-decoding so
+    // `file:///path/doc.html#install` or `file:///C:/repo/main.rs?rev=1#L42`
+    // resolves to the actual local file path (literal `%23`/`%3F` remain intact).
+    let rest = match rest.find(|c| c == '?' || c == '#') {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
     // Handle `file://localhost/...` while preserving the leading `/` for POSIX paths.
     if let Some(after_local) = strip_prefix_ci(rest, "localhost/") {
         let decoded = percent_decode_str(&format!("/{}", after_local));
@@ -623,7 +630,7 @@ pub(crate) fn parsed_link_cached(url: &str, explicit_label: Option<&str>) -> Opt
     Some(parsed)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 pub(crate) fn parsed_link_cache_len_for_test() -> usize {
     LINK_PARSE_CACHE.with(|c| c.borrow().0.len())
 }
@@ -825,7 +832,7 @@ fn open_action_with_runner(
 }
 
 /// Test-only pure seam used by unit tests for dry-run open verification.
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 pub(crate) fn dry_run_open_action(action: &LinkOpenAction, capture: &mut Vec<LinkOpenAction>) -> bool {
     capture.push(action.clone());
     true
@@ -837,7 +844,7 @@ thread_local! {
     static TEST_OPEN_HOOK: RefCell<Option<fn(&LinkOpenAction)>> = const { RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 pub(crate) fn set_test_open_hook(hook: Option<fn(&LinkOpenAction)>) {
     TEST_OPEN_HOOK.with(|h| *h.borrow_mut() = hook);
 }
@@ -1189,3 +1196,37 @@ pub fn render_link_pill(
 #[cfg(all(test, feature = "test-support"))]
 #[path = "link_pills_tests.rs"]
 mod link_pills_tests;
+
+#[cfg(test)]
+mod file_url_unit_tests {
+    use super::file_url_to_local_path;
+
+    #[test]
+    fn file_url_to_local_path_strips_query_and_fragment() {
+        assert_eq!(
+            file_url_to_local_path("file:///Users/alice/guide.html#install"),
+            "/Users/alice/guide.html"
+        );
+        assert_eq!(
+            file_url_to_local_path("file:///C:/repo/main.rs#L42"),
+            r"C:\repo\main.rs"
+        );
+        assert_eq!(
+            file_url_to_local_path("file:///C:/repo/my%20doc.md?view=raw#section-2"),
+            r"C:\repo\my doc.md"
+        );
+        assert_eq!(
+            file_url_to_local_path("file://localhost/tmp/file%20name.txt?a=1&b=2"),
+            "/tmp/file name.txt"
+        );
+        assert_eq!(
+            file_url_to_local_path("file:////server/share/report.pdf#page=3"),
+            r"\\server\share\report.pdf"
+        );
+        // Percent-encoded `#` (`%23`) and `?` (`%3F`) in filenames must survive.
+        assert_eq!(
+            file_url_to_local_path("file:///tmp/c%23_notes%3F.md#top"),
+            "/tmp/c#_notes?.md"
+        );
+    }
+}

@@ -10,8 +10,8 @@ use std::cell::{Cell, RefCell};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::Sizable;
 use gpui_kit::{
-    div, prelude::*, px, AnyElement,
-    ClickEvent, Context, Entity, Focusable, FontWeight, MouseButton, SharedString, WeakEntity, Window,
+    deferred, div, prelude::*, px, relative, AnyElement,
+    ClickEvent, Context, Entity, FocusHandle, FontWeight, MouseButton, SharedString, WeakEntity, Window,
 };
 use serde_json::{json, Value};
 
@@ -200,6 +200,8 @@ thread_local! {
     static RENAME_INPUT_ENT: RefCell<Option<WeakEntity<InputState>>> = const { RefCell::new(None) };
     static DELETE_INPUT_ENT: RefCell<Option<WeakEntity<InputState>>> = const { RefCell::new(None) };
     static RENAME_SYNC_KEY: RefCell<Option<String>> = const { RefCell::new(None) };
+    static MODAL_FOCUS: RefCell<Option<FocusHandle>> = const { RefCell::new(None) };
+    static FOCUS_SYNC_VIEW: RefCell<Option<(String, SessionManagerView)>> = const { RefCell::new(None) };
     static RENAME_SUB_ENT_ID: Cell<Option<gpui_kit::EntityId>> = const { Cell::new(None) };
     static DELETE_SUB_ENT_ID: Cell<Option<gpui_kit::EntityId>> = const { Cell::new(None) };
     static PENDING_STATS_REQ: RefCell<Option<(Option<String>, Option<String>)>> = const { RefCell::new(None) };
@@ -261,6 +263,7 @@ pub fn open_session_manager(
     MODAL_STATE.with(|s| *s.borrow_mut() = Some(ModalState::new(session_info, &mode)));
     reset_input_handles();
     RENAME_SYNC_KEY.with(|k| *k.borrow_mut() = None);
+    FOCUS_SYNC_VIEW.with(|k| *k.borrow_mut() = None);
     PENDING_STATS_REQ.with(|r| *r.borrow_mut() = if should_fetch { Some(key) } else { None });
     notify_ui(cx);
 }
@@ -280,6 +283,7 @@ pub fn close_session_manager(cx: &mut gpui_kit::App) {
         PENDING_STATS_REQ.with(|r| *r.borrow_mut() = None);
         reset_input_handles();
         RENAME_SYNC_KEY.with(|k| *k.borrow_mut() = None);
+        FOCUS_SYNC_VIEW.with(|k| *k.borrow_mut() = None);
         notify_ui(cx);
     }
 }
@@ -415,6 +419,8 @@ fn submit_rename_with_value(val: String, cx: &mut gpui_kit::App) {
     }));
     MODAL_STATE.with(|s| *s.borrow_mut() = None);
     PENDING_STATS_REQ.with(|r| *r.borrow_mut() = None);
+    RENAME_SYNC_KEY.with(|k| *k.borrow_mut() = None);
+    FOCUS_SYNC_VIEW.with(|k| *k.borrow_mut() = None);
     notify_ui(cx);
 }
 
@@ -451,6 +457,8 @@ fn submit_delete_confirmed(typed_now: Option<String>, cx: &mut gpui_kit::App) {
     };
     MODAL_STATE.with(|s| *s.borrow_mut() = None);
     PENDING_STATS_REQ.with(|r| *r.borrow_mut() = None);
+    RENAME_SYNC_KEY.with(|k| *k.borrow_mut() = None);
+    FOCUS_SYNC_VIEW.with(|k| *k.borrow_mut() = None);
     MODAL_ACTIONS.with(|q| q.borrow_mut().push(SessionMgmtAction::DeleteSaved { session_path: path }));
     notify_ui(cx);
 }
@@ -461,7 +469,7 @@ fn ensure_inputs_with_window(window: &mut Window, cx: &mut gpui_kit::App) -> (En
         .unwrap_or_else(|| {
             let initial = MODAL_STATE
                 .with(|s| s.borrow().as_ref().map(|m| m.target.name.clone()).unwrap_or_default());
-            let ent = cx.new(|cx| InputState::new(window, cx).placeholder("Session name..."));
+            let ent = cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("rename.session_placeholder")));
             ent.update(cx, |st, cx| st.set_value(initial, window, cx));
             ent
         });
@@ -477,6 +485,15 @@ fn ensure_inputs_with_window(window: &mut Window, cx: &mut gpui_kit::App) -> (En
         let weak = rename_ent.downgrade();
         RENAME_INPUT_ENT.with(|h| *h.borrow_mut() = Some(weak));
         RENAME_SUB_ENT_ID.with(|c| c.set(Some(r_id)));
+        cx.subscribe(&rename_ent, |emitter, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. })
+                && matches!(session_manager_view_for_test(), Some(SessionManagerView::Rename))
+            {
+                let val = emitter.read(cx).value().to_string();
+                submit_rename_with_value(val, cx);
+            }
+        })
+        .detach();
     }
     let d_id = delete_ent.entity_id();
     if DELETE_SUB_ENT_ID.with(|c| c.get()) != Some(d_id) {
@@ -492,6 +509,11 @@ fn ensure_inputs_with_window(window: &mut Window, cx: &mut gpui_kit::App) -> (En
                     }
                 });
                 cx.refresh_windows();
+            } else if matches!(ev, InputEvent::PressEnter { .. })
+                && matches!(session_manager_view_for_test(), Some(SessionManagerView::ConfirmDelete))
+            {
+                let val = emitter.read(cx).value().to_string();
+                submit_delete_confirmed(Some(val), cx);
             }
         })
         .detach();
@@ -544,21 +566,62 @@ fn render_session_manager_impl(
     let _ = &bridge;
 
     let p = p.clone();
+    let modal_fh = MODAL_FOCUS.with(|f| {
+        let mut b = f.borrow_mut();
+        if b.is_none() {
+            *b = Some(cx.focus_handle());
+        }
+        b.clone().unwrap()
+    });
 
-    if let (Some(ref in_pair), Some(w)) = (&inputs, window.as_deref_mut()) {
-        RENAME_SYNC_KEY.with(|k| {
-            let key = format!(
-                "{}|{}",
-                state_snapshot.target.session_path.as_deref().unwrap_or(""),
-                state_snapshot.target.name
-            );
-            if k.borrow().as_ref() != Some(&key) && matches!(state_snapshot.view, SessionManagerView::Rename) {
-                let val = state_snapshot.target.name.clone();
-                in_pair.0.update(cx, |st, cx_app| st.set_value(val, w, cx_app));
-                let fh = in_pair.0.focus_handle(cx); fh.focus(w, cx);
-                *k.borrow_mut() = Some(key);
+    if let Some(w) = window.as_deref_mut() {
+        if let Some(ref in_pair) = inputs {
+            crate::i18n_gpui::sync_input_placeholder(&in_pair.0, "rename.session_placeholder", w, cx);
+        }
+        let target_key = format!(
+            "{}|{}",
+            state_snapshot.target.session_path.as_deref().unwrap_or(""),
+            state_snapshot.target.name
+        );
+        let desired_focus = (target_key.clone(), state_snapshot.view);
+        let needs_focus = FOCUS_SYNC_VIEW.with(|k| {
+            if k.borrow().as_ref() != Some(&desired_focus) {
+                *k.borrow_mut() = Some(desired_focus);
+                true
+            } else {
+                false
             }
         });
+        if needs_focus {
+            match state_snapshot.view {
+                SessionManagerView::Rename => {
+                    if let Some(ref in_pair) = inputs {
+                        let val = state_snapshot.target.name.clone();
+                        in_pair.0.update(cx, |st, cx_app| {
+                            st.set_value(val, w, cx_app);
+                            st.focus(w, cx_app);
+                            st.select_all(w, cx_app);
+                        });
+                        RENAME_SYNC_KEY.with(|k| *k.borrow_mut() = Some(target_key));
+                    } else {
+                        modal_fh.focus(w, cx);
+                    }
+                }
+                SessionManagerView::ConfirmDelete => {
+                    if let Some(ref in_pair) = inputs {
+                        in_pair.1.update(cx, |st, cx_app| {
+                            st.set_value(String::new(), w, cx_app);
+                            st.focus(w, cx_app);
+                        });
+                    } else {
+                        modal_fh.focus(w, cx);
+                    }
+                }
+                SessionManagerView::Details | SessionManagerView::StatsLoading => {
+                    modal_fh.focus(w, cx);
+                }
+            }
+        }
     }
 
     let view = state_snapshot.view;
@@ -566,11 +629,9 @@ fn render_session_manager_impl(
     let stats = state_snapshot.stats.clone();
     let err = state_snapshot.error.clone();
 
-
-
     let card_title = match view {
         SessionManagerView::StatsLoading | SessionManagerView::Details => "Session Details & Manage",
-        SessionManagerView::Rename => "Rename Session",
+        SessionManagerView::Rename => crate::i18n::tr("rename.title"),
         SessionManagerView::ConfirmDelete => "Delete Session",
     };
 
@@ -578,7 +639,8 @@ fn render_session_manager_impl(
         .id("session-manager-modal-card")
         .debug_selector(|| "session-manager-modal-card".to_string())
         .w(px(500.))
-        .max_w(px(560.))
+        .max_w(relative(0.92))
+        .max_h(relative(0.86))
         .rounded(px(9.))
         .bg(p.c(&p.bg_elevated))
         .border_1()
@@ -588,6 +650,7 @@ fn render_session_manager_impl(
         .flex()
         .flex_col()
         .gap(px(12.))
+        .overflow_hidden()
         .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_ev, _w, cx| cx.stop_propagation())
         .on_scroll(|_ev, _w, cx| cx.stop_propagation());
@@ -600,6 +663,7 @@ fn render_session_manager_impl(
     let close_btn_hover_bg = p.c(&p.bg_hover);
     card = card.child(
         div()
+            .flex_shrink_0()
             .flex().flex_row().items_center().justify_between()
             .child(
                 div()
@@ -622,6 +686,7 @@ fn render_session_manager_impl(
                     .rounded(px(4.))
                     .flex().items_center().justify_center()
                     .hover(move |s| s.bg(close_btn_hover_bg))
+                    .tooltip(crate::i18n_gpui::tr_tooltip("common.close"))
                     .on_click(move |_ev: &ClickEvent, _w: &mut Window, cx: &mut gpui_kit::App| {
                         close_session_manager(cx);
                     })
@@ -629,9 +694,19 @@ fn render_session_manager_impl(
             ),
     );
 
+    let mut body = div()
+        .id("session-manager-body-scroll")
+        .w_full()
+        .max_h(px(540.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .on_scroll(|_ev, _w, cx| cx.stop_propagation());
+
     match view {
         SessionManagerView::StatsLoading => {
-            card = card.child(
+            body = body.child(
                 div()
                     .id("session-manager-loading")
                     .debug_selector(|| "session-manager-loading".to_string())
@@ -663,7 +738,7 @@ fn render_session_manager_impl(
                 .session_path
                 .clone()
                 .unwrap_or_else(|| "Active session (no saved file yet)".to_string());
-            card = card.child(
+            body = body.child(
                 div()
                     .id("session-manager-target-path")
                     .debug_selector(|| "session-manager-target-path".to_string())
@@ -741,11 +816,11 @@ fn render_session_manager_impl(
         if let Some(parent) = &s.parent_session_path {
             grid = grid.child(row_kv("Parent session", parent.clone()));
         }
-        card = card.child(grid);
+        body = body.child(grid);
 
         if let Some(prev) = &target.preview_message {
             if !prev.trim().is_empty() {
-                card = card.child(
+                body = body.child(
                     div()
                         .w_full().px(px(10.)).py(px(7.))
                         .rounded(px(6.))
@@ -762,11 +837,11 @@ fn render_session_manager_impl(
         let sp_export_jsonl = target.session_path.clone();
         let sp_refresh = target.session_path.clone();
         let sid_refresh = target.session_id.clone();
-        card = card.child(
+        body = body.child(
             div()
                 .w_full().flex().flex_row().flex_wrap().gap_2()
                 .child(modal_button(
-                    "sm-btn-rename-mode", "pencil", "Rename", false,
+                    "sm-btn-rename-mode", "pencil", crate::i18n::tr("common.rename"), false,
                     p.c(&p.bg_card), p.c(&p.text_secondary), p.c(&p.border_subtle),
                     |_ev, _w, cx| {
                         MODAL_STATE.with(|s| {
@@ -850,7 +925,7 @@ fn render_session_manager_impl(
                 .h(px(28.))
                 .into_any_element()
         };
-        card = card.child(
+        body = body.child(
             div()
                 .w_full().flex().flex_col().gap_1p5()
                 .child(div().text_size(px(11.)).text_color(p.c(&p.text_muted)).child("New session name"))
@@ -858,12 +933,12 @@ fn render_session_manager_impl(
                 .child(
                     div().w_full().flex().flex_row().justify_end().gap_2().mt_2()
                         .child(modal_button(
-                            "sm-btn-rename-cancel", "x", "Cancel", false,
+                            "sm-btn-rename-cancel", "x", crate::i18n::tr("common.cancel"), false,
                             p.c(&p.bg_card), p.c(&p.text_secondary), p.c(&p.border_subtle),
                             |_ev, _w, cx| close_session_manager(cx),
                         ))
                         .child(modal_button(
-                            "sm-btn-rename-save", "check", "Save", false,
+                            "sm-btn-rename-save", "check", crate::i18n::tr("common.save"), false,
                             p.c(&p.accent), p.c(&p.bg_base), p.c(&p.accent),
                             move |_ev, _w, cx| {
                                 let val = r_ent_for_save.as_ref().map(|e| e.read(cx).value().to_string()).unwrap_or_default();
@@ -892,7 +967,7 @@ fn render_session_manager_impl(
                 .h(px(28.))
                 .into_any_element()
         };
-        card = card.child(
+        body = body.child(
             div()
                 .w_full().flex().flex_col().gap_2()
                 .child(
@@ -915,7 +990,7 @@ fn render_session_manager_impl(
                 .child(
                     div().w_full().flex().flex_row().justify_end().gap_2().mt_2()
                         .child(modal_button(
-                            "sm-btn-delete-cancel", "x", "Cancel", false,
+                            "sm-btn-delete-cancel", "x", crate::i18n::tr("common.cancel"), false,
                             p.c(&p.bg_card), p.c(&p.text_secondary), p.c(&p.border_subtle),
                             |_ev, _w, cx| close_session_manager(cx),
                         ))
@@ -940,7 +1015,7 @@ fn render_session_manager_impl(
     }
 
     if let Some(err_msg) = err {
-        card = card.child(
+        body = body.child(
             div()
                 .id("session-manager-error")
                 .debug_selector(|| "session-manager-error".to_string())
@@ -951,18 +1026,29 @@ fn render_session_manager_impl(
         );
     }
 
+    card = card.child(body);
+
     let modal_key_handler = {
         let rename_ent_c = inputs.as_ref().map(|(r, _)| r.clone());
+        let delete_ent_c = inputs.as_ref().map(|(_, d)| d.clone());
         move |ev: &gpui_kit::KeyDownEvent, _w: &mut Window, cx: &mut gpui_kit::App| {
             if ev.keystroke.key.as_str() == "escape" {
                 close_session_manager(cx);
                 cx.stop_propagation();
-            } else if ev.keystroke.key.as_str() == "enter"
-                && matches!(session_manager_view_for_test(), Some(SessionManagerView::Rename))
-            {
-                let val = rename_ent_c.as_ref().map(|e| e.read(cx).value().to_string()).unwrap_or_default();
-                submit_rename_with_value(val, cx);
-                cx.stop_propagation();
+            } else if ev.keystroke.key.as_str() == "enter" {
+                match session_manager_view_for_test() {
+                    Some(SessionManagerView::Rename) => {
+                        let val = rename_ent_c.as_ref().map(|e| e.read(cx).value().to_string()).unwrap_or_default();
+                        submit_rename_with_value(val, cx);
+                        cx.stop_propagation();
+                    }
+                    Some(SessionManagerView::ConfirmDelete) => {
+                        let val = delete_ent_c.as_ref().map(|e| e.read(cx).value().to_string()).unwrap_or_default();
+                        submit_delete_confirmed(Some(val), cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
             }
         }
     };
@@ -972,11 +1058,11 @@ fn render_session_manager_impl(
         .debug_selector(|| "session-manager-backdrop".to_string())
         .occlude()
         .absolute()
-        .left(px(0.))
-        .top(px(0.))
-        .size_full()
+        .inset_0()
+        .p(px(20.))
         .bg(gpui_kit::hsla(0., 0., 0., 0.62))
         .flex().items_center().justify_center()
+        .track_focus(&modal_fh)
         .capture_action(|_: &gpui_kit::component::input::Escape, _w: &mut Window, cx: &mut gpui_kit::App| {
             close_session_manager(cx);
             cx.stop_propagation();
@@ -989,7 +1075,7 @@ fn render_session_manager_impl(
         .on_scroll(|_ev, _w, cx| cx.stop_propagation())
         .child(card);
 
-    out.push(root_el.into_any_element());
+    out.push(deferred(root_el).with_priority(116).into_any_element());
     out
 }
 
@@ -1037,7 +1123,7 @@ pub(crate) fn qa_test_delete_input_entity() -> Option<Entity<InputState>> {
 #[cfg(all(test, feature = "test-support"))]
 mod tests {
     use super::*;
-    use gpui_kit::{point, Render, TestAppContext};
+    use gpui_kit::{point, Focusable, Render, TestAppContext};
 
     struct ModalHost {
         app_entity: Entity<PrimeAgentApp>,

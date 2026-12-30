@@ -50,6 +50,8 @@ thread_local! {
 
     static VERB_LEAF_FH: RefCell<HashMap<String, FocusHandle>> = RefCell::new(HashMap::new());
 
+    static LEGACY_VERB_ANCHOR: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
+
 }
 
 
@@ -304,39 +306,67 @@ fn render_pill_inner(
 
     let anchor_leaf = leaf_id.clone();
 
-    if !open {
+    let tracker_open = open;
 
-        let tracker = canvas(
+    let tracker = canvas(
 
-            move |bounds: gpui_kit::Bounds<Pixels>, _w, _cx| {
+        move |bounds: gpui_kit::Bounds<Pixels>, window, _cx| {
 
-                let a = (
+            let rx = f32::from(bounds.origin.x) + f32::from(bounds.size.width);
 
-                    f32::from(bounds.origin.x) + f32::from(bounds.size.width),
+            let by = f32::from(bounds.origin.y) + f32::from(bounds.size.height);
 
-                    f32::from(bounds.origin.y) + f32::from(bounds.size.height),
+            if rx.is_finite() && by.is_finite() && rx > 1.0 && by > 1.0 {
 
-                );
+                let prev = if !anchor_leaf.is_empty() {
+
+                    pane_local_state::verb_anchor_for(&anchor_leaf)
+
+                } else {
+
+                    LEGACY_VERB_ANCHOR.with(|c| c.get())
+
+                };
+
+                let changed = prev
+
+                    .map(|(px0, py0)| (px0 - rx).abs() > 0.5 || (py0 - by).abs() > 0.5)
+
+                    .unwrap_or(true);
 
                 if !anchor_leaf.is_empty() {
 
-                    pane_local_state::set_verb_anchor_for(&anchor_leaf, a);
+                    pane_local_state::set_verb_anchor_for(&anchor_leaf, (rx, by));
+
+                } else {
+
+                    LEGACY_VERB_ANCHOR.with(|c| c.set(Some((rx, by))));
 
                 }
 
-            },
+                if tracker_open && changed {
 
-            |_b, _p, _w, _cx| {},
+                    window.on_next_frame(|w, _cx| w.refresh());
 
-        )
+                }
 
-        .absolute()
+            }
 
-        .left(px(0.)).top(px(0.))
+        },
 
-        .w_full()
+        |_b, _p, _w, _cx| {},
 
-        .h_full();
+    )
+
+    .absolute()
+
+    .left(px(0.)).top(px(0.))
+
+    .w_full()
+
+    .h_full();
+
+    if !open {
 
         return wrapper.child(tracker).into_any_element();
 
@@ -376,15 +406,25 @@ fn render_pill_inner(
 
     let anchor_pos = if !leaf_id.is_empty() {
 
-        pane_local_state::verb_anchor_for(&leaf_id).unwrap_or((0.0, 0.0))
+        pane_local_state::verb_anchor_for(&leaf_id)
 
     } else {
 
-        (0.0, 0.0)
+        LEGACY_VERB_ANCHOR.with(|c| c.get())
+
+    }
+
+    .filter(|&(rx, by)| rx.is_finite() && by.is_finite() && rx > 1.0 && by > 1.0);
+
+    let Some((pill_right, pill_bottom)) = anchor_pos else {
+
+        // Defer rendering the floating menu until `tracker` measures valid pill bounds
+
+        // so it never flashes at top-left (6, 4) on first open.
+
+        return wrapper.child(tracker).into_any_element();
 
     };
-
-    let (pill_right, pill_bottom) = anchor_pos;
 
     let menu_x = (pill_right - MENU_WIDTH).max(6.0);
 
@@ -409,6 +449,8 @@ fn render_pill_inner(
         .bg(p.c(&p.bg_elevated))
 
         .border_1().border_color(p.c(&p.border_strong))
+
+        .shadow_lg()
 
         .p_1()
 
@@ -655,6 +697,8 @@ fn render_pill_inner(
 
 
     wrapper
+
+        .child(tracker)
 
         .child(deferred(overlay_root).with_priority(40))
 

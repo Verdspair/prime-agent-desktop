@@ -171,7 +171,7 @@ fn is_internal_note_preview(text: &str) -> bool {
 /// Clean a short plain-text summary from markdown assistant text for Trace rows.
 /// Removes emphasis/code/fence markers, heading/list prefixes and link syntax, then
 /// collapses whitespace and truncates to `max_chars` characters.
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 pub(crate) fn assistant_preview_clean_for_test(text: &str, max_chars: usize) -> String {
     assistant_preview(text, max_chars)
 }
@@ -520,7 +520,7 @@ fn ensure_filter_input(cx: &mut Context<PrimeAgentApp>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 fn matches_mode(node: &TraceNode, mode: u8, blocks: &[Block]) -> bool {
     match mode {
         1 => node.kind == "python" || node.kind == "tool",
@@ -539,7 +539,7 @@ fn matches_mode(node: &TraceNode, mode: u8, blocks: &[Block]) -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 fn matches_query(node: &TraceNode, query: &str, blocks: &[Block]) -> bool {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
@@ -600,7 +600,7 @@ fn matches_query(node: &TraceNode, query: &str, blocks: &[Block]) -> bool {
 }
 
 /// Filter nodes by mode and search query, always retaining ancestor chains.
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 fn filter_trace_indices(all: &[TraceNode], mode: u8, query: &str, blocks: &[Block]) -> Vec<usize> {
     if mode == 0 && query.trim().is_empty() {
         return (0..all.len()).collect();
@@ -1549,15 +1549,220 @@ pub fn render_trace_panel(
         c.borrow_mut().filtered_rows(blocks, mode, &query, &collapsed_snapshot, searching)
     });
 
+    // ---------------- Toolbar (always visible, even when session has 0 trace events) ----------------
+    let filter_input_el = TRACE_FILTER_INPUT.with(|s| s.borrow().clone());
+    let mode_icon = match mode {
+        1 => "code",
+        2 => "shield",
+        _ => "sliders",
+    };
+    let mode_chip_label: Option<&'static str> = match mode {
+        1 => Some("Code"),
+        2 => Some("Errors"),
+        _ => None,
+    };
+    let mode_tip = match mode {
+        1 => "Filter: Python & tools only (click for errors)",
+        2 => "Filter: Errors only (click to show all)",
+        _ => "Filter: All nodes (click for Python & tools)",
+    };
+    let mode_color = match mode {
+        1 => p.c(&p.accent),
+        2 => p.c(&p.error),
+        _ => p.c(&p.text_muted),
+    };
+    let mode_hover_bg = p.c(&p.bg_hover);
+    let mode_btn_id = format!("trace-mode-{}", agent_idx);
+    let mode_dbg_id = mode_btn_id.clone();
+    let mut mode_btn = div()
+        .id(SharedString::from(mode_btn_id))
+        .debug_selector(move || mode_dbg_id.clone())
+        .h(px(24.))
+        .min_w(px(24.))
+        .px(px(if mode_chip_label.is_some() { 6. } else { 0. }))
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(4.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .bg(if mode != 0 { mode_color.alpha(0.12) } else { gpui_kit::transparent_black() })
+        .hover(move |s| s.bg(mode_hover_bg))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .tooltip(tip(mode_tip))
+        .on_click(cx.listener(move |_this, _ev, _w, cx| {
+            TRACE_FILTER_MODE.with(|m| {
+                let mut v = m.borrow_mut();
+                *v = (*v + 1) % 3;
+            });
+            cx.notify();
+        }))
+        .child(icon(mode_icon, 12.5, mode_color));
+    if let Some(chip) = mode_chip_label {
+        mode_btn = mode_btn.child(
+            div()
+                .text_size(px(10.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(mode_color)
+                .whitespace_nowrap()
+                .child(chip),
+        );
+    }
+
+    let toolbar = div()
+        .w_full()
+        .h(px(30.))
+        .flex_shrink_0()
+        .min_w_0()
+        .overflow_hidden()
+        .px(px(6.))
+        .border_b_1()
+        .border_color(p.c(&p.border_subtle))
+        .bg(p.c(&p.bg_card))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(icon("git-fork", 13., p.c(&p.text_muted)))
+        .child(
+            div()
+                .flex_shrink_0()
+                .font_family(MONO_FONT)
+                .text_size(px(10.5))
+                .text_color(p.c(&p.text_muted))
+                .child(if kept_indices.len() == all_nodes.len() {
+                    format!("{}", all_nodes.len())
+                } else {
+                    format!("{}/{}", kept_indices.len(), all_nodes.len())
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .px(px(2.))
+                .children(filter_input_el.as_ref().map(|ent| {
+                    Input::new(ent)
+                        .xsmall()
+                        .w_full()
+                        .h(px(23.))
+                        .appearance(true)
+                        .bordered(true)
+                        .cleanable(true)
+                        .bg(p.c(&p.bg_input))
+                        .border_color(p.c(&p.border_subtle))
+                        .text_size(px(11.))
+                        .prefix(icon("search", 11., p.c(&p.text_muted)))
+                        .into_any_element()
+                })),
+        )
+        .child(mode_btn)
+        .child(toolbar_icon_btn(
+            format!("trace-waterfall-toggle-{}", agent_idx),
+            "activity",
+            if WATERFALL_VIEW_MODE.with(|f| f.get()) { p.c(&p.accent) } else { p.c(&p.text_muted) },
+            p.c(&p.bg_hover),
+            "Toggle multi-agent activity waterfall (parallel lanes vs call tree)",
+            cx,
+            move |_this, cx| {
+                WATERFALL_VIEW_MODE.with(|f| f.set(!f.get()));
+                cx.notify();
+            },
+        ))
+        .child(toolbar_icon_btn(
+            format!("trace-bg-tasks-{}", agent_idx),
+            "clock",
+            p.c(&p.text_muted),
+            p.c(&p.bg_hover),
+            "Background tasks (running, cron, heartbeat)",
+            cx,
+            move |_this, cx| {
+                crate::components::background_tasks_panel::toggle_background_tasks_panel();
+                cx.notify();
+            },
+        ))
+        .child(toolbar_icon_btn(
+            format!("trace-refresh-{}", agent_idx),
+            "refresh",
+            p.c(&p.text_muted),
+            p.c(&p.bg_hover),
+            "Refresh session history",
+            cx,
+            move |_this, cx| {
+                push_trace_action(TraceAction::RefreshHistory(agent_idx));
+                cx.notify();
+            },
+        ));
+
     if all_nodes.is_empty() {
+        let empty_hover = p.c(&p.bg_hover);
+        let text_secondary = p.c(&p.text_secondary);
+        let text_muted = p.c(&p.text_muted);
+        let accent = p.c(&p.accent);
         return div()
             .w_full()
             .h_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
-            .items_center()
-            .justify_center()
+            .flex_col()
             .bg(p.c(&p.bg_base))
-            .child(icon("activity", 28., p.c(&p.text_faint)))
+            .child(toolbar)
+            .child(
+                div()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .px_4()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_1p5()
+                    .child(icon("git-fork", 24., p.c(&p.text_faint)))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(text_secondary)
+                            .child("No trace events yet"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(text_muted)
+                            .text_center()
+                            .child("Events appear as the agent thinks, runs Python, or calls tools."),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("trace-empty-waterfall-{}", agent_idx)))
+                            .mt_1()
+                            .px(px(10.))
+                            .py(px(4.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(p.c(&p.border_subtle))
+                            .bg(p.c(&p.bg_card))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(empty_hover))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(10.5))
+                            .text_color(accent)
+                            .on_click(cx.listener(|_this, _ev, _w, cx| {
+                                WATERFALL_VIEW_MODE.with(|f| f.set(true));
+                                cx.notify();
+                            }))
+                            .child(icon("activity", 11.5, accent))
+                            .child("Open Activity Waterfall"),
+                    ),
+            )
             .into_any_element();
     }
 
@@ -1601,119 +1806,6 @@ pub fn render_trace_panel(
         .filter_map(|&i| all_nodes[i].duration_ms)
         .fold(0.0_f64, f64::max);
 
-    // ---------------- Left toolbar ----------------
-    let filter_input_el = TRACE_FILTER_INPUT.with(|s| s.borrow().clone());
-    let mode_icon = match mode {
-        1 => "code",
-        2 => "shield",
-        _ => "layers",
-    };
-    let mode_tip = match mode {
-        1 => "Filter: Python & tools only (click for errors)",
-        2 => "Filter: Errors only (click to show all)",
-        _ => "Filter: All nodes (click for Python & tools)",
-    };
-    let mode_color = if mode == 0 { p.c(&p.text_muted) } else { p.c(&p.accent) };
-
-    let toolbar = div()
-        .w_full()
-        .h(px(30.))
-        .flex_shrink_0()
-        .min_w_0()
-        .overflow_hidden()
-        .px(px(6.))
-        .border_b_1()
-        .border_color(p.c(&p.border_subtle))
-        .bg(p.c(&p.bg_card))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1()
-        .child(icon("activity", 13., p.c(&p.text_muted)))
-        .child(
-            div()
-                .flex_shrink_0()
-                .font_family(MONO_FONT)
-                .text_size(px(10.5))
-                .text_color(p.c(&p.text_muted))
-                .child(if kept_indices.len() == all_nodes.len() {
-                    format!("{}", all_nodes.len())
-                } else {
-                    format!("{}/{}", kept_indices.len(), all_nodes.len())
-                }),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .px(px(2.))
-                .children(filter_input_el.as_ref().map(|ent| {
-                    Input::new(ent)
-                        .xsmall()
-                        .w_full()
-                        .h(px(23.))
-                        .appearance(true)
-                        .bordered(true)
-                        .cleanable(true)
-                        .bg(p.c(&p.bg_input))
-                        .border_color(p.c(&p.border_subtle))
-                        .text_size(px(11.))
-                        .prefix(icon("search", 11., p.c(&p.text_muted)))
-                        .into_any_element()
-                })),
-        )
-        .child(toolbar_icon_btn(
-            format!("trace-mode-{}", agent_idx),
-            mode_icon,
-            mode_color,
-            p.c(&p.bg_hover),
-            mode_tip,
-            cx,
-            move |_this, cx| {
-                TRACE_FILTER_MODE.with(|m| {
-                    let mut v = m.borrow_mut();
-                    *v = (*v + 1) % 3;
-                });
-                cx.notify();
-            },
-        ))
-        .child(toolbar_icon_btn(
-            format!("trace-waterfall-toggle-{}", agent_idx),
-            "activity",
-            if WATERFALL_VIEW_MODE.with(|f| f.get()) { p.c(&p.accent) } else { p.c(&p.text_muted) },
-            p.c(&p.bg_hover),
-            "Toggle multi-agent activity waterfall (parallel lanes vs call tree)",
-            cx,
-            move |_this, cx| {
-                WATERFALL_VIEW_MODE.with(|f| f.set(!f.get()));
-                cx.notify();
-            },
-        ))
-        .child(toolbar_icon_btn(
-            format!("trace-bg-tasks-{}", agent_idx),
-            "layers",
-            p.c(&p.text_muted),
-            p.c(&p.bg_hover),
-            "Background tasks (running, cron, heartbeat)",
-            cx,
-            move |_this, cx| {
-                crate::components::background_tasks_panel::toggle_background_tasks_panel();
-                cx.notify();
-            },
-        ))
-        .child(toolbar_icon_btn(
-            format!("trace-refresh-{}", agent_idx),
-            "refresh",
-            p.c(&p.text_muted),
-            p.c(&p.bg_hover),
-            "Refresh session history",
-            cx,
-            move |_this, cx| {
-                push_trace_action(TraceAction::RefreshHistory(agent_idx));
-                cx.notify();
-            },
-        ));
-
     // ---------------- Left trace tree list ----------------
     let scroll_handle = TRACE_SCROLL_HANDLE.with(|s| s.borrow().clone());
     let switched_agent = TRACE_SCROLL_AGENT.with(|a| a.replace(agent_idx) != agent_idx);
@@ -1735,13 +1827,59 @@ pub fn render_trace_panel(
     TRACE_LAST_WINDOW.with(|w| *w.borrow_mut() = (win_start, win_end));
 
     let tree_list: AnyElement = if rows.is_empty() {
+        let clear_hover = p.c(&p.bg_hover);
+        let text_secondary = p.c(&p.text_secondary);
+        let text_muted = p.c(&p.text_muted);
         div()
+            .id(SharedString::from(format!("trace-no-match-{}", agent_idx)))
             .w_full()
-            .py(px(16.))
+            .py(px(22.))
+            .px_4()
             .flex()
+            .flex_col()
             .items_center()
             .justify_center()
+            .gap_1p5()
             .child(icon("search", 16., p.c(&p.text_faint)))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(text_secondary)
+                    .child("No matching trace items"),
+            )
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(text_muted)
+                    .text_center()
+                    .child("Try a different search query or reset the filter mode."),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("trace-clear-filter-{}", agent_idx)))
+                    .mt(px(2.))
+                    .px(px(10.))
+                    .py(px(3.5))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(p.c(&p.border_subtle))
+                    .bg(p.c(&p.bg_card))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(clear_hover))
+                    .text_size(px(10.5))
+                    .text_color(text_secondary)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|_this, _ev, window, cx| {
+                        TRACE_FILTER_MODE.with(|m| *m.borrow_mut() = 0);
+                        TRACE_FILTER_QUERY.with(|q| q.borrow_mut().clear());
+                        if let Some(ent) = TRACE_FILTER_INPUT.with(|s| s.borrow().clone()) {
+                            ent.update(cx, |st, cx| st.set_value(String::new(), window, cx));
+                        }
+                        cx.notify();
+                    }))
+                    .child("Clear filter"),
+            )
             .into_any_element()
     } else {
         let mut spacer = div()
@@ -1972,6 +2110,37 @@ pub fn render_trace_panel(
         .border_color(p.c(&p.border_subtle))
         .child(toolbar)
         .child(trace_list_viewport);
+
+    if rows.is_empty() {
+        let empty_detail = div()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .px_4()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .bg(p.c(&p.bg_base))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(p.c(&p.text_muted))
+                    .child("No matching trace item selected"),
+            );
+        return div()
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(left_pane)
+            .child(empty_detail)
+            .into_any_element();
+    }
 
     // ---------------- Right detail panel ----------------
     let detail_icon_col = kind_color(&selected_node.kind, &selected_node.status, &p);
@@ -2412,10 +2581,22 @@ fn render_trace_waterfall_view(
                 .text_color(p.c(&p.text_primary))
                 .child(format!("Multi-agent activity lanes ({})", lanes.len())),
         )
+        .child(toolbar_icon_btn(
+            format!("trace-waterfall-bg-tasks-{}", agent_idx),
+            "clock",
+            p.c(&p.text_muted),
+            p.c(&p.bg_hover),
+            "Background tasks (running, cron, heartbeat)",
+            cx,
+            move |_this, cx| {
+                crate::components::background_tasks_panel::toggle_background_tasks_panel();
+                cx.notify();
+            },
+        ))
         .child(
             toolbar_icon_btn(
                 format!("trace-waterfall-toggle-lanes-{}", agent_idx),
-                "layers",
+                "git-fork",
                 p.c(&p.text_secondary),
                 p.c(&p.bg_hover),
                 "Back to call tree (toggle activity lanes off)",

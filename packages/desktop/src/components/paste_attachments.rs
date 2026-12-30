@@ -131,24 +131,18 @@ pub fn extract_absolute_file_paths(text: &str) -> Option<Vec<PathBuf>> {
     extract_absolute_file_paths_with(text, |p| p.is_absolute() && p.exists())
 }
 
-/// Classify clipboard entries. Images take priority over file paths; native
-/// ExternalPaths take priority over text path lists.
+/// Classify clipboard entries.
+///
+/// Priority order:
+/// 1. Native `ClipboardEntry::ExternalPaths` (Explorer/Finder file copies — even when the
+///    clipboard also includes a rendered thumbnail `Image` or filename `String`).
+/// 2. Plain-text lists where every non-empty line is an existing absolute path or `file://` URI.
+/// 3. Pure clipboard `Image` entries (screenshots / Snipping Tool / image-only copies).
+///    When BOTH non-empty plain text AND a rendered `Image` are present (e.g. Excel/Word/WPS
+///    or browser rich copy on Windows, which puts both `CF_UNICODETEXT` and `CF_DIB` on the
+///    clipboard), return `PassThrough` so the textarea pastes text instead of hijacking it as PNG.
+/// 4. Everything else -> `PassThrough`.
 pub fn classify_clipboard_entries(entries: &[ClipboardEntry]) -> PasteClassification {
-    let mut images = Vec::new();
-    for entry in entries {
-        if let ClipboardEntry::Image(img) = entry {
-            if !img.bytes.is_empty() {
-                images.push(ClipboardImagePayload {
-                    format: img.format,
-                    bytes: img.bytes.clone(),
-                });
-            }
-        }
-    }
-    if !images.is_empty() {
-        return PasteClassification::Images(images);
-    }
-
     let mut ext_paths = Vec::new();
     for entry in entries {
         if let ClipboardEntry::ExternalPaths(ep) = entry {
@@ -173,6 +167,21 @@ pub fn classify_clipboard_entries(entries: &[ClipboardEntry]) -> PasteClassifica
         .join("\n");
     if let Some(paths) = extract_absolute_file_paths(&text) {
         return PasteClassification::TextFilePaths(paths);
+    }
+
+    let mut images = Vec::new();
+    for entry in entries {
+        if let ClipboardEntry::Image(img) = entry {
+            if !img.bytes.is_empty() {
+                images.push(ClipboardImagePayload {
+                    format: img.format,
+                    bytes: img.bytes.clone(),
+                });
+            }
+        }
+    }
+    if !images.is_empty() && text.trim().is_empty() {
+        return PasteClassification::Images(images);
     }
 
     PasteClassification::PassThrough
@@ -668,6 +677,63 @@ mod tests {
             extract_absolute_file_paths(&plain),
             Some(vec![f1.clone(), f2.clone()])
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_priority_prefers_files_and_rich_text_over_rendered_bitmap() {
+        let dir = std::env::temp_dir().join(format!("pa-paste-test-prio-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("sheet.xlsx");
+        std::fs::write(&f, b"data").unwrap();
+
+        let make_fake_img = || Image {
+            format: ImageFormat::Png,
+            bytes: vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4],
+            id: 7,
+        };
+
+        // 1. ExternalPaths + Image thumbnail + String -> FilePaths (never hijacked by thumbnail).
+        let file_with_thumb = vec![
+            ClipboardEntry::Image(make_fake_img()),
+            ClipboardEntry::ExternalPaths(ExternalPaths(vec![f.clone()].into())),
+            ClipboardEntry::String(ClipboardString::new("sheet.xlsx".into())),
+        ];
+        assert_eq!(
+            classify_clipboard_entries(&file_with_thumb),
+            PasteClassification::FilePaths(vec![f.clone()])
+        );
+
+        // 2. Existing text file path + Image -> TextFilePaths.
+        let text_path_with_img = vec![
+            ClipboardEntry::Image(make_fake_img()),
+            ClipboardEntry::String(ClipboardString::new(f.display().to_string())),
+        ];
+        assert_eq!(
+            classify_clipboard_entries(&text_path_with_img),
+            PasteClassification::TextFilePaths(vec![f.clone()])
+        );
+
+        // 3. Excel/Word rich copy (non-empty plain text + rendered bitmap) -> PassThrough (paste text).
+        let excel_copy = vec![
+            ClipboardEntry::String(ClipboardString::new("A1\tB1\n10\t20".into())),
+            ClipboardEntry::Image(make_fake_img()),
+        ];
+        assert_eq!(
+            classify_clipboard_entries(&excel_copy),
+            PasteClassification::PassThrough
+        );
+
+        // 4. Pure screenshot (Image only, or Image + whitespace-only String) -> Images.
+        let pure_screenshot = vec![
+            ClipboardEntry::String(ClipboardString::new("   \n".into())),
+            ClipboardEntry::Image(make_fake_img()),
+        ];
+        match classify_clipboard_entries(&pure_screenshot) {
+            PasteClassification::Images(imgs) => assert_eq!(imgs.len(), 1),
+            other => panic!("expected Images for pure screenshot, got {:?}", other),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

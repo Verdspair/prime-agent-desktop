@@ -1,5 +1,13 @@
-use gpui_kit::{rgba, rgb, Background, Hsla};
+use gpui_kit::{div, prelude::*, px, rgba, rgb, AnyElement, Background, Hsla};
 use serde::{Deserialize, Serialize};
+
+/// Shared border-radius tokens for consistent elevation across controls, cards, and overlays.
+#[allow(dead_code)]
+pub const RADIUS_SM: f32 = 4.0;
+#[allow(dead_code)]
+pub const RADIUS_MD: f32 = 6.0;
+#[allow(dead_code)]
+pub const RADIUS_LG: f32 = 8.0;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ThemePalette {
@@ -248,29 +256,105 @@ impl ThemePalette {
         self.c(&self.bg_sidebar).alpha(op)
     }
 
-    /// Return `(Background, width_px)` for the left message accent bar.
-    /// - When `card_accent_style.gradient_colors` has >= 2 colors, returns a linear gradient `Background`.
-    /// - Otherwise returns `None` so legacy code keeps its existing solid color bar unchanged.
-    pub fn accent_bar_gradient(&self) -> Option<Background> {
+    /// Surface background helper for input fields (`bg_input` with `input_opacity` / `card_opacity`).
+    #[allow(dead_code)]
+    pub fn input_bg(&self) -> Hsla {
+        let op = self.surface_style.as_ref()
+            .and_then(|s| s.input_opacity.or(s.card_opacity))
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
+        self.c(&self.bg_input).alpha(op)
+    }
+
+    /// Full multi-stop accent bar definition `(angle_deg, stops)` preserving all middle stops.
+    pub fn accent_bar_stops(&self) -> Option<(f32, Vec<(Hsla, f32)>)> {
         let style = self.card_accent_style.as_ref()?;
         let colors = style.gradient_colors.as_ref()?;
         if colors.len() < 2 {
             return None;
         }
         let angle = style.angle_deg.unwrap_or(180.0);
-        let stops: Vec<(Hsla, f32)> = if colors.len() == 2 {
-            vec![(parse_hex_hsla(&colors[0]), 0.0), (parse_hex_hsla(&colors[1]), 1.0)]
-        } else {
-            let n = (colors.len() - 1) as f32;
-            colors.iter().enumerate().map(|(i, c)| (parse_hex_hsla(c), i as f32 / n)).collect()
-        };
+        let n = (colors.len() - 1) as f32;
+        let stops: Vec<(Hsla, f32)> = colors
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (parse_hex_hsla(c), i as f32 / n))
+            .collect();
+        Some((angle, stops))
+    }
+
+    /// Return a 2-stop `Background` for the left message accent bar (used by legacy 2-stop callers).
+    /// Multi-stop cards should prefer `render_accent_bar()` to preserve middle stops.
+    pub fn accent_bar_gradient(&self) -> Option<Background> {
+        let (angle, stops) = self.accent_bar_stops()?;
         Some(two_stop_background(angle, &stops))
     }
 
     /// Accent bar background with explicit fallback color for legacy themes:
-    /// returns the blue-pink gradient when configured, otherwise solid `fallback`.
+    /// returns the configured gradient when present, otherwise solid `fallback`.
+    #[allow(dead_code)]
     pub fn accent_bar_or(&self, fallback: Hsla) -> Background {
         self.accent_bar_gradient().unwrap_or_else(|| fallback.into())
+    }
+
+    /// Render the left message accent bar for user messages, preserving all multi-stop colors
+    /// (e.g. sky-blue -> light-blue -> soft-pink -> pink) via stacked gradient segments.
+    pub fn render_accent_bar(&self, fallback: Hsla) -> AnyElement {
+        let width_px = self.accent_bar_width();
+        if let Some((angle, stops)) = self.accent_bar_stops() {
+            if stops.len() > 2 {
+                let mut col = div()
+                    .w(px(width_px))
+                    .self_stretch()
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col();
+                for pair in stops.windows(2) {
+                    let c0 = pair[0].0;
+                    let c1 = pair[1].0;
+                    let span = (pair[1].1 - pair[0].1).max(0.01);
+                    let seg_bg = gpui_kit::linear_gradient(
+                        angle,
+                        gpui_kit::linear_color_stop(c0, 0.0),
+                        gpui_kit::linear_color_stop(c1, 1.0),
+                    );
+                    col = col.child(div().w_full().flex_grow(span).flex_basis(px(0.)).bg(seg_bg));
+                }
+                return col.into_any_element();
+            }
+            return div()
+                .w(px(width_px))
+                .self_stretch()
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(two_stop_background(angle, &stops))
+                .into_any_element();
+        }
+        div()
+            .w(px(width_px))
+            .self_stretch()
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(fallback)
+            .into_any_element()
+    }
+
+    /// Semantic accent bar for inter-agent messages (`agent_msg` vs `sibling`):
+    /// preserves the semantic `role_color` distinction even on themes with `card_accent_style`
+    /// so user messages, parent/child messages, and sibling messages never collapse into one bar.
+    pub fn role_accent_bar(&self, role_color: Hsla) -> Background {
+        if self.card_accent_style.is_some() {
+            let bottom = role_color.alpha((role_color.a * 0.68).clamp(0.45, 1.0));
+            gpui_kit::linear_gradient(
+                180.0,
+                gpui_kit::linear_color_stop(role_color, 0.0),
+                gpui_kit::linear_color_stop(bottom, 1.0),
+            )
+        } else {
+            role_color.into()
+        }
     }
 
     /// Preferred accent bar width in logical pixels (defaults to 3.0 when `card_accent_style` is set).
@@ -281,14 +365,21 @@ impl ThemePalette {
             .max(1.0)
     }
 
-    /// Optional header micro-gradient `Background` (2-stop endpoints, or None if fewer than 2 stops).
-    pub fn header_gradient(&self) -> Option<Background> {
+    /// Full multi-stop header micro-gradient `(angle_deg, stops)` preserving all middle stops.
+    #[allow(dead_code)]
+    pub fn header_gradient_stops(&self) -> Option<(f32, Vec<(Hsla, f32)>)> {
         let s = self.surface_style.as_ref()?;
         let stops = s.header_gradient_stops.as_ref()?;
         if stops.len() < 2 {
             return None;
         }
         let norm = normalize_stops(stops, self.c(&self.bg_card));
-        Some(two_stop_background(s.header_gradient_angle_deg.unwrap_or(90.0), &norm))
+        Some((s.header_gradient_angle_deg.unwrap_or(90.0), norm))
+    }
+
+    /// Optional header micro-gradient `Background` (2-stop endpoints, or None if fewer than 2 stops).
+    pub fn header_gradient(&self) -> Option<Background> {
+        let (angle, norm) = self.header_gradient_stops()?;
+        Some(two_stop_background(angle, &norm))
     }
 }

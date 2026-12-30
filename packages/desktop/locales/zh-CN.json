@@ -521,7 +521,7 @@
         "description": "立即设置或查看当前会话的 RLM 最大深度（不打断当前任务）"
       },
       "scoped-models": {
-        "description": "启用或禁用 Alt+M 循环切换的模型"
+        "description": "启用或禁用模型切换器中可用的模型"
       },
       "session": {
         "description": "显示当前会话信息"
@@ -617,10 +617,10 @@
     "message_of": "第 %{index} / %{total} 条消息"
   },
   "workspace": {
-    "clone_hint": "`git clone` 在后台线程执行，完成后自动打开克隆的仓库。",
+    "clone_hint": "git clone 在后台线程执行，完成后自动打开克隆的仓库。",
     "close_tip": "关闭（Esc）",
     "current_cwd": "当前工作目录",
-    "new_folder_hint": "在磁盘上递归创建 `parent/name` 目录并作为工作区打开。",
+    "new_folder_hint": "在磁盘上递归创建 parent/name 目录并作为工作区打开。",
     "new_here": "在此新建会话",
     "no_recent": "暂无最近使用的项目文件夹",
     "open_folder": "打开文件夹...",

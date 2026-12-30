@@ -21,7 +21,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Sizable;
 use gpui_kit::{
-    div, img, prelude::*, px, AnyElement, Context, Entity, FontWeight, Hsla,
+    div, img, prelude::*, px, relative, AnyElement, Context, Entity, FontWeight, Hsla,
     MouseButton, ObjectFit, SharedString,
 };
 
@@ -222,28 +222,26 @@ fn type_badge(p: &ThemePalette, type_name: &str) -> gpui_kit::Div {
     } else {
         p.c(&p.warning)
     };
-    let label = if type_name.chars().count() > 11 {
-        format!("{}...", type_name.chars().take(9).collect::<String>())
+    let label = if type_name.chars().count() > 10 {
+        format!("{}...", type_name.chars().take(8).collect::<String>())
     } else {
         type_name.to_string()
     };
-    // Fixed outer slot (left-aligned) + compact inner pill that hugs its own text (never stretched).
+    // Compact pill that hugs its text and never steals width from variable names.
     div()
-        .w(px(88.))
+        .max_w(px(72.))
         .flex_shrink_0()
-        .flex()
-        .items_center()
-        .child(
-            div()
-                .px(px(5.))
-                .py(px(0.5))
-                .rounded(px(4.))
-                .bg(alpha_color(col, 0.12))
-                .text_size(px(9.5))
-                .font_family(FONT_MONO)
-                .text_color(col)
-                .child(label),
-        )
+        .overflow_hidden()
+        .px(px(4.5))
+        .py(px(0.5))
+        .rounded(px(4.))
+        .bg(alpha_color(col, 0.12))
+        .text_size(px(9.5))
+        .font_family(FONT_MONO)
+        .text_color(col)
+        .whitespace_nowrap()
+        .truncate()
+        .child(label)
 }
 
 fn is_scalar_type(type_name: &str) -> bool {
@@ -753,7 +751,7 @@ fn render_target_bar(
                 .rounded(px(3.))
                 .flex_shrink_0()
                 .bg(s_color)
-                .tooltip(tip(format!("Kernel status: {} (Python 3.11 IPython)", s_label))),
+                .tooltip(tip(format!("Kernel status: {} (Python IPython)", s_label))),
         )
         .child(
             div()
@@ -799,6 +797,30 @@ fn render_target_bar(
 
     pill_row = pill_row.child(capsule).child(lock_toggle);
 
+    let connected = app.bridge.as_ref().map(|b| b.current_state().is_connected()).unwrap_or(false);
+    let is_busy = session.map(|s| matches!(s.status, AgentStatus::Running)).unwrap_or(false);
+    let in_flight = is_inspect_fetch_in_flight(app, agent_idx);
+    let kernel_label = if connected {
+        let src = app.inspect_detail.as_ref().and_then(|d| d.get("kernelSource")).and_then(|v| v.as_str());
+        let ver = app.inspect_detail.as_ref().and_then(|d| d.get("pythonVersion")).and_then(|v| v.as_str());
+        match (src, ver) {
+            (Some("fallback-isolated"), _) => "Python (fallback-isolated)".to_string(),
+            (_, Some(v)) if !v.trim().is_empty() => format!("Python {} (daemon kernel)", v.trim()),
+            _ => "Python (daemon kernel)".to_string(),
+        }
+    } else {
+        "Pending".to_string()
+    };
+    let state_label = if !connected {
+        "Pending"
+    } else if in_flight {
+        "refreshing..."
+    } else if is_busy {
+        "running"
+    } else {
+        "kernel ready"
+    };
+
     let mut info_row = div()
         .w_full()
         .flex()
@@ -810,28 +832,26 @@ fn render_target_bar(
         .text_color(text_muted)
         .child(
             div()
+                .min_w_0()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_1()
                 .child(icon("activity", 10., s_color))
-                .child(if app.bridge.as_ref().map(|b| b.current_state().is_connected()).unwrap_or(false) {
-                    let src = app.inspect_detail.as_ref().and_then(|d| d.get("kernelSource")).and_then(|v| v.as_str());
-                    match src {
-                        Some("fallback-isolated") => "Python (fallback-isolated)",
-                        _ => "Python 3.11 (daemon kernel)",
-                    }
-                } else { "Pending" }),
+                .child(div().min_w_0().truncate().child(kernel_label)),
         )
         .child(
             div()
+                .flex_shrink_0()
                 .font_family(FONT_MONO)
-                .child(if app.bridge.as_ref().map(|b| b.current_state().is_connected()).unwrap_or(false) { "kernel ready" } else { "Pending" }),
+                .text_color(if in_flight { accent } else if is_busy { p.c(&p.warning) } else { text_muted })
+                .child(state_label),
         );
 
-    if session.map(|s| matches!(s.status, AgentStatus::Running)).unwrap_or(false) {
+    if is_busy {
         info_row = info_row.child(
             div()
+                .flex_shrink_0()
                 .text_color(p.c(&p.warning))
                 .child(icon("clock", 9., p.c(&p.warning))),
         );
@@ -841,7 +861,11 @@ fn render_target_bar(
 
     if menu_open {
         let mut menu = div()
+            .id("inspect-target-dropdown-scroll")
             .w_full()
+            .max_h(px(220.))
+            .on_scroll(|_ev, _w, cx| cx.stop_propagation())
+            .overflow_y_scrollbar()
             .p_1()
             .flex()
             .flex_col()
@@ -1155,8 +1179,10 @@ fn render_var_row(
         .id(SharedString::from(format!("insp-row-{}", cur_path)))
         .debug_selector(move || format!("insp-row-{}", cur_path_dbg))
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .h(px(25.))
-        .pl(px(5. + depth as f32 * 12.))
+        .pl(px(5. + depth.min(6) as f32 * 12.))
         .pr(px(4.))
         .flex()
         .flex_row()
@@ -1228,7 +1254,9 @@ fn render_var_row(
         .child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(104.))
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .truncate()
                 .font_family(FONT_MONO)
                 .text_size(px(11.5))
@@ -1244,11 +1272,22 @@ fn render_var_row(
                 })
                 .child(v.name.clone()),
         )
-        .child(type_badge(p, &v.type_name))
         .child(
             div()
-                .w(px(210.))
+                .w(px(62.))
                 .flex_shrink_0()
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .child(type_badge(p, &v.type_name)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(44.))
+                .max_w(px(210.))
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .truncate()
                 .text_left()
                 .text_size(px(10.))
@@ -1471,21 +1510,80 @@ fn render_variable_list(
     });
 
     if vars.is_empty() {
-        return div()
+        let in_flight = is_inspect_fetch_in_flight(app, target_agent_idx);
+        let text_secondary = p.c(&p.text_secondary);
+        let text_muted = p.c(&p.text_muted);
+        let bg_hover = p.c(&p.bg_hover);
+        let border_sub = p.c(&p.border_subtle);
+        let mut empty = div()
             .id("inspect-vars-empty").debug_selector(|| "inspect-vars-empty".to_string())
             .w_full()
             .flex_1()
             .min_h_0()
+            .px_4()
             .flex()
+            .flex_col()
             .items_center()
             .justify_center()
+            .gap_1p5()
             .tooltip(tip(if connected {
                 "Namespace is empty. Run Python in this session to create variables.".to_string()
             } else {
                 "Connecting to Prime Agent daemon...".to_string()
             }))
             .child(icon(if connected { "eye" } else { "clock" }, 20., p.c(&p.text_faint)))
-            .into_any_element();
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(text_secondary)
+                    .child(if !connected {
+                        "Connecting to kernel..."
+                    } else if in_flight {
+                        "Loading variables..."
+                    } else {
+                        "No variables yet"
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(text_muted)
+                    .text_center()
+                    .child(if connected {
+                        "Run Python in this session to inspect live values."
+                    } else {
+                        "Waiting for Prime Agent daemon connection."
+                    }),
+            );
+        if connected {
+            empty = empty.child(
+                div()
+                    .id("inspect-empty-refresh")
+                    .mt_1()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(border_sub)
+                    .bg(p.c(&p.bg_card))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(bg_hover))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .text_size(px(10.5))
+                    .text_color(text_secondary)
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        refresh_namespace_for(this, target_agent_idx, cx);
+                        cx.notify();
+                    }))
+                    .child(icon("refresh", 11., if in_flight { p.c(&p.accent) } else { text_muted }))
+                    .child(if in_flight { "Refreshing..." } else { "Refresh" }),
+            );
+        }
+        return empty.into_any_element();
     }
 
     let scroll = div()
@@ -1502,7 +1600,13 @@ fn render_variable_list(
 
     let mut col = div().w_full().flex().flex_col();
 
-    let pinned_vars: Vec<VarNode> = vars.iter().filter(|v| state.pinned.contains(&v.name)).take(MAX_ROOT_ROWS_RENDERED).cloned().collect();
+    let q_lower = query.to_ascii_lowercase();
+    let pinned_vars: Vec<VarNode> = vars
+        .iter()
+        .filter(|v| state.pinned.contains(&v.name) && row_matches_filter_lower(v, &q_lower))
+        .take(MAX_ROOT_ROWS_RENDERED)
+        .cloned()
+        .collect();
     if !pinned_vars.is_empty() {
         col = col.child(section_header(
             "pinned", "Pinned", pinned_vars.len(), pin_open,
@@ -1521,7 +1625,6 @@ fn render_variable_list(
         }
     }
 
-    let q_lower = query.to_ascii_lowercase();
     let (session_visible, session_matched) = filter_root_variables_capped(vars, &q_lower, false, true, MAX_ROOT_ROWS_RENDERED);
     let (internal_visible, internal_matched) = filter_root_variables_capped(vars, &q_lower, true, false, MAX_ROOT_ROWS_RENDERED);
     let session_vars: Vec<VarNode> = session_visible.into_iter().cloned().collect();
@@ -1567,6 +1670,70 @@ fn render_variable_list(
                 col = col.child(render_row_cap_notice(internal_matched, MAX_ROOT_ROWS_RENDERED, p));
             }
         }
+    }
+
+    if pinned_vars.is_empty() && session_vars.is_empty() && internal_vars.is_empty() {
+        let text_secondary = p.c(&p.text_secondary);
+        let text_muted = p.c(&p.text_muted);
+        let bg_hover = p.c(&p.bg_hover);
+        let border_sub = p.c(&p.border_subtle);
+        let trimmed_q = query.trim().to_string();
+        let mut no_match = div()
+            .id("inspect-vars-no-match")
+            .debug_selector(|| "inspect-vars-no-match".to_string())
+            .w_full()
+            .py(px(28.))
+            .px_4()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_1p5()
+            .child(icon("search", 16., p.c(&p.text_faint)))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(text_secondary)
+                    .child("No matching variables"),
+            );
+        if !trimmed_q.is_empty() {
+            no_match = no_match
+                .child(
+                    div()
+                        .max_w_full()
+                        .truncate()
+                        .text_size(px(10.))
+                        .font_family(FONT_MONO)
+                        .text_color(text_muted)
+                        .child(format!("Filter: \"{}\"", trimmed_q)),
+                )
+                .child(
+                    div()
+                        .id("inspect-no-match-clear")
+                        .mt_1()
+                        .px(px(10.))
+                        .py(px(3.5))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(border_sub)
+                        .bg(p.c(&p.bg_card))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(bg_hover))
+                        .text_size(px(10.5))
+                        .text_color(text_secondary)
+                        .on_click(cx.listener(|_this, _ev, _window, cx| {
+                            let ent = read_ui(|u| u.filter_input.clone());
+                            if let Some(ent) = ent {
+                                set_inspect_input_value_deferred(ent, String::new(), false, cx);
+                            }
+                            with_ui(|u| u.filter_query.clear());
+                            cx.notify();
+                        }))
+                        .child("Clear filter"),
+                );
+        }
+        col = col.child(no_match);
     }
 
     scroll.child(col).into_any_element()
@@ -1670,15 +1837,16 @@ fn render_real_image_preview(p: &ThemePalette, detail: &serde_json::Value, path_
     });
 
     if let Some(pth) = resolved_path {
+        let fallback_muted = p.c(&p.text_muted);
         frame = frame.child(
             img(pth)
                 .max_w_full()
                 .max_h(px(164.))
                 .object_fit(ObjectFit::Contain)
-                .with_fallback(|| {
+                .with_fallback(move || {
                     div()
                         .text_size(px(11.))
-                        .text_color(gpui_kit::rgb(0x999999))
+                        .text_color(fallback_muted)
                         .child("Image decode failed")
                         .into_any_element()
                 }),
@@ -1749,6 +1917,21 @@ struct InspectFetchResult {
 
 fn inspect_fetch_in_flight() -> &'static std::sync::Mutex<HashSet<String>> {
     INSPECT_FETCH_IN_FLIGHT.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+fn is_inspect_fetch_in_flight(app: &PrimeAgentApp, agent_idx: usize) -> bool {
+    if agent_idx >= app.sessions.len() {
+        return false;
+    }
+    let aliases = app.session_id_aliases_for(agent_idx);
+    if aliases.is_empty() {
+        return false;
+    }
+    inspect_fetch_in_flight()
+        .lock()
+        .ok()
+        .map(|set| aliases.iter().any(|a| set.contains(a)))
+        .unwrap_or(false)
 }
 
 fn inspect_result_channel() -> &'static (std::sync::mpsc::Sender<InspectFetchResult>, std::sync::Mutex<std::sync::mpsc::Receiver<InspectFetchResult>>) {
@@ -2392,43 +2575,50 @@ fn render_detail_drawer(
     let accent = p.c(&p.accent);
     let error = p.c(&p.error);
 
+    let detail_agent_ok = INSPECT_DETAIL_AGENT_IDX.with(|s| s.borrow().map(|i| i == target_agent_idx).unwrap_or(true));
+    let local_sel = read_selected_detail_var().filter(|_| detail_agent_ok);
+    let sel_for_drawer = local_sel.or_else(|| state.selected_var.clone());
+    let Some(sel_path) = sel_for_drawer else {
+        // Collapse the empty detail drawer to a slim single-line hint footer so the variable
+        // list keeps ~250px of vertical breathing room until a variable is selected.
+        return div()
+            .id("insp-detail-empty-hint")
+            .debug_selector(|| "insp-detail-empty-hint".to_string())
+            .w_full()
+            .h(px(32.))
+            .px_2()
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .border_t_1()
+            .border_color(border_sub)
+            .bg(bg_card)
+            .tooltip(tip("Click a variable to inspect; double-click a scalar to edit".to_string()))
+            .child(icon("eye", 12., p.c(&p.text_faint)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(10.5))
+                    .text_color(text_muted)
+                    .child("Select a variable to inspect its value"),
+            )
+            .into_any_element();
+    };
+
     let drawer = div()
         .w_full()
-        .h(px(280.))
+        .h(px(260.))
+        .max_h(relative(0.46))
         .flex_shrink_0()
         .flex()
         .flex_col()
         .border_t_1()
         .border_color(border_sub)
         .bg(bg_card);
-
-    let detail_agent_ok = INSPECT_DETAIL_AGENT_IDX.with(|s| s.borrow().map(|i| i == target_agent_idx).unwrap_or(true));
-    let local_sel = read_selected_detail_var().filter(|_| detail_agent_ok);
-    let sel_for_drawer = local_sel.or_else(|| state.selected_var.clone());
-    let Some(sel_path) = sel_for_drawer else {
-        // When namespace is empty, avoid a second competing eye icon: keep drawer collapsed cleanly.
-        if vars.is_empty() {
-            return div()
-                .w_full()
-                .h(px(0.))
-                .flex_shrink_0()
-                .into_any_element();
-        }
-        // Minimal visual-only empty state: centered eye icon with tooltip guidance.
-        return drawer
-            .child(
-                div()
-                    .w_full()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .id("insp-detail-empty-icon").debug_selector(|| "insp-detail-empty-icon".to_string())
-                    .tooltip(tip("Click a variable to inspect; double-click a scalar to edit".to_string()))
-                    .child(icon("eye", 20., p.c(&p.text_faint))),
-            )
-            .into_any_element();
-    };
 
     let var_opt = resolve_path(vars, &sel_path);
     let root_name = root_name_of(&sel_path, vars);
@@ -2552,8 +2742,8 @@ fn render_detail_drawer(
                     },
                 ))
                 .child(icon_btn(
-                    "insp-detail-close".to_string(), "collapse-all",
-                    text_muted, bg_hover, 20., 11., "Clear selection".to_string(), cx,
+                    "insp-detail-close".to_string(), "chevron-down",
+                    text_muted, bg_hover, 20., 11., "Collapse detail drawer".to_string(), cx,
                     |this, cx| {
                         this.inspect_state.selected_var = None;
                         set_selected_detail_var(None, None);
@@ -3132,14 +3322,53 @@ fn render_status_bar(
 ) -> AnyElement {
     let connected = app.bridge.as_ref().map(|b| b.current_state().is_connected()).unwrap_or(false);
     let is_busy = app.sessions.get(agent_idx).map(|s| matches!(s.status, AgentStatus::Running)).unwrap_or(false);
-    let dot_color = if !connected { p.c(&p.text_faint) } else if is_busy { p.c(&p.warning) } else { p.c(&p.success) };
-    let status_tip = if !connected { "Pending connection..." } else if is_busy { "Python kernel busy" } else { "Python 3.11 (daemon kernel)" };
+    let in_flight = is_inspect_fetch_in_flight(app, agent_idx);
+    let dot_color = if !connected { p.c(&p.text_faint) } else if in_flight { p.c(&p.accent) } else if is_busy { p.c(&p.warning) } else { p.c(&p.success) };
+    let status_tip = if !connected { "Pending connection..." } else if in_flight { "Refreshing namespace variables..." } else if is_busy { "Python kernel busy" } else { "Python (daemon kernel)" };
     let target_label = state.target_agent_idx
         .and_then(|i| app.sessions.get(i))
         .or_else(|| app.sessions.get(agent_idx))
         .map(|s| short_agent_name(&s.name))
         .unwrap_or_else(|| "--".to_string());
     let bg_hover = p.c(&p.bg_hover);
+
+    let mut left_group = div()
+        .id("insp-status-dot-group")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .tooltip(tip(status_tip.to_string()))
+        .child(
+            div()
+                .w(px(6.))
+                .h(px(6.))
+                .rounded(px(3.))
+                .bg(dot_color),
+        )
+        .child(icon_btn(
+            "insp-refresh-btn".to_string(),
+            "refresh",
+            if in_flight { p.c(&p.accent) } else { p.c(&p.text_secondary) },
+            bg_hover,
+            20.,
+            11.,
+            if in_flight { "Refreshing variables..." } else { "Refresh variables" }.to_string(),
+            cx,
+            move |this, cx| {
+                refresh_namespace_for(this, agent_idx, cx);
+                cx.notify();
+            },
+        ));
+    if in_flight {
+        left_group = left_group.child(
+            div()
+                .font_family(FONT_MONO)
+                .text_size(px(9.5))
+                .text_color(p.c(&p.accent))
+                .child("Refreshing..."),
+        );
+    }
 
     div()
         .w_full()
@@ -3153,30 +3382,7 @@ fn render_status_bar(
         .border_t_1()
         .border_color(p.c(&p.border_subtle))
         .bg(p.c(&p.bg_sidebar))
-        .child(
-            div()
-                .id("insp-status-dot-group")
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .tooltip(tip(status_tip.to_string()))
-                .child(
-                    div()
-                        .w(px(6.))
-                        .h(px(6.))
-                        .rounded(px(3.))
-                        .bg(dot_color),
-                )
-                .child(icon_btn(
-                    "insp-refresh-btn".to_string(), "refresh", p.c(&p.text_secondary), bg_hover, 20., 11.,
-                    "Refresh variables".to_string(), cx,
-                    move |this, cx| {
-                        refresh_namespace_for(this, agent_idx, cx);
-                        cx.notify();
-                    },
-                )),
-        )
+        .child(left_group)
         .child(
             div()
                 .font_family(FONT_MONO)

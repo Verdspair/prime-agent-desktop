@@ -60,7 +60,38 @@ pub fn open_file(path: &Path) -> Result<(), String> {
     shell_execute_open(&s)
 }
 
-fn sh_open_folder_and_select(trimmed_path: &str) -> bool {
+fn normalize_windows_explorer_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed_ws = raw.trim();
+    if trimmed_ws.is_empty() {
+        return String::new();
+    }
+    let stripped = if let Some(unc) = trimmed_ws.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", unc)
+    } else if let Some(rest) = trimmed_ws.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        trimmed_ws.to_string()
+    };
+    let normalized = stripped.replace('/', "\\");
+    if normalized.len() > 3 {
+        normalized.trim_end_matches('\\').to_string()
+    } else {
+        normalized
+    }
+}
+
+fn format_explorer_select_raw_arg(win_path: &str) -> String {
+    let sanitized = win_path.replace('"', "");
+    format!("/select,\"{}\"", sanitized)
+}
+
+fn sh_open_folder_and_select(win_path: &str) -> bool {
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
     #[link(name = "shell32")]
     extern "system" {
         fn ILCreateFromPathW(path: *const u16) -> *mut core::ffi::c_void;
@@ -73,28 +104,51 @@ fn sh_open_folder_and_select(trimmed_path: &str) -> bool {
         ) -> i32;
     }
 
-    let p = Path::new(trimmed_path);
-    let parent = p
-        .parent()
-        .map(|d| d.to_string_lossy().into_owned())
-        .unwrap_or_else(|| trimmed_path.to_string());
-    let parent_w = to_wide_z(&parent);
-    let item_w = to_wide_z(trimmed_path);
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const S_OK: i32 = 0;
+    const S_FALSE: i32 = 1;
+    const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;
+
+    struct ComInitGuard {
+        should_uninit: bool,
+    }
+    impl Drop for ComInitGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    // Callers run on fresh background threads where COM is not yet initialized;
+    // SHOpenFolderAndSelectItems requires STA COM initialization to succeed.
+    let hr = unsafe {
+        CoInitializeEx(
+            std::ptr::null_mut(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        )
+    };
+    let _com_guard = if hr == S_OK || hr == S_FALSE {
+        ComInitGuard { should_uninit: true }
+    } else if hr == RPC_E_CHANGED_MODE {
+        ComInitGuard { should_uninit: false }
+    } else {
+        return false;
+    };
+
+    let item_w = to_wide_z(win_path);
     unsafe {
-        let pidl_parent = ILCreateFromPathW(parent_w.as_ptr());
         let pidl_item = ILCreateFromPathW(item_w.as_ptr());
-        let ok = if !pidl_parent.is_null() && !pidl_item.is_null() {
-            let arr = [pidl_item];
-            SHOpenFolderAndSelectItems(pidl_parent, 1, arr.as_ptr(), 0) == 0
-        } else {
-            false
-        };
-        if !pidl_item.is_null() {
-            ILFree(pidl_item);
+        if pidl_item.is_null() {
+            return false;
         }
-        if !pidl_parent.is_null() {
-            ILFree(pidl_parent);
-        }
+        // Per MSDN, passing cidl == 0 and apidl == NULL opens the parent folder
+        // and selects the single fully-qualified item described by pidl_item.
+        let ok = SHOpenFolderAndSelectItems(pidl_item, 0, std::ptr::null(), 0) == S_OK;
+        ILFree(pidl_item);
         ok
     }
 }
@@ -104,28 +158,23 @@ fn sh_open_folder_and_select(trimmed_path: &str) -> bool {
 /// Note: Call from a background thread when invoked from a GPUI click handler so
 /// `SHOpenFolderAndSelectItems` cannot re-enter GPUI's modal message loop.
 pub fn reveal_in_file_manager(path: &Path, is_dir: bool) -> Result<(), String> {
-    let raw = path.to_string_lossy();
-    let trimmed = if raw.len() > 3 {
-        raw.trim_end_matches(['\\', '/'])
-    } else {
-        raw.as_ref()
-    };
-    if trimmed.is_empty() {
+    let win_path = normalize_windows_explorer_path(path);
+    if win_path.is_empty() {
         return Err("empty path".to_string());
     }
     if is_dir {
         let mut cmd = Command::new("explorer.exe");
-        cmd.arg(trimmed);
+        cmd.arg(&win_path);
         apply_no_window(&mut cmd);
         cmd.spawn()
             .map(|_| ())
             .map_err(|e| format!("failed to launch explorer.exe: {}", e))
     } else {
-        if sh_open_folder_and_select(trimmed) {
+        if sh_open_folder_and_select(&win_path) {
             return Ok(());
         }
         let mut cmd = Command::new("explorer.exe");
-        cmd.arg(format!("/select,{}", trimmed));
+        cmd.raw_arg(format_explorer_select_raw_arg(&win_path));
         apply_no_window(&mut cmd);
         cmd.spawn()
             .map(|_| ())
@@ -152,7 +201,36 @@ pub fn system_locale() -> Option<String> {
 }
 
 pub fn terminate_child_gracefully(child: &mut Child) {
-    let _ = child.kill();
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    // If stdin was piped, close it first and allow a brief graceful exit window.
+    if child.stdin.take().is_some() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+                Err(_) => break,
+            }
+        }
+    }
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    let pid = child.id();
+    if pid > 0 {
+        let mut cmd = Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        apply_no_window(&mut cmd);
+        let _ = cmd.status();
+    }
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+    }
     let _ = child.wait();
 }
 
@@ -194,5 +272,61 @@ pub fn show_fatal_error_recovery(title: &str, detail: &str, _log_dir: &Path) {
                 let _ = cmd.spawn();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_windows_explorer_path_handles_slashes_and_verbatim_prefixes() {
+        assert_eq!(
+            normalize_windows_explorer_path(Path::new("C:/Users/alice/My File.txt")),
+            r"C:\Users\alice\My File.txt"
+        );
+        assert_eq!(
+            normalize_windows_explorer_path(Path::new("C:/Users/alice/dir/")),
+            r"C:\Users\alice\dir"
+        );
+        assert_eq!(
+            normalize_windows_explorer_path(Path::new("C:/")),
+            r"C:\"
+        );
+        assert_eq!(
+            normalize_windows_explorer_path(Path::new(r"\\?\C:\Users\alice\doc.md")),
+            r"C:\Users\alice\doc.md"
+        );
+        assert_eq!(
+            normalize_windows_explorer_path(Path::new(r"\\?\UNC\server\share\dir\")),
+            r"\\server\share\dir"
+        );
+        assert_eq!(normalize_windows_explorer_path(Path::new("   ")), "");
+    }
+
+    #[test]
+    fn format_explorer_select_raw_arg_quotes_only_path() {
+        assert_eq!(
+            format_explorer_select_raw_arg(r"C:\My Folder\sub dir\file.rs"),
+            r#"/select,"C:\My Folder\sub dir\file.rs""#
+        );
+        assert_eq!(
+            format_explorer_select_raw_arg(r#"C:\bad"quote\file.rs"#),
+            r#"/select,"C:\badquote\file.rs""#
+        );
+    }
+
+    #[test]
+    fn terminate_child_gracefully_handles_exited_child_cleanly() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "exit", "0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        apply_no_window(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn trivial cmd");
+        let _ = child.wait();
+        // Calling terminate_child_gracefully on an already-exited child must be a fast no-op.
+        terminate_child_gracefully(&mut child);
     }
 }
