@@ -38,6 +38,7 @@ pi-*.html
 out.html
 packages/coding-agent/binaries/
 packages/coding-agent/release/
+packages/desktop/release/
 todo.md
 plans/
 .prime/agent/

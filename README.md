@@ -16,12 +16,21 @@ No Electron, no Chromium process tree, and no WebView2 — sessions, subagents, 
 - **Isolated Desktop Bridge (`packages/gui-host`)**: Connects the Rust client to an isolated desktop daemon (`~/.local/share/prime-agent-desktop`) over Windows Named Pipes without interfering with terminal CLI sessions.
 - **Built-in Updater & Diagnostics**: Seamless in-app update checks against GitHub Releases, plus one-click redacted diagnostics `.zip` export and pre-filled GitHub Issue reporting under **Settings > About**.
 
-## Installation (Windows x64)
+## Installation
 
 Download the latest release from [**Releases**](https://github.com/nkanf-dev/prime-agent-desktop/releases/latest):
 
+### Windows (x64)
 - **Installer (Recommended)**: `prime-agent-desktop-<version>-win-x64-setup.exe` — installs to `%LOCALAPPDATA%\Programs\Prime Agent Desktop` with Start Menu / Desktop shortcuts and automatic updates.
 - **Portable**: `prime-agent-desktop-<version>-win-x64.zip` — extract anywhere and launch `prime-agent-desktop.exe`.
+
+### macOS (Apple Silicon, macOS 13+)
+- **Homebrew Cask (Recommended)**:
+  ```bash
+  brew install --cask nkanf-dev/tap/prime-agent-desktop
+  ```
+- **Disk Image / Archive**: `prime-agent-desktop-<version>-macos-arm64.dmg` (drag to `/Applications`) or `prime-agent-desktop-<version>-macos-arm64.tar.gz` (also used by the built-in auto-updater).
+  > Because the app is ad-hoc signed without Apple notarization, if Gatekeeper blocks first launch run: `xattr -dr com.apple.quarantine "/Applications/Prime Agent Desktop.app"`.
 
 ## Repository Layout
 
