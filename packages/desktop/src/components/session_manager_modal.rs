@@ -212,6 +212,81 @@ thread_local! {
     static SESSION_MGMT_LOCAL_REVISION: Cell<u64> = const { Cell::new(0) };
     static DELETED_ROW_BACKUP: RefCell<Option<(String, Value)>> = const { RefCell::new(None) };
     static LAST_PALETTE_BRIDGE: RefCell<Option<(crate::theme::ThemePalette, Option<std::sync::Arc<crate::bridge_state::BridgeController>>)>> = const { RefCell::new(None) };
+    static NAME_COPIED_AT: RefCell<Option<(&'static str, std::time::Instant)>> = const { RefCell::new(None) };
+}
+
+const SM_MODAL_LEAF_ID: &str = "modal:session-manager";
+const SM_TARGET_NAME_BLOCK_KEY: &str = "modal:session-manager:target-name";
+const SM_CONFIRM_NAME_BLOCK_KEY: &str = "modal:session-manager:confirm-name";
+
+fn is_name_recently_copied(btn_key: &'static str) -> bool {
+    NAME_COPIED_AT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|(k, t)| *k == btn_key && t.elapsed() < std::time::Duration::from_millis(1500))
+            .unwrap_or(false)
+    })
+}
+
+fn copy_session_name_action(
+    btn_key: &'static str,
+    name: String,
+    refocus_input: Option<Entity<InputState>>,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) {
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(name));
+    NAME_COPIED_AT.with(|c| *c.borrow_mut() = Some((btn_key, std::time::Instant::now())));
+    crate::components::chat_interaction::clear_selection_if_leaf(SM_MODAL_LEAF_ID);
+    if let Some(ent) = refocus_input {
+        ent.update(cx, |st, app_cx| st.focus(window, app_cx));
+    }
+    cx.spawn(async move |async_cx: &mut gpui_kit::AsyncApp| {
+        async_cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(1550))
+            .await;
+        async_cx.update(|app_cx: &mut gpui_kit::App| {
+            let mut changed = false;
+            NAME_COPIED_AT.with(|c| {
+                let mut g = c.borrow_mut();
+                if let Some((k, t)) = *g {
+                    if k == btn_key && t.elapsed() >= std::time::Duration::from_millis(1500) {
+                        *g = None;
+                        changed = true;
+                    }
+                }
+            });
+            if changed {
+                app_cx.refresh_windows();
+            }
+        });
+    })
+    .detach();
+    notify_ui(cx);
+}
+
+fn make_selectable_session_name(
+    name: &str,
+    block_key: &str,
+    sel_bg: gpui_kit::Hsla,
+    modal_fh: FocusHandle,
+) -> crate::components::chat_interaction::SelectableText {
+    let display = if name.is_empty() { " " } else { name };
+    crate::components::chat_interaction::SelectableText::new(
+        display,
+        block_key,
+        SM_MODAL_LEAF_ID,
+        0,
+        None,
+        sel_bg,
+        Vec::new(),
+    )
+    .with_logical_text(name)
+    .with_group_key(block_key.to_string())
+    .with_segment_id(format!("seg:{}", block_key), 0)
+    .with_plain_menu(true)
+    .with_focus_on_select(modal_fh)
 }
 
 fn bump_local_revision() {
@@ -264,6 +339,8 @@ pub fn open_session_manager(
     reset_input_handles();
     RENAME_SYNC_KEY.with(|k| *k.borrow_mut() = None);
     FOCUS_SYNC_VIEW.with(|k| *k.borrow_mut() = None);
+    NAME_COPIED_AT.with(|c| *c.borrow_mut() = None);
+    crate::components::chat_interaction::clear_selection_if_leaf(SM_MODAL_LEAF_ID);
     PENDING_STATS_REQ.with(|r| *r.borrow_mut() = if should_fetch { Some(key) } else { None });
     notify_ui(cx);
 }
@@ -284,6 +361,8 @@ pub fn close_session_manager(cx: &mut gpui_kit::App) {
         reset_input_handles();
         RENAME_SYNC_KEY.with(|k| *k.borrow_mut() = None);
         FOCUS_SYNC_VIEW.with(|k| *k.borrow_mut() = None);
+        NAME_COPIED_AT.with(|c| *c.borrow_mut() = None);
+        crate::components::chat_interaction::clear_selection_if_leaf(SM_MODAL_LEAF_ID);
         notify_ui(cx);
     }
 }
@@ -459,6 +538,8 @@ fn submit_delete_confirmed(typed_now: Option<String>, cx: &mut gpui_kit::App) {
     PENDING_STATS_REQ.with(|r| *r.borrow_mut() = None);
     RENAME_SYNC_KEY.with(|k| *k.borrow_mut() = None);
     FOCUS_SYNC_VIEW.with(|k| *k.borrow_mut() = None);
+    NAME_COPIED_AT.with(|c| *c.borrow_mut() = None);
+    crate::components::chat_interaction::clear_selection_if_leaf(SM_MODAL_LEAF_ID);
     MODAL_ACTIONS.with(|q| q.borrow_mut().push(SessionMgmtAction::DeleteSaved { session_path: path }));
     notify_ui(cx);
 }
@@ -502,6 +583,7 @@ fn ensure_inputs_with_window(window: &mut Window, cx: &mut gpui_kit::App) -> (En
         DELETE_SUB_ENT_ID.with(|c| c.set(Some(d_id)));
         cx.subscribe(&delete_ent, |emitter, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
+                crate::components::chat_interaction::clear_selection_if_leaf(SM_MODAL_LEAF_ID);
                 let val = emitter.read(cx).value().to_string();
                 MODAL_STATE.with(|s| {
                     if let Some(m) = s.borrow_mut().as_mut() {
@@ -651,7 +733,10 @@ fn render_session_manager_impl(
         .flex_col()
         .gap(px(12.))
         .overflow_hidden()
-        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+            crate::components::chat_interaction::clear_selection_if_leaf(SM_MODAL_LEAF_ID);
+            cx.stop_propagation();
+        })
         .on_mouse_down(MouseButton::Right, |_ev, _w, cx| cx.stop_propagation())
         .on_scroll(|_ev, _w, cx| cx.stop_propagation());
 
@@ -738,6 +823,54 @@ fn render_session_manager_impl(
                 .session_path
                 .clone()
                 .unwrap_or_else(|| "Active session (no saved file yet)".to_string());
+            let sel_bg = p.c(&p.accent).alpha(0.38);
+            let top_copied = is_name_recently_copied("top");
+            let top_copy_name = target.name.clone();
+            let top_refocus = if matches!(view, SessionManagerView::ConfirmDelete) {
+                inputs.as_ref().map(|(_, d)| d.clone())
+            } else {
+                None
+            };
+            let top_copy_color = if top_copied { p.c(&p.success) } else { p.c(&p.text_muted) };
+            let top_copy_hover_bg = p.c(&p.bg_hover);
+            let top_copy_tip = if top_copied {
+                crate::i18n::tr("common.copied")
+            } else {
+                crate::i18n::tr("common.copy")
+            };
+            let mut top_copy_btn = div()
+                .id("sm-btn-copy-name")
+                .debug_selector(|| "sm-btn-copy-name".to_string())
+                .h(px(20.))
+                .flex_shrink_0()
+                .rounded(px(4.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(3.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(top_copy_hover_bg))
+                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(top_copy_tip).build(w, cx))
+                .on_click(move |_ev: &ClickEvent, w: &mut Window, cx: &mut gpui_kit::App| {
+                    cx.stop_propagation();
+                    copy_session_name_action("top", top_copy_name.clone(), top_refocus.clone(), w, cx);
+                })
+                .child(icon(if top_copied { "check" } else { "copy" }, 11.5, top_copy_color));
+            if top_copied {
+                top_copy_btn = top_copy_btn
+                    .px(px(6.))
+                    .bg(p.c(&p.success).alpha(0.12))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(top_copy_color)
+                            .child(crate::i18n::tr("common.copied")),
+                    );
+            } else {
+                top_copy_btn = top_copy_btn.w(px(22.));
+            }
             body = body.child(
                 div()
                     .id("session-manager-target-path")
@@ -750,11 +883,29 @@ fn render_session_manager_impl(
                     .flex().flex_col().gap_1()
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.c(&p.text_primary))
-                            .max_w_full().truncate()
-                            .child(SharedString::from(target.name.clone())),
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("session-manager-target-name")
+                                    .debug_selector(|| "session-manager-target-name".to_string())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.c(&p.text_primary))
+                                    .child(make_selectable_session_name(
+                                        &target.name,
+                                        SM_TARGET_NAME_BLOCK_KEY,
+                                        sel_bg,
+                                        modal_fh.clone(),
+                                    )),
+                            )
+                            .child(top_copy_btn),
                     )
                     .child(
                         div()
@@ -916,6 +1067,9 @@ fn render_session_manager_impl(
                 .id("session-manager-rename-input")
                 .debug_selector(|| "session-manager-rename-input".to_string())
                 .w_full()
+                .on_mouse_down(MouseButton::Left, |_ev, _w, _cx| {
+                    crate::components::chat_interaction::clear_selection_if_leaf(SM_MODAL_LEAF_ID);
+                })
                 .child(Input::new(&r_ent).small().w_full().appearance(true).bordered(true))
                 .into_any_element()
         } else {
@@ -953,11 +1107,35 @@ fn render_session_manager_impl(
         let matches_confirm = can_confirm_delete(&state_snapshot);
         let del_ent_opt = inputs.as_ref().map(|(_, d)| d.clone());
         let del_ent_for_click = del_ent_opt.clone();
+        let del_ent_for_copy = del_ent_opt.clone();
+        let sel_bg = p.c(&p.accent).alpha(0.38);
+        let confirm_copied = is_name_recently_copied("confirm");
+        let confirm_copy_name = target.name.clone();
+        let confirm_copy_fg = if confirm_copied { p.c(&p.success) } else { p.c(&p.text_secondary) };
+        let confirm_copy_bg = if confirm_copied {
+            p.c(&p.success).alpha(0.12)
+        } else {
+            p.c(&p.bg_card)
+        };
+        let confirm_copy_border = if confirm_copied {
+            p.c(&p.success).alpha(0.45)
+        } else {
+            p.c(&p.border_subtle)
+        };
+        let confirm_copy_hover_border = if confirm_copied { p.c(&p.success) } else { p.c(&p.accent) };
+        let confirm_copy_label = if confirm_copied {
+            crate::i18n::tr("common.copied")
+        } else {
+            crate::i18n::tr("common.copy")
+        };
         let delete_input_widget: AnyElement = if let Some(d_ent) = del_ent_opt {
             div()
                 .id("session-manager-delete-input")
                 .debug_selector(|| "session-manager-delete-input".to_string())
                 .w_full()
+                .on_mouse_down(MouseButton::Left, |_ev, _w, _cx| {
+                    crate::components::chat_interaction::clear_selection_if_leaf(SM_MODAL_LEAF_ID);
+                })
                 .child(Input::new(&d_ent).small().w_full().appearance(true).bordered(true))
                 .into_any_element()
         } else {
@@ -983,8 +1161,91 @@ fn render_session_manager_impl(
                         .child("This permanently deletes the .jsonl session file from disk. Active views for this session will be closed. This cannot be undone."),
                 )
                 .child(
-                    div().text_size(px(11.)).text_color(p.c(&p.text_muted))
-                        .child(format!("Type session name to confirm: {}", target.name)),
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.))
+                                        .text_color(p.c(&p.text_muted))
+                                        .child("Type session name to confirm:"),
+                                )
+                                .child(
+                                    div()
+                                        .id("session-manager-delete-confirm-name")
+                                        .debug_selector(|| "session-manager-delete-confirm-name".to_string())
+                                        .max_w_full()
+                                        .min_w_0()
+                                        .px(px(6.))
+                                        .py(px(1.5))
+                                        .rounded(px(4.))
+                                        .bg(p.c(&p.bg_card))
+                                        .border_1()
+                                        .border_color(p.c(&p.border_subtle))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.c(&p.text_primary))
+                                        .child(make_selectable_session_name(
+                                            &target.name,
+                                            SM_CONFIRM_NAME_BLOCK_KEY,
+                                            sel_bg,
+                                            modal_fh.clone(),
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("sm-btn-copy-confirm-name")
+                                .debug_selector(|| "sm-btn-copy-confirm-name".to_string())
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .px(px(7.))
+                                .py(px(2.5))
+                                .rounded(px(4.))
+                                .bg(confirm_copy_bg)
+                                .border_1()
+                                .border_color(confirm_copy_border)
+                                .hover(move |s| s.border_color(confirm_copy_hover_border))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.))
+                                .tooltip(move |w, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(confirm_copy_label).build(w, cx)
+                                })
+                                .on_click(move |_ev: &ClickEvent, w: &mut Window, cx: &mut gpui_kit::App| {
+                                    cx.stop_propagation();
+                                    copy_session_name_action(
+                                        "confirm",
+                                        confirm_copy_name.clone(),
+                                        del_ent_for_copy.clone(),
+                                        w,
+                                        cx,
+                                    );
+                                })
+                                .child(icon(if confirm_copied { "check" } else { "copy" }, 11., confirm_copy_fg))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(confirm_copy_fg)
+                                        .child(confirm_copy_label),
+                                ),
+                        ),
                 )
                 .child(delete_input_widget)
                 .child(
@@ -1032,6 +1293,17 @@ fn render_session_manager_impl(
         let rename_ent_c = inputs.as_ref().map(|(r, _)| r.clone());
         let delete_ent_c = inputs.as_ref().map(|(_, d)| d.clone());
         move |ev: &gpui_kit::KeyDownEvent, _w: &mut Window, cx: &mut gpui_kit::App| {
+            if ev.keystroke.modifiers.secondary(cx)
+                && !ev.keystroke.modifiers.shift
+                && !ev.keystroke.modifiers.alt
+                && ev.keystroke.key.as_str() == "c"
+            {
+                if let Some(sel) = crate::components::chat_interaction::selected_text_for_leaf(SM_MODAL_LEAF_ID) {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(sel));
+                    cx.stop_propagation();
+                    return;
+                }
+            }
             if ev.keystroke.key.as_str() == "escape" {
                 close_session_manager(cx);
                 cx.stop_propagation();
@@ -1380,6 +1652,94 @@ mod tests {
         assert_eq!(session_manager_view_for_test(), Some(SessionManagerView::ConfirmDelete));
         assert!(drain_session_mgmt_actions().is_empty());
         wcx.update(|_w, c| close_session_manager(c));
+    }
+
+    #[gpui_kit::test]
+    fn session_manager_delete_name_one_click_copy_and_text_selection(cx: &mut TestAppContext) {
+        setup_gpui(cx);
+        let wcx = make_host(cx);
+        let path = r"C:\sessions\copy-me.jsonl";
+        let name = "hihihi";
+        wcx.update(|_w, cx_app| {
+            open_session_manager(sample_target_pub(path, name), SessionManagerOpenMode::ConfirmDelete, cx_app);
+        });
+        redraw_host(wcx);
+
+        // 1. Both the top card name + copy button and the confirm-row name + copy button render with bounds.
+        let top_name_bounds = wcx.debug_bounds("session-manager-target-name").expect("top selectable name bounds");
+        let confirm_name_bounds = wcx
+            .debug_bounds("session-manager-delete-confirm-name")
+            .expect("confirm selectable name bounds");
+        assert!(f32::from(top_name_bounds.size.width) > 10.0);
+        assert!(f32::from(confirm_name_bounds.size.width) > 10.0);
+        assert!(wcx.debug_bounds("sm-btn-copy-name").is_some(), "top copy button rendered");
+        assert!(wcx.debug_bounds("sm-btn-copy-confirm-name").is_some(), "confirm-row copy button rendered");
+
+        // 2. Clicking the confirm-row one-click Copy button copies the exact session name and keeps modal open.
+        wcx.update(|_w, app_cx| {
+            app_cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("stale-clipboard".into()));
+        });
+        click_debug(wcx, "sm-btn-copy-confirm-name");
+        assert!(is_session_manager_open(), "copy button must not close delete modal");
+        assert!(is_name_recently_copied("confirm"), "confirm copy button shows copied feedback");
+        let clip1 = wcx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(clip1.as_deref(), Some(name), "confirm-row copy button writes exact session name");
+
+        // 3. Clicking the top card Copy button also copies the exact session name.
+        wcx.update(|_w, app_cx| {
+            app_cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("other".into()));
+        });
+        click_debug(wcx, "sm-btn-copy-name");
+        assert!(is_name_recently_copied("top"), "top copy button shows copied feedback");
+        let clip2 = wcx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(clip2.as_deref(), Some(name), "top copy button writes exact session name");
+
+        // 4. Drag-selecting the confirm-row name selects ONLY the session name and Ctrl+C copies it.
+        redraw_host(wcx);
+        let confirm_name_bounds = wcx
+            .debug_bounds("session-manager-delete-confirm-name")
+            .expect("confirm selectable name bounds after copy");
+        wcx.update(|_w, app_cx| {
+            app_cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before-drag".into()));
+        });
+        let y_mid = confirm_name_bounds.center().y;
+        let x_left = confirm_name_bounds.origin.x + px(7.0);
+        let x_right = confirm_name_bounds.origin.x + confirm_name_bounds.size.width - px(5.0);
+        wcx.simulate_mouse_move(gpui_kit::point(x_left, y_mid), None, gpui_kit::Modifiers::default());
+        wcx.simulate_mouse_down(gpui_kit::point(x_left, y_mid), MouseButton::Left, gpui_kit::Modifiers::default());
+        wcx.simulate_mouse_move(
+            gpui_kit::point(x_right, y_mid),
+            Some(MouseButton::Left),
+            gpui_kit::Modifiers::default(),
+        );
+        wcx.simulate_mouse_up(gpui_kit::point(x_right, y_mid), MouseButton::Left, gpui_kit::Modifiers::default());
+        redraw_host(wcx);
+
+        let selected = crate::components::chat_interaction::selected_text_for_leaf(SM_MODAL_LEAF_ID)
+            .expect("dragging across session name should produce a modal selection");
+        assert!(
+            !selected.is_empty() && name.contains(selected.as_str()),
+            "selection must come only from session name, got {:?}",
+            selected
+        );
+        assert!(
+            !selected.contains("Type session name"),
+            "selection must never include static prompt prefix"
+        );
+
+        wcx.simulate_keystrokes("secondary-c");
+        redraw_host(wcx);
+        let clip3 = wcx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(clip3.as_deref(), Some(selected.as_str()), "Ctrl+C copies selected session name inside modal");
+
+        // 5. Escape still closes the modal after selecting text and clears modal selection.
+        wcx.simulate_keystrokes("escape");
+        redraw_host(wcx);
+        assert!(!is_session_manager_open(), "Escape must still close modal after selecting text");
+        assert!(
+            crate::components::chat_interaction::selected_text_for_leaf(SM_MODAL_LEAF_ID).is_none(),
+            "closing modal clears modal text selection"
+        );
     }
 
     #[gpui_kit::test]

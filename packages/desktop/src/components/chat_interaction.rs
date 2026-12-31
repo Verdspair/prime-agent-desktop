@@ -18,7 +18,7 @@ use gpui_kit::{
 
     anchored, deferred, div, point, px, Anchor, AnchoredPositionMode, AnyElement, App,
 
-    Bounds, Context, CursorStyle, DispatchPhase, Element, GlobalElementId, Hsla,
+    Bounds, Context, CursorStyle, DispatchPhase, Element, FocusHandle, GlobalElementId, Hsla,
 
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, LayoutId, MouseButton,
 
@@ -318,11 +318,9 @@ pub fn ensure_chat_interaction_hooks(cx: &mut App) {
 
 
 
-    // Intercept secondary+C and Escape only when no modal overlay is open and focus is not in a text input.
+    // Intercept secondary+C (including modal-scoped SelectableText selections) and Escape when not in a text input.
     cx.intercept_keystrokes(move |ev, window, cx| {
-        if crate::ui_orchestrator::any_modal_overlay_open(cx) {
-            return;
-        }
+        let modal_open = crate::ui_orchestrator::any_modal_overlay_open(cx);
         let ks = &ev.keystroke;
         let key = ks.key.as_str();
         let in_text_input = window.context_stack().iter().any(|kc| {
@@ -330,13 +328,43 @@ pub fn ensure_chat_interaction_hooks(cx: &mut App) {
         });
         if ks.modifiers.secondary(cx) && !ks.modifiers.shift && !ks.modifiers.alt && key == "c" {
             if !in_text_input {
-                if let Some(text) = active_selection_text() {
+                let text_opt = if modal_open {
+                    ACTIVE_SELECTION.with(|s| {
+                        s.borrow()
+                            .as_ref()
+                            .filter(|sel| sel.leaf_id.starts_with("modal:") && !sel.selected_text.is_empty())
+                            .map(|sel| sel.selected_text.clone())
+                    })
+                } else {
+                    active_selection_text()
+                };
+                if let Some(text) = text_opt {
                     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
                     cx.stop_propagation();
                     window.refresh();
                     return;
                 }
             }
+        }
+        if modal_open {
+            if key == "escape" {
+                let had_modal_menu = CHAT_MENU.with(|m| {
+                    let is_modal = m
+                        .borrow()
+                        .as_ref()
+                        .map(|st| st.leaf_id.starts_with("modal:"))
+                        .unwrap_or(false);
+                    if is_modal {
+                        *m.borrow_mut() = None;
+                    }
+                    is_modal
+                });
+                if had_modal_menu {
+                    window.refresh();
+                    cx.stop_propagation();
+                }
+            }
+            return;
         }
         if key == "escape" {
             let had_menu = CHAT_MENU.with(|m| m.borrow_mut().take().is_some());
@@ -361,6 +389,28 @@ pub fn ensure_chat_interaction_hooks(cx: &mut App) {
 
 pub(crate) fn clear_active_selection() {
     clear_selection();
+}
+
+/// Clear active selection / drag / context menu only when it belongs to the specified `leaf_id`
+/// (for example `"modal:session-manager"`), leaving unrelated chat selections untouched.
+pub fn clear_selection_if_leaf(leaf_id: &str) {
+    let matches_sel = ACTIVE_SELECTION.with(|s| {
+        s.borrow().as_ref().map(|sel| sel.leaf_id == leaf_id).unwrap_or(false)
+    });
+    let matches_drag = ACTIVE_DRAG.with(|d| {
+        d.borrow().as_ref().map(|drag| drag.leaf_id == leaf_id).unwrap_or(false)
+    });
+    if matches_sel {
+        clear_selection();
+    }
+    if matches_drag {
+        ACTIVE_DRAG.with(|d| *d.borrow_mut() = None);
+    }
+    CHAT_MENU.with(|m| {
+        if m.borrow().as_ref().map(|st| st.leaf_id == leaf_id).unwrap_or(false) {
+            *m.borrow_mut() = None;
+        }
+    });
 }
 
 pub fn selected_text_for_block(block_key: &str) -> Option<String> {
@@ -987,6 +1037,8 @@ pub struct SelectableText {
 
     right_menu_passthrough: bool,
 
+    focus_on_select: Option<FocusHandle>,
+
 }
 
 
@@ -1041,6 +1093,8 @@ impl SelectableText {
 
             right_menu_passthrough: false,
 
+            focus_on_select: None,
+
         }
 
     }
@@ -1080,6 +1134,13 @@ impl SelectableText {
     /// Let right-click bubble to the parent container's menu handler (e.g. RichValue node menu).
     pub fn with_right_menu_passthrough(mut self) -> Self {
         self.right_menu_passthrough = true;
+        self
+    }
+
+    /// Focus a non-input container handle (e.g. a modal backdrop) instead of blurring the whole
+    /// window when selecting text, so modal Escape and Cmd/Ctrl+C shortcuts keep working.
+    pub fn with_focus_on_select(mut self, focus_handle: FocusHandle) -> Self {
+        self.focus_on_select = Some(focus_handle);
         self
     }
 
@@ -1410,6 +1471,8 @@ impl Element for SelectableText {
 
             let right_menu_passthrough = self.right_menu_passthrough;
 
+            let focus_on_select = self.focus_on_select.clone();
+
             let agent_idx = self.agent_idx;
 
             let peer_agent_idx = self.peer_agent_idx;
@@ -1437,8 +1500,13 @@ window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx: &mut App|
                         if !vb.is_empty() && !vb.contains(&event.position) {
                             return;
                         }
-                        // Unfocus any text input (e.g. composer) so subsequent Cmd/Ctrl+C targets chat selection.
-                        window.blur(cx);
+                        // Unfocus any text input (e.g. composer) so subsequent Cmd/Ctrl+C targets selection.
+                        // When inside a modal, move focus to the modal container so Escape / Cmd/Ctrl+C keep working.
+                        if let Some(ref fh) = focus_on_select {
+                            fh.focus(window, cx);
+                        } else {
+                            window.blur(cx);
+                        }
                         let idx = index_at(&layout, &text, event.position);
                         CHAT_MENU.with(|m| *m.borrow_mut() = None);
                         if event.click_count >= 2 && !text.is_empty() {
@@ -2401,7 +2469,8 @@ pub fn render_chat_context_menu(
 
 
 
-    Some(deferred(root).with_priority(30).into_any_element())
+    let menu_priority = if menu.leaf_id.starts_with("modal:") { 150 } else { 30 };
+    Some(deferred(root).with_priority(menu_priority).into_any_element())
 
 }
 
