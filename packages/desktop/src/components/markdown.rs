@@ -66,6 +66,7 @@ fn next_md_seg_ord() -> usize {
 // ---------------------------------------------------------------------------
 
 /// Render Markdown with default assistant body typography (14px / 21px, primary ink).
+#[allow(dead_code)]
 pub fn render_markdown(
     markdown: &str,
     p: &ThemePalette,

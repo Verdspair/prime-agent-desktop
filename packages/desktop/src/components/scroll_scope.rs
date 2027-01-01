@@ -85,36 +85,389 @@ mod tests {
         }
     }
 
+    fn is_ident_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    fn is_test_only_cfg_attr(attr_inner: &str) -> bool {
+        let compact: String = attr_inner.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact == "cfg(test)" {
+            return true;
+        }
+        let Some(inner) = compact
+            .strip_prefix("cfg(all(")
+            .and_then(|s| s.strip_suffix("))"))
+        else {
+            return false;
+        };
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut escaped = false;
+        let mut start = 0usize;
+        for (idx, ch) in inner.char_indices() {
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    if &inner[start..idx] == "test" {
+                        return true;
+                    }
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        &inner[start..] == "test"
+    }
+
+    /// Scan production Rust source (skipping comments, string/char literals, and `#[cfg(test)]` /
+    /// `#[cfg(all(test, ...))]` items without truncating later production code) for raw
+    /// `overflow_*scrollbar(` calls. Handles both LF and CRLF line endings.
+    fn find_raw_overflow_scrollbar_violations(content: &str) -> Vec<(usize, String)> {
+        let raw_lines: Vec<&str> = content.lines().collect();
+        let bytes = content.as_bytes();
+        let n = bytes.len();
+        let mut prod_tokens: Vec<(usize, u8)> = Vec::with_capacity(n);
+
+        let mut i = 0usize;
+        let mut line_no = 1usize;
+        let mut brace_depth = 0usize;
+        let mut paren_depth = 0usize;
+        let mut skip_item: Option<(usize, usize)> = None;
+
+        while i < n {
+            let b = bytes[i];
+            if b == b'\n' {
+                if skip_item.is_none() {
+                    prod_tokens.push((line_no, b'\n'));
+                }
+                line_no += 1;
+                i += 1;
+                continue;
+            }
+
+            // Line comment `// ...`
+            if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < n && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if skip_item.is_none() {
+                    prod_tokens.push((line_no, b' '));
+                }
+                continue;
+            }
+
+            // Nested block comment `/* ... */`
+            if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                i += 2;
+                let mut depth = 1usize;
+                while i < n && depth > 0 {
+                    if bytes[i] == b'\n' {
+                        line_no += 1;
+                        i += 1;
+                    } else if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if skip_item.is_none() {
+                    prod_tokens.push((line_no, b' '));
+                }
+                continue;
+            }
+
+            // Raw string literal `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#` (but NOT `r#ident`).
+            if b == b'r' {
+                let valid_prefix = i == 0
+                    || !is_ident_byte(bytes[i - 1])
+                    || ((bytes[i - 1] == b'b' || bytes[i - 1] == b'c')
+                        && (i < 2 || !is_ident_byte(bytes[i - 2])));
+                if valid_prefix {
+                    let mut j = i + 1;
+                    while j < n && bytes[j] == b'#' {
+                        j += 1;
+                    }
+                    if j < n && bytes[j] == b'"' {
+                        let hashes = j - (i + 1);
+                        i = j + 1;
+                        while i < n {
+                            if bytes[i] == b'\n' {
+                                line_no += 1;
+                                i += 1;
+                            } else if bytes[i] == b'"' {
+                                let mut k = i + 1;
+                                let mut matched = 0usize;
+                                while matched < hashes && k < n && bytes[k] == b'#' {
+                                    matched += 1;
+                                    k += 1;
+                                }
+                                if matched == hashes {
+                                    i = k;
+                                    break;
+                                }
+                                i += 1;
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        if skip_item.is_none() {
+                            prod_tokens.push((line_no, b' '));
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // Standard / byte / C string literal `"..."`
+            if b == b'"' {
+                i += 1;
+                while i < n {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                        if i < n {
+                            if bytes[i] == b'\n' {
+                                line_no += 1;
+                            }
+                            i += 1;
+                        }
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            line_no += 1;
+                        }
+                        i += 1;
+                    }
+                }
+                if skip_item.is_none() {
+                    prod_tokens.push((line_no, b' '));
+                }
+                continue;
+            }
+
+            // Char / byte literal (avoid misparsing Rust lifetimes like `'a` or `'static`).
+            if b == b'\'' {
+                if i + 1 < n && bytes[i + 1] == b'\\' {
+                    let mut j = i + 3;
+                    let limit = n.min(i + 16);
+                    let mut found = None;
+                    while j < limit && bytes[j] != b'\n' && bytes[j] != b'\r' {
+                        if bytes[j] == b'\'' {
+                            found = Some(j + 1);
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if let Some(end) = found {
+                        i = end;
+                        if skip_item.is_none() {
+                            prod_tokens.push((line_no, b' '));
+                        }
+                        continue;
+                    }
+                } else if i + 1 < n && bytes[i + 1] != b'\'' && bytes[i + 1] != b'\n' && bytes[i + 1] != b'\r' {
+                    if let Some(ch) = content[i + 1..].chars().next() {
+                        let end = i + 1 + ch.len_utf8();
+                        if end < n && bytes[end] == b'\'' {
+                            i = end + 1;
+                            if skip_item.is_none() {
+                                prod_tokens.push((line_no, b' '));
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Outer attribute `#[...]` — detect `#[cfg(test)]` and `#[cfg(all(test, ...))]`.
+            if b == b'#' {
+                let mut j = i + 1;
+                while j < n && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+                    j += 1;
+                }
+                if j < n && bytes[j] == b'[' {
+                    let attr_start = j + 1;
+                    let mut k = attr_start;
+                    let mut bracket_depth = 1usize;
+                    let mut in_str = false;
+                    let mut escaped = false;
+                    while k < n && bracket_depth > 0 {
+                        if bytes[k] == b'\n' {
+                            line_no += 1;
+                        }
+                        if in_str {
+                            if escaped {
+                                escaped = false;
+                            } else if bytes[k] == b'\\' {
+                                escaped = true;
+                            } else if bytes[k] == b'"' {
+                                in_str = false;
+                            }
+                        } else {
+                            match bytes[k] {
+                                b'"' => in_str = true,
+                                b'[' => bracket_depth += 1,
+                                b']' => bracket_depth -= 1,
+                                _ => {}
+                            }
+                        }
+                        k += 1;
+                    }
+                    // Count any newlines between `#` and `[` as well.
+                    line_no += bytes[i + 1..j].iter().filter(|&&c| c == b'\n').count();
+                    let attr_end = k.saturating_sub(1);
+                    if skip_item.is_none() && attr_end >= attr_start {
+                        if is_test_only_cfg_attr(&content[attr_start..attr_end]) {
+                            skip_item = Some((brace_depth, paren_depth));
+                        }
+                    }
+                    i = k;
+                    if skip_item.is_none() {
+                        prod_tokens.push((line_no, b' '));
+                    }
+                    continue;
+                }
+            }
+
+            if let Some((start_brace, start_paren)) = skip_item {
+                match b {
+                    b'{' => brace_depth += 1,
+                    b'}' => {
+                        brace_depth = brace_depth.saturating_sub(1);
+                        if (brace_depth == start_brace && paren_depth == start_paren)
+                            || brace_depth < start_brace
+                        {
+                            skip_item = None;
+                        }
+                    }
+                    b'(' => paren_depth += 1,
+                    b')' => paren_depth = paren_depth.saturating_sub(1),
+                    b';' if brace_depth == start_brace && paren_depth == start_paren => {
+                        skip_item = None;
+                    }
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
+
+            match b {
+                b'{' => brace_depth += 1,
+                b'}' => brace_depth = brace_depth.saturating_sub(1),
+                b'(' => paren_depth += 1,
+                b')' => paren_depth = paren_depth.saturating_sub(1),
+                _ => {}
+            }
+            prod_tokens.push((line_no, b));
+            i += 1;
+        }
+
+        let forbidden: [&[u8]; 3] = [
+            b"overflow_y_scrollbar",
+            b"overflow_x_scrollbar",
+            b"overflow_scrollbar",
+        ];
+        let mut violations = Vec::new();
+        let tn = prod_tokens.len();
+        for idx in 0..tn {
+            if idx > 0 && is_ident_byte(prod_tokens[idx - 1].1) {
+                continue;
+            }
+            for pat in &forbidden {
+                let plen = pat.len();
+                if idx + plen > tn {
+                    continue;
+                }
+                if (0..plen).all(|k| prod_tokens[idx + k].1 == pat[k]) {
+                    let mut after = idx + plen;
+                    if after < tn && is_ident_byte(prod_tokens[after].1) {
+                        continue;
+                    }
+                    while after < tn && matches!(prod_tokens[after].1, b' ' | b'\t' | b'\r' | b'\n') {
+                        after += 1;
+                    }
+                    if after < tn && prod_tokens[after].1 == b'(' {
+                        let ln = prod_tokens[idx].0;
+                        let line_text = raw_lines
+                            .get(ln.saturating_sub(1))
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default();
+                        violations.push((ln, line_text));
+                    }
+                }
+            }
+        }
+        violations
+    }
+
+    #[test]
+    fn source_guard_scans_after_early_cfg_test_handles_crlf_and_ignores_comments() {
+        let sample = concat!(
+            "#[cfg(test)]\r\n",
+            "thread_local! {\r\n",
+            "    static COUNTER: usize = 0;\r\n",
+            "}\r\n",
+            "#[cfg(all(test, feature = \"test-support\"))]\r\n",
+            "mod test_only {\r\n",
+            "    fn ok_in_test() { let _ = x.overflow_y_scrollbar(); }\r\n",
+            "}\r\n",
+            "fn prod_ok() {\r\n",
+            "    // .overflow_y_scrollbar() in line comment\r\n",
+            "    /* nested /* .overflow_x_scrollbar() */ block comment */\r\n",
+            "    let s = \".overflow_scrollbar() in string\";\r\n",
+            "    let r = r#\".overflow_y_scrollbar() in raw string\"#;\r\n",
+            "    let _ = x.overflow_y_scrollbar_id(\"ok\"); // trailing .overflow_y_scrollbar()\r\n",
+            "}\r\n",
+            "fn prod_bad() {\r\n",
+            "    let _ = a.overflow_y_scrollbar();\r\n",
+            "    let _ = b.overflow_x_scrollbar ();\r\n",
+            "    let _ = c.\r\n",
+            "        overflow_scrollbar();\r\n",
+            "}\r\n",
+        );
+        let hits = find_raw_overflow_scrollbar_violations(sample);
+        assert_eq!(
+            hits.iter().map(|(ln, _)| *ln).collect::<Vec<_>>(),
+            vec![17, 18, 20],
+            "expected only production violations on lines 17, 18, 20; got: {:?}",
+            hits
+        );
+    }
+
     #[test]
     fn no_raw_overflow_scrollbar_calls_outside_scroll_scope() {
         let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let scroll_scope_rel = Path::new("components").join("scroll_scope.rs");
         let mut files = Vec::new();
         collect_rs_files(&src_dir, &mut files);
         files.sort();
 
-        let forbidden = [
-            ".overflow_y_scrollbar(",
-            ".overflow_x_scrollbar(",
-            ".overflow_scrollbar(",
-        ];
         let mut violations = Vec::new();
         for file in files {
-            if file.file_name().and_then(|n| n.to_str()) == Some("scroll_scope.rs") {
+            if file.strip_prefix(&src_dir).ok() == Some(scroll_scope_rel.as_path()) {
                 continue;
             }
             let content = std::fs::read_to_string(&file).expect("read desktop rs file");
-            // Only scan non-test production code above `#[cfg(test)]`.
-            let prod = content.split("#[cfg(test)]").next().unwrap_or(&content);
-            for (idx, line) in prod.lines().enumerate() {
-                let trimmed = line.trim_start();
-                if trimmed.starts_with("//") {
-                    continue;
-                }
-                for pat in &forbidden {
-                    if line.contains(pat) {
-                        violations.push(format!("{}:{}: {}", file.display(), idx + 1, trimmed));
-                    }
-                }
+            for (line_no, trimmed) in find_raw_overflow_scrollbar_violations(&content) {
+                violations.push(format!("{}:{}: {}", file.display(), line_no, trimmed));
             }
         }
         assert!(
