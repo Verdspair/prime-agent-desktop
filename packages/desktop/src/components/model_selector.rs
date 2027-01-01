@@ -111,6 +111,7 @@ thread_local! {
     static MODEL_CONNECTED_HINT: Cell<bool> = const { Cell::new(false) };
     static CURRENT_MODEL_SNAPSHOT: RefCell<String> = const { RefCell::new(String::new()) };
     static TRIGGER_BOUNDS: RefCell<Option<Bounds<Pixels>>> = const { RefCell::new(None) };
+    static TRIGGER_BOUNDS_BY_LEAF: RefCell<HashMap<String, Bounds<Pixels>>> = RefCell::new(HashMap::new());
     static LAST_VISIBLE_MODEL_IDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static LAST_SELECT_COMBINED: RefCell<Option<String>> = const { RefCell::new(None) };
     static SELECT_SEQ: Cell<u64> = const { Cell::new(0) };
@@ -144,6 +145,45 @@ pub fn set_model_selector_connected(connected: bool) {
     MODEL_CONNECTED_HINT.with(|c| c.set(connected));
 }
 
+pub fn set_trigger_bounds_for_leaf(leaf_id: &str, bounds: Bounds<Pixels>) {
+    if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+        return;
+    }
+    TRIGGER_BOUNDS_BY_LEAF.with(|m| {
+        m.borrow_mut().insert(leaf_id.to_string(), bounds);
+    });
+    if crate::components::composer::model_dropdown_leaf().as_deref() == Some(leaf_id) {
+        TRIGGER_BOUNDS.with(|t| *t.borrow_mut() = Some(bounds));
+    }
+}
+
+pub fn trigger_bounds_for_leaf(leaf_id: &str) -> Option<Bounds<Pixels>> {
+    TRIGGER_BOUNDS_BY_LEAF.with(|m| m.borrow().get(leaf_id).copied())
+}
+
+pub fn retain_trigger_bounds_for_leaves(live: &HashSet<String>) {
+    TRIGGER_BOUNDS_BY_LEAF.with(|m| {
+        m.borrow_mut().retain(|k, _| live.contains(k));
+    });
+}
+
+/// Clear all window-bound entities/handles when the last window closes (macOS Dock reopen).
+pub fn clear_window_input_caches() {
+    SELECTOR_OPEN.with(|o| o.set(false));
+    SELECTOR_ACTIONS.with(|a| a.borrow_mut().clear());
+    SEARCH_INPUT.with(|i| *i.borrow_mut() = None);
+    SEARCH_SUB.with(|s| *s.borrow_mut() = None);
+    SEARCH_FH.with(|f| *f.borrow_mut() = None);
+    PROVIDER_LIST_FH.with(|f| *f.borrow_mut() = None);
+    POPOVER_FH.with(|f| *f.borrow_mut() = None);
+    POPOVER_APP.with(|p| *p.borrow_mut() = None);
+    PRIMARY_TEXTAREA_INPUT.with(|t| *t.borrow_mut() = None);
+    TRIGGER_BOUNDS.with(|t| *t.borrow_mut() = None);
+    TRIGGER_BOUNDS_BY_LEAF.with(|m| m.borrow_mut().clear());
+    FOCUS_PENDING.with(|f| f.set(false));
+    CLEAR_INPUT_PENDING.with(|f| f.set(false));
+}
+
 pub fn take_model_selector_actions() -> Vec<ModelSelectorAction> {
     SELECTOR_ACTIONS.with(|a| std::mem::take(&mut *a.borrow_mut()))
 }
@@ -154,6 +194,14 @@ pub fn is_model_selector_open() -> bool {
 
 pub fn set_model_selector_open(open: bool) {
     let was_open = SELECTOR_OPEN.with(|o| o.replace(open));
+    if open {
+        // Discard any queued Closed action from an earlier close before the next render
+        // so draining actions cannot clobber a freshly reopened selector.
+        SELECTOR_ACTIONS.with(|a| {
+            a.borrow_mut()
+                .retain(|act| !matches!(act, ModelSelectorAction::Closed));
+        });
+    }
     if open && !was_open {
         SELECTED_IDX.with(|s| s.set(0));
         SELECTED_PROVIDER.with(|p| *p.borrow_mut() = None);
@@ -218,7 +266,7 @@ pub fn close_model_selector() {
 /// immediate even before the next draw.
 pub fn drain_model_selector_actions(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgentApp>) -> bool {
     PRIMARY_TEXTAREA_INPUT.with(|t| *t.borrow_mut() = Some(app.composer.input.clone()));
-    if POPOVER_APP.with(|p| p.borrow().is_none()) {
+    if POPOVER_APP.with(|p| p.borrow().as_ref().and_then(|w| w.upgrade()).is_none()) {
         POPOVER_APP.with(|p| *p.borrow_mut() = Some(cx.entity().downgrade()));
     }
     // Keep SELECTOR_OPEN truthful if an external EscapeGlobal handler closed the
@@ -250,11 +298,13 @@ pub fn drain_model_selector_actions(app: &mut PrimeAgentApp, cx: &mut Context<Pr
                 app.select_model_with_provider(target, None, cx);
             }
             ModelSelectorAction::Closed => {
-                crate::components::composer::clear_model_dropdown_state();
-                if app.open_dropdown.as_deref() == Some("composer-model") {
-                    app.open_dropdown = None;
+                if !is_model_selector_open() {
+                    crate::components::composer::clear_model_dropdown_state();
+                    if app.open_dropdown.as_deref() == Some("composer-model") {
+                        app.open_dropdown = None;
+                    }
+                    cx.notify();
                 }
-                cx.notify();
             }
         }
     }
@@ -1189,7 +1239,19 @@ fn trigger_bounds_from_textarea_ib(ib: Bounds<Pixels>) -> Option<Bounds<Pixels>>
     ))
 }
 
+#[allow(dead_code)]
 pub fn render_model_selector_popover(
+    anchor_width: f32,
+    current_model: &str,
+    p: &ThemePalette,
+    cx: &mut Context<PrimeAgentApp>,
+) -> AnyElement {
+    let owner = crate::components::composer::model_dropdown_leaf();
+    render_model_selector_popover_for_leaf(owner.as_deref(), anchor_width, current_model, p, cx)
+}
+
+pub fn render_model_selector_popover_for_leaf(
+    leaf_id: Option<&str>,
     anchor_width: f32,
     current_model: &str,
     p: &ThemePalette,
@@ -1204,14 +1266,18 @@ pub fn render_model_selector_popover(
     // reentrant borrow ("cannot read ... while it is already being updated").
     CURRENT_MODEL_SNAPSHOT.with(|c| *c.borrow_mut() = current_model.to_string());
 
-    // Composer's thread-local input caches are accessible without touching
-    // PrimeAgentApp. Use the primary leaf hint (set by render_composer/layout) to
-    // find the composer's TextareaState for anchor geometry.
+    let resolved_leaf: Option<String> = leaf_id
+        .map(|s| s.to_string())
+        .or_else(crate::components::composer::model_dropdown_leaf)
+        .or_else(crate::components::composer::primary_leaf_hint);
+
+    // Prefer the clicked leaf's own cached TextareaState before PRIMARY_TEXTAREA_INPUT so
+    // non-primary split panes never borrow Pane 0's anchor coordinates.
     let textarea_ent: Option<gpui_kit::Entity<gpui_kit::component::input::TextareaState>> =
-        PRIMARY_TEXTAREA_INPUT.with(|t| t.borrow().clone()).or_else(|| {
-            crate::components::composer::primary_leaf_hint()
-                .and_then(|leaf| crate::components::composer::cached_leaf_input(&leaf))
-        });
+        resolved_leaf
+            .as_deref()
+            .and_then(crate::components::composer::cached_leaf_input)
+            .or_else(|| PRIMARY_TEXTAREA_INPUT.with(|t| t.borrow().clone()));
 
 
     let catalog = models_catalog_cache();
@@ -1665,16 +1731,34 @@ pub fn render_model_selector_popover(
                 .child(hint_text),
         );
 
-    let tb_now = textarea_ent
-        .as_ref()
-        .and_then(|ent| trigger_bounds_from_textarea_ib(ent.read(cx).input_bounds()));
+    let tb_now = resolved_leaf
+        .as_deref()
+        .and_then(trigger_bounds_for_leaf)
+        .or_else(|| {
+            textarea_ent
+                .as_ref()
+                .and_then(|ent| trigger_bounds_from_textarea_ib(ent.read(cx).input_bounds()))
+        });
     if let Some(tb) = tb_now {
         TRIGGER_BOUNDS.with(|t| *t.borrow_mut() = Some(tb));
     }
-    let (pos_x, pos_y) = initial_panel_top_left(width, panel_h, tb_now.or_else(|| model_selector_trigger_bounds()));
+    let anchor_tb = tb_now.or_else(model_selector_trigger_bounds);
+    let (pos_x, pos_y) = initial_panel_top_left(width, panel_h, anchor_tb);
 
     popover_box_from_parts(
-        width, panel_h, p, popover_fh_for_popover(cx), cx, search_row, body, footer, pos_x, pos_y, textarea_ent,
+        width,
+        panel_h,
+        p,
+        popover_fh_for_popover(cx),
+        cx,
+        search_row,
+        body,
+        footer,
+        pos_x,
+        pos_y,
+        resolved_leaf,
+        anchor_tb,
+        textarea_ent,
     )
 }
 
@@ -1720,6 +1804,8 @@ fn popover_box_from_parts(
     footer: gpui_kit::Div,
     pos_x: f32,
     pos_y: f32,
+    leaf_id: Option<String>,
+    rendered_tb: Option<Bounds<Pixels>>,
     textarea_ent: Option<Entity<gpui_kit::component::input::TextareaState>>,
 ) -> AnyElement {
     let p = _p;
@@ -1877,10 +1963,24 @@ fn popover_box_from_parts(
                     window.on_next_frame(|w, _cx| w.refresh());
                 }
             }
-            if let Some(ref ent) = textarea_ent {
-                let ib = ent.read(app_cx).input_bounds();
-                if let Some(tb) = trigger_bounds_from_textarea_ib(ib) {
-                    TRIGGER_BOUNDS.with(|t| *t.borrow_mut() = Some(tb));
+            let exact_tb = leaf_id.as_deref().and_then(trigger_bounds_for_leaf);
+            let live_tb = exact_tb.or_else(|| {
+                textarea_ent.as_ref().and_then(|ent| {
+                    let ib = ent.read(app_cx).input_bounds();
+                    trigger_bounds_from_textarea_ib(ib)
+                })
+            });
+            if let Some(tb) = live_tb {
+                TRIGGER_BOUNDS.with(|t| *t.borrow_mut() = Some(tb));
+                let moved = match rendered_tb {
+                    Some(prev) => {
+                        (tb.origin.x - prev.origin.x).abs() > px(1.)
+                            || (tb.origin.y - prev.origin.y).abs() > px(1.)
+                    }
+                    None => true,
+                };
+                if moved {
+                    window.on_next_frame(|w, _cx| w.refresh());
                 }
             }
         },

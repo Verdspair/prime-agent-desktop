@@ -28,8 +28,8 @@ fn set_focused_leaf_state(leaf_id: &str, focus_agent_idx: usize) -> bool {
     })
 }
 
-fn resolve_focused_leaf_id(app: &PrimeAgentApp) -> Option<String> {
-    let tree = &app.bundle.trees[app.preset_idx];
+pub(crate) fn resolve_focused_leaf_id(app: &PrimeAgentApp) -> Option<String> {
+    let tree = app.bundle.trees.get(app.preset_idx)?;
     let live_ids = crate::tile_ops::all_leaf_ids(tree);
     if let Some(ref open_id) = app.open_dropdown {
         if live_ids.iter().any(|id| id == open_id) {
@@ -229,12 +229,7 @@ pub(crate) fn render_leaf(app: &PrimeAgentApp, id: &str, pane_type: &PaneType, d
             placeholder: "Message agent...  /  type / for commands".into(),
         };
         crate::components::composer::set_rendering_composer_target(id, effective_agent_idx);
-        // Decouple dropdown open state from background-polled app.open_dropdown to avoid polling flicker.
-        let model_open = crate::components::composer::is_model_dropdown_open_for(id);
-        crate::components::composer::sync_composer_render_cache(
-            &app.available_models,
-            model_open,
-        );
+        crate::components::composer::sync_composer_render_cache(&app.available_models);
         pane = pane
             .child(
                 div().flex_1().w_full().min_w_0().min_h_0().flex().flex_col().overflow_hidden()
@@ -1621,6 +1616,7 @@ impl PrimeAgentApp {
         SCROLL_PILL_STATE.with(|m| {
             m.borrow_mut().retain(|k, _| live.contains(k));
         });
+        crate::components::model_selector::retain_trigger_bounds_for_leaves(&live);
     }
 
     pub fn close_focus_pane_real(&mut self, cx: &mut Context<Self>) {
@@ -1673,9 +1669,12 @@ impl PrimeAgentApp {
         cx.notify();
         return;
     }
-    if self.open_dropdown.is_some() {
+    if self.open_dropdown.is_some()
+        || crate::components::model_selector::is_model_selector_open()
+        || crate::components::composer::MODEL_DROPDOWN_OPEN.with(|o| o.get())
+    {
         self.open_dropdown = None;
-        crate::components::composer::clear_model_dropdown_state();
+        crate::components::composer::close_model_dropdown_state();
         cx.notify();
         return;
     }
