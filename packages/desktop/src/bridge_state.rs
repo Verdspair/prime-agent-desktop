@@ -3535,7 +3535,7 @@ fn is_realtime_stream_event(ev: &BridgeEvent) -> bool {
                     | "turn_start" | "turn_end"
                     | "tool_execution_start" | "tool_execution_end"
                     | "user_python_start" | "user_python_output" | "user_python_end"
-                    | "session_action_update"
+                    | "session_action_update" | "session_info_changed"
             )
         }
     }
@@ -4078,6 +4078,8 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                                 if let Some(s) = app.sessions.get_mut(app.focus_agent_idx) {
                                     s.blocks.push(Block::AssistantText { text: format!("Exported: {}", p) });
                                 }
+                            } else if cmd_method == "daemon.set_session_name" {
+                                crate::components::sidebar::invalidate_saved_sessions_cache();
                             } else if cmd_method == "daemon.new_session" || cmd_method == "daemon.fork" || cmd_method == "daemon.import_jsonl" {
                                 app.history_loaded_sids.clear();
                             }
@@ -4911,7 +4913,12 @@ fn apply_session_info_changed(
         .get("sessionFile")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .or_else(|| canonical_sid.and_then(|sid| app.bridge.as_ref().and_then(|b| b.session_file_for_id(sid))));
+        .or_else(|| canonical_sid.and_then(|sid| app.bridge.as_ref().and_then(|b| b.session_file_for_id(sid))))
+        .or_else(|| {
+            resolved_idx
+                .and_then(|idx| app.session_id_for_agent(idx))
+                .and_then(|sid| app.bridge.as_ref().and_then(|b| b.session_file_for_id(&sid)))
+        });
     if let Some(sf) = sf_opt {
         crate::components::sidebar::update_saved_session_name_optimistic(&sf, name);
     }

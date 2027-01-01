@@ -2200,7 +2200,10 @@ export class DaemonBridge {
 	}
 
 	private async sessionRename(params: Record<string, unknown>): Promise<unknown> {
-		const name = requireString(params.name ?? params.sessionName, "name");
+		const name = requireString(params.name ?? params.sessionName, "name").trim();
+		if (!name) {
+			throw new BridgeError("invalid_params", "Session name cannot be empty");
+		}
 		const rawSid = asString(params.sessionId)?.trim() || asString(params.activeSessionId)?.trim() || undefined;
 		const sessionPath = asString(params.sessionPath)?.trim() || undefined;
 
@@ -2215,19 +2218,26 @@ export class DaemonBridge {
 					name,
 				};
 			}
-			await this.ensureDaemon();
+			await this.ensureDaemon(this.primaryCwd);
 			const client = await this.ensureClient();
 			const canonical = await this.resolveCanonicalActiveSessionId(rawSid, client);
 			if (canonical) {
-				unwrapDaemonData(
-					await client.request({ type: "set_session_name", activeSessionId: canonical, name }, 15_000),
-				);
-				return {
-					renamed: true,
-					sessionId: canonical,
-					...(sessionPath ? { sessionPath } : {}),
-					name,
-				};
+				const resp = await client.request({ type: "set_session_name", activeSessionId: canonical, name }, 15_000);
+				if (resp.success) {
+					return {
+						renamed: true,
+						sessionId: canonical,
+						...(sessionPath ? { sessionPath } : {}),
+						name,
+					};
+				}
+				const isMissingActive = /unknown active session|session not found|not active/i.test(resp.error ?? "");
+				if (isMissingActive) {
+					this.lastActiveSummaries = this.lastActiveSummaries.filter((s) => s.activeSessionId !== canonical);
+				}
+				if (!sessionPath || !isMissingActive) {
+					unwrapDaemonData(resp);
+				}
 			}
 			if (!sessionPath) {
 				unwrapDaemonData(await client.request({ type: "set_session_name", activeSessionId: rawSid, name }, 15_000));
@@ -2236,7 +2246,7 @@ export class DaemonBridge {
 		}
 
 		if (sessionPath) {
-			await this.ensureDaemon();
+			await this.ensureDaemon(this.primaryCwd);
 			const client = await this.ensureClient();
 			// Never stamp primary.activeSessionId onto rename_saved_session: the supervisor
 			// resolves the owning worker (or offline saved file) from sessionPath directly.

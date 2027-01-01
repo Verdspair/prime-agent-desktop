@@ -1890,19 +1890,25 @@ pub fn session_mgmt_pump_tick(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Contex
                     // Optimistic update of matching active session AND saved-session cache in sidebar.
                     let mut updated_active = false;
                     if let Some(sid_ref) = session_id.as_deref() {
-                        for i in 0..app.sessions.len() {
-                            if app.session_id_for_agent(i).as_deref() == Some(sid_ref) {
-                                if let Some(s) = app.sessions.get_mut(i) {
-                                    s.name = name.clone();
-                                    updated_active = true;
-                                }
-                                break;
+                        let matched_idx = app.session_id_to_index.get(sid_ref).copied().or_else(|| {
+                            (0..app.sessions.len())
+                                .find(|&i| app.session_id_for_agent(i).as_deref() == Some(sid_ref))
+                        });
+                        if let Some(idx) = matched_idx {
+                            if let Some(s) = app.sessions.get_mut(idx) {
+                                s.name = name.clone();
+                                updated_active = true;
                             }
                         }
                     }
                     if let Some(sp) = session_path.as_deref() {
                         if !updated_active {
-                            if let Some(&idx) = app.session_id_to_index.get(sp) {
+                            let matched_idx = app.session_id_to_index.get(sp).copied().or_else(|| {
+                                app.session_id_to_index.iter().find_map(|(k, &idx)| {
+                                    crate::components::subagent_runtime::session_keys_equal(k, sp).then_some(idx)
+                                })
+                            });
+                            if let Some(idx) = matched_idx {
                                 if let Some(s) = app.sessions.get_mut(idx) {
                                     s.name = name.clone();
                                 }

@@ -6,7 +6,7 @@ import test from "node:test";
 process.env.PA_DAEMON_SOCKET =
 	process.env.PA_DAEMON_SOCKET ||
 	(process.platform === "win32"
-		? "\\.pipepa-gui-host-rename-test-inert"
+		? "\\\\.\\pipe\\pa-gui-host-rename-test-inert"
 		: join(tmpdir(), "pa-gui-host-rename-test-inert.sock"));
 
 const { DaemonBridge } = await import("../src/daemon-bridge.ts");
@@ -105,4 +105,79 @@ test("session.rename with offline persistent sessionId plus sessionPath falls ba
 		sessionPath: "/tmp/offline.jsonl",
 		name: "Offline Renamed",
 	});
+});
+
+test("session.rename falls back to rename_saved_session when stale active sessionId is gone, but propagates real errors", async () => {
+	const daemonRequests: Array<Record<string, unknown>> = [];
+	let setSessionError = "Unknown active session: act-closed";
+	const fakeClient = {
+		isConnected: true,
+		connect: async () => {},
+		close: () => {},
+		request: async (cmd: Record<string, unknown>) => {
+			daemonRequests.push(cmd);
+			if (cmd.type === "set_session_name") {
+				return { success: false, error: setSessionError };
+			}
+			return { success: true, data: {} };
+		},
+		waitForHello: async () => ({}),
+		onClose: () => () => {},
+	};
+
+	const bridge = new DaemonBridge({
+		createClient: () => fakeClient as any,
+		ensureDaemon: async () => {},
+	});
+	const b = bridge as any;
+	b.client = fakeClient;
+	// Simulate closed primary still retained as inactive entry plus cached summary
+	const closedEntry = {
+		key: "act-closed",
+		connection: {},
+		unsubscribe: () => {},
+		active: false,
+		subscriptionId: 0,
+		activeSessionId: "act-closed",
+		sessionId: "sess-closed",
+		sessionFile: "/tmp/closed.jsonl",
+		cwd: "/tmp/w",
+	};
+	b.primary = closedEntry;
+	b.sessions.set("act-closed", closedEntry);
+	b.lastActiveSummaries = [
+		{ id: "act-closed", activeSessionId: "act-closed", sessionId: "sess-closed", cwd: "/tmp/w" },
+	];
+
+	const res = await bridge.handleRequest("session.rename", {
+		sessionId: "sess-closed",
+		sessionPath: "/tmp/closed.jsonl",
+		name: "Closed Renamed",
+	});
+	assert.deepEqual(res, { renamed: true, sessionPath: "/tmp/closed.jsonl", name: "Closed Renamed" });
+	assert.deepEqual(
+		daemonRequests.map((r) => r.type),
+		["set_session_name", "rename_saved_session"],
+	);
+	assert.deepEqual(daemonRequests[1], {
+		type: "rename_saved_session",
+		sessionPath: "/tmp/closed.jsonl",
+		name: "Closed Renamed",
+	});
+
+	// Real collision error must NOT silently fall back to rename_saved_session.
+	daemonRequests.length = 0;
+	setSessionError = "an agent of that name already exists";
+	await assert.rejects(
+		bridge.handleRequest("session.rename", {
+			sessionId: "sess-closed",
+			sessionPath: "/tmp/closed.jsonl",
+			name: "Duplicate",
+		}),
+		/already exists/,
+	);
+	assert.deepEqual(
+		daemonRequests.map((r) => r.type),
+		["set_session_name"],
+	);
 });

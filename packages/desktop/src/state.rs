@@ -1725,6 +1725,10 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         let Some(b) = self.bridge.as_ref().filter(|b| b.current_state().is_connected()) else { return; };
         let mut params = serde_json::json!({ "name": trimmed });
         if let Some(sid) = self.session_id_for_agent(agent_idx) {
+            if let Some(sf) = b.session_file_for_id(&sid) {
+                params["sessionPath"] = serde_json::json!(sf);
+                crate::components::sidebar::update_saved_session_name_optimistic(&sf, &trimmed);
+            }
             params["sessionId"] = serde_json::json!(sid);
         }
         b.send_rpc_tracked("session.rename", params, Some(format!("session.rename:{}", agent_idx)));

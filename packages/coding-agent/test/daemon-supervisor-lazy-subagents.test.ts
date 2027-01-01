@@ -960,5 +960,63 @@ describe("daemon supervisor passive subagent topology", () => {
 		expect(workerA.client.request).not.toHaveBeenCalled();
 		expect(catalogRename).toHaveBeenCalledWith(offlinePath, "Offline Renamed");
 		expect(supervisor.roster().get("sess-offline")?.summary.sessionName).toBe("Offline Renamed");
+
+		// 4. Forward-slash and (on Windows) case-variant path for an unflushed live session still resolves
+		//    to owning workerB and forwards workerB's recorded sessionFile rather than falling back offline.
+		workerB.client.request.mockClear();
+		catalogRename.mockClear();
+		const variantBPath = process.platform === "win32" ? bPath.replace(/\\/g, "/").toLowerCase() : bPath;
+		const r4 = await supervisor.handleCommand(
+			{},
+			{
+				id: "req-4",
+				type: "rename_saved_session",
+				activeSessionId: "act-a",
+				sessionPath: variantBPath,
+				name: "Variant B",
+			},
+		);
+		expect(r4).toMatchObject({ success: true });
+		expect(catalogRename).not.toHaveBeenCalled();
+		expect(workerB.client.request).toHaveBeenCalledWith(
+			expect.objectContaining({
+				type: "rename_saved_session",
+				sessionPath: bPath,
+				name: "Variant B",
+				activeSessionId: undefined,
+			}),
+			expect.any(Number),
+		);
+		expect(supervisor.roster().byActiveSessionId("act-b")?.summary.sessionName).toBe("Variant B");
+
+		// 5. Stopping owning worker rejects rename instead of falling through to offline catalog.rename.
+		workerB.client.request.mockClear();
+		workerB.intentionalStop = true;
+		await expect(
+			supervisor.handleCommand(
+				{},
+				{
+					id: "req-5",
+					type: "rename_saved_session",
+					sessionPath: bPath,
+					name: "While Stopping",
+				},
+			),
+		).rejects.toThrow("Session worker is stopping; retry the rename once it is reachable");
+		expect(catalogRename).not.toHaveBeenCalled();
+		expect(workerB.client.request).not.toHaveBeenCalled();
+
+		// 6. Empty/whitespace name is rejected consistently.
+		await expect(
+			supervisor.handleCommand(
+				{},
+				{
+					id: "req-6",
+					type: "rename_saved_session",
+					sessionPath: offlinePath,
+					name: "   ",
+				},
+			),
+		).rejects.toThrow("Session name cannot be empty");
 	});
 });
