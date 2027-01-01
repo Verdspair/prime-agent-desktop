@@ -78,6 +78,8 @@ export interface GenerateBranchSummaryOptions {
 	retry?: ProviderRetryPolicy;
 	/** Tokens reserved for prompt + LLM response (default 16384) */
 	reserveTokens?: number;
+	/** Optional session-scoped completeSimple implementation. */
+	completeSimple?: typeof completeSimple;
 }
 /**
  * Collect entries that should be summarized when navigating from one position to another.
@@ -321,9 +323,10 @@ export async function generateBranchSummary(
 			timestamp: Date.now(),
 		},
 	];
+	const completeFn = options.completeSimple ?? completeSimple;
 	const response = await completeWithProviderRetry(
 		() =>
-			completeSimple(
+			completeFn(
 				model,
 				{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: summarizationMessages },
 				{ apiKey, headers, sessionId, signal, maxTokens: BRANCH_SUMMARY_MAX_TOKENS },

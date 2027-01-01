@@ -211,6 +211,7 @@ pub fn clear_window_input_caches_for_reopen() {
     SPARE_LEAF_INPUTS.with(|s| s.borrow_mut().clear());
     PREBUILT_PRIMARY_INPUT.with(|p| *p.borrow_mut() = None);
     crate::components::composer::clear_window_input_caches();
+    crate::components::model_selector::clear_window_input_caches();
     crate::ui_orchestrator::clear_window_input_caches();
 }
 
@@ -538,6 +539,15 @@ impl PrimeAgentApp {
 
     pub fn apply_preset(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         crate::diagnostics::record_breadcrumb("layout", &format!("Apply preset {}", idx));
+        if self.open_dropdown.as_deref() == Some("composer-model")
+            || crate::components::model_selector::is_model_selector_open()
+            || crate::components::composer::MODEL_DROPDOWN_OPEN.with(|o| o.get())
+        {
+            crate::components::composer::close_model_dropdown_state();
+            if self.open_dropdown.as_deref() == Some("composer-model") {
+                self.open_dropdown = None;
+            }
+        }
         self.preset_idx = idx % self.bundle.trees.len().max(1);
         self.bindings.clear();
         if !self.sessions.is_empty() {
@@ -892,10 +902,13 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
     pub fn submit_composer_text_for_leaf(&mut self, raw: &str, leaf_id: &str, target_idx: usize, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) {
         let prev_target = self.composer_target_agent;
         let prev_mouse = MOUSE_COMPOSER_TARGET.with(|c| { let v = c.get(); c.set(Some(target_idx)); v });
+        let was_model_open = crate::components::model_selector::is_model_selector_open();
         self.composer_target_agent = Some(target_idx);
         self.submit_composer_text_internal(raw, Some((leaf_id.to_string(), target_idx)), window, cx);
-        self.composer_target_agent = prev_target;
-        MOUSE_COMPOSER_TARGET.with(|c| c.set(prev_mouse));
+        if was_model_open || !crate::components::model_selector::is_model_selector_open() {
+            self.composer_target_agent = prev_target;
+            MOUSE_COMPOSER_TARGET.with(|c| c.set(prev_mouse));
+        }
     }
 
     fn target_leaf_id_for_submission(&self, target_idx: usize, explicit_leaf: Option<&str>) -> String {
@@ -938,7 +951,8 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
 
         let is_py_slash = txt == "/py" || txt.starts_with("/py ");
         if txt.starts_with('/') && !is_py_slash {
-            self.handle_slash_command(&txt, window, cx);
+            let origin_leaf = origin.as_ref().map(|(l, _)| l.as_str()).filter(|l| !l.is_empty());
+            self.handle_slash_command(&txt, origin_leaf, window, cx);
             return;
         }
 
@@ -1496,6 +1510,11 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         self.composer_target_agent = None;
         let m = self.sessions[target_idx].model.clone();
         if m != "..." && !m.is_empty() { self.model_name = m; }
+        if self.open_dropdown.as_deref() == Some("composer-model")
+            || crate::components::model_selector::is_model_selector_open()
+        {
+            crate::components::composer::close_model_dropdown_state();
+        }
         self.open_dropdown = None;
         if let Some(sid) = self.session_id_for_agent(target_idx) {
             self.active_session_id = Some(sid.clone());
@@ -1533,8 +1552,16 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
     }
 
     pub fn toggle_leaf_dropdown(&mut self, leaf_id: &str, cx: &mut gpui_kit::Context<Self>) {
-        if self.open_dropdown.as_deref() == Some(leaf_id) { self.open_dropdown = None; }
-        else { self.open_dropdown = Some(leaf_id.to_string()); }
+        if self.open_dropdown.as_deref() == Some(leaf_id) {
+            self.open_dropdown = None;
+        } else {
+            if crate::components::model_selector::is_model_selector_open()
+                || crate::components::composer::MODEL_DROPDOWN_OPEN.with(|o| o.get())
+            {
+                crate::components::composer::close_model_dropdown_state();
+            }
+            self.open_dropdown = Some(leaf_id.to_string());
+        }
         cx.notify();
     }
 
@@ -1605,6 +1632,12 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         self.leaf_locked_agents.remove(leaf_id);
         self.leaf_tool_tabs.remove(leaf_id);
         if self.zoomed_leaf.as_deref() == Some(leaf_id) { self.zoomed_leaf = None; }
+        if crate::components::composer::model_dropdown_leaf().as_deref() == Some(leaf_id) {
+            crate::components::composer::close_model_dropdown_state();
+            if self.open_dropdown.as_deref() == Some("composer-model") {
+                self.open_dropdown = None;
+            }
+        }
         self.prune_orphaned_pane_local_state();
         cx.notify();
     }
@@ -1816,14 +1849,110 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         cx.notify();
     }
 
-    fn open_composer_model_dropdown(&mut self, cx: &mut gpui_kit::Context<Self>) {
-        self.open_dropdown = Some("composer-model".into());
-        crate::components::composer::MODEL_DROPDOWN_OPEN.with(|o| o.set(true));
-        self.request_models_catalog(cx);
-        cx.notify();
+    pub(crate) fn open_composer_model_dropdown(&mut self, cx: &mut gpui_kit::Context<Self>) -> bool {
+        self.open_composer_model_dropdown_for_leaf(None, cx)
     }
 
-    fn handle_slash_command(&mut self, line: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) {
+    pub(crate) fn open_composer_model_dropdown_for_leaf(
+        &mut self,
+        preferred_leaf: Option<&str>,
+        cx: &mut gpui_kit::Context<Self>,
+    ) -> bool {
+        fn find_conv_leaf(n: &TileNode, id: &str) -> Option<usize> {
+            match n {
+                TileNode::Leaf {
+                    id: lid,
+                    pane_type: PaneType::Conversation,
+                    agent_idx,
+                } if lid == id => Some(*agent_idx),
+                TileNode::Leaf { .. } => None,
+                TileNode::Split { first, second, .. } => {
+                    find_conv_leaf(first, id).or_else(|| find_conv_leaf(second, id))
+                }
+            }
+        }
+        fn first_conv_leaf_with_agent(n: &TileNode) -> Option<(String, usize)> {
+            match n {
+                TileNode::Leaf {
+                    id,
+                    pane_type: PaneType::Conversation,
+                    agent_idx,
+                } => Some((id.clone(), *agent_idx)),
+                TileNode::Leaf { .. } => None,
+                TileNode::Split { first, second, .. } => {
+                    first_conv_leaf_with_agent(first).or_else(|| first_conv_leaf_with_agent(second))
+                }
+            }
+        }
+
+        let target_leaf: Option<(String, Option<usize>)> =
+            if let Some(tree) = self.bundle.trees.get(self.preset_idx) {
+                let effective_tree = self
+                    .zoomed_leaf
+                    .as_deref()
+                    .and_then(|zid| crate::components::pane_dock::view::find_leaf_node(tree, zid))
+                    .unwrap_or(tree);
+                let resolved_focus = crate::layout::resolve_focused_leaf_id(self);
+                let focused = self.focused_leaf_id_real();
+
+                if let Some((lid, def_idx)) = preferred_leaf
+                    .filter(|l| !l.is_empty())
+                    .and_then(|l| find_conv_leaf(effective_tree, l).map(|a| (l.to_string(), a)))
+                {
+                    Some((lid, Some(def_idx)))
+                } else if let Some((lid, def_idx)) = resolved_focus
+                    .as_deref()
+                    .and_then(|l| find_conv_leaf(effective_tree, l).map(|a| (l.to_string(), a)))
+                {
+                    Some((lid, Some(def_idx)))
+                } else if let Some((lid, def_idx)) = (!focused.is_empty())
+                    .then(|| find_conv_leaf(effective_tree, &focused).map(|a| (focused.clone(), a)))
+                    .flatten()
+                {
+                    Some((lid, Some(def_idx)))
+                } else {
+                    match first_conv_leaf_with_agent(effective_tree) {
+                        Some((lid, def_idx)) => Some((lid, Some(def_idx))),
+                        // No visible conversation pane (e.g., a tool pane is zoomed):
+                        // do not open an unrenderable ghost popover.
+                        None => return false,
+                    }
+                }
+            } else {
+                crate::components::composer::primary_leaf_hint().map(|lid| (lid, None))
+            };
+
+        if let Some((leaf_id, default_agent)) = target_leaf {
+            if let Some(def_idx) = default_agent {
+                if !self.sessions.is_empty() {
+                    let target_agent = self
+                        .bound_agent(&leaf_id, def_idx)
+                        .min(self.sessions.len() - 1);
+                    self.bindings.insert(leaf_id.clone(), target_agent);
+                    self.focus_agent_idx = target_agent;
+                    MOUSE_COMPOSER_TARGET.with(|c| c.set(Some(target_agent)));
+                    self.composer_target_agent = Some(target_agent);
+                    let m = self.sessions[target_agent].model.clone();
+                    if m != "..." && !m.is_empty() {
+                        self.model_name = m;
+                    }
+                    if let Some(sid) = self.session_id_for_agent(target_agent) {
+                        self.active_session_id = Some(sid);
+                    }
+                }
+            }
+            crate::components::composer::open_model_dropdown_for_leaf(&leaf_id);
+        } else {
+            crate::components::composer::MODEL_DROPDOWN_OPEN.with(|o| o.set(true));
+            crate::components::model_selector::set_model_selector_open(true);
+        }
+        self.open_dropdown = Some("composer-model".into());
+        self.request_models_catalog(cx);
+        cx.notify();
+        true
+    }
+
+    fn handle_slash_command(&mut self, line: &str, origin_leaf: Option<&str>, window: &mut gpui_kit::Window, cx: &mut gpui_kit::Context<Self>) {
         if let Some(first) = line.split_whitespace().next() { crate::diagnostics::record_breadcrumb("slash", &format!("Slash command {}", first)); }
         // Local non-catalog conveniences first.
         let after = line.trim_start_matches('/').trim_start();
@@ -1984,7 +2113,7 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
                             if !gui_args.is_empty() && self.available_models.iter().any(|m| m == &gui_args) {
                                 self.select_model(gui_args, cx);
                             } else {
-                                self.open_composer_model_dropdown(cx);
+                                let _ = self.open_composer_model_dropdown_for_leaf(origin_leaf, cx);
                             }
                         }
                         "effort" | "thinking" => {
@@ -2004,6 +2133,11 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
                             self.push_slash_notice("Usage: /name <new session name>", cx);
                         }
                         "resume" => {
+                            if crate::components::model_selector::is_model_selector_open()
+                                || crate::components::composer::MODEL_DROPDOWN_OPEN.with(|o| o.get())
+                            {
+                                crate::components::composer::close_model_dropdown_state();
+                            }
                             self.open_dropdown = Some("resume".into());
                             cx.notify();
                         }

@@ -14,6 +14,15 @@ impl Render for PrimeAgentApp {
         crate::components::background_tasks_panel::pump_background_tasks_actions(self, cx);
         crate::components::app_updater::pump_app_updater(self, cx);
         crate::components::model_selector::drain_model_selector_actions(self, cx);
+        if let Some(tree) = self.bundle.trees.get(self.preset_idx) {
+            if crate::components::composer::reconcile_model_dropdown_with_tree(
+                tree,
+                self.zoomed_leaf.as_deref(),
+            ) && self.open_dropdown.as_deref() == Some("composer-model")
+            {
+                self.open_dropdown = None;
+            }
+        }
         for action in crate::components::rename_modal::take_rename_actions() {
             match action {
                 crate::components::rename_modal::RenameModalAction::Confirm { agent_idx, new_name } => {

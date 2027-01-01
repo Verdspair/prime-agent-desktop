@@ -1,6 +1,5 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { completeSimple } from "@earendil-works/pi-ai";
 import type { ModelRegistry } from "../../core/model-registry.js";
 import { completeWithProviderRetry, type ProviderRetryPolicy, providerRetryPolicy } from "../../core/provider-retry.js";
 import type { AgentStatus, AgentTaskState } from "../../core/session-manager.js";
@@ -174,8 +173,8 @@ export async function generateAgentStatus(params: GenerateAgentStatusParams): Pr
 		// One failed attempt would settle an idle session to a stale needs_input verdict.
 		const response = await completeWithProviderRetry(
 			() =>
-				completeSimple(
-					model,
+				registry.completeSimple(
+					auth.requestModel ?? model,
 					{
 						systemPrompt: AGENT_STATUS_SYSTEM_PROMPT,
 						messages: [

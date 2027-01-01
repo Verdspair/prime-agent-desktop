@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use gpui_kit::component::scroll::ScrollableElement;
+use crate::components::scroll_scope::ScopedScrollableElement;
 use gpui_kit::{div, px, prelude::*, AnyElement, Context, FontWeight, Hsla, SharedString};
 use serde_json::{json, Map, Value};
 
@@ -1442,8 +1442,7 @@ fn render_widgets_tab(app: &PrimeAgentApp, cx: &mut Context<PrimeAgentApp>) -> A
     }
 
     div()
-        .id("widgets-tab-scroll")
-        .w_full().h_full().overflow_y_scrollbar()
+        .w_full().h_full().overflow_y_scrollbar_id(SharedString::from("widgets-tab-scroll"))
         .child(col)
         .into_any_element()
 }
