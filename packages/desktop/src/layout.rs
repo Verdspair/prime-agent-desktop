@@ -28,8 +28,8 @@ fn set_focused_leaf_state(leaf_id: &str, focus_agent_idx: usize) -> bool {
     })
 }
 
-fn resolve_focused_leaf_id(app: &PrimeAgentApp) -> Option<String> {
-    let tree = &app.bundle.trees[app.preset_idx];
+pub(crate) fn resolve_focused_leaf_id(app: &PrimeAgentApp) -> Option<String> {
+    let tree = app.bundle.trees.get(app.preset_idx)?;
     let live_ids = crate::tile_ops::all_leaf_ids(tree);
     if let Some(ref open_id) = app.open_dropdown {
         if live_ids.iter().any(|id| id == open_id) {
@@ -1613,6 +1613,7 @@ impl PrimeAgentApp {
         SCROLL_PILL_STATE.with(|m| {
             m.borrow_mut().retain(|k, _| live.contains(k));
         });
+        crate::components::model_selector::retain_trigger_bounds_for_leaves(&live);
     }
 
     pub fn close_focus_pane_real(&mut self, cx: &mut Context<Self>) {

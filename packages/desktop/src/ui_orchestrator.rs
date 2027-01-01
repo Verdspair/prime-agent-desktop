@@ -1134,7 +1134,9 @@ fn handle_command_palette_actions(app: &mut PrimeAgentApp, cx: &mut Context<Prim
                         app.settings_open = true;
                         cx.notify();
                     }
-                    "model" => open_model_dropdown_real(app, cx),
+                    "model" => {
+                        let _ = open_model_dropdown_real(app, cx);
+                    }
                     "context" | "usage" => {
                         context_card::set_context_card_open(true);
                         request_context_card_stats(app, true);
@@ -1190,8 +1192,8 @@ fn handle_command_palette_actions(app: &mut PrimeAgentApp, cx: &mut Context<Prim
     }
 }
 
-fn open_model_dropdown_real(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgentApp>) {
-    app.open_composer_model_dropdown(cx);
+fn open_model_dropdown_real(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgentApp>) -> bool {
+    app.open_composer_model_dropdown(cx)
 }
 
 fn persist_theme_pref(app: &PrimeAgentApp) {
@@ -1629,6 +1631,8 @@ pub fn any_overlay_open(app: &PrimeAgentApp) -> bool {
         || crate::components::background_tasks_panel::is_background_tasks_panel_open()
         || crate::components::image_view::OPEN_IMAGE_MODAL.with(|m| m.borrow().is_some())
         || crate::components::verbosity_pill::is_verbosity_menu_open()
+        || crate::components::model_selector::is_model_selector_open()
+        || crate::components::composer::MODEL_DROPDOWN_OPEN.with(|o| o.get())
 }
 
 /// Check whether any modal overlay (or active chat search) is open using an already-borrowed
@@ -1981,6 +1985,15 @@ pub fn handle_tui_keybindings(
         return true;
     }
 
+    // Cmd/Ctrl+L toggles the model selector even while it is open, without intercepting modal overlays.
+    if ctrl && !shift && !alt && key.eq_ignore_ascii_case("l") {
+        if try_dispatch_named_ui_action(app, "model_dropdown", cx) {
+            cx.stop_propagation();
+            return true;
+        }
+        return false;
+    }
+
     // Remaining bindings should not fire while a modal overlay is open (palette handled above).
     if any_overlay_open(app) {
         return false;
@@ -2005,12 +2018,6 @@ pub fn handle_tui_keybindings(
                 if app.heartbeat_panel_open {
                     start_heartbeat_refresh(app, true);
                 }
-                cx.stop_propagation();
-                cx.notify();
-                return true;
-            }
-            "l" => {
-                open_model_dropdown_real(app, cx);
                 cx.stop_propagation();
                 cx.notify();
                 return true;
@@ -2053,8 +2060,10 @@ pub fn try_dispatch_named_ui_action(
             }
         }
         "model_dropdown" => {
-            if crate::components::model_selector::is_model_selector_open()
-                || app.open_dropdown.as_deref() == Some("composer-model")
+            if !any_modal_overlay_open_for_app(app)
+                && (crate::components::model_selector::is_model_selector_open()
+                    || crate::components::composer::MODEL_DROPDOWN_OPEN.with(|o| o.get())
+                    || app.open_dropdown.as_deref() == Some("composer-model"))
             {
                 crate::components::composer::close_model_dropdown_state();
                 if app.open_dropdown.as_deref() == Some("composer-model") {
@@ -2062,7 +2071,9 @@ pub fn try_dispatch_named_ui_action(
                 }
                 cx.notify();
             } else if !any_overlay_open(app) {
-                open_model_dropdown_real(app, cx);
+                if !open_model_dropdown_real(app, cx) {
+                    return false;
+                }
             } else {
                 return false;
             }

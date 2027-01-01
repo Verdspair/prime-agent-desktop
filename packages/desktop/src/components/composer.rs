@@ -482,13 +482,11 @@ pub fn reconcile_model_dropdown_with_tree(
         }
     }
 
+    let effective_tree = zoomed_leaf
+        .and_then(|zoom_id| crate::components::pane_dock::view::find_leaf_node(tree, zoom_id))
+        .unwrap_or(tree);
     let mut visible = Vec::new();
-    collect_conv_leaves(tree, &mut visible);
-    if let Some(zoom_id) = zoomed_leaf {
-        if visible.iter().any(|id| id == zoom_id) {
-            visible.retain(|id| id == zoom_id);
-        }
-    }
+    collect_conv_leaves(effective_tree, &mut visible);
 
     if visible.is_empty() {
         close_model_dropdown_state();
@@ -531,8 +529,12 @@ fn focus_composer_session_for_leaf(
     this: &mut crate::state::PrimeAgentApp,
     cx: &mut gpui_kit::Context<crate::state::PrimeAgentApp>,
 ) {
-    if agent_idx < this.sessions.len() && this.focus_agent_idx != agent_idx {
-        this.bind_leaf_agent(leaf_id, agent_idx, cx);
+    if agent_idx < this.sessions.len() {
+        if this.focus_agent_idx != agent_idx {
+            this.bind_leaf_agent(leaf_id, agent_idx, cx);
+        }
+        crate::state::MOUSE_COMPOSER_TARGET.with(|c| c.set(Some(agent_idx)));
+        this.composer_target_agent = Some(agent_idx);
     }
 }
 
@@ -914,6 +916,7 @@ pub fn render_composer(
                 if btn_agent_idx < this.sessions.len() {
                     this.bindings.insert(btn_leaf_id.clone(), btn_agent_idx);
                     this.focus_agent_idx = btn_agent_idx;
+                    crate::state::MOUSE_COMPOSER_TARGET.with(|c| c.set(Some(btn_agent_idx)));
                     this.composer_target_agent = Some(btn_agent_idx);
                     let m = this.sessions[btn_agent_idx].model.clone();
                     if m != "..." && !m.is_empty() {
@@ -1520,6 +1523,17 @@ pub fn render_composer(
                 cx.propagate();
                 return;
             }
+            if MODEL_DROPDOWN_OPEN.with(|open| open.get())
+                || crate::components::model_selector::is_model_selector_open()
+            {
+                close_model_dropdown_state();
+                if this.open_dropdown.as_deref() == Some("composer-model") {
+                    this.open_dropdown = None;
+                }
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             let leaf_input = input_entity_for_leaf(&esc_leaf_id, outer_agent_idx, &this.composer, cx);
             let text = leaf_input.read(cx).value().to_string();
             let mut handled = false;
@@ -1530,15 +1544,6 @@ pub fn render_composer(
                     cx.stop_propagation();
                     handled = true;
                 }
-            }
-            if !handled && MODEL_DROPDOWN_OPEN.with(|open| open.get()) {
-                MODEL_DROPDOWN_OPEN.with(|open| open.set(false));
-                crate::components::model_selector::set_model_selector_open(false);
-                MODEL_DROPDOWN_LEAF.with(|l| *l.borrow_mut() = None);
-                this.open_dropdown = None;
-                cx.notify();
-                cx.stop_propagation();
-                handled = true;
             }
             if !handled {
                 if let Some(draft) = crate::components::composer_history::cancel_history_browse(&esc_leaf_id) {

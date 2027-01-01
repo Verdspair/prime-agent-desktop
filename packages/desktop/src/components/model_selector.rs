@@ -161,6 +161,12 @@ pub fn trigger_bounds_for_leaf(leaf_id: &str) -> Option<Bounds<Pixels>> {
     TRIGGER_BOUNDS_BY_LEAF.with(|m| m.borrow().get(leaf_id).copied())
 }
 
+pub fn retain_trigger_bounds_for_leaves(live: &HashSet<String>) {
+    TRIGGER_BOUNDS_BY_LEAF.with(|m| {
+        m.borrow_mut().retain(|k, _| live.contains(k));
+    });
+}
+
 /// Clear all window-bound entities/handles when the last window closes (macOS Dock reopen).
 pub fn clear_window_input_caches() {
     SELECTOR_OPEN.with(|o| o.set(false));
@@ -188,6 +194,14 @@ pub fn is_model_selector_open() -> bool {
 
 pub fn set_model_selector_open(open: bool) {
     let was_open = SELECTOR_OPEN.with(|o| o.replace(open));
+    if open {
+        // Discard any queued Closed action from an earlier close before the next render
+        // so draining actions cannot clobber a freshly reopened selector.
+        SELECTOR_ACTIONS.with(|a| {
+            a.borrow_mut()
+                .retain(|act| !matches!(act, ModelSelectorAction::Closed));
+        });
+    }
     if open && !was_open {
         SELECTED_IDX.with(|s| s.set(0));
         SELECTED_PROVIDER.with(|p| *p.borrow_mut() = None);
@@ -284,11 +298,13 @@ pub fn drain_model_selector_actions(app: &mut PrimeAgentApp, cx: &mut Context<Pr
                 app.select_model_with_provider(target, None, cx);
             }
             ModelSelectorAction::Closed => {
-                crate::components::composer::clear_model_dropdown_state();
-                if app.open_dropdown.as_deref() == Some("composer-model") {
-                    app.open_dropdown = None;
+                if !is_model_selector_open() {
+                    crate::components::composer::clear_model_dropdown_state();
+                    if app.open_dropdown.as_deref() == Some("composer-model") {
+                        app.open_dropdown = None;
+                    }
+                    cx.notify();
                 }
-                cx.notify();
             }
         }
     }
@@ -1726,7 +1742,8 @@ pub fn render_model_selector_popover_for_leaf(
     if let Some(tb) = tb_now {
         TRIGGER_BOUNDS.with(|t| *t.borrow_mut() = Some(tb));
     }
-    let (pos_x, pos_y) = initial_panel_top_left(width, panel_h, tb_now.or_else(model_selector_trigger_bounds));
+    let anchor_tb = tb_now.or_else(model_selector_trigger_bounds);
+    let (pos_x, pos_y) = initial_panel_top_left(width, panel_h, anchor_tb);
 
     popover_box_from_parts(
         width,
@@ -1740,6 +1757,7 @@ pub fn render_model_selector_popover_for_leaf(
         pos_x,
         pos_y,
         resolved_leaf,
+        anchor_tb,
         textarea_ent,
     )
 }
@@ -1787,6 +1805,7 @@ fn popover_box_from_parts(
     pos_x: f32,
     pos_y: f32,
     leaf_id: Option<String>,
+    rendered_tb: Option<Bounds<Pixels>>,
     textarea_ent: Option<Entity<gpui_kit::component::input::TextareaState>>,
 ) -> AnyElement {
     let p = _p;
@@ -1945,12 +1964,23 @@ fn popover_box_from_parts(
                 }
             }
             let exact_tb = leaf_id.as_deref().and_then(trigger_bounds_for_leaf);
-            if let Some(tb) = exact_tb {
+            let live_tb = exact_tb.or_else(|| {
+                textarea_ent.as_ref().and_then(|ent| {
+                    let ib = ent.read(app_cx).input_bounds();
+                    trigger_bounds_from_textarea_ib(ib)
+                })
+            });
+            if let Some(tb) = live_tb {
                 TRIGGER_BOUNDS.with(|t| *t.borrow_mut() = Some(tb));
-            } else if let Some(ref ent) = textarea_ent {
-                let ib = ent.read(app_cx).input_bounds();
-                if let Some(tb) = trigger_bounds_from_textarea_ib(ib) {
-                    TRIGGER_BOUNDS.with(|t| *t.borrow_mut() = Some(tb));
+                let moved = match rendered_tb {
+                    Some(prev) => {
+                        (tb.origin.x - prev.origin.x).abs() > px(1.)
+                            || (tb.origin.y - prev.origin.y).abs() > px(1.)
+                    }
+                    None => true,
+                };
+                if moved {
+                    window.on_next_frame(|w, _cx| w.refresh());
                 }
             }
         },
