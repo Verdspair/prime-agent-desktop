@@ -2,7 +2,12 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, Model, OpenAICompletionsCompat } from "@earendil-works/pi-ai";
-import { getApiProvider, getModels } from "@earendil-works/pi-ai";
+import {
+	createAssistantMessageEventStream,
+	fauxAssistantMessage,
+	getApiProvider,
+	getModels,
+} from "@earendil-works/pi-ai";
 import { getOAuthProvider, registerOAuthProvider } from "@earendil-works/pi-ai/oauth";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { AuthStorage } from "../src/core/auth-storage.js";
@@ -634,7 +639,7 @@ describe("ModelRegistry", () => {
 			expect(getOAuthProvider(providerId)?.name).toBe("Sentinel OAuth");
 		});
 
-		test("unregisterProvider restores the built-in API stream handler", () => {
+		test("unregisterProvider restores the built-in API stream handler without mutating the global registry", () => {
 			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
 			const builtInApiProvider = getApiProvider("openai-completions");
 			expect(builtInApiProvider).toBeDefined();
@@ -646,17 +651,119 @@ describe("ModelRegistry", () => {
 				api: "openai-completions",
 				streamSimple: customStreamSimple,
 			});
-			const customApiProvider = getApiProvider("openai-completions");
+			const customApiProvider = registry.getApiProvider("openai-completions");
 			expect(customApiProvider).toBeDefined();
 			expect(customApiProvider?.streamSimple).not.toBe(builtInApiProvider?.streamSimple);
+			expect(getApiProvider("openai-completions")?.streamSimple).toBe(builtInApiProvider?.streamSimple);
 
 			registry.unregisterProvider("stream-override-provider");
 
-			const restoredApiProvider = getApiProvider("openai-completions");
+			const restoredApiProvider = registry.getApiProvider("openai-completions");
 			expect(restoredApiProvider).toBeDefined();
-			expect(restoredApiProvider?.streamSimple).not.toBe(customApiProvider?.streamSimple);
-			expect(restoredApiProvider?.streamSimple.name).toBe(builtInApiProvider?.streamSimple.name);
-			expect(restoredApiProvider?.stream.name).toBe(builtInApiProvider?.stream.name);
+			expect(restoredApiProvider?.streamSimple).toBe(builtInApiProvider?.streamSimple);
+			expect(restoredApiProvider?.stream).toBe(builtInApiProvider?.stream);
+			expect(getApiProvider("openai-completions")?.streamSimple).toBe(builtInApiProvider?.streamSimple);
+		});
+
+		test("isolates custom streamSimple per ModelRegistry across register, refresh, and unregister", async () => {
+			const api = "scoped-custom-api" as Api;
+			const parentRegistry = ModelRegistry.create(authStorage, modelsJsonPath);
+			const childRegistry = ModelRegistry.create(authStorage, modelsJsonPath);
+			const siblingRegistry = ModelRegistry.create(authStorage, modelsJsonPath);
+
+			const makeStream = (tag: string, isDisposed: () => boolean) => () => {
+				if (isDisposed()) {
+					throw new Error(`${tag} provider was disposed`);
+				}
+				const stream = createAssistantMessageEventStream();
+				const message = fauxAssistantMessage(tag);
+				stream.push({ type: "done", reason: "stop", message });
+				stream.end();
+				return stream;
+			};
+
+			let childDisposed = false;
+			const baseModelConfig = {
+				baseUrl: "https://scoped.test/v1",
+				apiKey: "test-key",
+				api,
+				models: [
+					{
+						id: "scoped-1",
+						name: "Scoped 1",
+						reasoning: false,
+						input: ["text"] as ("text" | "image")[],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 128_000,
+						maxTokens: 4096,
+					},
+				],
+			};
+
+			parentRegistry.registerProvider("custom", {
+				...baseModelConfig,
+				streamSimple: makeStream("parent", () => false),
+			});
+			childRegistry.registerProvider("custom", {
+				...baseModelConfig,
+				streamSimple: makeStream("child", () => childDisposed),
+			});
+			siblingRegistry.registerProvider("custom", {
+				...baseModelConfig,
+				streamSimple: makeStream("sibling", () => false),
+			});
+
+			expect(getApiProvider(api)).toBeUndefined();
+
+			const parentModel = parentRegistry.find("custom", "scoped-1")!;
+			const childModel = childRegistry.find("custom", "scoped-1")!;
+			const siblingModel = siblingRegistry.find("custom", "scoped-1")!;
+			const emptyContext = { messages: [] };
+
+			const textOf = (msg: Awaited<ReturnType<ModelRegistry["completeSimple"]>>) =>
+				msg.content
+					.filter((c): c is { type: "text"; text: string } => c.type === "text")
+					.map((c) => c.text)
+					.join("");
+
+			expect(textOf(await parentRegistry.completeSimple(parentModel, emptyContext))).toBe("parent");
+			expect(textOf(await childRegistry.completeSimple(childModel, emptyContext))).toBe("child");
+			expect(textOf(await siblingRegistry.completeSimple(siblingModel, emptyContext))).toBe("sibling");
+
+			childDisposed = true;
+			childRegistry.unregisterProvider("custom");
+			childRegistry.refresh();
+
+			expect(textOf(await parentRegistry.completeSimple(parentModel, emptyContext))).toBe("parent");
+			expect(textOf(await siblingRegistry.completeSimple(siblingModel, emptyContext))).toBe("sibling");
+
+			// Re-registering provider A over provider B on the same API preserves last-writer-wins across refresh,
+			// and switching a provider to a new API clears the stale API mapping.
+			const orderRegistry = ModelRegistry.create(authStorage, modelsJsonPath);
+			orderRegistry.registerProvider("provider-a", {
+				api,
+				streamSimple: makeStream("a-1", () => false),
+			});
+			orderRegistry.registerProvider("provider-b", {
+				api,
+				streamSimple: makeStream("b-1", () => false),
+			});
+			orderRegistry.registerProvider("provider-a", {
+				api,
+				streamSimple: makeStream("a-2", () => false),
+			});
+			expect(textOf(await orderRegistry.completeSimple(parentModel, emptyContext))).toBe("a-2");
+			orderRegistry.refresh();
+			expect(textOf(await orderRegistry.completeSimple(parentModel, emptyContext))).toBe("a-2");
+
+			const newApi = "scoped-custom-api-v2" as Api;
+			orderRegistry.unregisterProvider("provider-b");
+			orderRegistry.registerProvider("provider-a", {
+				api: newApi,
+				streamSimple: makeStream("a-v2", () => false),
+			});
+			expect(orderRegistry.getApiProvider(api)).toBeUndefined();
+			expect(orderRegistry.getApiProvider(newApi)).toBeDefined();
 		});
 
 		describe("dynamic provider override persistence", () => {

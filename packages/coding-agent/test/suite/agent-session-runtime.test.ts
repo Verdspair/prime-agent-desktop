@@ -1,7 +1,13 @@
 import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage, registerFauxProvider } from "@earendil-works/pi-ai";
+import {
+	type Api,
+	createAssistantMessageEventStream,
+	fauxAssistantMessage,
+	getApiProvider,
+	registerFauxProvider,
+} from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.js";
 import type { AgentSessionRuntimeConfig } from "../../src/core/agent-session-config.js";
@@ -1195,6 +1201,169 @@ describe("AgentSessionRuntime characterization", () => {
 				"assistant:switch reply",
 			]);
 		});
+	});
+
+	it("isolates extension custom streamSimple across parent, child, and sibling runtimes through disposal and reload", async () => {
+		const tempDir = join(tmpdir(), `pi-runtime-scoped-api-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		mkdirSync(tempDir, { recursive: true });
+		cleanups.push(() => rmSync(tempDir, { recursive: true, force: true }));
+
+		const customApi = `scoped-acp-api-${Date.now()}` as Api;
+		const customProvider = "custom-acp";
+		const customModelId = "custom-acp-model";
+		let nextInstanceId = 0;
+		const instances: Array<{ id: number; disposed: boolean; calls: number }> = [];
+
+		const extensionFactory: ExtensionFactory = (pi: ExtensionAPI) => {
+			const instance = { id: ++nextInstanceId, disposed: false, calls: 0 };
+			instances.push(instance);
+			pi.registerProvider(customProvider, {
+				baseUrl: "https://custom-acp.test/v1",
+				apiKey: "custom-acp-key",
+				api: customApi,
+				streamSimple: () => {
+					if (instance.disposed) {
+						throw new Error(`custom-acp provider ${instance.id} was disposed`);
+					}
+					instance.calls += 1;
+					const stream = createAssistantMessageEventStream();
+					const message = fauxAssistantMessage(`reply-from-${instance.id}-${instance.calls}`);
+					stream.push({ type: "done", reason: "stop", message });
+					stream.end();
+					return stream;
+				},
+				models: [
+					{
+						id: customModelId,
+						name: "Custom ACP Model",
+						reasoning: false,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 128_000,
+						maxTokens: 4096,
+					},
+				],
+			});
+			pi.on("session_shutdown", () => {
+				instance.disposed = true;
+			});
+		};
+
+		const createScopedRuntime: CreateAgentSessionRuntimeFactory = async ({
+			cwd,
+			agentDir,
+			sessionManager,
+			sessionStartEvent,
+			sessionOptions,
+		}) => {
+			const authStorage = AuthStorage.inMemory();
+			authStorage.setRuntimeApiKey(customProvider, "custom-acp-key");
+			const settingsManager = SettingsManager.inMemory({
+				compaction: { keepRecentTokens: 1, reserveTokens: 1000 },
+			});
+			const services = await createAgentSessionServices({
+				cwd,
+				agentDir,
+				authStorage,
+				settingsManager,
+				resourceLoaderOptions: {
+					extensionFactories: [extensionFactory],
+					noSkills: true,
+					noPromptTemplates: true,
+					noThemes: true,
+				},
+			});
+			const created = await createAgentSessionFromServices({
+				services,
+				sessionManager,
+				sessionStartEvent,
+				sessionOptions,
+			});
+			await created.session.bindExtensions({});
+			const model = services.modelRegistry.find(customProvider, customModelId);
+			if (!model) {
+				throw new Error("custom-acp model missing from scoped registry");
+			}
+			await created.session.setModel(model);
+			return {
+				...created,
+				services,
+				diagnostics: services.diagnostics,
+			};
+		};
+
+		const parentRuntime = await createAgentSessionRuntime(createScopedRuntime, {
+			cwd: tempDir,
+			agentDir: tempDir,
+			sessionManager: SessionManager.create(tempDir, join(tempDir, "sessions")),
+		});
+		cleanups.push(async () => {
+			await parentRuntime.dispose();
+		});
+
+		const lastAssistantText = (session: AgentSession) => {
+			const assistants = session.messages.filter((m) => m.role === "assistant");
+			const last = assistants[assistants.length - 1];
+			if (!last) return "";
+			return getMessageText(last);
+		};
+
+		await parentRuntime.session.prompt("parent turn 1");
+		expect(lastAssistantText(parentRuntime.session)).toBe("reply-from-1-1");
+		expect(getApiProvider(customApi)).toBeUndefined();
+
+		const parentModel = parentRuntime.session.model!;
+		const makeChildOptions = (id: string) => ({
+			parentSession: parentRuntime.session,
+			id,
+			prompt: `run ${id}`,
+			sessionName: id,
+			sessionDir: join(tempDir, id),
+			model: parentModel,
+			thinkingLevel: "off" as const,
+			serviceTier: "default" as const,
+			scopedModels: [],
+			activeToolNames: [],
+			customTools: [],
+			includeGoals: false,
+			includeCompactSkill: false,
+			rlmDepth: 1,
+			rlmMaxDepth: 2,
+			rlmParentNodeId: id,
+		});
+		// Spawn sibling (#2) then child1 (#3) so child1 is the last-registered instance:
+		// with global apiProviderRegistry, deleting child1 leaves a disposed closure globally.
+		const sibling = await parentRuntime.createRlmSubagentRuntime(makeChildOptions("sibling-1"));
+		const child1 = await parentRuntime.createRlmSubagentRuntime(makeChildOptions("child-1"));
+
+		// Parent must keep using its own closure (#1) even after sibling (#2) and child1 (#3) registered the same API.
+		await parentRuntime.session.prompt("parent turn 2");
+		expect(lastAssistantText(parentRuntime.session)).toBe("reply-from-1-2");
+		await sibling.session.prompt("sibling turn 1");
+		expect(lastAssistantText(sibling.session)).toBe("reply-from-2-1");
+		await child1.session.prompt("child1 turn 1");
+		expect(lastAssistantText(child1.session)).toBe("reply-from-3-1");
+
+		// Deleting the most-recently-registered child (#3) disposes instance #3; parent (#1) and sibling (#2) must keep working.
+		await parentRuntime.deleteRlmSubagentRuntime("child-1", child1.session);
+		expect(instances[2]?.disposed).toBe(true);
+
+		await parentRuntime.session.prompt("parent turn 3");
+		expect(lastAssistantText(parentRuntime.session)).toBe("reply-from-1-3");
+
+		const callsBeforeCompact = instances[0]!.calls;
+		const compacted = await parentRuntime.session.compact("summarize");
+		expect(compacted.summary).toContain(`reply-from-1-${callsBeforeCompact + 1}`);
+		expect(instances[0]!.calls).toBeGreaterThan(callsBeforeCompact);
+
+		await sibling.session.prompt("sibling turn 2");
+		expect(lastAssistantText(sibling.session)).toBe("reply-from-2-2");
+
+		// Reloading sibling must not wipe parent's scoped custom provider.
+		await sibling.session.reload();
+		const callsBeforeTurn4 = instances[0]!.calls;
+		await parentRuntime.session.prompt("parent turn 4");
+		expect(lastAssistantText(parentRuntime.session)).toBe(`reply-from-1-${callsBeforeTurn4 + 1}`);
 	});
 });
 
