@@ -21,6 +21,7 @@ import {
 	type OpenAICompletionsCompat,
 	type OpenAIResponsesCompat,
 	parsePrimeInferenceModelCatalog,
+	completeSimple as piCompleteSimple,
 	streamSimple as piStreamSimple,
 	type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
@@ -1790,13 +1791,6 @@ export class ModelRegistry {
 		return cred?.type === "oauth";
 	}
 
-	/**
-	 * Register a provider dynamically (from extensions).
-	 *
-	 * If provider has models: replaces all existing models for this provider.
-	 * If provider has only baseUrl/headers: overrides existing models' URLs.
-	 * If provider has oauth: registers OAuth provider for /login support.
-	 */
 	getApiProvider(api: Api): ScopedApiProvider | undefined {
 		return this.customApiProviders.get(api) ?? getApiProvider(api);
 	}
@@ -1815,9 +1809,17 @@ export class ModelRegistry {
 		context: Context,
 		options?: SimpleStreamOptions,
 	): Promise<AssistantMessage> {
-		return this.streamSimple(model, context, options).result();
+		const custom = this.customApiProviders.get(model.api);
+		return custom ? custom.streamSimple(model, context, options).result() : piCompleteSimple(model, context, options);
 	}
 
+	/**
+	 * Register a provider dynamically (from extensions).
+	 *
+	 * If provider has models: replaces all existing models for this provider.
+	 * If provider has only baseUrl/headers: overrides existing models' URLs.
+	 * If provider has oauth: registers OAuth provider for /login support.
+	 */
 	registerProvider(providerName: string, config: ProviderConfigInput): void {
 		this.validateProviderConfig(providerName, config);
 		this.applyProviderConfig(providerName, config);
@@ -1859,7 +1861,7 @@ export class ModelRegistry {
 				(merged as Record<string, unknown>)[k] = config[k];
 			}
 		}
-		if (config.streamSimple !== undefined || config.api !== undefined) {
+		if (config.streamSimple !== undefined || (config.api !== undefined && config.api !== existing.api)) {
 			this.registeredProviders.delete(providerName);
 		}
 		this.registeredProviders.set(providerName, merged);

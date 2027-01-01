@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Api, Model, OpenAICompletionsCompat } from "@earendil-works/pi-ai";
+import * as ai from "@earendil-works/pi-ai";
 import {
 	createAssistantMessageEventStream,
 	fauxAssistantMessage,
@@ -748,6 +749,15 @@ describe("ModelRegistry", () => {
 				api,
 				streamSimple: makeStream("b-1", () => false),
 			});
+			// Updating provider A with the same API and no streamSimple must not displace provider B's newer handler.
+			orderRegistry.registerProvider("provider-a", {
+				api,
+				baseUrl: "https://updated.test/v1",
+			});
+			expect(textOf(await orderRegistry.completeSimple(parentModel, emptyContext))).toBe("b-1");
+			orderRegistry.refresh();
+			expect(textOf(await orderRegistry.completeSimple(parentModel, emptyContext))).toBe("b-1");
+
 			orderRegistry.registerProvider("provider-a", {
 				api,
 				streamSimple: makeStream("a-2", () => false),
@@ -764,6 +774,16 @@ describe("ModelRegistry", () => {
 			});
 			expect(orderRegistry.getApiProvider(api)).toBeUndefined();
 			expect(orderRegistry.getApiProvider(newApi)).toBeDefined();
+
+			// Without a scoped custom handler for the model's API, completeSimple falls back to pi-ai completeSimple.
+			const fallbackRegistry = ModelRegistry.create(authStorage, modelsJsonPath);
+			const fallbackSpy = vi.spyOn(ai, "completeSimple").mockResolvedValueOnce(fauxAssistantMessage("fallback"));
+			try {
+				expect(textOf(await fallbackRegistry.completeSimple(parentModel, emptyContext))).toBe("fallback");
+				expect(fallbackSpy).toHaveBeenCalledOnce();
+			} finally {
+				fallbackSpy.mockRestore();
+			}
 		});
 
 		describe("dynamic provider override persistence", () => {

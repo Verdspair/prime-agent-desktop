@@ -1212,11 +1212,18 @@ describe("AgentSessionRuntime characterization", () => {
 		const customProvider = "custom-acp";
 		const customModelId = "custom-acp-model";
 		let nextInstanceId = 0;
+		let registerCustomProvider = true;
 		const instances: Array<{ id: number; disposed: boolean; calls: number }> = [];
 
 		const extensionFactory: ExtensionFactory = (pi: ExtensionAPI) => {
 			const instance = { id: ++nextInstanceId, disposed: false, calls: 0 };
 			instances.push(instance);
+			pi.on("session_shutdown", () => {
+				instance.disposed = true;
+			});
+			if (!registerCustomProvider) {
+				return;
+			}
 			pi.registerProvider(customProvider, {
 				baseUrl: "https://custom-acp.test/v1",
 				apiKey: "custom-acp-key",
@@ -1243,9 +1250,6 @@ describe("AgentSessionRuntime characterization", () => {
 						maxTokens: 4096,
 					},
 				],
-			});
-			pi.on("session_shutdown", () => {
-				instance.disposed = true;
 			});
 		};
 
@@ -1359,11 +1363,26 @@ describe("AgentSessionRuntime characterization", () => {
 		await sibling.session.prompt("sibling turn 2");
 		expect(lastAssistantText(sibling.session)).toBe("reply-from-2-2");
 
-		// Reloading sibling must not wipe parent's scoped custom provider.
+		// Reloading sibling replaces its own closure without wiping parent's scoped custom provider.
 		await sibling.session.reload();
+		expect(instances[1]?.disposed).toBe(true);
+		await sibling.session.prompt("sibling turn 3");
+		expect(lastAssistantText(sibling.session)).toBe("reply-from-4-1");
 		const callsBeforeTurn4 = instances[0]!.calls;
 		await parentRuntime.session.prompt("parent turn 4");
 		expect(lastAssistantText(parentRuntime.session)).toBe(`reply-from-1-${callsBeforeTurn4 + 1}`);
+
+		// First reload of a services-bootstrapped session must also unregister startup-registered
+		// extension providers if the reloaded extension no longer registers them.
+		const child2 = await parentRuntime.createRlmSubagentRuntime(makeChildOptions("child-2"));
+		registerCustomProvider = false;
+		await child2.session.reload();
+		expect(instances[4]?.disposed).toBe(true);
+		expect(child2.session.modelRegistry.getApiProvider(customApi)).toBeUndefined();
+		expect(child2.session.modelRegistry.find(customProvider, customModelId)).toBeUndefined();
+		const callsBeforeTurn5 = instances[0]!.calls;
+		await parentRuntime.session.prompt("parent turn 5");
+		expect(lastAssistantText(parentRuntime.session)).toBe(`reply-from-1-${callsBeforeTurn5 + 1}`);
 	});
 });
 

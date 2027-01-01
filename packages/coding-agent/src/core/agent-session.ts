@@ -10740,12 +10740,13 @@ export class AgentSession {
 			},
 			{
 				registerProvider: (name, config) => {
-					this._extensionRegisteredProviders.add(name);
 					this._modelRegistry.registerProvider(name, config);
+					this._extensionRegisteredProviders.add(name);
 					this._refreshCurrentModelFromRegistry();
 				},
 				unregisterProvider: (name) => {
 					this._extensionRegisteredProviders.delete(name);
+					this._resourceLoader.getExtensions().runtime.registeredProviderNames?.delete(name);
 					this._modelRegistry.unregisterProvider(name);
 					this._refreshCurrentModelFromRegistry();
 				},
@@ -10939,6 +10940,11 @@ export class AgentSession {
 		}
 		if (this._extensionRunnerRef) {
 			this._extensionRunnerRef.current = this._extensionRunner;
+		}
+		if (extensionsResult.runtime.registeredProviderNames) {
+			for (const name of extensionsResult.runtime.registeredProviderNames) {
+				this._extensionRegisteredProviders.add(name);
+			}
 		}
 		this._bindExtensionCore(this._extensionRunner);
 		this._applyExtensionBindings(this._extensionRunner);
