@@ -3556,7 +3556,9 @@ export class DaemonSupervisor {
 		const hint =
 			errno === "EMFILE" || errno === "ENFILE"
 				? ` (${this.workers.size} resident session workers are holding file descriptors; stop unused sessions or raise the open-file limit (ulimit -n))`
-				: "";
+				: errno === "ENOENT"
+					? " (the Node runtime executable may have been upgraded or moved while the daemon was running; restart the daemon if this persists)"
+					: "";
 		return new Error(`Failed to spawn session worker: ${error.message}${hint}`);
 	}
 
