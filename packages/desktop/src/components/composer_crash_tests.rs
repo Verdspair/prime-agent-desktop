@@ -63,6 +63,10 @@ fn make_props(leaf_id: &str, agent_idx: usize) -> ComposerProps {
         agent_idx,
         model_name: "test/model-a".into(),
         thinking_level: "high".into(),
+        available_thinking_levels: crate::thinking_levels::LEGACY_FALLBACK_LEVELS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
         ctx_percent: Some(10),
         py_mode: false,
         is_running: false,

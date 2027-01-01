@@ -66,7 +66,14 @@ pub fn split_leaf_local_model(app: &mut PrimeAgentApp, target_leaf_id: &str, hor
 
     app.bindings.insert(next_leaf_id, new_agent_idx);
     if !app.sessions.is_empty() {
+        let prev_idx = app.focus_agent_idx;
         app.focus_agent_idx = new_agent_idx;
+        crate::state::MOUSE_COMPOSER_TARGET.with(|c| c.set(None));
+        app.composer_target_agent = None;
+        app.sync_focused_session_mirror_on_switch(prev_idx, new_agent_idx);
+        if let Some(sid) = app.session_id_for_agent(new_agent_idx) {
+            app.active_session_id = Some(sid);
+        }
     }
     // Always leave maximized view on split so both the original and new pane are visible.
     app.zoomed_leaf = None;

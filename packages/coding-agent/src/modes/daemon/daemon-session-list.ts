@@ -8,6 +8,7 @@ import { type AgentCronJob, isHeartbeatCronJob } from "../../core/cron-jobs.js";
 import type { ContextUsage } from "../../core/extensions/types.js";
 import type { SessionActionSnapshot } from "../../core/session-action-store.js";
 import type { AgentStatus, AgentTaskState, SessionInfo } from "../../core/session-manager.js";
+import { getSupportedThinkingLevels } from "../../core/thinking-levels.js";
 import type { SessionUsageSummary } from "../../core/usage.js";
 import type { AgentConnectionRlmChildAgentSnapshot } from "../agent-connection/types.js";
 import type { ActiveSessionState } from "./active-session-state.js";
@@ -52,6 +53,7 @@ export interface SessionSummary {
 	cwd: string;
 	model?: Model<Api>;
 	thinkingLevel?: ThinkingLevel;
+	availableThinkingLevels?: ThinkingLevel[];
 	isStreaming: boolean;
 	isCompacting: boolean;
 	isBashRunning?: boolean;
@@ -402,6 +404,12 @@ export function summaryForActiveSession(
 		cwd: session.sessionManager.getCwd(),
 		model: session.model as Model<Api> | undefined,
 		thinkingLevel: session.thinkingLevel,
+		availableThinkingLevels:
+			typeof session.getAvailableThinkingLevels === "function"
+				? session.getAvailableThinkingLevels()
+				: session.model
+					? (getSupportedThinkingLevels(session.model as Model<Api>) as ThinkingLevel[])
+					: undefined,
 		isStreaming: session.isStreaming,
 		isCompacting: session.isCompacting,
 		isBashRunning: session.isBashRunning,

@@ -30,7 +30,8 @@ pub struct ComposerProps {
     pub leaf_id: String,
     pub agent_idx: usize,
     pub model_name: String,
-    pub thinking_level: String,        // low | high | xhigh | max
+    pub thinking_level: String,
+    pub available_thinking_levels: Vec<String>,
     pub ctx_percent: Option<u32>,      // None when compacted/unknown (show dashed ring, not 0%)
     pub py_mode: bool,
     pub is_running: bool,

@@ -24,6 +24,7 @@ fn setup(cx: &mut TestAppContext) {
     SELECT_SEQ.with(|s| s.set(0));
     TRIGGER_BOUNDS.with(|t| *t.borrow_mut() = None);
     IMAGE_CAPABILITIES.with(|m| m.borrow_mut().clear());
+    clear_thinking_capabilities();
 }
 
 fn seed_catalog() -> Vec<ModelOption> {
@@ -47,6 +48,7 @@ fn seed_catalog() -> Vec<ModelOption> {
             provider: "bulkprov".to_string(),
             context_window: Some(128000),
             reasoning: false,
+            supported_thinking_levels: None,
         });
     }
     all

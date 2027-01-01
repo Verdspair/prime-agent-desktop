@@ -71,6 +71,8 @@ pub struct AgentSessionData {
     pub role: AgentRole,
     pub parent_idx: Option<usize>,
     pub model: String,
+    pub thinking_level: Option<String>,
+    pub available_thinking_levels: Option<Vec<String>>,
     pub status: AgentStatus,
     pub ctx_percent: Option<u32>,
     pub ctx_window: Option<u64>,
@@ -98,6 +100,8 @@ impl AgentSessionData {
             role: AgentRole::Root,
             parent_idx: None,
             model: "...".into(),
+            thinking_level: None,
+            available_thinking_levels: None,
             status: AgentStatus::Inactive,
             ctx_percent: None,
             ctx_window: None,
@@ -118,6 +122,8 @@ impl AgentSessionData {
             .to_string();
         let cwd = item.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let model = extract_model_label(item.get("model")).unwrap_or_else(|| fallback_model.to_string());
+        let thinking_level = crate::thinking_levels::parse_thinking_level_value(item.get("thinkingLevel"));
+        let available_thinking_levels = crate::thinking_levels::extract_available_levels_from_payload(item);
         let streaming = item.get("isStreaming").and_then(|v| v.as_bool()).unwrap_or(false)
             || item.get("isRunningTools").and_then(|v| v.as_bool()).unwrap_or(false)
             || item.get("activity").and_then(|v| v.as_str()) == Some("busy");
@@ -141,6 +147,8 @@ impl AgentSessionData {
             role,
             parent_idx: None,
             model: if model.is_empty() { "...".into() } else { model },
+            thinking_level,
+            available_thinking_levels,
             status: if streaming { AgentStatus::Running } else { AgentStatus::Idle },
             ctx_percent: None,
             ctx_window: parsed_win,

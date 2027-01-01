@@ -1059,6 +1059,7 @@ export class HubRpcManager {
 		let sessionName: string | undefined;
 		let model: string | undefined;
 		let thinkingLevel: string | undefined;
+		let availableThinkingLevels: string[] | undefined;
 		let userMessages = 0;
 		let assistantMessages = 0;
 		let messageCount = 0;
@@ -1131,6 +1132,10 @@ export class HubRpcManager {
 							const ds = gsRes.data;
 							isStreaming = Boolean(ds.isStreaming ?? isStreaming);
 							if (typeof ds.thinkingLevel === "string") thinkingLevel = ds.thinkingLevel;
+							if (Array.isArray(ds.availableThinkingLevels)) {
+								const parsed = ds.availableThinkingLevels.filter((v): v is string => typeof v === "string");
+								if (parsed.length > 0) availableThinkingLevels = parsed;
+							}
 							if (isRecord(ds.model) && typeof ds.model.id === "string") {
 								const mId = ds.model.id;
 								const mProv = typeof ds.model.provider === "string" ? ds.model.provider : "";
@@ -1209,6 +1214,7 @@ export class HubRpcManager {
 			},
 			model: model ?? null,
 			thinkingLevel: thinkingLevel ?? null,
+			...(availableThinkingLevels ? { availableThinkingLevels } : {}),
 			parentSessionPath,
 			isActive,
 			isStreaming,
@@ -1249,6 +1255,9 @@ export class HubRpcManager {
 					.catch(() => undefined);
 				if (stRes?.success && isRecord(stRes.data)) {
 					daemonInfo.thinkingLevel = stRes.data.thinkingLevel;
+					if (stRes.data.availableThinkingLevels !== undefined) {
+						daemonInfo.availableThinkingLevels = stRes.data.availableThinkingLevels;
+					}
 					daemonInfo.steeringMode = stRes.data.steeringMode;
 					daemonInfo.followUpMode = stRes.data.followUpMode;
 					daemonInfo.autoCompactionEnabled = stRes.data.autoCompactionEnabled;
@@ -1314,8 +1323,6 @@ export class HubRpcManager {
 							typeof v === "boolean"
 						) {
 							await sendCmd("set_auto_compaction", { enabled: v });
-						} else if (k === "defaultThinkingLevel" && typeof v === "string") {
-							await sendCmd("set_thinking_level", { level: v });
 						} else if ((k === "retry.enabled" || k === "retryEnabled") && typeof v === "boolean") {
 							await sendCmd("set_auto_retry", { enabled: v });
 						}

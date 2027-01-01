@@ -12,6 +12,7 @@ import {
 	parseRefineCommandOptions,
 	resolveBuiltinSlashCommandName,
 } from "../../coding-agent/src/core/slash-commands.js";
+import { getSupportedThinkingLevels, THINKING_LEVELS } from "../../coding-agent/src/core/thinking-levels.js";
 import { DaemonAgentConnection } from "../../coding-agent/src/modes/agent-connection/daemon-agent-connection.js";
 import type {
 	AgentConnectionEvent,
@@ -228,8 +229,24 @@ interface SessionEntry {
 	busyStateVersion?: number;
 }
 
-const VALID_THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 const MAX_CODE_PREVIEW_CHARS = 160;
+
+function computeSupportedThinkingLevelsSafe(model: unknown): ThinkingLevel[] | undefined {
+	if (!isRecord(model)) return undefined;
+	if (typeof model.reasoning !== "boolean") return undefined;
+	const levels = getSupportedThinkingLevels(model as unknown as AgentConnectionModel) as ThinkingLevel[];
+	return levels.length > 0 ? levels : ["off"];
+}
+
+function withSupportedThinkingLevels<T extends AgentConnectionModel>(
+	model: T,
+): T & { supportedThinkingLevels: ThinkingLevel[] } {
+	const levels = getSupportedThinkingLevels(model) as ThinkingLevel[];
+	return {
+		...model,
+		supportedThinkingLevels: levels.length > 0 ? levels : ["off"],
+	};
+}
 
 function isPythonToolName(name: string | undefined): boolean {
 	if (typeof name !== "string") return false;
@@ -3043,7 +3060,7 @@ export class DaemonBridge {
 		return entry;
 	}
 
-	private async resolveEntryForPrompt(params: Record<string, unknown>): Promise<SessionEntry> {
+	private async resolveEntryForSessionControl(params: Record<string, unknown>): Promise<SessionEntry> {
 		const ids = this.collectSessionTargetIds(params);
 		const rawSid = ids[0] ?? params.sessionId ?? params.activeSessionId;
 		try {
@@ -3051,7 +3068,7 @@ export class DaemonBridge {
 		} catch (firstErr) {
 			if (typeof rawSid !== "string" || !rawSid.trim()) throw firstErr;
 			const sid = rawSid.trim();
-			// Try to attach the target session on demand (e.g. subagent or child session not yet opened in GUI).
+			// Try to attach the target session on demand (e.g. watched-only pane or subagent not yet attached in GUI).
 			try {
 				await this.ensureDaemon(this.primaryCwd);
 				const client = await this.ensureClient();
@@ -3073,13 +3090,17 @@ export class DaemonBridge {
 					const already = this.findEntryByAnySessionId(targetActiveId);
 					if (already) {
 						this.sessionAliases.set(sid, already);
+						if (match?.rlmChildId) this.sessionAliases.set(match.rlmChildId, already);
 						return this.ensureEntryStreaming(already);
 					}
 					const { entry } = await this.attachAndRegisterSingleFlight(client, targetActiveId);
 					if (match?.sessionId) entry.sessionId = match.sessionId;
 					this.indexSessionEntryAliases(entry);
+					if (match?.rlmChildId) this.sessionAliases.set(match.rlmChildId, entry);
 					this.sessionAliases.set(sid, entry);
 					this.closeWatchersForSession(targetActiveId, entry.sessionId, sid);
+					// Attached connections use deferSessionEvents=true; flush immediately after replacing any watcher
+					// so the pane continues receiving live session events instead of stalling in deferred buffering.
 					return this.ensureEntryStreaming(entry);
 				}
 			} catch (attachErr) {
@@ -3090,6 +3111,10 @@ export class DaemonBridge {
 				`Session is not attached in gui-host: ${sid}. Use session.open or session.watch first.`,
 			);
 		}
+	}
+
+	private async resolveEntryForPrompt(params: Record<string, unknown>): Promise<SessionEntry> {
+		return this.resolveEntryForSessionControl(params);
 	}
 
 	private async promptSend(params: Record<string, unknown>): Promise<unknown> {
@@ -3138,17 +3163,24 @@ export class DaemonBridge {
 		} else {
 			modelRef = requireString(params.model ?? params.modelId, "model");
 		}
-		const entry = this.requireEntry(params.sessionId);
+		const entry = await this.resolveEntryForSessionControl(params);
 		const model = await this.applyModel(entry, modelRef);
-		return { model };
+		const state = await entry.connection.getState().catch(() => undefined);
+		const enrichedModel = withSupportedThinkingLevels(model);
+		return {
+			model: enrichedModel,
+			...(state?.thinkingLevel ? { thinkingLevel: state.thinkingLevel } : {}),
+			availableThinkingLevels: state?.availableThinkingLevels ?? enrichedModel.supportedThinkingLevels,
+			...(entry.activeSessionId ? { activeSessionId: entry.activeSessionId } : {}),
+		};
 	}
 
 	private parseThinking(level: string): ThinkingLevel {
 		const normalized = level.toLowerCase() as ThinkingLevel;
-		if (!VALID_THINKING_LEVELS.includes(normalized)) {
+		if (!THINKING_LEVELS.includes(normalized)) {
 			throw new BridgeError(
 				"invalid_params",
-				`Invalid thinking level "${level}". Supported: ${VALID_THINKING_LEVELS.join(", ")}`,
+				`Invalid thinking level "${level}". Supported: ${THINKING_LEVELS.join(", ")}`,
 			);
 		}
 		return normalized;
@@ -3156,9 +3188,18 @@ export class DaemonBridge {
 
 	private async thinkingSet(params: Record<string, unknown>): Promise<unknown> {
 		const level = requireString(params.level ?? params.thinkingLevel, "level");
-		const entry = this.requireEntry(params.sessionId);
-		await entry.connection.setThinkingLevel(this.parseThinking(level));
-		return { thinkingLevel: level.toLowerCase() };
+		const requested = this.parseThinking(level);
+		const entry = await this.resolveEntryForSessionControl(params);
+		await entry.connection.setThinkingLevel(requested);
+		const state = await entry.connection.getState().catch(() => undefined);
+		const effective = state?.thinkingLevel ?? requested;
+		return {
+			thinkingLevel: effective,
+			requestedLevel: requested,
+			clamped: state !== undefined && effective !== requested,
+			...(state?.availableThinkingLevels ? { availableThinkingLevels: state.availableThinkingLevels } : {}),
+			...(entry.activeSessionId ? { activeSessionId: entry.activeSessionId } : {}),
+		};
 	}
 
 	private settingsStoreHooks() {
@@ -3206,7 +3247,13 @@ export class DaemonBridge {
 					.request({ type: "get_connection_state", activeSessionId: sid } as { type: string }, 4000)
 					.catch(() => undefined);
 				if (stRes?.success && isRecord(stRes.data)) {
-					for (const k of ["thinkingLevel", "steeringMode", "followUpMode", "autoCompactionEnabled"]) {
+					for (const k of [
+						"thinkingLevel",
+						"availableThinkingLevels",
+						"steeringMode",
+						"followUpMode",
+						"autoCompactionEnabled",
+					]) {
 						if (stRes.data[k] !== undefined) daemonInfo[k] = stRes.data[k];
 					}
 				}
@@ -3253,8 +3300,6 @@ export class DaemonBridge {
 					typeof value === "boolean"
 				) {
 					await sendCmd("set_auto_compaction", { enabled: value }).catch((e) => appliedErrors.push(String(e)));
-				} else if (effectiveKey === "defaultThinkingLevel" && typeof value === "string") {
-					await sendCmd("set_thinking_level", { level: value }).catch((e) => appliedErrors.push(String(e)));
 				}
 			}
 		} catch {
@@ -3273,8 +3318,14 @@ export class DaemonBridge {
 
 	private async modelsList(): Promise<unknown> {
 		const entry = this.requireEntry(undefined);
-		if (entry.connection.getModelCatalog) return entry.connection.getModelCatalog();
-		if (entry.connection.getAvailableModels) return { models: await entry.connection.getAvailableModels() };
+		if (entry.connection.getModelCatalog) {
+			const catalog = await entry.connection.getModelCatalog();
+			return { ...catalog, models: catalog.models.map(withSupportedThinkingLevels) };
+		}
+		if (entry.connection.getAvailableModels) {
+			const models = await entry.connection.getAvailableModels();
+			return { models: models.map(withSupportedThinkingLevels) };
+		}
 		return { models: [] };
 	}
 
@@ -4394,6 +4445,13 @@ export class DaemonBridge {
 			...(modelId ? { modelId } : {}),
 			...(provider ? { provider } : {}),
 			thinkingLevel: state?.thinkingLevel ?? stats.thinkingLevel ?? null,
+			...(() => {
+				const avail =
+					state?.availableThinkingLevels ??
+					(Array.isArray(stats.availableThinkingLevels) ? stats.availableThinkingLevels : undefined) ??
+					computeSupportedThinkingLevelsSafe(modelObj);
+				return avail && avail.length > 0 ? { availableThinkingLevels: avail } : {};
+			})(),
 			cwd: state?.cwd ?? stats.cwd ?? this.primaryCwd,
 			name: state?.sessionName ?? stats.sessionName ?? stats.name ?? null,
 			sessionName: state?.sessionName ?? stats.sessionName ?? null,
@@ -4447,6 +4505,13 @@ export class DaemonBridge {
 			rlmDepth: selfSummary?.rlmDepth ?? 0,
 			isStreaming: Boolean(state?.isStreaming ?? selfSummary?.isStreaming ?? false),
 			thinkingLevel: state?.thinkingLevel ?? selfSummary?.thinkingLevel ?? null,
+			...(() => {
+				const avail =
+					state?.availableThinkingLevels ??
+					selfSummary?.availableThinkingLevels ??
+					computeSupportedThinkingLevelsSafe(state?.model ?? selfSummary?.model);
+				return avail && avail.length > 0 ? { availableThinkingLevels: avail } : {};
+			})(),
 			model: state?.model ? `${state.model.provider}/${state.model.id}` : (selfSummary?.model ?? null),
 		};
 

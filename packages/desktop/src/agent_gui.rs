@@ -821,7 +821,11 @@ fn run_command(app: &mut PrimeAgentApp, cmd: GuiCommand, params: &Value, actor: 
                 app.undo_close_tree_stack.push(t);
             }
             app.bindings.insert(new_leaf_id.clone(), agent_idx);
+            let prev_idx = app.focus_agent_idx;
             app.focus_agent_idx = agent_idx;
+            crate::state::MOUSE_COMPOSER_TARGET.with(|c| c.set(None));
+            app.composer_target_agent = None;
+            app.sync_focused_session_mirror_on_switch(prev_idx, agent_idx);
             // Clear zoom so both original and newly split panes are immediately visible.
             app.zoomed_leaf = None;
             Ok(json!({ "pane_id": new_leaf_id, "anchor_pane": anchor, "agent_idx": agent_idx, "created_pane": true }))
@@ -1383,7 +1387,11 @@ pub fn apply_deferred_session_focus(app: &mut PrimeAgentApp, cx: &mut Context<Pr
             } else {
                 app.open_session_in_main_pane(idx, cx);
             }
+            let prev_idx = app.focus_agent_idx;
             app.focus_agent_idx = idx;
+            crate::state::MOUSE_COMPOSER_TARGET.with(|c| c.set(None));
+            app.composer_target_agent = None;
+            app.sync_focused_session_mirror_on_switch(prev_idx, idx);
             app.active_session_id = Some(sid);
             cx.notify();
             continue;

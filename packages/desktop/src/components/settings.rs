@@ -84,7 +84,7 @@ const TAB_ICONS: [&str; 8] = ["sliders", "palette", "cpu", "branch", "layers", "
 
 
 
-const THINKING_LEVELS: [&str; 4] = ["low", "high", "xhigh", "max"];
+
 
 
 
@@ -915,60 +915,81 @@ fn render_model(
 
 
 
-    let mut levels = div().w_full().flex().flex_row().flex_wrap().gap_2();
+    let focus_idx = app.focus_agent_idx;
+    let cur_thinking = app.resolved_thinking_level_for_agent(focus_idx);
+    let avail_levels = app.resolved_thinking_levels_for_agent(focus_idx);
+    let mut levels = div().w_full().flex().flex_row().flex_wrap().items_center().gap_2();
 
-    for (idx, lvl) in THINKING_LEVELS.iter().enumerate() {
-
-        let active = app.thinking_level.as_str() == *lvl;
-
-        let bg = if active { c.accent_soft } else { c.bg_base };
-
-        let border = if active { c.accent } else { c.border_subtle };
-
-        let txt = if active { c.accent } else { c.text_secondary };
-
-        levels = levels.child(
-
-            div()
-
-                .id(SharedString::from(format!("settings-thinking-{}", idx)))
-
-                .cursor_pointer()
-
-                .px_3()
-
-                .h(px(26.))
-
-                .rounded(px(4.))
-
-                .border_1()
-
-                .border_color(border)
-
-                .bg(bg)
-
-                .flex()
-
-                .items_center()
-
-                .justify_center()
-
-                .text_size(px(11.))
-
-                .text_color(txt)
-
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-
-                    this.set_thinking_level(lvl.to_string(), cx);
-
-                    cx.notify();
-
-                }))
-
-                .child(*lvl),
-
-        );
-
+    match crate::thinking_levels::pill_display_mode(&avail_levels) {
+        crate::thinking_levels::ThinkingPillMode::Hidden => {
+            levels = levels.child(
+                div()
+                    .id("settings-thinking-unsupported")
+                    .debug_selector(|| "settings-thinking-unsupported".to_string())
+                    .text_size(px(11.))
+                    .text_color(c.text_muted)
+                    .child(crate::thinking_levels::unsupported_notice()),
+            );
+        }
+        crate::thinking_levels::ThinkingPillMode::Fixed(lvl) => {
+            let dbg_id = format!("settings-thinking-{}", lvl);
+            levels = levels
+                .child(
+                    div()
+                        .id(SharedString::from(dbg_id.clone()))
+                        .debug_selector(move || dbg_id.clone())
+                        .px_3()
+                        .h(px(26.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(c.accent)
+                        .bg(c.accent_soft)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.))
+                        .text_color(c.accent)
+                        .child(lvl.to_string()),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(c.text_muted)
+                        .child(crate::thinking_levels::fixed_level_notice(lvl)),
+                );
+        }
+        crate::thinking_levels::ThinkingPillMode::Selectable { levels: opts, .. } => {
+            for lvl in opts {
+                let active = cur_thinking.eq_ignore_ascii_case(lvl);
+                let bg = if active { c.accent_soft } else { c.bg_base };
+                let border = if active { c.accent } else { c.border_subtle };
+                let txt = if active { c.accent } else { c.text_secondary };
+                let dbg_id = format!("settings-thinking-{}", lvl);
+                let lvl_owned = lvl.clone();
+                levels = levels.child(
+                    div()
+                        .id(SharedString::from(dbg_id.clone()))
+                        .debug_selector(move || dbg_id.clone())
+                        .cursor_pointer()
+                        .px_3()
+                        .h(px(26.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.))
+                        .text_color(txt)
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                            this.set_thinking_level_for_agent(this.focus_agent_idx, lvl_owned.clone(), cx);
+                            cx.notify();
+                        }))
+                        .child(lvl.clone()),
+                );
+            }
+        }
     }
 
 

@@ -547,7 +547,32 @@ pub fn sync_composer_render_cache(available_models: &[String]) {
     });
 }
 
-const THINKING_LEVELS: [&str; 4] = ["low", "high", "xhigh", "max"];
+fn try_cycle_thinking_for_composer_leaf(
+    this: &mut crate::state::PrimeAgentApp,
+    leaf_id: &str,
+    agent_idx: usize,
+    cx: &mut gpui_kit::Context<crate::state::PrimeAgentApp>,
+) -> bool {
+    if crate::ui_orchestrator::any_modal_overlay_open_for_app(this)
+        || crate::components::model_selector::is_model_selector_open()
+        || MODEL_DROPDOWN_OPEN.with(|o| o.get())
+    {
+        return false;
+    }
+    let leaf_input = input_entity_for_leaf(leaf_id, agent_idx, &this.composer, cx);
+    let text = leaf_input.read(cx).value().to_string();
+    if let Some((_, entries)) = slash_matches(&text) {
+        if menu_is_open_for_leaf(leaf_id, &text, &entries) {
+            return false;
+        }
+    }
+    let target_agent = this
+        .bound_agent(leaf_id, agent_idx)
+        .min(this.sessions.len().saturating_sub(1));
+    focus_composer_session_for_leaf(leaf_id, target_agent, this, cx);
+    this.cycle_thinking_level_for_agent(target_agent, cx);
+    true
+}
 
 #[derive(Clone)]
 struct SlashEntry {
@@ -644,7 +669,7 @@ fn slash_catalog_items() -> Vec<SlashCommandItem> {
         ("compact", "Compact conversation context", ""),
         ("fork", "Branch the current session", ""),
         ("model", "Select model", "[search]"),
-        ("effort", "Select reasoning/thinking level", "[low|high|max]"),
+        ("effort", "Select reasoning/thinking level", "[level]"),
         ("thinking", "Select thinking level", "[level]"),
         ("goal", "Set or inspect thread goal", "[objective]"),
         ("refine", "Refine skills, memory, or harness", "[target]"),
@@ -915,13 +940,11 @@ pub fn render_composer(
             if !was_open_here {
                 if btn_agent_idx < this.sessions.len() {
                     this.bindings.insert(btn_leaf_id.clone(), btn_agent_idx);
+                    let prev_idx = this.focus_agent_idx;
                     this.focus_agent_idx = btn_agent_idx;
                     crate::state::MOUSE_COMPOSER_TARGET.with(|c| c.set(Some(btn_agent_idx)));
                     this.composer_target_agent = Some(btn_agent_idx);
-                    let m = this.sessions[btn_agent_idx].model.clone();
-                    if m != "..." && !m.is_empty() {
-                        this.model_name = m;
-                    }
+                    this.sync_focused_session_mirror_on_switch(prev_idx, btn_agent_idx);
                     if let Some(sid) = this.session_id_for_agent(btn_agent_idx) {
                         this.active_session_id = Some(sid);
                     }
@@ -992,46 +1015,93 @@ pub fn render_composer(
             .h_full(),
         );
 
-    let mut thinking_pill = div()
-        .h(px(22.))
-        .px_0p5()
-        .rounded(px(4.))
-        .bg(p.c(&p.bg_card))
-        .flex()
-        .items_center()
-        .gap(px(1.));
-
-    for level in THINKING_LEVELS {
-        let is_active = props.thinking_level == level;
-        let bg = if is_active { p.c(&p.bg_active) } else { transparent_black() };
-        let fg = if is_active { p.c(&p.text_primary) } else { p.c(&p.text_muted) };
-        let hover_fg = p.c(&p.text_primary);
-        let level_str = level.to_string();
-        let think_leaf_id = props.leaf_id.clone();
-        let think_agent_idx = props.agent_idx;
-        thinking_pill = thinking_pill.child(
-            div()
-                .id(SharedString::from(format!("thinking-{}", level)))
-                .h(px(18.))
-                .px_1p5()
-                .rounded(px(3.))
-                .bg(bg)
-                .hover(move |s| s.text_color(hover_fg))
-                .cursor_pointer()
+    let thinking_pill: Option<AnyElement> = match crate::thinking_levels::pill_display_mode(&props.available_thinking_levels) {
+        crate::thinking_levels::ThinkingPillMode::Hidden => None,
+        crate::thinking_levels::ThinkingPillMode::Fixed(level) => {
+            let dbg_id = format!("thinking-{}-{}", props.leaf_id, level);
+            let tip = crate::thinking_levels::composer_tooltip(level, true);
+            Some(
+                div()
+                    .flex_shrink_0()
+                    .h(px(22.))
+                    .px_0p5()
+                    .rounded(px(4.))
+                    .bg(p.c(&p.bg_card))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .id(SharedString::from(dbg_id.clone()))
+                            .debug_selector(move || dbg_id.clone())
+                            .h(px(18.))
+                            .px_1p5()
+                            .rounded(px(3.))
+                            .bg(p.c(&p.bg_active))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.c(&p.text_primary))
+                            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+                            .child(level.to_string()),
+                    )
+                    .into_any_element(),
+            )
+        }
+        crate::thinking_levels::ThinkingPillMode::Selectable { levels, compact } => {
+            let mut pill = div()
+                .flex_shrink_0()
+                .h(px(22.))
+                .px_0p5()
+                .rounded(px(4.))
+                .bg(p.c(&p.bg_card))
                 .flex()
                 .items_center()
-                .justify_center()
-                .text_size(px(10.5))
-                .font_weight(if is_active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                .text_color(fg)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    focus_composer_session_for_leaf(&think_leaf_id, think_agent_idx, this, cx);
-                    this.set_thinking_level(level_str.clone(), cx);
-                }))
-                .child(level),
-        );
-    }
+                .gap(px(1.));
+
+            for level in levels {
+                let is_active = props.thinking_level.eq_ignore_ascii_case(level);
+                let bg = if is_active { p.c(&p.bg_active) } else { transparent_black() };
+                let fg = if is_active { p.c(&p.text_primary) } else { p.c(&p.text_muted) };
+                let hover_fg = p.c(&p.text_primary);
+                let level_str = level.clone();
+                let dbg_id = format!("thinking-{}-{}", props.leaf_id, level);
+                let label = crate::thinking_levels::compact_label(level, compact);
+                let tip = crate::thinking_levels::composer_tooltip(level, false);
+                let think_leaf_id = props.leaf_id.clone();
+                let think_agent_idx = props.agent_idx;
+                let btn = div()
+                    .id(SharedString::from(dbg_id.clone()))
+                    .debug_selector(move || dbg_id.clone())
+                    .h(px(18.))
+                    .when(compact, |d| d.px_1())
+                    .when(!compact, |d| d.px_1p5())
+                    .rounded(px(3.))
+                    .bg(bg)
+                    .hover(move |s| s.text_color(hover_fg))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(10.5))
+                    .font_weight(if is_active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                    .text_color(fg)
+                    .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        let target_agent = this
+                            .bound_agent(&think_leaf_id, think_agent_idx)
+                            .min(this.sessions.len().saturating_sub(1));
+                        focus_composer_session_for_leaf(&think_leaf_id, target_agent, this, cx);
+                        this.set_thinking_level_for_agent(target_agent, level_str.clone(), cx);
+                    }))
+                    .child(label);
+                pill = pill.child(btn);
+            }
+            Some(pill.into_any_element())
+        }
+    };
 
     let ctx_pill_hover_bg = p.c(&p.bg_hover);
     // Context indicator: exact percentage + bar, or `--%` with hollow track when None.
@@ -1159,13 +1229,16 @@ pub fn render_composer(
 
     let toolbar = div()
         .w_full()
-        .h(px(30.))
+        .min_h(px(30.))
+        .py(px(3.))
         .px_2p5()
         .flex()
+        .flex_wrap()
         .items_center()
-        .gap_1p5()
+        .gap_x_1p5()
+        .gap_y_1()
         .child(model_btn)
-        .child(thinking_pill)
+        .children(thinking_pill)
         .child(delivery_mode_badge(&props, p, cx))
         .child(div().flex_1())
         .children(history_badge_chip)
@@ -1417,6 +1490,8 @@ pub fn render_composer(
     let up_leaf_id = props.leaf_id.clone();
     let down_leaf_id = props.leaf_id.clone();
     let esc_leaf_id = props.leaf_id.clone();
+    let tab_act_leaf_id = props.leaf_id.clone();
+    let tab_key_leaf_id = props.leaf_id.clone();
     let mut outer = div()
         .id(SharedString::from(format!("composer-root-{}", props.leaf_id)))
         .w_full()
@@ -1425,6 +1500,24 @@ pub fn render_composer(
         .flex_col()
         .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, window, cx| {
             this.focus_composer_agent_in_window(outer_agent_idx, window, cx);
+        }))
+        .capture_action(cx.listener(move |this, _: &gpui_kit::component::input::OutdentInline, _w, cx| {
+            if try_cycle_thinking_for_composer_leaf(this, &tab_act_leaf_id, outer_agent_idx, cx) {
+                cx.stop_propagation();
+            } else {
+                cx.propagate();
+            }
+        }))
+        .capture_key_down(cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, _w, cx| {
+            let ks = &ev.keystroke;
+            let is_shift_tab = !ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.platform
+                && ((ks.modifiers.shift && ks.key.eq_ignore_ascii_case("tab"))
+                    || ks.key.eq_ignore_ascii_case("backtab"));
+            if is_shift_tab && try_cycle_thinking_for_composer_leaf(this, &tab_key_leaf_id, outer_agent_idx, cx) {
+                cx.stop_propagation();
+            }
         }))
         .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _w, cx| {
             let ks = &ev.keystroke;
