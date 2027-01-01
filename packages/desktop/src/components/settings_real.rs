@@ -20,7 +20,9 @@ use gpui_kit::{
 use serde_json::{json, Value};
 
 use crate::components::interaction_prefs::{self, SidebarClickAction};
+use crate::components::scroll_scope::{scroll_id, ScopedScrollableElement};
 use crate::components::sidebar_prefs::{self, SidebarMetric};
+use crate::i18n::{tr, tr_fmt};
 use crate::icons::icon;
 use crate::state::PrimeAgentApp;
 use crate::theme::ThemePalette;
@@ -47,6 +49,7 @@ pub enum SettingsSideEffect {
     ApplySidebarWidth(f32),
     RefreshSidebar,
     RefreshSessions,
+    RefreshModels,
     ReloadBridge { socket_path: String },
     Toast { message: String, level: String },
     SettingsFetchRequested,
@@ -398,16 +401,47 @@ thread_local! {
     static ALIAS_EDITING: RefCell<Option<String>> = const { RefCell::new(None) };
     static FONT_SCALE_CACHE: Cell<f32> = const { Cell::new(12.0) };
     static PROVIDERS_CACHE: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
-    static PROVIDER_FORM: RefCell<Value> = RefCell::new(json!({ "id": "", "name": "", "baseUrl": "", "apiKey": "", "api": "openai-completions" }));
+    static PROVIDERS_META: RefCell<Value> = RefCell::new(json!({}));
+    static PROVIDER_FORM: RefCell<Value> = RefCell::new(json!({
+        "id": "",
+        "originalId": "",
+        "name": "",
+        "baseUrl": "",
+        "apiKey": "",
+        "api": "openai-completions",
+        "authHeader": Value::Null,
+        "headersJson": ""
+    }));
     static PROVIDER_FORM_INITIALIZED: Cell<bool> = const { Cell::new(false) };
     static FORCE_INPUT_SYNC: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     static REMOTE_MODELS: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
     static REMOTE_SELECTED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     static PROVIDER_STATUS: RefCell<Option<(String, bool)>> = const { RefCell::new(None) };
+    static PROVIDER_TEST_RESULT: RefCell<Option<Value>> = const { RefCell::new(None) };
     static PROVIDER_BUSY: Cell<bool> = const { Cell::new(false) };
+    static PROVIDER_BUSY_ACTION: RefCell<Option<String>> = const { RefCell::new(None) };
     static CONFIRM_DELETE_PROVIDER: RefCell<Option<String>> = const { RefCell::new(None) };
     static PENDING_IMPORT_AFTER_SAVE: RefCell<Option<Vec<Value>>> = const { RefCell::new(None) };
     static LAST_PROVIDERS_FETCH: Cell<Option<Instant>> = const { Cell::new(None) };
+    static PROVIDER_API_KEY_REVEALED: Cell<bool> = const { Cell::new(true) };
+    static PROVIDER_ADVANCED_OPEN: Cell<bool> = const { Cell::new(false) };
+    static PROVIDER_AUTH_EDITOR_OPEN: Cell<bool> = const { Cell::new(false) };
+    static REMOTE_VISIBLE_LIMIT: Cell<usize> = const { Cell::new(250) };
+    static CONFIGURED_VISIBLE_LIMIT: Cell<usize> = const { Cell::new(250) };
+    static MODEL_EDITOR: RefCell<ModelEditorState> = RefCell::new(ModelEditorState::default());
+}
+
+#[derive(Clone, Debug, Default)]
+struct ModelEditorState {
+    open: bool,
+    editing_id: Option<String>,
+    id: String,
+    name: String,
+    context_window: String,
+    max_tokens: String,
+    api: String,
+    reasoning: bool,
+    vision: bool,
 }
 
 static FONT_SCALE_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -419,6 +453,31 @@ pub fn reset_settings_real_state_for_test() {
     INITIALIZED.with(|i| i.set(false));
     LAST_SETTINGS_FETCH.with(|i| i.set(None));
     ALIAS_EDITING.with(|m| *m.borrow_mut() = None);
+    INPUTS.with(|m| m.borrow_mut().clear());
+    LIVE_INPUT_VALUES.with(|m| m.borrow_mut().clear());
+    INPUT_MASKED_STATE.with(|m| m.borrow_mut().clear());
+    FORCE_INPUT_SYNC.with(|m| m.borrow_mut().clear());
+    PROVIDERS_CACHE.with(|m| m.borrow_mut().clear());
+    PROVIDERS_META.with(|m| *m.borrow_mut() = json!({}));
+    PROVIDER_FORM.with(|m| *m.borrow_mut() = default_provider_form());
+    PROVIDER_FORM_INITIALIZED.with(|c| c.set(false));
+    REMOTE_MODELS.with(|m| m.borrow_mut().clear());
+    REMOTE_SELECTED.with(|m| m.borrow_mut().clear());
+    PROVIDER_STATUS.with(|m| *m.borrow_mut() = None);
+    PROVIDER_TEST_RESULT.with(|m| *m.borrow_mut() = None);
+    PROVIDER_BUSY.with(|c| c.set(false));
+    PROVIDER_BUSY_ACTION.with(|m| *m.borrow_mut() = None);
+    CONFIRM_DELETE_PROVIDER.with(|m| *m.borrow_mut() = None);
+    PENDING_IMPORT_AFTER_SAVE.with(|m| *m.borrow_mut() = None);
+    LAST_PROVIDERS_FETCH.with(|c| c.set(None));
+    PROVIDER_API_KEY_REVEALED.with(|c| c.set(true));
+    PROVIDER_ADVANCED_OPEN.with(|c| c.set(false));
+    PROVIDER_AUTH_EDITOR_OPEN.with(|c| c.set(false));
+    REMOTE_VISIBLE_LIMIT.with(|c| c.set(250));
+    CONFIGURED_VISIBLE_LIMIT.with(|c| c.set(250));
+    MODEL_EDITOR.with(|m| *m.borrow_mut() = ModelEditorState::default());
+    MANUAL_CLEAR_PENDING.with(|c| c.set(false));
+    CLEAR_MANUAL_MODEL_INPUT.with(|c| c.set(false));
     set_font_scale_cache(12.0);
 }
 
@@ -1006,6 +1065,9 @@ pub fn on_settings_rpc_response(tag: &str, ok: bool, result: &Value, error: Opti
             });
             request_daemons_list(false);
             push_rpc("settings.get", json!({ "scope": "global" }), "settings.get");
+            PROVIDER_FORM_INITIALIZED.with(|c| c.set(false));
+            LAST_PROVIDERS_FETCH.with(|c| c.set(Some(Instant::now())));
+            push_rpc("providers.list", json!({}), "providers.list");
         } else {
             push_effect(SettingsSideEffect::Toast {
                 message: format!("Daemon switch failed: {}", err_msg),
@@ -1020,6 +1082,12 @@ pub fn on_settings_rpc_response(tag: &str, ok: bool, result: &Value, error: Opti
         handle_provider_delete_response(ok, result, err_msg.as_str());
     } else if tag == "providers.fetchRemoteModels" || tag.starts_with("providers.fetchRemoteModels:") {
         handle_fetch_remote_models_response(ok, result, err_msg.as_str());
+    } else if tag == "providers.testConnection" || tag.starts_with("providers.testConnection:") {
+        handle_test_connection_response(ok, result, err_msg.as_str());
+    } else if tag == "providers.setAuth" || tag.starts_with("providers.setAuth:") {
+        handle_set_auth_response(ok, result, err_msg.as_str());
+    } else if tag == "providers.clearAuth" || tag.starts_with("providers.clearAuth:") {
+        handle_clear_auth_response(ok, result, err_msg.as_str());
     } else if tag == "models.upsert" || tag.starts_with("models.upsert:") {
         handle_models_upsert_response(&tag, ok, result, err_msg.as_str());
     } else if tag == "models.delete" || tag.starts_with("models.delete:") {
@@ -1095,6 +1163,12 @@ pub fn is_settings_rpc_tag(tag: &str) -> bool {
         || tag.starts_with("providers.delete:")
         || tag == "providers.fetchRemoteModels"
         || tag.starts_with("providers.fetchRemoteModels:")
+        || tag == "providers.testConnection"
+        || tag.starts_with("providers.testConnection:")
+        || tag == "providers.setAuth"
+        || tag.starts_with("providers.setAuth:")
+        || tag == "providers.clearAuth"
+        || tag.starts_with("providers.clearAuth:")
         || tag == "models.upsert"
         || tag.starts_with("models.upsert:")
         || tag == "models.delete"
@@ -1238,6 +1312,7 @@ pub fn text_input_row(
         placeholder: placeholder.to_string(),
         initial,
         sync_settings_value: backend_loaded,
+        masked: false,
     };
 
     let commit_key = input_key.to_string();
@@ -1400,6 +1475,12 @@ fn create_input_entity_now(
             LIVE_INPUT_VALUES.with(|m| {
                 m.borrow_mut().insert(key_c.clone(), raw_val);
             });
+            if matches!(ev, InputEvent::Change)
+                && (key_c == "prov.remoteSearch" || key_c == "prov.configuredSearch")
+            {
+                app_cx.refresh_windows();
+                return;
+            }
             if !matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                 return;
             }
@@ -2012,21 +2093,126 @@ pub fn render_model_real_section(
 
 
 // ---------------------------------------------------------------------------
-// Provider & Models visual configuration center (desktop models.json)
+// Provider & Models visual configuration center (models.json + auth.json)
 // ---------------------------------------------------------------------------
 
 thread_local! {
     static LIVE_INPUT_VALUES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    static INPUT_MASKED_STATE: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
     static MANUAL_CLEAR_PENDING: Cell<bool> = const { Cell::new(false) };
     static CLEAR_MANUAL_MODEL_INPUT: Cell<bool> = const { Cell::new(false) };
 }
 
+const PRIMARY_API_TYPES: &[&str] = &[
+    "openai-completions",
+    "openai-responses",
+    "anthropic-messages",
+    "google-generative-ai",
+];
+
 fn default_provider_form() -> Value {
-    json!({ "id": "", "name": "", "baseUrl": "", "apiKey": "", "api": "openai-completions" })
+    json!({
+        "id": "",
+        "originalId": "",
+        "name": "",
+        "baseUrl": "",
+        "apiKey": "",
+        "api": "openai-completions",
+        "authHeader": Value::Null,
+        "headersJson": ""
+    })
+}
+
+fn looks_like_env_var_name(val: &str) -> bool {
+    let t = val.trim();
+    if t.len() < 3 || t.starts_with('!') || t.starts_with("sk-") {
+        return false;
+    }
+    let mut chars = t.chars();
+    let Some(first) = chars.next() else { return false };
+    if !first.is_ascii_uppercase() {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_')
+}
+
+fn should_reveal_api_key_by_default(val: &str) -> bool {
+    let t = val.trim();
+    t.is_empty() || t.starts_with('!') || looks_like_env_var_name(t)
+}
+
+fn format_tokens_short(n: u64) -> String {
+    if n >= 1_000_000 {
+        let m = n as f64 / 1_000_000.0;
+        if (m - m.round()).abs() < 0.05 {
+            format!("{}M", m.round() as u64)
+        } else {
+            format!("{:.1}M", m)
+        }
+    } else if n >= 1_000 {
+        format!("{}k", n / 1_000)
+    } else {
+        n.to_string()
+    }
+}
+
+fn auth_pill_style(
+    auth_status: &str,
+    auth_source: &str,
+    c: &RealColors,
+) -> (String, Hsla, Hsla) {
+    match auth_status {
+        "configured" => {
+            let label = match auth_source {
+                "auth.json (api_key)" => "auth.json ✓".to_string(),
+                "auth.json (oauth)" => "auth.json OAuth ✓".to_string(),
+                "literal" => "API key ✓".to_string(),
+                "command" => "command ✓".to_string(),
+                other if !other.is_empty() => format!("{} ✓", other),
+                _ => "API key ✓".to_string(),
+            };
+            (label, c.success, c.accent_soft)
+        }
+        "unresolved_env" => {
+            let label = if auth_source.is_empty() {
+                "env missing ✗".to_string()
+            } else {
+                format!("{} missing ✗", auth_source)
+            };
+            (label, c.error, c.bg_elevated)
+        }
+        "command_error" => (
+            format!("{} ✗", tr("settings.providers.auth_command_error")),
+            c.error,
+            c.bg_elevated,
+        ),
+        _ => (
+            tr("settings.providers.auth_no_key").to_string(),
+            c.text_muted,
+            c.bg_elevated,
+        ),
+    }
 }
 
 fn provider_form_field(key: &str) -> String {
     PROVIDER_FORM.with(|m| m.borrow().get(key).and_then(Value::as_str).unwrap_or("").to_string())
+}
+
+fn provider_form_auth_header() -> Option<bool> {
+    PROVIDER_FORM.with(|m| m.borrow().get("authHeader").and_then(Value::as_bool))
+}
+
+fn set_provider_form_auth_header(val: Option<bool>) {
+    PROVIDER_FORM.with(|m| {
+        let mut b = m.borrow_mut();
+        if !b.is_object() {
+            *b = default_provider_form();
+        }
+        b["authHeader"] = match val {
+            Some(flag) => json!(flag),
+            None => Value::Null,
+        };
+    });
 }
 
 fn set_provider_form_field(key: &str, val: &str) {
@@ -2048,25 +2234,72 @@ fn mark_force_input_sync(key: &str) {
     });
 }
 
+fn set_live_and_sync_input(key: &str, val: &str) {
+    LIVE_INPUT_VALUES.with(|m| {
+        m.borrow_mut().insert(key.to_string(), val.to_string());
+    });
+    mark_force_input_sync(key);
+}
+
 fn load_form_into_inputs() {
-    for key in ["prov.id", "prov.name", "prov.baseUrl", "prov.apiKey"] {
-        mark_force_input_sync(key);
+    let form = PROVIDER_FORM.with(|m| m.borrow().clone());
+    for (field, input_key) in [
+        ("id", "prov.id"),
+        ("name", "prov.name"),
+        ("baseUrl", "prov.baseUrl"),
+        ("apiKey", "prov.apiKey"),
+        ("headersJson", "prov.headersJson"),
+    ] {
+        let val = form.get(field).and_then(Value::as_str).unwrap_or("");
+        set_live_and_sync_input(input_key, val);
+    }
+}
+
+fn set_provider_busy(action: Option<&str>) {
+    match action {
+        Some(msg) => {
+            PROVIDER_BUSY.with(|b| b.set(true));
+            PROVIDER_BUSY_ACTION.with(|a| *a.borrow_mut() = Some(msg.to_string()));
+        }
+        None => {
+            PROVIDER_BUSY.with(|b| b.set(false));
+            PROVIDER_BUSY_ACTION.with(|a| *a.borrow_mut() = None);
+        }
     }
 }
 
 fn select_provider_in_form(pid: &str, clear_remote: bool) {
     let found = PROVIDERS_CACHE.with(|c| {
-        c.borrow().iter().find(|p| p.get("id").and_then(Value::as_str) == Some(pid)).cloned()
+        c.borrow()
+            .iter()
+            .find(|p| p.get("id").and_then(Value::as_str) == Some(pid))
+            .cloned()
     });
     if let Some(p) = found {
-        let api = p.get("api").and_then(Value::as_str).unwrap_or("openai-completions").to_string();
+        let api = p
+            .get("api")
+            .and_then(Value::as_str)
+            .unwrap_or("openai-completions")
+            .to_string();
+        let api_key = p.get("apiKey").and_then(Value::as_str).unwrap_or("").to_string();
+        let headers_json = p
+            .get("headers")
+            .and_then(Value::as_object)
+            .filter(|m| !m.is_empty())
+            .and_then(|m| serde_json::to_string(m).ok())
+            .unwrap_or_default();
+        let auth_header = p.get("authHeader").cloned().unwrap_or(Value::Null);
         let next = json!({
             "id": pid,
+            "originalId": pid,
             "name": p.get("name").and_then(Value::as_str).unwrap_or(pid),
             "baseUrl": p.get("baseUrl").and_then(Value::as_str).unwrap_or(""),
-            "apiKey": p.get("apiKey").and_then(Value::as_str).unwrap_or(""),
+            "apiKey": api_key,
             "api": api,
+            "authHeader": auth_header,
+            "headersJson": headers_json,
         });
+        PROVIDER_API_KEY_REVEALED.with(|r| r.set(should_reveal_api_key_by_default(&api_key)));
         PROVIDER_FORM.with(|m| *m.borrow_mut() = next);
         PROVIDER_FORM_INITIALIZED.with(|c| c.set(true));
         load_form_into_inputs();
@@ -2074,6 +2307,13 @@ fn select_provider_in_form(pid: &str, clear_remote: bool) {
     if clear_remote {
         REMOTE_MODELS.with(|m| m.borrow_mut().clear());
         REMOTE_SELECTED.with(|m| m.borrow_mut().clear());
+        REMOTE_VISIBLE_LIMIT.with(|c| c.set(250));
+        CONFIGURED_VISIBLE_LIMIT.with(|c| c.set(250));
+        set_live_and_sync_input("prov.remoteSearch", "");
+        set_live_and_sync_input("prov.configuredSearch", "");
+        PROVIDER_TEST_RESULT.with(|r| *r.borrow_mut() = None);
+        PROVIDER_AUTH_EDITOR_OPEN.with(|o| o.set(false));
+        MODEL_EDITOR.with(|m| *m.borrow_mut() = ModelEditorState::default());
     }
     CONFIRM_DELETE_PROVIDER.with(|m| *m.borrow_mut() = None);
 }
@@ -2091,22 +2331,83 @@ fn ensure_providers_list_auto() {
     }
 }
 
+fn current_cached_provider(pid: &str) -> Option<Value> {
+    if pid.is_empty() {
+        return None;
+    }
+    PROVIDERS_CACHE.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|p| p.get("id").and_then(Value::as_str) == Some(pid))
+            .cloned()
+    })
+}
+
+fn upsert_provider_cache_entry(p: &Value, renamed_from: Option<&str>) {
+    let pid = p.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    if pid.is_empty() {
+        return;
+    }
+    PROVIDERS_CACHE.with(|m| {
+        let mut list = m.borrow_mut();
+        if let Some(old_id) = renamed_from {
+            if old_id != pid {
+                list.retain(|it| it.get("id").and_then(Value::as_str) != Some(old_id));
+            }
+        }
+        if let Some(slot) = list
+            .iter_mut()
+            .find(|it| it.get("id").and_then(Value::as_str) == Some(pid.as_str()))
+        {
+            *slot = p.clone();
+        } else {
+            list.push(p.clone());
+        }
+    });
+}
+
 fn handle_providers_list_response(ok: bool, result: &Value, err_msg: &str) {
-    PROVIDER_BUSY.with(|c| c.set(false));
+    set_provider_busy(None);
     if ok {
-        let list = result.get("providers").and_then(Value::as_array).cloned().unwrap_or_default();
+        let list = result
+            .get("providers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        PROVIDERS_META.with(|m| {
+            *m.borrow_mut() = json!({
+                "modelsPath": result.get("modelsPath").and_then(Value::as_str).unwrap_or(""),
+                "agentDir": result.get("agentDir").and_then(Value::as_str).unwrap_or(""),
+                "configError": result.get("configError").and_then(Value::as_str).unwrap_or(""),
+            });
+        });
+
         let current_id = provider_form_field("id");
         let form_initialized = PROVIDER_FORM_INITIALIZED.with(|c| c.get());
-        let still_exists = !current_id.is_empty() && list.iter().any(|p| p.get("id").and_then(Value::as_str) == Some(current_id.as_str()));
+        let still_exists = !current_id.is_empty()
+            && list
+                .iter()
+                .any(|p| p.get("id").and_then(Value::as_str) == Some(current_id.as_str()));
 
         PROVIDERS_CACHE.with(|c| *c.borrow_mut() = list.clone());
-        let default_provider = result.get("defaultProvider").and_then(Value::as_str).unwrap_or("").to_string();
+        let default_provider = result
+            .get("defaultProvider")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
 
         if !form_initialized || (!still_exists && !list.is_empty() && !current_id.is_empty()) {
-            let pick = if !default_provider.is_empty() && list.iter().any(|p| p.get("id").and_then(Value::as_str) == Some(default_provider.as_str())) {
+            let pick = if !default_provider.is_empty()
+                && list
+                    .iter()
+                    .any(|p| p.get("id").and_then(Value::as_str) == Some(default_provider.as_str()))
+            {
                 default_provider
             } else {
-                list.first().and_then(|p| p.get("id").and_then(Value::as_str)).unwrap_or("").to_string()
+                list.first()
+                    .and_then(|p| p.get("id").and_then(Value::as_str))
+                    .unwrap_or("")
+                    .to_string()
             };
             if !pick.is_empty() {
                 select_provider_in_form(&pick, true);
@@ -2115,36 +2416,40 @@ fn handle_providers_list_response(ok: bool, result: &Value, err_msg: &str) {
             }
         }
     } else {
-        PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some((format!("Load providers failed: {}", err_msg), false)));
+        PROVIDER_STATUS.with(|s| {
+            *s.borrow_mut() = Some((format!("Load providers failed: {}", err_msg), false));
+        });
     }
 }
 
 fn handle_provider_upsert_response(ok: bool, result: &Value, err_msg: &str) {
     if !ok {
-        PROVIDER_BUSY.with(|c| c.set(false));
+        set_provider_busy(None);
         PENDING_IMPORT_AFTER_SAVE.with(|m| *m.borrow_mut() = None);
         PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some((format!("Save provider failed: {}", err_msg), false)));
-        push_effect(SettingsSideEffect::Toast { message: format!("Save provider failed: {}", err_msg), level: "error".to_string() });
+        push_effect(SettingsSideEffect::Toast {
+            message: format!("Save provider failed: {}", err_msg),
+            level: "error".to_string(),
+        });
         return;
     }
     let saved_provider = result.get("provider").cloned();
-    let saved_id = saved_provider.as_ref().and_then(|p| p.get("id")).and_then(Value::as_str).unwrap_or("").to_string();
+    let renamed_from = result.get("renamedFrom").and_then(Value::as_str);
+    let saved_id = saved_provider
+        .as_ref()
+        .and_then(|p| p.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     if let Some(p) = &saved_provider {
-        PROVIDERS_CACHE.with(|m| {
-            let mut list = m.borrow_mut();
-            if let Some(slot) = list.iter_mut().find(|it| it.get("id").and_then(Value::as_str) == Some(saved_id.as_str())) {
-                *slot = p.clone();
-            } else {
-                list.push(p.clone());
-            }
-        });
+        upsert_provider_cache_entry(p, renamed_from);
     }
     if !saved_id.is_empty() {
         select_provider_in_form(&saved_id, false);
     }
     if let Some(pending) = PENDING_IMPORT_AFTER_SAVE.with(|m| m.borrow_mut().take()) {
         if !pending.is_empty() && !saved_id.is_empty() {
-            PROVIDER_BUSY.with(|c| c.set(true));
+            set_provider_busy(Some("Importing selected models..."));
             push_rpc(
                 "models.upsert",
                 json!({ "providerId": saved_id, "models": pending }),
@@ -2153,55 +2458,151 @@ fn handle_provider_upsert_response(ok: bool, result: &Value, err_msg: &str) {
             return;
         }
     }
-    PROVIDER_BUSY.with(|c| c.set(false));
-    PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some(("Provider saved to desktop models.json".to_string(), true)));
-    push_effect(SettingsSideEffect::Toast { message: "Provider saved".to_string(), level: "info".to_string() });
+    set_provider_busy(None);
+    PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some(("Provider saved to models.json".to_string(), true)));
+    push_effect(SettingsSideEffect::RefreshModels);
+    push_effect(SettingsSideEffect::Toast {
+        message: "Provider saved".to_string(),
+        level: "info".to_string(),
+    });
 }
 
 fn handle_provider_delete_response(ok: bool, _result: &Value, err_msg: &str) {
-    PROVIDER_BUSY.with(|c| c.set(false));
+    set_provider_busy(None);
     CONFIRM_DELETE_PROVIDER.with(|m| *m.borrow_mut() = None);
     if ok {
         PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some(("Provider deleted".to_string(), true)));
         PROVIDER_FORM_INITIALIZED.with(|c| c.set(false));
         REMOTE_MODELS.with(|m| m.borrow_mut().clear());
         REMOTE_SELECTED.with(|m| m.borrow_mut().clear());
+        PROVIDER_TEST_RESULT.with(|r| *r.borrow_mut() = None);
         push_rpc("providers.list", json!({}), "providers.list");
         push_rpc("settings.get", json!({ "scope": "global" }), "settings.get");
         push_effect(SettingsSideEffect::RefreshSidebar);
+        push_effect(SettingsSideEffect::RefreshModels);
     } else {
-        PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some((format!("Delete provider failed: {}", err_msg), false)));
+        PROVIDER_STATUS.with(|s| {
+            *s.borrow_mut() = Some((format!("Delete provider failed: {}", err_msg), false));
+        });
     }
 }
 
 fn handle_fetch_remote_models_response(ok: bool, result: &Value, err_msg: &str) {
-    PROVIDER_BUSY.with(|c| c.set(false));
+    set_provider_busy(None);
     if ok && result.get("ok").and_then(Value::as_bool).unwrap_or(true) {
-        let models = result.get("models").and_then(Value::as_array).cloned().unwrap_or_default();
+        let models = result
+            .get("models")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         let count = models.len();
+        let auth_src = result.get("authSource").and_then(Value::as_str).unwrap_or("");
         REMOTE_MODELS.with(|m| *m.borrow_mut() = models.clone());
-        let ids: HashSet<String> = models.iter().filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string)).collect();
-        REMOTE_SELECTED.with(|s| *s.borrow_mut() = ids);
-        PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some((format!("Fetched {} models from provider endpoint", count), true)));
+        REMOTE_VISIBLE_LIMIT.with(|c| c.set(250));
+        // Default selection: select models that are NOT yet configured on this provider (or all if none configured yet).
+        let form_id = provider_form_field("id");
+        let existing_ids: HashSet<String> = current_cached_provider(&form_id)
+            .and_then(|p| p.get("models").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        let new_ids: HashSet<String> = models
+            .iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+            .filter(|id| !existing_ids.contains(id))
+            .collect();
+        REMOTE_SELECTED.with(|s| *s.borrow_mut() = new_ids);
+        let msg = if auth_src.is_empty() {
+            format!("Fetched {} models from provider endpoint", count)
+        } else {
+            format!("Fetched {} models (auth: {})", count, auth_src)
+        };
+        PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some((msg, true)));
     } else {
-        let msg = result.get("error").and_then(Value::as_str).unwrap_or(err_msg).to_string();
-        PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some((format!("Fetch models failed: {}", msg), false)));
+        let msg = result
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or(err_msg)
+            .to_string();
+        let url = result.get("url").and_then(Value::as_str).unwrap_or("");
+        let full = if !url.is_empty() && !msg.contains(url) {
+            format!("Fetch models failed ({}): {}", url, msg)
+        } else {
+            format!("Fetch models failed: {}", msg)
+        };
+        PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some((full, false)));
         REMOTE_MODELS.with(|m| m.borrow_mut().clear());
         REMOTE_SELECTED.with(|m| m.borrow_mut().clear());
     }
 }
 
+fn handle_test_connection_response(ok: bool, result: &Value, err_msg: &str) {
+    set_provider_busy(None);
+    if ok && result.is_object() {
+        PROVIDER_TEST_RESULT.with(|r| *r.borrow_mut() = Some(result.clone()));
+    } else {
+        PROVIDER_TEST_RESULT.with(|r| {
+            *r.borrow_mut() = Some(json!({
+                "ok": false,
+                "status": 0,
+                "error": err_msg,
+            }));
+        });
+    }
+}
+
+fn handle_set_auth_response(ok: bool, result: &Value, err_msg: &str) {
+    set_provider_busy(None);
+    if ok {
+        if let Some(p) = result.get("provider") {
+            upsert_provider_cache_entry(p, None);
+        }
+        PROVIDER_AUTH_EDITOR_OPEN.with(|o| o.set(false));
+        set_live_and_sync_input("prov.authJsonKey", "");
+        PROVIDER_STATUS.with(|s| {
+            *s.borrow_mut() = Some(("Credential saved to auth.json".to_string(), true));
+        });
+        push_effect(SettingsSideEffect::RefreshModels);
+        push_effect(SettingsSideEffect::Toast {
+            message: "Credential saved to auth.json".to_string(),
+            level: "info".to_string(),
+        });
+    } else {
+        PROVIDER_STATUS.with(|s| {
+            *s.borrow_mut() = Some((format!("Save auth.json failed: {}", err_msg), false));
+        });
+    }
+}
+
+fn handle_clear_auth_response(ok: bool, result: &Value, err_msg: &str) {
+    set_provider_busy(None);
+    if ok {
+        if let Some(p) = result.get("provider") {
+            upsert_provider_cache_entry(p, None);
+        }
+        PROVIDER_AUTH_EDITOR_OPEN.with(|o| o.set(false));
+        PROVIDER_STATUS.with(|s| {
+            *s.borrow_mut() = Some(("Credential removed from auth.json".to_string(), true));
+        });
+        push_effect(SettingsSideEffect::RefreshModels);
+        push_effect(SettingsSideEffect::Toast {
+            message: "auth.json credential cleared".to_string(),
+            level: "info".to_string(),
+        });
+    } else {
+        PROVIDER_STATUS.with(|s| {
+            *s.borrow_mut() = Some((format!("Clear auth.json failed: {}", err_msg), false));
+        });
+    }
+}
+
 fn handle_models_upsert_response(tag: &str, ok: bool, result: &Value, err_msg: &str) {
-    PROVIDER_BUSY.with(|c| c.set(false));
+    set_provider_busy(None);
     if ok {
         if let Some(p) = result.get("provider") {
             let pid = p.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-            PROVIDERS_CACHE.with(|m| {
-                let mut list = m.borrow_mut();
-                if let Some(slot) = list.iter_mut().find(|it| it.get("id").and_then(Value::as_str) == Some(pid.as_str())) {
-                    *slot = p.clone();
-                }
-            });
+            upsert_provider_cache_entry(p, None);
             let cur_form_pid = provider_form_field("id");
             if cur_form_pid != pid {
                 select_provider_in_form(&pid, false);
@@ -2209,13 +2610,18 @@ fn handle_models_upsert_response(tag: &str, ok: bool, result: &Value, err_msg: &
         }
         if tag.starts_with("models.upsert:manual") {
             MANUAL_CLEAR_PENDING.with(|c| c.set(false));
-            // Clear manual add input box when a single manual model was saved.
             CLEAR_MANUAL_MODEL_INPUT.with(|c| c.set(true));
-            mark_force_input_sync("prov.newModelId");
-            LIVE_INPUT_VALUES.with(|m| { m.borrow_mut().insert("prov.newModelId".to_string(), String::new()); });
+            set_live_and_sync_input("prov.newModelId", "");
+        }
+        if tag.starts_with("models.upsert:edit") {
+            MODEL_EDITOR.with(|m| *m.borrow_mut() = ModelEditorState::default());
         }
         PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some(("Models saved".to_string(), true)));
-        push_effect(SettingsSideEffect::Toast { message: "Models updated".to_string(), level: "info".to_string() });
+        push_effect(SettingsSideEffect::RefreshModels);
+        push_effect(SettingsSideEffect::Toast {
+            message: "Models updated".to_string(),
+            level: "info".to_string(),
+        });
     } else {
         MANUAL_CLEAR_PENDING.with(|c| c.set(false));
         PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some((format!("Save models failed: {}", err_msg), false)));
@@ -2223,20 +2629,17 @@ fn handle_models_upsert_response(tag: &str, ok: bool, result: &Value, err_msg: &
 }
 
 fn handle_models_delete_response(ok: bool, result: &Value, err_msg: &str) {
-    PROVIDER_BUSY.with(|c| c.set(false));
+    set_provider_busy(None);
     if ok {
         if let Some(p) = result.get("provider") {
-            let pid = p.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-            PROVIDERS_CACHE.with(|m| {
-                let mut list = m.borrow_mut();
-                if let Some(slot) = list.iter_mut().find(|it| it.get("id").and_then(Value::as_str) == Some(pid.as_str())) {
-                    *slot = p.clone();
-                }
-            });
+            upsert_provider_cache_entry(p, None);
         }
         PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some(("Model removed".to_string(), true)));
+        push_effect(SettingsSideEffect::RefreshModels);
     } else {
-        PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some((format!("Remove model failed: {}", err_msg), false)));
+        PROVIDER_STATUS.with(|s| {
+            *s.borrow_mut() = Some((format!("Remove model failed: {}", err_msg), false));
+        });
     }
 }
 
@@ -2245,9 +2648,14 @@ fn add_manual_model_id(val: String) {
     if model_id.is_empty() {
         return;
     }
-    let pid = read_input_value("prov.id").unwrap_or_else(|| provider_form_field("id")).trim().to_string();
+    let pid = read_input_value("prov.id")
+        .unwrap_or_else(|| provider_form_field("id"))
+        .trim()
+        .to_string();
     if pid.is_empty() {
-        PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some(("Save the provider before adding models".to_string(), false)));
+        PROVIDER_STATUS.with(|s| {
+            *s.borrow_mut() = Some(("Save the provider before adding models".to_string(), false));
+        });
         return;
     }
     let model = json!({
@@ -2259,21 +2667,214 @@ fn add_manual_model_id(val: String) {
         "input": ["text"],
     });
     MANUAL_CLEAR_PENDING.with(|c| c.set(true));
-    PROVIDER_BUSY.with(|c| c.set(true));
-    push_rpc("models.upsert", json!({ "providerId": pid, "model": model }), format!("models.upsert:manual:{}", model_id));
+    set_provider_busy(Some("Saving model..."));
+    push_rpc(
+        "models.upsert",
+        json!({ "providerId": pid, "model": model }),
+        format!("models.upsert:manual:{}", model_id),
+    );
+}
+
+fn open_model_editor_for_new() {
+    let st = ModelEditorState {
+        open: true,
+        editing_id: None,
+        id: String::new(),
+        name: String::new(),
+        context_window: "128000".to_string(),
+        max_tokens: "8192".to_string(),
+        api: String::new(),
+        reasoning: false,
+        vision: false,
+    };
+    MODEL_EDITOR.with(|m| *m.borrow_mut() = st.clone());
+    set_live_and_sync_input("prov.modelEdit.id", &st.id);
+    set_live_and_sync_input("prov.modelEdit.name", &st.name);
+    set_live_and_sync_input("prov.modelEdit.ctx", &st.context_window);
+    set_live_and_sync_input("prov.modelEdit.maxTokens", &st.max_tokens);
+    set_live_and_sync_input("prov.modelEdit.api", &st.api);
+}
+
+fn open_model_editor_for_existing(model: &Value, provider_api: &str) {
+    let id = model.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    let name = model.get("name").and_then(Value::as_str).unwrap_or(&id).to_string();
+    let ctx = model
+        .get("contextWindow")
+        .and_then(Value::as_u64)
+        .unwrap_or(128_000)
+        .to_string();
+    let max_tok = model
+        .get("maxTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(8_192)
+        .to_string();
+    let raw_api = model.get("api").and_then(Value::as_str).unwrap_or("");
+    let api_override = if raw_api == provider_api {
+        String::new()
+    } else {
+        raw_api.to_string()
+    };
+    let reasoning = model.get("reasoning").and_then(Value::as_bool).unwrap_or(false);
+    let vision = model
+        .get("input")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().any(|v| v.as_str() == Some("image")))
+        .unwrap_or(false);
+    let st = ModelEditorState {
+        open: true,
+        editing_id: Some(id.clone()),
+        id: id.clone(),
+        name: name.clone(),
+        context_window: ctx.clone(),
+        max_tokens: max_tok.clone(),
+        api: api_override.clone(),
+        reasoning,
+        vision,
+    };
+    MODEL_EDITOR.with(|m| *m.borrow_mut() = st);
+    set_live_and_sync_input("prov.modelEdit.id", &id);
+    set_live_and_sync_input("prov.modelEdit.name", &name);
+    set_live_and_sync_input("prov.modelEdit.ctx", &ctx);
+    set_live_and_sync_input("prov.modelEdit.maxTokens", &max_tok);
+    set_live_and_sync_input("prov.modelEdit.api", &api_override);
+}
+
+fn save_model_from_editor() {
+    let pid = read_input_value("prov.id")
+        .unwrap_or_else(|| provider_form_field("id"))
+        .trim()
+        .to_string();
+    if pid.is_empty() {
+        PROVIDER_STATUS.with(|s| {
+            *s.borrow_mut() = Some(("Save the provider before editing models".to_string(), false));
+        });
+        return;
+    }
+    let ed = MODEL_EDITOR.with(|m| m.borrow().clone());
+    let id = read_input_value("prov.modelEdit.id")
+        .unwrap_or(ed.id)
+        .trim()
+        .to_string();
+    if id.is_empty() {
+        PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some(("Model ID is required".to_string(), false)));
+        return;
+    }
+    let name_raw = read_input_value("prov.modelEdit.name")
+        .unwrap_or(ed.name)
+        .trim()
+        .to_string();
+    let name = if name_raw.is_empty() { id.clone() } else { name_raw };
+    let ctx_str = read_input_value("prov.modelEdit.ctx").unwrap_or(ed.context_window);
+    let max_str = read_input_value("prov.modelEdit.maxTokens").unwrap_or(ed.max_tokens);
+    let ctx = ctx_str.trim().parse::<u64>().unwrap_or(128_000).max(1);
+    let max_tok = max_str.trim().parse::<u64>().unwrap_or(8_192).max(1);
+    let api_override = read_input_value("prov.modelEdit.api")
+        .unwrap_or(ed.api)
+        .trim()
+        .to_string();
+    let input = if ed.vision {
+        json!(["text", "image"])
+    } else {
+        json!(["text"])
+    };
+
+    // Preserve unknown fields (such as cost, compat, headers) when updating an existing model.
+    let mut model_obj = ed
+        .editing_id
+        .as_deref()
+        .and_then(|old_id| {
+            current_cached_provider(&pid).and_then(|p| {
+                p.get("models")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|m| m.get("id").and_then(Value::as_str) == Some(old_id))
+                            .cloned()
+                    })
+            })
+        })
+        .unwrap_or_else(|| json!({}));
+    if !model_obj.is_object() {
+        model_obj = json!({});
+    }
+    model_obj["id"] = json!(id);
+    model_obj["name"] = json!(name);
+    model_obj["contextWindow"] = json!(ctx);
+    model_obj["maxTokens"] = json!(max_tok);
+    model_obj["reasoning"] = json!(ed.reasoning);
+    model_obj["input"] = input;
+    if api_override.is_empty() {
+        model_obj["api"] = Value::Null;
+    } else {
+        model_obj["api"] = json!(api_override);
+    }
+
+    let mut payload = json!({ "providerId": pid, "model": model_obj });
+    if let Some(prev_id) = ed.editing_id {
+        if prev_id != id {
+            payload["previousModelId"] = json!(prev_id);
+        }
+    }
+    set_provider_busy(Some("Saving model..."));
+    push_rpc("models.upsert", payload, format!("models.upsert:edit:{}", id));
 }
 
 fn read_input_value(key: &str) -> Option<String> {
     LIVE_INPUT_VALUES.with(|m| m.borrow().get(key).cloned())
 }
 
+fn parse_headers_json_input() -> Result<Option<Value>, String> {
+    let raw = read_input_value("prov.headersJson")
+        .unwrap_or_else(|| provider_form_field("headersJson"));
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed: Value = serde_json::from_str(trimmed)
+        .map_err(|e| format!("Custom headers must be valid JSON object: {}", e))?;
+    let Some(obj) = parsed.as_object() else {
+        return Err("Custom headers must be a JSON object of string key-value pairs".to_string());
+    };
+    for (k, v) in obj {
+        if !v.is_string() {
+            return Err(format!("Header \"{}\" must have a string value", k));
+        }
+    }
+    if obj.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(Value::Object(obj.clone())))
+    }
+}
+
 fn save_current_provider_from_form(after_models: Option<Vec<Value>>) {
     let form = PROVIDER_FORM.with(|m| m.borrow().clone());
-    let id = read_input_value("prov.id").unwrap_or_else(|| form.get("id").and_then(Value::as_str).unwrap_or("").to_string()).trim().to_string();
-    let name = read_input_value("prov.name").unwrap_or_else(|| form.get("name").and_then(Value::as_str).unwrap_or("").to_string()).trim().to_string();
-    let base_url = read_input_value("prov.baseUrl").unwrap_or_else(|| form.get("baseUrl").and_then(Value::as_str).unwrap_or("").to_string()).trim().to_string();
-    let api_key = read_input_value("prov.apiKey").unwrap_or_else(|| form.get("apiKey").and_then(Value::as_str).unwrap_or("").to_string());
-    let api = form.get("api").and_then(Value::as_str).unwrap_or("openai-completions").to_string();
+    let id = read_input_value("prov.id")
+        .unwrap_or_else(|| form.get("id").and_then(Value::as_str).unwrap_or("").to_string())
+        .trim()
+        .to_string();
+    let original_id = form
+        .get("originalId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let name = read_input_value("prov.name")
+        .unwrap_or_else(|| form.get("name").and_then(Value::as_str).unwrap_or("").to_string())
+        .trim()
+        .to_string();
+    let base_url = read_input_value("prov.baseUrl")
+        .unwrap_or_else(|| form.get("baseUrl").and_then(Value::as_str).unwrap_or("").to_string())
+        .trim()
+        .to_string();
+    let api_key = read_input_value("prov.apiKey")
+        .unwrap_or_else(|| form.get("apiKey").and_then(Value::as_str).unwrap_or("").to_string());
+    let api = form
+        .get("api")
+        .and_then(Value::as_str)
+        .unwrap_or("openai-completions")
+        .to_string();
+    let auth_header = provider_form_auth_header();
 
     if id.is_empty() {
         PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some(("Provider ID is required".to_string(), false)));
@@ -2283,6 +2884,14 @@ fn save_current_provider_from_form(after_models: Option<Vec<Value>>) {
         PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some(("Base URL is required".to_string(), false)));
         return;
     }
+    let parsed_headers = match parse_headers_json_input() {
+        Ok(h) => h,
+        Err(msg) => {
+            PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some((msg, false)));
+            return;
+        }
+    };
+
     let display_name = if name.is_empty() { id.clone() } else { name };
     set_provider_form_field("id", &id);
     set_provider_form_field("name", &display_name);
@@ -2291,12 +2900,65 @@ fn save_current_provider_from_form(after_models: Option<Vec<Value>>) {
     if let Some(models) = after_models {
         PENDING_IMPORT_AFTER_SAVE.with(|m| *m.borrow_mut() = Some(models));
     }
-    PROVIDER_BUSY.with(|c| c.set(true));
-    push_rpc(
-        "providers.upsert",
-        json!({ "providerId": id, "name": display_name, "baseUrl": base_url, "apiKey": api_key, "api": api }),
-        "providers.upsert",
-    );
+
+    let mut params = json!({
+        "providerId": id,
+        "name": display_name,
+        "baseUrl": base_url,
+        "apiKey": api_key,
+        "api": api,
+        "headers": parsed_headers.unwrap_or(Value::Null),
+        "authHeader": match auth_header {
+            Some(flag) => json!(flag),
+            None => Value::Null,
+        },
+    });
+    if !original_id.is_empty() && original_id != id {
+        params["previousProviderId"] = json!(original_id);
+    }
+
+    set_provider_busy(Some("Saving provider..."));
+    push_rpc("providers.upsert", params, "providers.upsert");
+}
+
+fn build_provider_probe_params() -> Result<Value, String> {
+    let base_url = read_input_value("prov.baseUrl")
+        .unwrap_or_else(|| provider_form_field("baseUrl"))
+        .trim()
+        .to_string();
+    if base_url.is_empty() {
+        return Err("Enter Base URL first".to_string());
+    }
+    let api_key = read_input_value("prov.apiKey").unwrap_or_else(|| provider_form_field("apiKey"));
+    let api = {
+        let a = provider_form_field("api");
+        if a.is_empty() {
+            "openai-completions".to_string()
+        } else {
+            a
+        }
+    };
+    let pid = read_input_value("prov.id")
+        .unwrap_or_else(|| provider_form_field("id"))
+        .trim()
+        .to_string();
+    let headers = parse_headers_json_input()?;
+    let auth_header = provider_form_auth_header();
+    let mut params = json!({
+        "baseUrl": base_url,
+        "apiKey": api_key,
+        "api": api,
+        "providerId": pid,
+    });
+    if let Some(h) = headers {
+        params["headers"] = h;
+    } else {
+        params["headers"] = Value::Null;
+    }
+    if let Some(flag) = auth_header {
+        params["authHeader"] = json!(flag);
+    }
+    Ok(params)
 }
 
 /// RenderOnce host that builds `InputState` with a real `&mut Window` from GPUI's
@@ -2308,6 +2970,7 @@ struct SettingsInputHost {
     placeholder: String,
     initial: String,
     sync_settings_value: bool,
+    masked: bool,
 }
 
 impl gpui_kit::RenderOnce for SettingsInputHost {
@@ -2327,7 +2990,9 @@ impl gpui_kit::RenderOnce for SettingsInputHost {
         let ent = ensure_input_entity_with_window(&key, &self.placeholder, &initial, window, app);
         let is_forced = FORCE_INPUT_SYNC.with(|m| m.borrow_mut().remove(&key));
         let target_val = if is_forced {
-            LIVE_INPUT_VALUES.with(|m| m.borrow().get(&key).cloned()).unwrap_or_else(|| self.initial.clone())
+            LIVE_INPUT_VALUES
+                .with(|m| m.borrow().get(&key).cloned())
+                .unwrap_or_else(|| self.initial.clone())
         } else if clear_manual {
             String::new()
         } else if self.sync_settings_value {
@@ -2336,21 +3001,39 @@ impl gpui_kit::RenderOnce for SettingsInputHost {
             initial.clone()
         };
 
-        if ent.read(app).value().to_string() != target_val {
+        let needs_val_sync = ent.read(app).value().to_string() != target_val;
+        let desired_masked = self.masked;
+        let prev_masked = INPUT_MASKED_STATE.with(|m| m.borrow().get(&key).copied().unwrap_or(false));
+        let needs_mask_sync = prev_masked != desired_masked;
+
+        if needs_val_sync || needs_mask_sync {
+            if needs_mask_sync {
+                INPUT_MASKED_STATE.with(|m| {
+                    m.borrow_mut().insert(key.clone(), desired_masked);
+                });
+            }
             let ent_c = ent.clone();
             let val_c = target_val.clone();
             window.defer(app, move |window, app| {
                 let focused_fh = window.focused(app);
                 ent_c.update(app, |s, cx_in| {
-                    let cur = s.value().to_string();
-                    let focused = focused_fh.as_ref().map(|fh| *fh == s.focus_handle(cx_in)).unwrap_or(false);
-                    if cur != val_c && (!focused || is_forced) {
-                        INPUT_SYNC_GUARD.with(|g| g.set(true));
-                        s.set_value(val_c.clone(), window, cx_in);
-                        INPUT_SYNC_GUARD.with(|g| g.set(false));
-                        LIVE_INPUT_VALUES.with(|m| {
-                            m.borrow_mut().insert(key.clone(), val_c);
-                        });
+                    if needs_mask_sync {
+                        s.set_masked(desired_masked, window, cx_in);
+                    }
+                    if needs_val_sync {
+                        let cur = s.value().to_string();
+                        let focused = focused_fh
+                            .as_ref()
+                            .map(|fh| *fh == s.focus_handle(cx_in))
+                            .unwrap_or(false);
+                        if cur != val_c && (!focused || is_forced) {
+                            INPUT_SYNC_GUARD.with(|g| g.set(true));
+                            s.set_value(val_c.clone(), window, cx_in);
+                            INPUT_SYNC_GUARD.with(|g| g.set(false));
+                            LIVE_INPUT_VALUES.with(|m| {
+                                m.borrow_mut().insert(key.clone(), val_c);
+                            });
+                        }
                     }
                 });
             });
@@ -2382,7 +3065,6 @@ fn ensure_input_entity_with_window(
     ent
 }
 
-
 fn small_text_button(
     id: &str,
     label: &str,
@@ -2396,6 +3078,7 @@ fn small_text_button(
         .id(SharedString::from(id.to_string()))
         .debug_selector(move || selector.clone())
         .cursor_pointer()
+        .flex_shrink_0()
         .px_2p5()
         .h(px(26.))
         .rounded(px(4.))
@@ -2411,11 +3094,26 @@ fn small_text_button(
             let h = c.bg_hover;
             move |s| s.bg(h)
         })
-        .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _window, cx| {
-            on_click(this, cx);
-            cx.notify();
-        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _window, cx| {
+                on_click(this, cx);
+                cx.notify();
+            }),
+        )
         .child(label.to_string())
+}
+
+fn meta_chip(text: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> gpui_kit::Div {
+    div()
+        .flex_shrink_0()
+        .px_1p5()
+        .py_0p5()
+        .rounded(px(3.))
+        .bg(bg)
+        .text_size(px(9.5))
+        .text_color(fg)
+        .child(text.into())
 }
 
 fn provider_field_row(
@@ -2423,6 +3121,7 @@ fn provider_field_row(
     field_id: &str,
     label: &str,
     placeholder: &str,
+    masked: bool,
     c: &RealColors,
 ) -> gpui_kit::Div {
     let initial = {
@@ -2455,6 +3154,7 @@ fn provider_field_row(
                     placeholder: placeholder.to_string(),
                     initial,
                     sync_settings_value: false,
+                    masked,
                 }),
         )
 }
@@ -2462,19 +3162,80 @@ fn provider_field_row(
 pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) -> gpui_kit::Div {
     ensure_providers_list_auto();
     let providers = PROVIDERS_CACHE.with(|m| m.borrow().clone());
-    let default_provider = settings_store_snapshot(|s| s.setting_str("defaultProvider")).unwrap_or_default();
+    let meta = PROVIDERS_META.with(|m| m.borrow().clone());
+    let models_path = meta.get("modelsPath").and_then(Value::as_str).unwrap_or("").to_string();
+    let config_error = meta.get("configError").and_then(Value::as_str).unwrap_or("").to_string();
+
+    let (default_provider, default_model) = settings_store_snapshot(|s| {
+        (
+            s.setting_str("defaultProvider").unwrap_or_default(),
+            s.setting_str("defaultModel").unwrap_or_default(),
+        )
+    });
     let form_id = provider_form_field("id");
+    let form_original_id = provider_form_field("originalId");
     let form_api = {
         let a = provider_form_field("api");
-        if a.is_empty() { "openai-completions".to_string() } else { a }
+        if a.is_empty() {
+            "openai-completions".to_string()
+        } else {
+            a
+        }
     };
+    let form_auth_header = provider_form_auth_header();
+    let api_key_revealed = PROVIDER_API_KEY_REVEALED.with(|r| r.get());
+    let advanced_open = PROVIDER_ADVANCED_OPEN.with(|o| o.get());
+    let auth_editor_open = PROVIDER_AUTH_EDITOR_OPEN.with(|o| o.get());
     let busy = PROVIDER_BUSY.with(|b| b.get());
+    let busy_action = PROVIDER_BUSY_ACTION.with(|a| a.borrow().clone());
     let status = PROVIDER_STATUS.with(|s| s.borrow().clone());
+    let test_result = PROVIDER_TEST_RESULT.with(|r| r.borrow().clone());
     let remote_models = REMOTE_MODELS.with(|m| m.borrow().clone());
     let remote_selected = REMOTE_SELECTED.with(|s| s.borrow().clone());
     let confirm_target = CONFIRM_DELETE_PROVIDER.with(|m| m.borrow().clone());
+    let remote_limit = REMOTE_VISIBLE_LIMIT.with(|l| l.get());
+    let configured_limit = CONFIGURED_VISIBLE_LIMIT.with(|l| l.get());
+    let model_editor = MODEL_EDITOR.with(|m| m.borrow().clone());
 
-    let mut list_col = div().w_full().flex().flex_col().gap_2();
+    let active_cached_id = if !form_original_id.is_empty() {
+        form_original_id.as_str()
+    } else {
+        form_id.as_str()
+    };
+    let active_cached = current_cached_provider(active_cached_id);
+    let active_auth_status = active_cached
+        .as_ref()
+        .and_then(|p| p.get("authStatus"))
+        .and_then(Value::as_str)
+        .unwrap_or("missing")
+        .to_string();
+    let active_auth_source = active_cached
+        .as_ref()
+        .and_then(|p| p.get("authSource"))
+        .and_then(Value::as_str)
+        .unwrap_or("none")
+        .to_string();
+    let has_auth_json = active_cached
+        .as_ref()
+        .and_then(|p| p.get("hasAuthJsonCredential"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let auth_json_shadows = active_cached
+        .as_ref()
+        .and_then(|p| p.get("authJsonShadowsModelsKey"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let auth_warning = active_cached
+        .as_ref()
+        .and_then(|p| p.get("authWarning"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    // ------------------------------------------------------------------
+    // 1. Providers list cards
+    // ------------------------------------------------------------------
+    let mut list_col = div().w_full().min_w_0().flex().flex_col().gap_2();
     if providers.is_empty() {
         list_col = list_col.child(
             div()
@@ -2484,18 +3245,27 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
                 .bg(c.bg_base)
                 .text_size(px(11.5))
                 .text_color(c.text_muted)
-                .child("No custom providers in desktop models.json yet. Click + Add Provider to create one."),
+                .child(tr("settings.providers.empty_list")),
         );
     }
     for (idx, p) in providers.iter().enumerate() {
         let pid = p.get("id").and_then(Value::as_str).unwrap_or("").to_string();
         let pname = p.get("name").and_then(Value::as_str).unwrap_or(&pid).to_string();
         let base_url = p.get("baseUrl").and_then(Value::as_str).unwrap_or("").to_string();
+        let p_api = p
+            .get("api")
+            .and_then(Value::as_str)
+            .unwrap_or("openai-completions")
+            .to_string();
         let mcount = p.get("models").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+        let p_auth_status = p.get("authStatus").and_then(Value::as_str).unwrap_or("missing");
+        let p_auth_source = p.get("authSource").and_then(Value::as_str).unwrap_or("none");
+        let (pill_text, pill_fg, pill_bg) = auth_pill_style(p_auth_status, p_auth_source, c);
         let is_default = pid == default_provider;
-        let is_selected = pid == form_id;
+        let is_selected = pid == active_cached_id || pid == form_id;
         let pid_for_click = pid.clone();
         let selector = format!("provider-card-{}", idx);
+        let auth_sel = format!("provider-card-auth-{}", idx);
 
         list_col = list_col.child(
             div()
@@ -2510,17 +3280,25 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
                 .border_1()
                 .border_color(if is_selected { c.accent } else { c.border_subtle })
                 .bg(if is_selected { c.accent_soft } else { c.bg_base })
-                .hover({ let hb = c.bg_hover; move |s| s.bg(hb) })
-                .on_mouse_down(MouseButton::Left, cx.listener(move |_this, _, _, cx| {
-                    select_provider_in_form(&pid_for_click, true);
-                    PROVIDER_STATUS.with(|s| *s.borrow_mut() = None);
-                    cx.notify();
-                }))
+                .hover({
+                    let hb = c.bg_hover;
+                    move |s| s.bg(hb)
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_this, _, _, cx| {
+                        select_provider_in_form(&pid_for_click, true);
+                        PROVIDER_STATUS.with(|s| *s.borrow_mut() = None);
+                        cx.notify();
+                    }),
+                )
                 .child(
                     div()
                         .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_2()
@@ -2529,19 +3307,38 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
                                 .min_w_0()
                                 .flex()
                                 .flex_row()
+                                .flex_wrap()
                                 .items_center()
-                                .gap_2()
-                                .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c.text_primary).child(format!("{} ({})", pname, pid)))
-                                .when(is_default, |d| d.child(
-                                    div().px_2().py_0p5().rounded(px(4.)).bg(c.accent_soft).text_size(px(10.)).text_color(c.accent).child("Default"),
-                                )),
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c.text_primary)
+                                        .child(format!("{} ({})", pname, pid)),
+                                )
+                                .when(is_default, |d| d.child(meta_chip(tr("common.default"), c.accent, c.accent_soft)))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("provider-card-auth-el-{}", idx)))
+                                        .debug_selector(move || auth_sel.clone())
+                                        .child(meta_chip(pill_text, pill_fg, pill_bg)),
+                                ),
                         )
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(11.))
-                                .text_color(c.text_secondary)
-                                .child(format!("{} models", mcount)),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(meta_chip(p_api, c.text_muted, c.bg_elevated))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(c.text_secondary)
+                                        .child(format!("{} models", mcount)),
+                                ),
                         ),
                 )
                 .child(
@@ -2550,35 +3347,70 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
                         .w_full()
                         .text_size(px(10.5))
                         .text_color(c.text_muted)
-                        .child(if base_url.is_empty() { "No base URL".to_string() } else { base_url }),
+                        .child(if base_url.is_empty() {
+                            "No base URL".to_string()
+                        } else {
+                            base_url
+                        }),
                 ),
         );
     }
 
-    let add_btn = small_text_button("provider-add-btn", "+ Add Provider", c, true, cx, |_this, _cx| {
-        PROVIDER_FORM.with(|m| *m.borrow_mut() = default_provider_form());
-        PROVIDER_FORM_INITIALIZED.with(|c| c.set(true));
-        for (k, v) in [("prov.id", ""), ("prov.name", ""), ("prov.baseUrl", ""), ("prov.apiKey", "")] {
-            LIVE_INPUT_VALUES.with(|m| { m.borrow_mut().insert(k.to_string(), v.to_string()); });
-            mark_force_input_sync(k);
-        }
-        REMOTE_MODELS.with(|m| m.borrow_mut().clear());
-        REMOTE_SELECTED.with(|m| m.borrow_mut().clear());
-        CONFIRM_DELETE_PROVIDER.with(|m| *m.borrow_mut() = None);
-        PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some(("New provider draft. Fill fields and click Save Provider.".to_string(), true)));
-    });
+    let add_btn = small_text_button(
+        "provider-add-btn",
+        tr("settings.providers.add_provider"),
+        c,
+        true,
+        cx,
+        |_this, _cx| {
+            PROVIDER_FORM.with(|m| *m.borrow_mut() = default_provider_form());
+            PROVIDER_FORM_INITIALIZED.with(|c| c.set(true));
+            PROVIDER_API_KEY_REVEALED.with(|r| r.set(true));
+            PROVIDER_ADVANCED_OPEN.with(|o| o.set(false));
+            PROVIDER_AUTH_EDITOR_OPEN.with(|o| o.set(false));
+            for k in ["prov.id", "prov.name", "prov.baseUrl", "prov.apiKey", "prov.headersJson"] {
+                set_live_and_sync_input(k, "");
+            }
+            REMOTE_MODELS.with(|m| m.borrow_mut().clear());
+            REMOTE_SELECTED.with(|m| m.borrow_mut().clear());
+            PROVIDER_TEST_RESULT.with(|r| *r.borrow_mut() = None);
+            MODEL_EDITOR.with(|m| *m.borrow_mut() = ModelEditorState::default());
+            CONFIRM_DELETE_PROVIDER.with(|m| *m.borrow_mut() = None);
+            PROVIDER_STATUS.with(|s| {
+                *s.borrow_mut() = Some((
+                    "New provider draft. Fill fields and click Save Provider.".to_string(),
+                    true,
+                ));
+            });
+        },
+    );
 
-    let mut api_row = div().w_full().flex().flex_row().items_center().gap_2();
-    for (api_val, label) in [("openai-completions", "openai-completions"), ("anthropic-messages", "anthropic-messages")] {
+    // ------------------------------------------------------------------
+    // 2. Provider editor (fields, auth diagnostics, API type, Advanced)
+    // ------------------------------------------------------------------
+    let mut api_types: Vec<String> = PRIMARY_API_TYPES.iter().map(|s| (*s).to_string()).collect();
+    if !form_api.is_empty() && !api_types.iter().any(|t| t == &form_api) {
+        api_types.push(form_api.clone());
+    }
+    let mut api_row = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_1p5();
+    for api_val in api_types {
         let active = form_api == api_val;
-        let api_str = api_val.to_string();
+        let api_str = api_val.clone();
+        let sel = format!("provider-api-{}", api_val);
         api_row = api_row.child(
             div()
-                .id(SharedString::from(format!("provider-api-{}", api_val)))
-                .debug_selector(move || format!("provider-api-{}", api_val))
+                .id(SharedString::from(format!("provider-api-el-{}", api_val)))
+                .debug_selector(move || sel.clone())
                 .cursor_pointer()
                 .px_2p5()
-                .h(px(26.))
+                .h(px(24.))
                 .rounded(px(4.))
                 .border_1()
                 .border_color(if active { c.accent } else { c.border_subtle })
@@ -2586,22 +3418,393 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(11.))
+                .text_size(px(10.5))
                 .text_color(if active { c.accent } else { c.text_secondary })
-                .on_mouse_down(MouseButton::Left, cx.listener(move |_this, _, _, cx| {
-                    set_provider_form_field("api", &api_str);
-                    cx.notify();
-                }))
-                .child(label.to_string()),
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_this, _, _, cx| {
+                        set_provider_form_field("api", &api_str);
+                        cx.notify();
+                    }),
+                )
+                .child(api_val),
         );
     }
 
-    let save_btn = small_text_button("provider-save-btn", "Save Provider", c, true, cx, |_this, _cx| {
-        save_current_provider_from_form(None);
-    });
+    // API Key row with Show/Hide toggle
+    let api_key_initial = provider_form_field("apiKey");
+    let mask_toggle_label = if api_key_revealed {
+        tr("settings.providers.hide_key")
+    } else {
+        tr("settings.providers.show_key")
+    };
+    let mask_toggle_btn = small_text_button(
+        "provider-api-key-toggle-mask",
+        mask_toggle_label,
+        c,
+        false,
+        cx,
+        |_this, _cx| {
+            PROVIDER_API_KEY_REVEALED.with(|r| r.set(!r.get()));
+        },
+    );
+    let api_key_row = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .child(
+            div()
+                .w(px(100.))
+                .flex_shrink_0()
+                .text_size(px(11.5))
+                .text_color(c.text_secondary)
+                .child(tr("settings.providers.field_api_key")),
+        )
+        .child(
+            div()
+                .id("provider-api-key-wrap")
+                .debug_selector(|| "provider-api-key-wrap".to_string())
+                .flex_1()
+                .min_w_0()
+                .child(SettingsInputHost {
+                    input_key: "prov.apiKey".to_string(),
+                    placeholder: "sk-... or ENV_VAR_NAME or !command".to_string(),
+                    initial: api_key_initial,
+                    sync_settings_value: false,
+                    masked: !api_key_revealed,
+                }),
+        )
+        .child(mask_toggle_btn);
+
+    // Auth helper & auth.json management block
+    let mut auth_helper_col = div()
+        .w_full()
+        .min_w_0()
+        .pl(px(112.))
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(
+            div()
+                .id("provider-auth-helper")
+                .debug_selector(|| "provider-auth-helper".to_string())
+                .text_size(px(10.))
+                .text_color(c.text_muted)
+                .child(tr("settings.providers.api_key_hint")),
+        );
+
+    if has_auth_json || !form_id.is_empty() {
+        let auth_btn_label = if has_auth_json {
+            tr("settings.providers.auth_json_update")
+        } else {
+            tr("settings.providers.auth_json_store")
+        };
+        let auth_toggle_btn = small_text_button(
+            "provider-auth-update-btn",
+            auth_btn_label,
+            c,
+            false,
+            cx,
+            |_this, _cx| {
+                PROVIDER_AUTH_EDITOR_OPEN.with(|o| o.set(!o.get()));
+            },
+        );
+        let clear_pid = form_id.clone();
+        let auth_clear_btn = small_text_button(
+            "provider-auth-clear-btn",
+            tr("settings.providers.auth_json_clear"),
+            c,
+            false,
+            cx,
+            move |_this, _cx| {
+                let pid = read_input_value("prov.id")
+                    .unwrap_or_else(|| clear_pid.clone())
+                    .trim()
+                    .to_string();
+                if pid.is_empty() {
+                    return;
+                }
+                set_provider_busy(Some("Clearing auth.json credential..."));
+                push_rpc("providers.clearAuth", json!({ "providerId": pid }), format!("providers.clearAuth:{}", pid));
+            },
+        );
+
+        if has_auth_json {
+            let banner_fg = if auth_json_shadows { c.warning } else { c.success };
+            let banner_border = if auth_json_shadows { c.warning } else { c.border_subtle };
+            let banner_msg = if auth_json_shadows {
+                if auth_warning.is_empty() {
+                    tr("settings.providers.auth_json_shadow_warn").to_string()
+                } else {
+                    auth_warning.clone()
+                }
+            } else {
+                tr("settings.providers.auth_json_active").to_string()
+            };
+            auth_helper_col = auth_helper_col.child(
+                div()
+                    .id("provider-auth-json-banner")
+                    .debug_selector(|| "provider-auth-json-banner".to_string())
+                    .w_full()
+                    .min_w_0()
+                    .px_2p5()
+                    .py_2()
+                    .rounded(px(4.))
+                    .bg(c.bg_base)
+                    .border_1()
+                    .border_color(banner_border)
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(div().text_size(px(10.5)).text_color(banner_fg).child(banner_msg))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(auth_toggle_btn)
+                            .child(auth_clear_btn),
+                    ),
+            );
+        } else {
+            if !auth_warning.is_empty() {
+                auth_helper_col = auth_helper_col.child(
+                    div()
+                        .id("provider-auth-warning")
+                        .debug_selector(|| "provider-auth-warning".to_string())
+                        .text_size(px(10.5))
+                        .text_color(c.error)
+                        .child(auth_warning.clone()),
+                );
+            }
+            auth_helper_col = auth_helper_col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(auth_toggle_btn),
+            );
+        }
+
+        if auth_editor_open {
+            let save_auth_pid = form_id.clone();
+            let save_auth_btn = small_text_button(
+                "provider-auth-save-btn",
+                tr("settings.providers.auth_json_save"),
+                c,
+                true,
+                cx,
+                move |_this, _cx| {
+                    let pid = read_input_value("prov.id")
+                        .unwrap_or_else(|| save_auth_pid.clone())
+                        .trim()
+                        .to_string();
+                    let secret = read_input_value("prov.authJsonKey").unwrap_or_default().trim().to_string();
+                    if pid.is_empty() {
+                        PROVIDER_STATUS.with(|s| {
+                            *s.borrow_mut() = Some(("Enter a Provider ID first".to_string(), false));
+                        });
+                        return;
+                    }
+                    if secret.is_empty() {
+                        PROVIDER_STATUS.with(|s| {
+                            *s.borrow_mut() = Some(("Enter an API key to save to auth.json".to_string(), false));
+                        });
+                        return;
+                    }
+                    set_provider_busy(Some("Saving credential to auth.json..."));
+                    push_rpc(
+                        "providers.setAuth",
+                        json!({ "providerId": pid, "apiKey": secret }),
+                        format!("providers.setAuth:{}", pid),
+                    );
+                },
+            );
+            auth_helper_col = auth_helper_col.child(
+                div()
+                    .id("provider-auth-editor-row")
+                    .debug_selector(|| "provider-auth-editor-row".to_string())
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(SettingsInputHost {
+                        input_key: "prov.authJsonKey".to_string(),
+                        placeholder: tr("settings.providers.auth_json_placeholder").to_string(),
+                        initial: String::new(),
+                        sync_settings_value: false,
+                        masked: true,
+                    }))
+                    .child(save_auth_btn),
+            );
+        }
+    }
+
+    // Collapsible Advanced (Headers & Auth Header)
+    let has_advanced_config = form_auth_header.is_some()
+        || !read_input_value("prov.headersJson")
+            .unwrap_or_else(|| provider_form_field("headersJson"))
+            .trim()
+            .is_empty();
+    let adv_arrow = if advanced_open { "▾" } else { "▸" };
+    let mut advanced_section = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .id("provider-advanced-toggle")
+                .debug_selector(|| "provider-advanced-toggle".to_string())
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .text_size(px(11.))
+                .text_color(c.text_secondary)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_this, _, _, cx| {
+                        PROVIDER_ADVANCED_OPEN.with(|o| o.set(!o.get()));
+                        cx.notify();
+                    }),
+                )
+                .child(format!("{} {}", adv_arrow, tr("settings.providers.advanced_toggle")))
+                .when(has_advanced_config, |d| {
+                    d.child(meta_chip("configured", c.accent, c.accent_soft))
+                }),
+        );
+
+    if advanced_open {
+        let mut ah_row = div().flex().flex_row().flex_wrap().items_center().gap_1p5();
+        for (opt_val, sel_id, label) in [
+            (None, "provider-auth-header-auto", tr("settings.providers.auth_header_auto")),
+            (Some(true), "provider-auth-header-true", tr("settings.providers.auth_header_true")),
+            (Some(false), "provider-auth-header-false", tr("settings.providers.auth_header_false")),
+        ] {
+            let active = form_auth_header == opt_val;
+            let sel_owned = sel_id.to_string();
+            ah_row = ah_row.child(
+                div()
+                    .id(SharedString::from(format!("{}-el", sel_id)))
+                    .debug_selector(move || sel_owned.clone())
+                    .cursor_pointer()
+                    .px_2p5()
+                    .h(px(24.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(if active { c.accent } else { c.border_subtle })
+                    .bg(if active { c.accent_soft } else { c.bg_base })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(10.5))
+                    .text_color(if active { c.accent } else { c.text_secondary })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_this, _, _, cx| {
+                            set_provider_form_auth_header(opt_val);
+                            cx.notify();
+                        }),
+                    )
+                    .child(label),
+            );
+        }
+
+        advanced_section = advanced_section.child(
+            div()
+                .id("provider-advanced-panel")
+                .debug_selector(|| "provider-advanced-panel".to_string())
+                .w_full()
+                .min_w_0()
+                .p_2p5()
+                .rounded(px(5.))
+                .bg(c.bg_base)
+                .border_1()
+                .border_color(c.border_subtle)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w(px(100.))
+                                .flex_shrink_0()
+                                .text_size(px(11.))
+                                .text_color(c.text_secondary)
+                                .child(tr("settings.providers.auth_header_label")),
+                        )
+                        .child(ah_row),
+                )
+                .child(provider_field_row(
+                    "prov.headersJson",
+                    "provider-headers",
+                    tr("settings.providers.headers_label"),
+                    tr("settings.providers.headers_placeholder"),
+                    false,
+                    c,
+                )),
+        );
+    }
+
+    // Action buttons: Save, Test Connection, Delete
+    let save_btn = small_text_button(
+        "provider-save-btn",
+        tr("settings.providers.save_provider"),
+        c,
+        true,
+        cx,
+        |_this, _cx| {
+            save_current_provider_from_form(None);
+        },
+    );
+
+    let is_testing = busy_action.as_deref() == Some("Testing connection...");
+    let test_btn_label = if is_testing {
+        tr("settings.providers.testing")
+    } else {
+        tr("settings.providers.test_connection")
+    };
+    let test_btn = small_text_button(
+        "provider-test-connection-btn",
+        test_btn_label,
+        c,
+        false,
+        cx,
+        |_this, _cx| match build_provider_probe_params() {
+            Ok(params) => {
+                PROVIDER_TEST_RESULT.with(|r| *r.borrow_mut() = None);
+                set_provider_busy(Some("Testing connection..."));
+                push_rpc("providers.testConnection", params, "providers.testConnection");
+            }
+            Err(msg) => {
+                PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some((msg, false)));
+            }
+        },
+    );
 
     let is_confirming = confirm_target.as_deref() == Some(form_id.as_str()) && !form_id.is_empty();
-    let delete_label = if is_confirming { "Confirm delete" } else { "Delete" };
+    let delete_label = if is_confirming {
+        tr("settings.providers.confirm_delete")
+    } else {
+        tr("settings.providers.delete_provider")
+    };
     let delete_id_for_handler = form_id.clone();
     let delete_btn = small_text_button(
         "provider-delete-btn",
@@ -2611,17 +3814,31 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
         cx,
         move |_this, _cx| {
             if delete_id_for_handler.trim().is_empty() {
-                PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some(("Nothing to delete: provider has no ID yet".to_string(), false)));
+                PROVIDER_STATUS.with(|s| {
+                    *s.borrow_mut() = Some(("Nothing to delete: provider has no ID yet".to_string(), false));
+                });
                 return;
             }
             if is_confirming {
-                PROVIDER_BUSY.with(|b| b.set(true));
-                push_rpc("providers.delete", json!({ "providerId": delete_id_for_handler }), format!("providers.delete:{}", delete_id_for_handler));
+                set_provider_busy(Some("Deleting provider..."));
+                push_rpc(
+                    "providers.delete",
+                    json!({ "providerId": delete_id_for_handler }),
+                    format!("providers.delete:{}", delete_id_for_handler),
+                );
             } else {
                 CONFIRM_DELETE_PROVIDER.with(|m| *m.borrow_mut() = Some(delete_id_for_handler.clone()));
             }
         },
     );
+
+    let (ed_pill_text, ed_pill_fg, ed_pill_bg) =
+        auth_pill_style(&active_auth_status, &active_auth_source, c);
+    let editor_title = if form_id.is_empty() {
+        tr("settings.providers.editor_new").to_string()
+    } else {
+        tr_fmt("settings.providers.editor_edit", &[("id", &form_id)])
+    };
 
     let mut form_col = div()
         .w_full()
@@ -2631,39 +3848,133 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
         .gap_2p5()
         .child(
             div()
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(c.text_primary)
-                .child(if form_id.is_empty() { "Provider editor (new draft)".to_string() } else { format!("Edit provider: {}", form_id) }),
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.text_primary)
+                        .child(editor_title),
+                )
+                .child(
+                    div()
+                        .id("provider-editor-auth-pill")
+                        .debug_selector(|| "provider-editor-auth-pill".to_string())
+                        .child(meta_chip(ed_pill_text, ed_pill_fg, ed_pill_bg)),
+                ),
         )
-        .child(provider_field_row("prov.id", "provider-id", "ID", "e.g. my-openai", c))
-        .child(provider_field_row("prov.name", "provider-name", "Name", "Display name", c))
-        .child(provider_field_row("prov.baseUrl", "provider-base-url", "Base URL", "https://api.example.com/v1", c))
-        .child(provider_field_row("prov.apiKey", "provider-api-key", "API Key", "sk-...", c))
+        .child(provider_field_row(
+            "prov.id",
+            "provider-id",
+            tr("settings.providers.field_id"),
+            "e.g. my-openai",
+            false,
+            c,
+        ))
+        .child(provider_field_row(
+            "prov.name",
+            "provider-name",
+            tr("settings.providers.field_name"),
+            "Display name",
+            false,
+            c,
+        ))
+        .child(provider_field_row(
+            "prov.baseUrl",
+            "provider-base-url",
+            tr("settings.providers.field_base_url"),
+            "https://api.example.com/v1",
+            false,
+            c,
+        ))
+        .child(api_key_row)
+        .child(auth_helper_col)
         .child(
             div()
                 .w_full()
+                .min_w_0()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_3()
-                .child(div().w(px(100.)).flex_shrink_0().text_size(px(11.5)).text_color(c.text_secondary).child("API Type"))
+                .child(
+                    div()
+                        .w(px(100.))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(c.text_secondary)
+                        .child(tr("settings.providers.field_api_type")),
+                )
                 .child(api_row),
         )
+        .child(advanced_section)
         .child(
             div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(save_btn)
+                .child(test_btn)
                 .child(delete_btn),
         );
+
+    if let Some(tr_val) = &test_result {
+        let ok = tr_val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let status_code = tr_val.get("status").and_then(Value::as_u64).unwrap_or(0);
+        let latency = tr_val.get("latencyMs").and_then(Value::as_u64).unwrap_or(0);
+        let auth_src = tr_val.get("authSource").and_then(Value::as_str).unwrap_or("");
+        let url = tr_val.get("url").and_then(Value::as_str).unwrap_or("");
+        let banner_text = if ok {
+            let mcount = tr_val.get("modelCount").and_then(Value::as_u64).unwrap_or(0);
+            format!(
+                "Connected (HTTP {}, {}ms, auth: {}) — {} models at {}",
+                status_code, latency, auth_src, mcount, url
+            )
+        } else {
+            let err = tr_val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Connection failed");
+            if !url.is_empty() && !err.contains(url) {
+                format!("Connection failed ({}): {}", url, err)
+            } else {
+                format!("Connection failed: {}", err)
+            }
+        };
+        form_col = form_col.child(
+            div()
+                .id("provider-test-result-banner")
+                .debug_selector(|| "provider-test-result-banner".to_string())
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .py_2()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(if ok { c.success } else { c.error })
+                .bg(if ok { c.accent_soft } else { c.bg_elevated })
+                .text_size(px(11.))
+                .text_color(if ok { c.success } else { c.error })
+                .child(banner_text),
+        );
+    }
 
     if let Some((msg, ok)) = &status {
         form_col = form_col.child(
             div()
+                .id("provider-status-banner")
+                .debug_selector(|| "provider-status-banner".to_string())
                 .w_full()
+                .min_w_0()
                 .px_3()
                 .py_2()
                 .rounded(px(5.))
@@ -2674,40 +3985,108 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
         );
     }
     if busy {
+        let busy_text = busy_action
+            .clone()
+            .unwrap_or_else(|| "Working... saving / syncing provider models with daemon".to_string());
         form_col = form_col.child(
-            div().text_size(px(11.)).text_color(c.text_muted).child("Working... saving / syncing provider models with daemon"),
+            div()
+                .id("provider-busy-banner")
+                .debug_selector(|| "provider-busy-banner".to_string())
+                .text_size(px(11.))
+                .text_color(c.text_muted)
+                .child(busy_text),
         );
     }
 
-    // Remote models discovery & import
-    let fetch_btn = small_text_button("provider-fetch-models-btn", "Fetch Models", c, false, cx, |_this, _cx| {
-        let base_url = read_input_value("prov.baseUrl").unwrap_or_else(|| provider_form_field("baseUrl")).trim().to_string();
-        let api_key = read_input_value("prov.apiKey").unwrap_or_else(|| provider_form_field("apiKey"));
-        let api = provider_form_field("api");
-        if base_url.is_empty() {
-            PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some(("Enter Base URL before fetching remote models".to_string(), false)));
-            return;
-        }
-        PROVIDER_BUSY.with(|b| b.set(true));
-        push_rpc(
-            "providers.fetchRemoteModels",
-            json!({ "baseUrl": base_url, "apiKey": api_key, "api": api, "providerId": provider_form_field("id") }),
-            "providers.fetchRemoteModels",
-        );
-    });
+    // Saved models snapshot (needed for both "Added" badge in remote list and Configured Models section)
+    let saved_models: Vec<Value> = active_cached
+        .as_ref()
+        .and_then(|p| p.get("models").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    let saved_model_ids: HashSet<String> = saved_models
+        .iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
 
-    let import_btn = small_text_button("provider-import-selected-btn", "Import Selected", c, true, cx, move |_this, _cx| {
-        let selected = REMOTE_SELECTED.with(|s| s.borrow().clone());
-        let remote = REMOTE_MODELS.with(|m| m.borrow().clone());
-        let chosen: Vec<Value> = remote.iter().filter(|m| {
-            m.get("id").and_then(Value::as_str).map(|id| selected.contains(id)).unwrap_or(false)
-        }).cloned().collect();
-        if chosen.is_empty() {
-            PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some(("No remote models selected to import".to_string(), false)));
-            return;
-        }
-        save_current_provider_from_form(Some(chosen));
-    });
+    // ------------------------------------------------------------------
+    // 3. Remote models discovery & import
+    // ------------------------------------------------------------------
+    let is_fetching = busy_action.as_deref() == Some("Fetching models...");
+    let fetch_label = if is_fetching {
+        tr("settings.providers.fetching")
+    } else {
+        tr("settings.providers.fetch_models")
+    };
+    let fetch_btn = small_text_button(
+        "provider-fetch-models-btn",
+        fetch_label,
+        c,
+        false,
+        cx,
+        |_this, _cx| match build_provider_probe_params() {
+            Ok(params) => {
+                set_provider_busy(Some("Fetching models..."));
+                push_rpc("providers.fetchRemoteModels", params, "providers.fetchRemoteModels");
+            }
+            Err(msg) => {
+                PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some((msg, false)));
+            }
+        },
+    );
+
+    let selected_count = remote_selected.len();
+    let import_label = tr_fmt(
+        "settings.providers.import_selected",
+        &[("count", &selected_count.to_string())],
+    );
+    let import_btn = div()
+        .id("provider-import-selected-btn")
+        .debug_selector(|| "provider-import-selected-btn".to_string())
+        .flex_shrink_0()
+        .px_2p5()
+        .h(px(26.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(if selected_count > 0 { c.accent } else { c.border_subtle })
+        .bg(if selected_count > 0 { c.accent_soft } else { c.bg_base })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.))
+        .text_color(if selected_count > 0 { c.accent } else { c.text_muted })
+        .when(selected_count > 0, |d| {
+            d.cursor_pointer()
+                .hover({
+                    let h = c.bg_hover;
+                    move |s| s.bg(h)
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |_this, _, _, cx| {
+                        let selected = REMOTE_SELECTED.with(|s| s.borrow().clone());
+                        let remote = REMOTE_MODELS.with(|m| m.borrow().clone());
+                        let chosen: Vec<Value> = remote
+                            .iter()
+                            .filter(|m| {
+                                m.get("id")
+                                    .and_then(Value::as_str)
+                                    .map(|id| selected.contains(id))
+                                    .unwrap_or(false)
+                            })
+                            .cloned()
+                            .collect();
+                        if chosen.is_empty() {
+                            PROVIDER_STATUS.with(|s| {
+                                *s.borrow_mut() = Some(("No remote models selected to import".to_string(), false));
+                            });
+                        } else {
+                            save_current_provider_from_form(Some(chosen));
+                        }
+                        cx.notify();
+                    }),
+                )
+        })
+        .child(import_label);
 
     let mut remote_section = div()
         .w_full()
@@ -2715,19 +4094,25 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
         .flex()
         .flex_col()
         .gap_2()
+        .pt_2()
+        .border_t_1()
+        .border_color(c.border_subtle)
         .child(
             div()
                 .w_full()
+                .min_w_0()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(section_title("Remote models discovery", c))
+                .child(section_title(tr("settings.providers.remote_title"), c))
                 .child(
                     div()
                         .flex()
                         .flex_row()
+                        .items_center()
                         .gap_2()
                         .child(fetch_btn)
                         .child(import_btn),
@@ -2736,37 +4121,142 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
 
     if remote_models.is_empty() {
         remote_section = remote_section.child(
-            div().text_size(px(11.)).text_color(c.text_muted).child("Click Fetch Models to query {baseUrl}/models and select models to import."),
+            div()
+                .text_size(px(11.))
+                .text_color(c.text_muted)
+                .child(tr("settings.providers.remote_empty_hint")),
         );
     } else {
-        remote_section = remote_section.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .text_size(px(10.5))
-                .text_color(c.text_secondary)
-                .child(format!("{} remote models available, {} selected", remote_models.len(), remote_selected.len()))
-                .child(small_text_button("remote-select-all-btn", "Select all", c, false, cx, |_t, _c| {
-                    let all: HashSet<String> = REMOTE_MODELS.with(|m| m.borrow().iter().filter_map(|it| it.get("id").and_then(Value::as_str).map(str::to_string)).collect());
-                    REMOTE_SELECTED.with(|s| *s.borrow_mut() = all);
-                }))
-                .child(small_text_button("remote-select-none-btn", "Select none", c, false, cx, |_t, _c| {
-                    REMOTE_SELECTED.with(|s| s.borrow_mut().clear());
-                })),
-        );
-        for (idx, rm) in remote_models.iter().enumerate().take(80) {
+        let remote_query = read_input_value("prov.remoteSearch")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        let filtered_remote: Vec<&Value> = remote_models
+            .iter()
+            .filter(|rm| {
+                if remote_query.is_empty() {
+                    return true;
+                }
+                let id = rm.get("id").and_then(Value::as_str).unwrap_or("").to_lowercase();
+                let name = rm.get("name").and_then(Value::as_str).unwrap_or("").to_lowercase();
+                id.contains(&remote_query) || name.contains(&remote_query)
+            })
+            .collect();
+        let filtered_remote_ids: Vec<String> = filtered_remote
+            .iter()
+            .filter_map(|rm| rm.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+
+        let ids_for_new = filtered_remote_ids.clone();
+        let saved_for_new = saved_model_ids.clone();
+        let ids_for_all = filtered_remote_ids.clone();
+
+        remote_section = remote_section
+            .child(
+                div()
+                    .id("provider-remote-search-input")
+                    .debug_selector(|| "provider-remote-search-input".to_string())
+                    .w_full()
+                    .min_w_0()
+                    .child(SettingsInputHost {
+                        input_key: "prov.remoteSearch".to_string(),
+                        placeholder: tr("settings.providers.remote_search_placeholder").to_string(),
+                        initial: String::new(),
+                        sync_settings_value: false,
+                        masked: false,
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(c.text_secondary)
+                            .child(tr_fmt(
+                                "settings.providers.remote_summary",
+                                &[
+                                    ("shown", &filtered_remote.len().to_string()),
+                                    ("total", &remote_models.len().to_string()),
+                                    ("selected", &remote_selected.len().to_string()),
+                                ],
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .child(small_text_button(
+                                "remote-select-new-btn",
+                                tr("settings.providers.select_new"),
+                                c,
+                                false,
+                                cx,
+                                move |_t, _c| {
+                                    let next: HashSet<String> = ids_for_new
+                                        .iter()
+                                        .filter(|id| !saved_for_new.contains(*id))
+                                        .cloned()
+                                        .collect();
+                                    REMOTE_SELECTED.with(|s| *s.borrow_mut() = next);
+                                },
+                            ))
+                            .child(small_text_button(
+                                "remote-select-all-btn",
+                                tr("settings.providers.select_all"),
+                                c,
+                                false,
+                                cx,
+                                move |_t, _c| {
+                                    let next: HashSet<String> = ids_for_all.iter().cloned().collect();
+                                    REMOTE_SELECTED.with(|s| *s.borrow_mut() = next);
+                                },
+                            ))
+                            .child(small_text_button(
+                                "remote-select-none-btn",
+                                tr("settings.providers.clear_selection"),
+                                c,
+                                false,
+                                cx,
+                                |_t, _c| {
+                                    REMOTE_SELECTED.with(|s| s.borrow_mut().clear());
+                                },
+                            )),
+                    ),
+            );
+
+        let mut remote_rows_col = div().w_full().min_w_0().flex().flex_col().gap_1p5().pr_1();
+        for (idx, rm) in filtered_remote.iter().enumerate().take(remote_limit) {
             let mid = rm.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            let mname = rm.get("name").and_then(Value::as_str).unwrap_or("").to_string();
             let ctx_win = rm.get("contextWindow").and_then(Value::as_u64).unwrap_or(128_000);
+            let reasoning = rm.get("reasoning").and_then(Value::as_bool).unwrap_or(false);
+            let vision = rm
+                .get("input")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().any(|v| v.as_str() == Some("image")))
+                .unwrap_or(false);
+            let already_added = saved_model_ids.contains(&mid);
             let checked = remote_selected.contains(&mid);
             let mid_toggle = mid.clone();
-            remote_section = remote_section.child(
+
+            remote_rows_col = remote_rows_col.child(
                 div()
                     .id(SharedString::from(format!("remote-model-item-{}", idx)))
                     .debug_selector(move || format!("remote-model-item-{}", idx))
                     .cursor_pointer()
                     .w_full()
+                    .min_w_0()
                     .px_2p5()
                     .py_1p5()
                     .rounded(px(4.))
@@ -2778,143 +4268,581 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |_this, _, _, cx| {
-                        REMOTE_SELECTED.with(|s| {
-                            let mut set = s.borrow_mut();
-                            if set.contains(&mid_toggle) {
-                                set.remove(&mid_toggle);
-                            } else {
-                                set.insert(mid_toggle.clone());
-                            }
-                        });
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .text_size(px(11.))
-                            .text_color(c.text_primary)
-                            .child(if checked { "[x]" } else { "[ ]" })
-                            .child(mid),
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_this, _, _, cx| {
+                            REMOTE_SELECTED.with(|s| {
+                                let mut set = s.borrow_mut();
+                                if set.contains(&mid_toggle) {
+                                    set.remove(&mid_toggle);
+                                } else {
+                                    set.insert(mid_toggle.clone());
+                                }
+                            });
+                            cx.notify();
+                        }),
                     )
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .text_color(c.text_muted)
-                            .child(format!("ctx {}k", ctx_win / 1000)),
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(px(11.))
+                            .text_color(c.text_primary)
+                            .child(if checked { "[x]" } else { "[ ]" })
+                            .child(mid.clone())
+                            .when(!mname.is_empty() && mname != mid, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(c.text_muted)
+                                        .child(format!("({})", mname)),
+                                )
+                            })
+                            .when(already_added, |d| {
+                                d.child(meta_chip(
+                                    tr("settings.providers.already_added"),
+                                    c.success,
+                                    c.bg_elevated,
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(meta_chip(
+                                format_tokens_short(ctx_win),
+                                c.text_muted,
+                                c.bg_elevated,
+                            ))
+                            .when(reasoning, |d| d.child(meta_chip("Reasoning", c.accent, c.bg_elevated)))
+                            .when(vision, |d| d.child(meta_chip("Vision", c.success, c.bg_elevated))),
                     ),
             );
         }
-        if remote_models.len() > 80 {
-            remote_section = remote_section.child(
-                div().text_size(px(10.5)).text_color(c.text_muted).child(format!("... and {} more (all fetched models remain selectable via Import Selected)", remote_models.len() - 80)),
-            );
+
+        if filtered_remote.len() > remote_limit {
+            let remaining = filtered_remote.len() - remote_limit;
+            remote_rows_col = remote_rows_col.child(small_text_button(
+                "remote-show-more-btn",
+                &tr_fmt("settings.providers.show_more", &[("remaining", &remaining.to_string())]),
+                c,
+                false,
+                cx,
+                |_this, _cx| {
+                    REMOTE_VISIBLE_LIMIT.with(|l| l.set(l.get() + 250));
+                },
+            ));
         }
+
+        let remote_scroll_scope = if form_id.is_empty() { "draft" } else { form_id.as_str() };
+        remote_section = remote_section.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .max_h(px(280.))
+                .overflow_y_scrollbar_id(scroll_id("provider-remote-models-scroll", remote_scroll_scope))
+                .child(remote_rows_col),
+        );
     }
 
-    // Saved models list + manual add
-    let saved_models: Vec<Value> = PROVIDERS_CACHE.with(|m| {
-        m.borrow().iter().find(|p| p.get("id").and_then(Value::as_str) == Some(form_id.as_str()))
-            .and_then(|p| p.get("models").and_then(Value::as_array).cloned()).unwrap_or_default()
-    });
-    let mut saved_col = div().w_full().min_w_0().flex().flex_col().gap_2().child(section_title(
-        format!("Configured models for this provider ({})", saved_models.len()),
+    // ------------------------------------------------------------------
+    // 4. Configured models management (search, scrollable list, Set Default, Add/Edit)
+    // ------------------------------------------------------------------
+    let toggle_details_btn = small_text_button(
+        "provider-model-editor-toggle",
+        tr("settings.providers.model_details_toggle"),
         c,
-    ));
-    if saved_models.is_empty() {
-        saved_col = saved_col.child(div().text_size(px(11.)).text_color(c.text_muted).child("No models saved yet for this provider."));
-    }
-    for (idx, m) in saved_models.iter().enumerate() {
-        let mid = m.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-        let ctx_win = m.get("contextWindow").and_then(Value::as_u64).unwrap_or(128_000);
-        let max_tok = m.get("maxTokens").and_then(Value::as_u64).unwrap_or(8_192);
-        let reasoning = m.get("reasoning").and_then(Value::as_bool).unwrap_or(false);
-        let pid_rm = form_id.clone();
-        let mid_rm = mid.clone();
-        let remove_btn = small_text_button(
-            &format!("provider-model-remove-{}", idx),
-            "Remove",
-            c,
-            false,
-            cx,
-            move |_this, _cx| {
-                push_rpc(
-                    "models.delete",
-                    json!({ "providerId": pid_rm, "modelId": mid_rm }),
-                    format!("models.delete:{}", mid_rm),
-                );
-            },
-        );
-        saved_col = saved_col.child(
+        model_editor.open,
+        cx,
+        |_this, _cx| {
+            let is_open = MODEL_EDITOR.with(|m| m.borrow().open);
+            if is_open {
+                MODEL_EDITOR.with(|m| *m.borrow_mut() = ModelEditorState::default());
+            } else {
+                open_model_editor_for_new();
+            }
+        },
+    );
+
+    let mut saved_col = div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .pt_2()
+        .border_t_1()
+        .border_color(c.border_subtle)
+        .child(
             div()
-                .id(SharedString::from(format!("saved-model-row-{}", idx)))
-                .debug_selector(move || format!("saved-model-row-{}", idx))
                 .w_full()
-                .px_2p5()
-                .py_2()
-                .rounded(px(4.))
-                .bg(c.bg_base)
+                .min_w_0()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(div().text_size(px(11.5)).text_color(c.text_primary).child(mid))
-                        .child(div().text_size(px(10.)).text_color(c.text_muted).child(format!(
-                            "contextWindow {} | maxTokens {} | reasoning {}",
-                            ctx_win, max_tok, if reasoning { "true" } else { "false" }
-                        ))),
-                )
-                .child(remove_btn),
+                .child(section_title(
+                    tr_fmt(
+                        "settings.providers.configured_title",
+                        &[("count", &saved_models.len().to_string())],
+                    ),
+                    c,
+                ))
+                .child(toggle_details_btn),
+        );
+
+    if saved_models.is_empty() {
+        saved_col = saved_col.child(
+            div()
+                .text_size(px(11.))
+                .text_color(c.text_muted)
+                .child(tr("settings.providers.configured_empty")),
+        );
+    } else {
+        let cfg_query = read_input_value("prov.configuredSearch")
+            .unwrap_or_default()
+            .trim()
+            .to_lowercase();
+        let filtered_saved: Vec<&Value> = saved_models
+            .iter()
+            .filter(|m| {
+                if cfg_query.is_empty() {
+                    return true;
+                }
+                let id = m.get("id").and_then(Value::as_str).unwrap_or("").to_lowercase();
+                let name = m.get("name").and_then(Value::as_str).unwrap_or("").to_lowercase();
+                id.contains(&cfg_query) || name.contains(&cfg_query)
+            })
+            .collect();
+
+        saved_col = saved_col.child(
+            div()
+                .id("provider-configured-search-input")
+                .debug_selector(|| "provider-configured-search-input".to_string())
+                .w_full()
+                .min_w_0()
+                .child(SettingsInputHost {
+                    input_key: "prov.configuredSearch".to_string(),
+                    placeholder: tr("settings.providers.configured_search_placeholder").to_string(),
+                    initial: String::new(),
+                    sync_settings_value: false,
+                    masked: false,
+                }),
+        );
+
+        if !cfg_query.is_empty() {
+            saved_col = saved_col.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(c.text_muted)
+                    .child(tr_fmt(
+                        "settings.providers.configured_showing",
+                        &[
+                            ("shown", &filtered_saved.len().to_string()),
+                            ("total", &saved_models.len().to_string()),
+                        ],
+                    )),
+            );
+        }
+
+        let mut saved_rows_col = div().w_full().min_w_0().flex().flex_col().gap_1p5().pr_1();
+        for (idx, m) in filtered_saved.iter().enumerate().take(configured_limit) {
+            let mid = m.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            let mname = m.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            let ctx_win = m.get("contextWindow").and_then(Value::as_u64).unwrap_or(128_000);
+            let max_tok = m.get("maxTokens").and_then(Value::as_u64).unwrap_or(8_192);
+            let reasoning = m.get("reasoning").and_then(Value::as_bool).unwrap_or(false);
+            let vision = m
+                .get("input")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().any(|v| v.as_str() == Some("image")))
+                .unwrap_or(false);
+            let m_api = m.get("api").and_then(Value::as_str).unwrap_or("").to_string();
+            let has_custom_api = !m_api.is_empty() && m_api != form_api;
+            let is_default_model = form_id == default_provider && mid == default_model;
+
+            let pid_def = form_id.clone();
+            let mid_def = mid.clone();
+            let set_default_btn = small_text_button(
+                &format!("provider-model-default-{}", idx),
+                tr("settings.providers.set_default"),
+                c,
+                false,
+                cx,
+                move |_this, _cx| {
+                    set_setting_value("defaultProvider", json!(pid_def));
+                    set_setting_value("defaultModel", json!(mid_def));
+                },
+            );
+
+            let model_clone = (*m).clone();
+            let prov_api_clone = form_api.clone();
+            let edit_btn = small_text_button(
+                &format!("provider-model-edit-{}", idx),
+                tr("settings.providers.edit_model"),
+                c,
+                false,
+                cx,
+                move |_this, _cx| {
+                    open_model_editor_for_existing(&model_clone, &prov_api_clone);
+                },
+            );
+
+            let pid_rm = form_id.clone();
+            let mid_rm = mid.clone();
+            let remove_btn = small_text_button(
+                &format!("provider-model-remove-{}", idx),
+                tr("settings.providers.remove_model"),
+                c,
+                false,
+                cx,
+                move |_this, _cx| {
+                    set_provider_busy(Some("Removing model..."));
+                    push_rpc(
+                        "models.delete",
+                        json!({ "providerId": pid_rm, "modelId": mid_rm }),
+                        format!("models.delete:{}", mid_rm),
+                    );
+                },
+            );
+
+            saved_rows_col = saved_rows_col.child(
+                div()
+                    .id(SharedString::from(format!("saved-model-row-{}", idx)))
+                    .debug_selector(move || format!("saved-model-row-{}", idx))
+                    .w_full()
+                    .min_w_0()
+                    .px_2p5()
+                    .py_2()
+                    .rounded(px(4.))
+                    .bg(c.bg_base)
+                    .border_1()
+                    .border_color(if is_default_model { c.accent } else { c.border_subtle })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c.text_primary)
+                                            .child(mid.clone()),
+                                    )
+                                    .when(!mname.is_empty() && mname != mid, |d| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .text_color(c.text_muted)
+                                                .child(format!("({})", mname)),
+                                        )
+                                    })
+                                    .when(is_default_model, |d| {
+                                        d.child(meta_chip(tr("common.default"), c.accent, c.accent_soft))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(meta_chip(
+                                        format!("{} ctx", format_tokens_short(ctx_win)),
+                                        c.text_muted,
+                                        c.bg_elevated,
+                                    ))
+                                    .child(meta_chip(
+                                        format!("{} out", format_tokens_short(max_tok)),
+                                        c.text_muted,
+                                        c.bg_elevated,
+                                    ))
+                                    .when(reasoning, |d| {
+                                        d.child(meta_chip("Reasoning", c.accent, c.bg_elevated))
+                                    })
+                                    .when(vision, |d| {
+                                        d.child(meta_chip("Vision", c.success, c.bg_elevated))
+                                    })
+                                    .when(has_custom_api, |d| {
+                                        d.child(meta_chip(m_api, c.warning, c.bg_elevated))
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .when(!is_default_model, |d| d.child(set_default_btn))
+                            .child(edit_btn)
+                            .child(remove_btn),
+                    ),
+            );
+        }
+
+        if filtered_saved.len() > configured_limit {
+            let remaining = filtered_saved.len() - configured_limit;
+            saved_rows_col = saved_rows_col.child(small_text_button(
+                "configured-show-more-btn",
+                &tr_fmt("settings.providers.show_more", &[("remaining", &remaining.to_string())]),
+                c,
+                false,
+                cx,
+                |_this, _cx| {
+                    CONFIGURED_VISIBLE_LIMIT.with(|l| l.set(l.get() + 250));
+                },
+            ));
+        }
+
+        let cfg_scroll_scope = if form_id.is_empty() { "draft" } else { form_id.as_str() };
+        saved_col = saved_col.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .max_h(px(300.))
+                .overflow_y_scrollbar_id(scroll_id("provider-configured-models-scroll", cfg_scroll_scope))
+                .child(saved_rows_col),
         );
     }
 
-    let manual_add_btn = small_text_button("provider-manual-add-model-btn", "Add Model", c, true, cx, |_this, _cx| {
-        let val = read_input_value("prov.newModelId").unwrap_or_default();
-        add_manual_model_id(val);
-    });
+    // Expandable Model Details Editor (Add or Edit existing model)
+    if model_editor.open {
+        let ed_title = match &model_editor.editing_id {
+            Some(eid) => tr_fmt("settings.providers.model_editor_edit", &[("id", eid)]),
+            None => tr("settings.providers.model_editor_add").to_string(),
+        };
+        let reasoning_on = model_editor.reasoning;
+        let vision_on = model_editor.vision;
+
+        let reasoning_btn = small_text_button(
+            "provider-model-edit-reasoning",
+            &format!(
+                "{}: {}",
+                tr("settings.providers.model_reasoning_label"),
+                if reasoning_on { "ON" } else { "OFF" }
+            ),
+            c,
+            reasoning_on,
+            cx,
+            |_this, _cx| {
+                MODEL_EDITOR.with(|m| {
+                    let mut b = m.borrow_mut();
+                    b.reasoning = !b.reasoning;
+                });
+            },
+        );
+        let vision_btn = small_text_button(
+            "provider-model-edit-vision",
+            &format!(
+                "{}: {}",
+                tr("settings.providers.model_vision_label"),
+                if vision_on { "ON" } else { "OFF" }
+            ),
+            c,
+            vision_on,
+            cx,
+            |_this, _cx| {
+                MODEL_EDITOR.with(|m| {
+                    let mut b = m.borrow_mut();
+                    b.vision = !b.vision;
+                });
+            },
+        );
+        let save_model_btn = small_text_button(
+            "provider-model-edit-save",
+            tr("settings.providers.save_model"),
+            c,
+            true,
+            cx,
+            |_this, _cx| {
+                save_model_from_editor();
+            },
+        );
+        let cancel_model_btn = small_text_button(
+            "provider-model-edit-cancel",
+            tr("common.cancel"),
+            c,
+            false,
+            cx,
+            |_this, _cx| {
+                MODEL_EDITOR.with(|m| *m.borrow_mut() = ModelEditorState::default());
+            },
+        );
+
+        let model_row_input = |input_key: &str, label: &str, placeholder: &str, initial: String| {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(110.))
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .text_color(c.text_secondary)
+                        .child(label.to_string()),
+                )
+                .child(div().flex_1().min_w_0().child(SettingsInputHost {
+                    input_key: input_key.to_string(),
+                    placeholder: placeholder.to_string(),
+                    initial,
+                    sync_settings_value: false,
+                    masked: false,
+                }))
+        };
+
+        saved_col = saved_col.child(
+            div()
+                .id("provider-model-editor-card")
+                .debug_selector(|| "provider-model-editor-card".to_string())
+                .w_full()
+                .min_w_0()
+                .p_3()
+                .rounded(px(5.))
+                .bg(c.bg_base)
+                .border_1()
+                .border_color(c.accent)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.text_primary)
+                        .child(ed_title),
+                )
+                .child(model_row_input(
+                    "prov.modelEdit.id",
+                    tr("settings.providers.model_id_label"),
+                    "e.g. gpt-5",
+                    model_editor.id.clone(),
+                ))
+                .child(model_row_input(
+                    "prov.modelEdit.name",
+                    tr("settings.providers.model_name_label"),
+                    "Display name",
+                    model_editor.name.clone(),
+                ))
+                .child(model_row_input(
+                    "prov.modelEdit.ctx",
+                    tr("settings.providers.model_ctx_label"),
+                    "128000",
+                    model_editor.context_window.clone(),
+                ))
+                .child(model_row_input(
+                    "prov.modelEdit.maxTokens",
+                    tr("settings.providers.model_max_tokens_label"),
+                    "8192",
+                    model_editor.max_tokens.clone(),
+                ))
+                .child(model_row_input(
+                    "prov.modelEdit.api",
+                    tr("settings.providers.model_api_label"),
+                    tr("settings.providers.model_api_placeholder"),
+                    model_editor.api.clone(),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(reasoning_btn)
+                        .child(vision_btn),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(save_model_btn)
+                        .child(cancel_model_btn),
+                ),
+        );
+    }
+
+    // Quick manual model ID add bar (always available for fast 1-line addition)
+    let manual_add_btn = small_text_button(
+        "provider-manual-add-model-btn",
+        tr("settings.providers.add_model"),
+        c,
+        true,
+        cx,
+        |_this, _cx| {
+            let val = read_input_value("prov.newModelId").unwrap_or_default();
+            add_manual_model_id(val);
+        },
+    );
 
     saved_col = saved_col.child(
         div()
             .w_full()
+            .min_w_0()
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(SettingsInputHost {
-                        input_key: "prov.newModelId".to_string(),
-                        placeholder: "Model id (e.g. claude-sonnet-4-5)".to_string(),
-                        initial: String::new(),
-                        sync_settings_value: false,
-                    }),
-            )
+            .child(div().flex_1().min_w_0().child(SettingsInputHost {
+                input_key: "prov.newModelId".to_string(),
+                placeholder: "Model id (e.g. claude-sonnet-4-5)".to_string(),
+                initial: String::new(),
+                sync_settings_value: false,
+                masked: false,
+            }))
             .child(manual_add_btn),
     );
 
-    card_container(c)
+    let source_subtitle = if models_path.is_empty() {
+        "Providers and models are stored in models.json (credentials resolved via auth.json, environment variables, and models.json).".to_string()
+    } else {
+        tr_fmt("settings.providers.source_hint", &[("path", &models_path)])
+    };
+
+    let mut card = card_container(c)
         .child(
             div()
                 .w_full()
+                .min_w_0()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(section_title("Provider & models configuration (desktop models.json)", c))
+                .child(section_title(tr("settings.providers.section_title"), c))
                 .child(add_btn),
         )
         .child(
@@ -2922,9 +4850,29 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
                 .w_full()
                 .text_size(px(10.5))
                 .text_color(c.text_muted)
-                .child("Isolated from host ~/.prime/agent config. Providers and models are saved to the desktop daemon agent-home."),
-        )
-        .child(list_col)
+                .child(source_subtitle),
+        );
+
+    if !config_error.is_empty() {
+        card = card.child(
+            div()
+                .id("provider-config-error-banner")
+                .debug_selector(|| "provider-config-error-banner".to_string())
+                .w_full()
+                .min_w_0()
+                .px_3()
+                .py_2()
+                .rounded(px(5.))
+                .border_1()
+                .border_color(c.error)
+                .bg(c.bg_elevated)
+                .text_size(px(11.))
+                .text_color(c.error)
+                .child(tr_fmt("settings.providers.config_error", &[("error", &config_error)])),
+        );
+    }
+
+    card.child(list_col)
         .child(
             div()
                 .w_full()
@@ -3600,4 +5548,387 @@ mod settings_center_e2e_tests {
         set_font_size_pref(f32::NAN);
         assert_eq!(effective_font_size(), 12.0);
     }
+    struct ProviderManagerHarness {
+        app: gpui_kit::Entity<PrimeAgentApp>,
+    }
+
+    impl gpui_kit::Render for ProviderManagerHarness {
+        fn render(&mut self, _window: &mut gpui_kit::Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.app.update(cx, |app, app_cx| {
+                let rc = RealColors::from_palette(app.theme());
+                div()
+                    .w_full()
+                    .h_full()
+                    .bg(rc.bg_base)
+                    .p_3()
+                    .child(render_provider_manager(&rc, app_cx))
+                    .into_any_element()
+            })
+        }
+    }
+
+    fn mount_provider_manager_window(
+        cx: &mut TestAppContext,
+    ) -> (gpui_kit::Entity<PrimeAgentApp>, &mut gpui_kit::VisualTestContext) {
+        let mut handle = None;
+        let (_h, vcx) = cx.add_window_view(|w, cx| {
+            let app = cx.new(|cx| PrimeAgentApp::new(w, cx));
+            handle = Some(app.clone());
+            ProviderManagerHarness { app }
+        });
+        vcx.simulate_resize(gpui_kit::size(px(1080.), px(2200.)));
+        (handle.unwrap(), vcx)
+    }
+
+    #[gpui_kit::test]
+    fn e2e_provider_auth_diagnostics_and_auth_json_controls(cx: &mut TestAppContext) {
+        setup(cx);
+        on_settings_rpc_response("settings.get", true, &sample_settings_json(), None);
+        on_settings_rpc_response("desktop.prefs.get", true, &json!({ "prefs": {} }), None);
+        on_settings_rpc_response(
+            "providers.list",
+            true,
+            &json!({
+                "modelsPath": "C:/mock/models.json",
+                "agentDir": "C:/mock",
+                "defaultProvider": "kanglives",
+                "defaultModel": "model-1",
+                "providers": [
+                    {
+                        "id": "kanglives",
+                        "name": "Kanglives",
+                        "baseUrl": "https://gpt.kanglives.top/v1",
+                        "apiKey": "KANGLIVES_API_KEY",
+                        "api": "openai-completions",
+                        "authStatus": "configured",
+                        "authSource": "auth.json (api_key)",
+                        "hasAuthJsonCredential": true,
+                        "authJsonShadowsModelsKey": false,
+                        "models": [
+                            { "id": "model-1", "name": "Model 1", "contextWindow": 128000, "maxTokens": 8192, "reasoning": false, "input": ["text"] }
+                        ]
+                    },
+                    {
+                        "id": "shadow-p",
+                        "name": "Shadowed",
+                        "baseUrl": "https://shadow.example.com/v1",
+                        "apiKey": "sk-models-literal",
+                        "api": "openai-completions",
+                        "authStatus": "configured",
+                        "authSource": "auth.json (api_key)",
+                        "hasAuthJsonCredential": true,
+                        "authJsonShadowsModelsKey": true,
+                        "authWarning": "auth.json credential takes precedence over models.json apiKey.",
+                        "models": []
+                    }
+                ]
+            }),
+            None,
+        );
+        let _ = drain_settings_rpc_requests();
+
+        let (app_entity, cx) = mount_provider_manager_window(cx);
+        crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_entity.downgrade()));
+        redraw(cx);
+
+        // Auth status pills & auth.json banner rendered
+        assert!(cx.debug_bounds("provider-card-auth-0").is_some(), "provider card auth pill rendered");
+        assert!(cx.debug_bounds("provider-editor-auth-pill").is_some(), "editor auth pill rendered");
+        assert!(cx.debug_bounds("provider-auth-helper").is_some(), "auth helper hint rendered");
+        assert!(cx.debug_bounds("provider-auth-json-banner").is_some(), "auth.json active banner rendered");
+        assert!(cx.debug_bounds("provider-auth-update-btn").is_some(), "Update in auth.json button rendered");
+        assert!(cx.debug_bounds("provider-auth-clear-btn").is_some(), "Clear auth.json button rendered");
+
+        // ENV_VAR_NAME API key ("KANGLIVES_API_KEY") is revealed by default; toggle masks it
+        assert!(PROVIDER_API_KEY_REVEALED.with(|r| r.get()), "env var placeholder visible by default");
+        assert!(click_sel("provider-api-key-toggle-mask".to_string(), cx));
+        redraw(cx);
+        assert!(!PROVIDER_API_KEY_REVEALED.with(|r| r.get()), "toggle button masks API key");
+
+        // Update in auth.json opens inline editor and queues providers.setAuth
+        assert!(click_sel("provider-auth-update-btn".to_string(), cx));
+        redraw(cx);
+        assert!(cx.debug_bounds("provider-auth-editor-row").is_some(), "auth.json inline editor rendered");
+        set_live_and_sync_input("prov.authJsonKey", "sk-fresh-auth-key");
+        redraw(cx);
+        assert!(click_sel("provider-auth-save-btn".to_string(), cx));
+        redraw(cx);
+        let reqs = drain_settings_rpc_requests();
+        let set_auth = reqs.iter().find(|r| r.method == "providers.setAuth");
+        assert!(set_auth.is_some(), "Save to auth.json queues providers.setAuth");
+        assert_eq!(set_auth.unwrap().params["providerId"], json!("kanglives"));
+        assert_eq!(set_auth.unwrap().params["apiKey"], json!("sk-fresh-auth-key"));
+
+        // Clear auth.json queues providers.clearAuth and response removes banner
+        assert!(click_sel("provider-auth-clear-btn".to_string(), cx));
+        redraw(cx);
+        let reqs = drain_settings_rpc_requests();
+        assert!(reqs.iter().any(|r| r.method == "providers.clearAuth"), "Clear auth.json queues providers.clearAuth");
+        on_settings_rpc_response(
+            "providers.clearAuth:kanglives",
+            true,
+            &json!({
+                "saved": true,
+                "provider": {
+                    "id": "kanglives",
+                    "name": "Kanglives",
+                    "baseUrl": "https://gpt.kanglives.top/v1",
+                    "apiKey": "KANGLIVES_API_KEY",
+                    "api": "openai-completions",
+                    "authStatus": "unresolved_env",
+                    "authSource": "env: KANGLIVES_API_KEY",
+                    "hasAuthJsonCredential": false,
+                    "authJsonShadowsModelsKey": false,
+                    "authWarning": "Environment variable \"KANGLIVES_API_KEY\" is not set.",
+                    "models": []
+                }
+            }),
+            None,
+        );
+        redraw(cx);
+        assert!(cx.debug_bounds("provider-auth-json-banner").is_none(), "auth.json banner hidden after clear");
+        assert!(cx.debug_bounds("provider-auth-warning").is_some(), "unset env warning rendered after clear");
+
+        // Switching to shadowed provider masks literal key by default & shows shadow banner
+        assert!(click_sel("provider-card-1".to_string(), cx));
+        redraw(cx);
+        assert!(!PROVIDER_API_KEY_REVEALED.with(|r| r.get()), "literal sk- key masked by default");
+        assert!(cx.debug_bounds("provider-auth-json-banner").is_some(), "shadow warning banner rendered");
+    }
+
+    #[gpui_kit::test]
+    fn e2e_provider_api_types_advanced_headers_and_test_connection(cx: &mut TestAppContext) {
+        setup(cx);
+        on_settings_rpc_response("settings.get", true, &sample_settings_json(), None);
+        on_settings_rpc_response("desktop.prefs.get", true, &json!({ "prefs": {} }), None);
+        on_settings_rpc_response(
+            "providers.list",
+            true,
+            &json!({
+                "providers": [
+                    {
+                        "id": "codex-custom",
+                        "name": "Codex Custom",
+                        "baseUrl": "https://codex.example.com/v1",
+                        "apiKey": "sk-codex",
+                        "api": "openai-codex-responses",
+                        "authStatus": "configured",
+                        "authSource": "literal",
+                        "hasAuthJsonCredential": false,
+                        "authJsonShadowsModelsKey": false,
+                        "models": []
+                    }
+                ],
+                "defaultProvider": "codex-custom",
+                "defaultModel": ""
+            }),
+            None,
+        );
+        let _ = drain_settings_rpc_requests();
+
+        let (app_entity, cx) = mount_provider_manager_window(cx);
+        crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_entity.downgrade()));
+        redraw(cx);
+
+        // All 4 primary API pills + preserved custom API type pill rendered
+        assert!(cx.debug_bounds("provider-api-openai-completions").is_some());
+        assert!(cx.debug_bounds("provider-api-openai-responses").is_some());
+        assert!(cx.debug_bounds("provider-api-anthropic-messages").is_some());
+        assert!(cx.debug_bounds("provider-api-google-generative-ai").is_some());
+        assert!(
+            cx.debug_bounds("provider-api-openai-codex-responses").is_some(),
+            "custom non-primary API type preserved as pill"
+        );
+        assert_eq!(provider_form_field("api"), "openai-codex-responses");
+
+        // Switch to google-generative-ai
+        assert!(click_sel("provider-api-google-generative-ai".to_string(), cx));
+        redraw(cx);
+        assert_eq!(provider_form_field("api"), "google-generative-ai");
+
+        // Expand Advanced section, set authHeader=false and custom headers JSON
+        assert!(cx.debug_bounds("provider-advanced-panel").is_none());
+        assert!(click_sel("provider-advanced-toggle".to_string(), cx));
+        redraw(cx);
+        assert!(cx.debug_bounds("provider-advanced-panel").is_some());
+        assert!(click_sel("provider-auth-header-false".to_string(), cx));
+        set_live_and_sync_input("prov.headersJson", r#"{"X-Tenant":"acme"}"#);
+        redraw(cx);
+
+        // Click Test Connection -> queues providers.testConnection with api, headers, authHeader
+        assert!(click_sel("provider-test-connection-btn".to_string(), cx));
+        redraw(cx);
+        let reqs = drain_settings_rpc_requests();
+        let probe = reqs.iter().find(|r| r.method == "providers.testConnection");
+        assert!(probe.is_some(), "Test Connection queues providers.testConnection");
+        let p = &probe.unwrap().params;
+        assert_eq!(p["api"], json!("google-generative-ai"));
+        assert_eq!(p["authHeader"], json!(false));
+        assert_eq!(p["headers"]["X-Tenant"], json!("acme"));
+
+        // Response renders test connection result banner
+        on_settings_rpc_response(
+            "providers.testConnection",
+            true,
+            &json!({
+                "ok": true,
+                "status": 200,
+                "latencyMs": 88,
+                "url": "https://codex.example.com/v1/models",
+                "authSource": "literal",
+                "modelCount": 14
+            }),
+            None,
+        );
+        redraw(cx);
+        assert!(cx.debug_bounds("provider-test-result-banner").is_some(), "test connection banner rendered");
+    }
+
+    #[gpui_kit::test]
+    fn e2e_provider_remote_search_batch_select_and_100plus_configured_models_crud(cx: &mut TestAppContext) {
+        setup(cx);
+        on_settings_rpc_response("settings.get", true, &sample_settings_json(), None);
+        on_settings_rpc_response("desktop.prefs.get", true, &json!({ "prefs": {} }), None);
+
+        let models_105: Vec<Value> = (1..=105)
+            .map(|i| {
+                let id = format!("model-{:03}", i);
+                if i == 42 {
+                    json!({
+                        "id": id,
+                        "name": "Special Vision 42",
+                        "contextWindow": 200000,
+                        "maxTokens": 16384,
+                        "reasoning": true,
+                        "input": ["text", "image"],
+                        "cost": { "input": 3.0, "output": 15.0, "cacheRead": 0.3, "cacheWrite": 0.0 }
+                    })
+                } else {
+                    json!({
+                        "id": id,
+                        "name": format!("Model {}", i),
+                        "contextWindow": 128000,
+                        "maxTokens": 8192,
+                        "reasoning": false,
+                        "input": ["text"]
+                    })
+                }
+            })
+            .collect();
+
+        on_settings_rpc_response(
+            "providers.list",
+            true,
+            &json!({
+                "providers": [{
+                    "id": "big-prov",
+                    "name": "Big Provider",
+                    "baseUrl": "https://big.example.com/v1",
+                    "apiKey": "BIG_KEY",
+                    "api": "openai-completions",
+                    "authStatus": "configured",
+                    "authSource": "auth.json (api_key)",
+                    "hasAuthJsonCredential": true,
+                    "authJsonShadowsModelsKey": false,
+                    "models": models_105
+                }],
+                "defaultProvider": "big-prov",
+                "defaultModel": "model-001"
+            }),
+            None,
+        );
+        let _ = drain_settings_rpc_requests();
+
+        let (app_entity, cx) = mount_provider_manager_window(cx);
+        crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_entity.downgrade()));
+        redraw(cx);
+
+        // Configured search filter narrows 105 models down to model-042
+        assert!(cx.debug_bounds("provider-configured-search-input").is_some());
+        set_live_and_sync_input("prov.configuredSearch", "042");
+        redraw(cx);
+        assert!(cx.debug_bounds("saved-model-row-0").is_some());
+        assert!(cx.debug_bounds("saved-model-row-1").is_none(), "filter hides non-matching 104 models");
+
+        // Set Default on model-042 queues settings.set for defaultProvider & defaultModel
+        assert!(click_sel("provider-model-default-0".to_string(), cx));
+        redraw(cx);
+        let reqs = drain_settings_rpc_requests();
+        assert!(reqs.iter().any(|r| r.method == "settings.set" && r.params["key"] == json!("defaultProvider") && r.params["value"] == json!("big-prov")));
+        assert!(reqs.iter().any(|r| r.method == "settings.set" && r.params["key"] == json!("defaultModel") && r.params["value"] == json!("model-042")));
+
+        // Edit model-042 preserves cost and updates reasoning/vision
+        assert!(click_sel("provider-model-edit-0".to_string(), cx));
+        redraw(cx);
+        assert!(cx.debug_bounds("provider-model-editor-card").is_some(), "model details editor opened");
+        assert!(click_sel("provider-model-edit-reasoning".to_string(), cx));
+        redraw(cx);
+        assert!(click_sel("provider-model-edit-save".to_string(), cx));
+        redraw(cx);
+        let reqs = drain_settings_rpc_requests();
+        let upsert = reqs.iter().find(|r| r.method == "models.upsert");
+        assert!(upsert.is_some(), "Save Model queues models.upsert");
+        let saved_m = &upsert.unwrap().params["model"];
+        assert_eq!(saved_m["id"], json!("model-042"));
+        assert_eq!(saved_m["reasoning"], json!(false), "toggled reasoning off");
+        assert_eq!(saved_m["input"], json!(["text", "image"]), "preserved vision input");
+        assert_eq!(saved_m["cost"]["input"], json!(3.0), "preserved unknown cost field");
+
+        // Remove model queues models.delete
+        assert!(click_sel("provider-model-remove-0".to_string(), cx));
+        redraw(cx);
+        let reqs = drain_settings_rpc_requests();
+        assert!(reqs.iter().any(|r| r.method == "models.delete" && r.params["modelId"] == json!("model-042")));
+
+        // Remote models discovery: 1 existing (model-001) + 2 new (brand-new-1, brand-new-2)
+        on_settings_rpc_response(
+            "providers.fetchRemoteModels",
+            true,
+            &json!({
+                "ok": true,
+                "status": 200,
+                "authSource": "auth.json (api_key)",
+                "models": [
+                    { "id": "model-001", "name": "Model 1", "contextWindow": 128000, "maxTokens": 8192, "reasoning": false, "input": ["text"] },
+                    { "id": "brand-new-1", "name": "Brand New 1", "contextWindow": 200000, "maxTokens": 16384, "reasoning": true, "input": ["text", "image"] },
+                    { "id": "brand-new-2", "name": "Brand New 2", "contextWindow": 64000, "maxTokens": 4096, "reasoning": false, "input": ["text"] }
+                ]
+            }),
+            None,
+        );
+        redraw(cx);
+
+        // Default selection selects ONLY new models (2), excluding already-added model-001
+        assert_eq!(REMOTE_SELECTED.with(|s| s.borrow().len()), 2);
+        assert!(!REMOTE_SELECTED.with(|s| s.borrow().contains("model-001")));
+        assert!(cx.debug_bounds("provider-remote-search-input").is_some());
+
+        // Clear empties selection; clicking Import Selected (0) does NOT queue RPC
+        assert!(click_sel("remote-select-none-btn".to_string(), cx));
+        redraw(cx);
+        assert_eq!(REMOTE_SELECTED.with(|s| s.borrow().len()), 0);
+        let _ = drain_settings_rpc_requests();
+        let _ = click_sel("provider-import-selected-btn".to_string(), cx);
+        redraw(cx);
+        assert!(drain_settings_rpc_requests().is_empty(), "disabled Import Selected (0) sends no RPC");
+
+        // Filter remote list to "brand-new-2" and click Select All -> selects only matching 1
+        set_live_and_sync_input("prov.remoteSearch", "brand-new-2");
+        redraw(cx);
+        assert!(cx.debug_bounds("remote-model-item-0").is_some());
+        assert!(cx.debug_bounds("remote-model-item-1").is_none());
+        assert!(click_sel("remote-select-all-btn".to_string(), cx));
+        redraw(cx);
+        assert_eq!(REMOTE_SELECTED.with(|s| s.borrow().len()), 1);
+        assert!(REMOTE_SELECTED.with(|s| s.borrow().contains("brand-new-2")));
+
+        // Clear remote filter and click Select New -> selects the 2 new models again
+        set_live_and_sync_input("prov.remoteSearch", "");
+        redraw(cx);
+        assert!(click_sel("remote-select-new-btn".to_string(), cx));
+        redraw(cx);
+        assert_eq!(REMOTE_SELECTED.with(|s| s.borrow().len()), 2);
+        assert!(!REMOTE_SELECTED.with(|s| s.borrow().contains("model-001")));
+    }
 }
+

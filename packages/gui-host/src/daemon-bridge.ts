@@ -6,6 +6,7 @@ import { inflateSync } from "node:zlib";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { ensureInteractiveDaemonRunning } from "../../coding-agent/src/cli/daemon-launch.js";
+import { getAgentDir } from "../../coding-agent/src/config.js";
 import { findExactModelReferenceMatch } from "../../coding-agent/src/core/model-resolver.js";
 import { SessionManager } from "../../coding-agent/src/core/session-manager.js";
 import {
@@ -67,13 +68,18 @@ import {
 } from "./protocol.js";
 import { HubRpcManager } from "./session-daemon-hub.js";
 import {
+	clearProviderAuth,
 	deleteModel,
 	deleteProvider,
 	fetchRemoteModels,
 	listProviders,
 	readDesktopSettingsFromDisk,
 	readJsonRecord,
+	readJsonRecordStrict,
+	type SettingsStoreHooks,
 	setByDotPathSafe,
+	setProviderAuth,
+	testProviderConnection,
 	upsertModels,
 	upsertProvider,
 	withSettingsWriteLock,
@@ -738,7 +744,13 @@ export class DaemonBridge {
 			case "providers.delete":
 				return deleteProvider(params, this.settingsStoreHooks());
 			case "providers.fetchRemoteModels":
-				return fetchRemoteModels(params);
+				return fetchRemoteModels(params, undefined, { agentDir: this.resolveActiveAgentDir() });
+			case "providers.testConnection":
+				return testProviderConnection(params, undefined, { agentDir: this.resolveActiveAgentDir() });
+			case "providers.setAuth":
+				return setProviderAuth(params, this.settingsStoreHooks());
+			case "providers.clearAuth":
+				return clearProviderAuth(params, this.settingsStoreHooks());
 			case "models.upsert":
 				return upsertModels(params, this.settingsStoreHooks());
 			case "models.delete":
@@ -3202,24 +3214,41 @@ export class DaemonBridge {
 		};
 	}
 
-	private settingsStoreHooks() {
+	private resolveActiveAgentDir(): string {
+		const desktopDir = desktopAgentDirForSocket(this.socketPath, process.env);
+		if (desktopDir) return desktopDir;
+		if (isDesktopDaemonMode(process.env)) return getAgentDir();
+		return resolveDesktopAgentDir();
+	}
+
+	private settingsStoreHooks(): SettingsStoreHooks {
 		return {
+			agentDir: this.resolveActiveAgentDir(),
 			refreshCatalog: async () => {
 				const client = await this.ensureClient();
-				const sid = this.primary?.activeSessionId;
-				if (!sid) return;
-				await client.request({ type: "get_model_catalog", activeSessionId: sid } as { type: string }, 15_000);
+				const sessionIds = new Set<string>();
+				if (this.primary?.activeSessionId) sessionIds.add(this.primary.activeSessionId);
+				for (const entry of this.sessions.values()) {
+					if (entry.activeSessionId) sessionIds.add(entry.activeSessionId);
+				}
+				if (sessionIds.size === 0) return;
+				await Promise.allSettled(
+					[...sessionIds].map((activeSessionId) =>
+						client.request({ type: "get_model_catalog", activeSessionId } as { type: string }, 15_000),
+					),
+				);
 			},
 		};
 	}
 
 	private async providersListDesktop(): Promise<Record<string, unknown>> {
-		const result = await listProviders();
-		return { ...result, settings: await readDesktopSettingsFromDisk() };
+		const agentDir = this.resolveActiveAgentDir();
+		const result = await listProviders({ agentDir });
+		return { ...result, settings: await readDesktopSettingsFromDisk({ agentDir }) };
 	}
 
 	private async settingsGetDesktop(params: Record<string, unknown>): Promise<Record<string, unknown>> {
-		const agentDir = resolveDesktopAgentDir();
+		const agentDir = this.resolveActiveAgentDir();
 		const scope = params.scope === "project" ? "project" : "global";
 		const cwdParam = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
 		const resolvedCwd = cwdParam ? resolvePath(cwdParam) : this.primaryCwd;
@@ -3268,14 +3297,14 @@ export class DaemonBridge {
 		const key = requireString(params.key, "key");
 		const value = params.value;
 		const scope = params.scope === "project" ? "project" : "global";
-		const agentDir = resolveDesktopAgentDir();
+		const agentDir = this.resolveActiveAgentDir();
 		const cwdParam = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
 		const resolvedCwd = cwdParam ? resolvePath(cwdParam) : this.primaryCwd;
 		const filePath =
 			scope === "project" ? joinPath(resolvedCwd, ".prime", "settings.json") : joinPath(agentDir, "settings.json");
 		const effectiveKey = key === "retryEnabled" ? "retry.enabled" : key;
 		await withSettingsWriteLock(async () => {
-			const current = await readJsonRecord(filePath);
+			const current = await readJsonRecordStrict(filePath, "settings.json");
 			setByDotPathSafe(current, effectiveKey, value);
 			await writeJsonAtomic(filePath, current);
 		});

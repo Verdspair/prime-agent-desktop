@@ -51,6 +51,15 @@ impl Render for PrimeAgentApp {
                         ctrl.send_rpc("sessions.list", serde_json::json!({ "refresh": true }));
                     }
                 }
+                SE::RefreshModels => {
+                    self.last_models_catalog_request = None;
+                    if let Some(ctrl) = self.bridge.as_ref() {
+                        if ctrl.current_state().is_connected() {
+                            self.last_models_catalog_request = Some(std::time::Instant::now());
+                            ctrl.send_rpc_tracked("models.list", serde_json::json!({}), Some("models.list".into()));
+                        }
+                    }
+                }
                 SE::Toast { message, level } => {
                     let now_ms = crate::ui_orchestrator::now_ms();
                     self.gui_toasts.push(crate::agent_gui::GuiToast {
