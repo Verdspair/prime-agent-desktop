@@ -303,6 +303,9 @@ const WORKER_RETRY_DELAYS_MS = [250, 1000, 5000] as const;
  */
 const MAX_DEFERRED_SESSION_PAYLOADS = 256;
 const MAX_DEFERRED_SESSION_BYTES = 8 * 1024 * 1024;
+// Local IPC sockets routinely carry 16-512 KiB tool results and inspect responses;
+// raise above Node's 16 KiB default to prevent false backpressure resync storms mid-turn.
+const DAEMON_SOCKET_HIGH_WATER_MARK = 1024 * 1024;
 const CLIENT_EPHEMERAL_DROP_WRITABLE_BYTES = 8 * 1024 * 1024;
 const CLIENT_HARD_MAX_WRITABLE_BYTES = 64 * 1024 * 1024;
 const DEFERRED_RECOVERY_RECHECK_MS = 5000;
@@ -950,7 +953,9 @@ export class DaemonSupervisor {
 			this.loadWorkerDescriptors();
 			const workersToAdopt = [...this.workers.values()];
 
-			this.server = createServer((socket) => this.handleConnection(socket));
+			this.server = createServer({ highWaterMark: DAEMON_SOCKET_HIGH_WATER_MARK }, (socket) =>
+				this.handleConnection(socket),
+			);
 			await this.listen();
 			this.assertSocketLeaseHeld();
 			this.socketIdentity = getDaemonSocketIdentity(this.socketPath);

@@ -303,6 +303,10 @@ const CLIENT_CATCHUP_RETRY_MS = 250;
  */
 const MAX_DEFERRED_SESSION_FRAMES = 256;
 const MAX_DEFERRED_SESSION_BYTES = 8 * 1024 * 1024;
+// Local IPC sockets (Unix domain / Windows named pipe) routinely carry 16-512 KiB tool
+// results and inspect snapshots; Node's default 16 KiB highWaterMark falsely trips
+// `client.backpressured` and forces full-session `session_resynced` catch-ups mid-turn.
+const DAEMON_SOCKET_HIGH_WATER_MARK = 1024 * 1024;
 const CLIENT_EPHEMERAL_DROP_WRITABLE_BYTES = 8 * 1024 * 1024;
 const CLIENT_HARD_MAX_WRITABLE_BYTES = 64 * 1024 * 1024;
 
@@ -615,7 +619,9 @@ export class AgentDaemon {
 		this.installCrashHandlers();
 		await prepareDaemonSocketPath(this.socketPath);
 
-		this.server = createServer((socket) => this.handleConnection(socket));
+		this.server = createServer({ highWaterMark: DAEMON_SOCKET_HIGH_WATER_MARK }, (socket) =>
+			this.handleConnection(socket),
+		);
 
 		try {
 			await new Promise<void>((resolveListen, rejectListen) => {

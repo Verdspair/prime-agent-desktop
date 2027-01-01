@@ -1715,23 +1715,69 @@ export class DaemonBridge {
 		if (isDuplicateSessionEvent(this.getSessionDedupState(sid), event)) return;
 		if (event.type === "session_replaced" || event.type === "session_resynced") {
 			this.flushCoalescedUpdatesForSession(sid);
-			entry.pythonBusy = false;
-			entry.activePythonToolCalls?.clear();
-			entry.activePythonCodePreview = undefined;
-			entry.activePythonStartedAt = undefined;
-			entry.lastKernelStatus = undefined;
-			const st = event.type === "session_replaced" ? event.state : event.snapshot.state;
-			if (event.type === "session_replaced") {
+			const prevPersistentSessionId = entry.sessionId;
+			const st = event.type === "session_replaced" ? event.state : event.snapshot?.state;
+			const isTrueReplacement =
+				event.type === "session_replaced" ||
+				Boolean(prevPersistentSessionId && st?.sessionId && prevPersistentSessionId !== st.sessionId);
+			const messageCount =
+				event.type === "session_replaced" ? (event.messages?.length ?? 0) : (event.snapshot?.messages?.length ?? 0);
+			if (isTrueReplacement) {
+				entry.agentBusy = Boolean(st?.isStreaming);
+				entry.pythonBusy = false;
+				entry.activeToolCalls?.clear();
+				entry.activePythonToolCalls?.clear();
+				entry.activePythonCodePreview = undefined;
+				entry.activePythonStartedAt = undefined;
+				entry.lastKernelStatus = undefined;
 				this.sessionDedup.delete(sid);
 				if (st?.activeSessionId && st.activeSessionId !== sid) {
 					this.sessionDedup.delete(st.activeSessionId);
+				}
+			} else {
+				// Same-session catch-up resync (e.g. socket backpressure or reconnect): keep
+				// live tool/kernel tracking intact while still streaming; only clear when idle.
+				if (typeof st?.isStreaming === "boolean") {
+					entry.agentBusy = st.isStreaming;
+					if (!st.isStreaming) {
+						entry.activeToolCalls?.clear();
+						entry.activePythonToolCalls?.clear();
+						if (!entry.pythonBusy) {
+							entry.activePythonCodePreview = undefined;
+							entry.activePythonStartedAt = undefined;
+							entry.lastKernelStatus = undefined;
+						}
+					}
 				}
 			}
 			// Keep both activeSessionId and persistent sessionId mappings in sync and prune replaced aliases.
 			if (st) this.updateEntryMetadata(entry, st);
 			const nextSid = st?.activeSessionId ?? entry.activeSessionId ?? sid;
 			this.closeWatchersForSession(nextSid, entry.sessionId, entry.key);
-			this.push("session.replaced", { activeSessionId: nextSid, ...event }, nextSid);
+			if (isTrueReplacement) {
+				this.push(
+					"session.replaced",
+					{
+						activeSessionId: nextSid,
+						type: "session_replaced",
+						...(st ? { state: st } : {}),
+						messageCount,
+					},
+					nextSid,
+				);
+			} else {
+				this.push(
+					"session.resynced",
+					{
+						activeSessionId: nextSid,
+						type: "session_resynced",
+						...(st ? { state: st } : {}),
+						...(typeof st?.isStreaming === "boolean" ? { isStreaming: st.isStreaming } : {}),
+						messageCount,
+					},
+					nextSid,
+				);
+			}
 			return;
 		}
 		if (event.type === "extension_ui_request") {

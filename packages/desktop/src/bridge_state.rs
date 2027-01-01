@@ -3406,6 +3406,35 @@ fn request_history_for_sid(app: &PrimeAgentApp, sid: &str) {
     ctrl.send_rpc_tracked("session.history", params, Some(format!("history:{}", sid)));
 }
 
+/// Request a non-destructive mid-stream history snapshot after `session.resynced` so any
+/// dropped `tool_execution_end` cell or empty block list can be reconciled in-place without
+/// clearing existing conversation history or disturbing live streaming text.
+fn request_resync_history_for_sid(app: &PrimeAgentApp, sid: &str) {
+    let Some(ctrl) = app.bridge.as_ref() else { return; };
+    if sid.trim().is_empty() { return; }
+    let canonical = canonical_session_id(app, sid);
+    let slot_idx = session_index_by_sid(app, sid);
+    let now = Instant::now();
+    let throttle_keys = [sid.to_string(), canonical.clone()];
+    if let Ok(mut map) = ctrl.last_history_refresh.lock() {
+        for k in &throttle_keys {
+            if let Some(prev) = map.get(k) {
+                if now.duration_since(*prev) < Duration::from_millis(900) { return; }
+            }
+        }
+        for k in &throttle_keys {
+            map.insert(k.clone(), now);
+        }
+    }
+    let mut params = json!({ "sessionId": sid });
+    if canonical != sid {
+        params["activeSessionId"] = json!(canonical);
+    } else if let Some(asid) = slot_idx.and_then(|i| active_session_id_for_slot(app, i)) {
+        params["activeSessionId"] = json!(asid);
+    }
+    ctrl.send_rpc_tracked("session.history", params, Some(format!("resync_history:{}", sid)));
+}
+
 fn finalize_running_cells_in_blocks(blocks: &mut Vec<Block>) {
     for b in blocks.iter_mut() {
         if let Block::CodeCell { status, duration, .. } = b {
@@ -3420,6 +3449,15 @@ fn finalize_running_cells_in_blocks(blocks: &mut Vec<Block>) {
 }
 
 pub(crate) fn apply_history_payload_to_slot(app: &mut PrimeAgentApp, idx: usize, result: &Value) {
+    apply_history_payload_to_slot_inner(app, idx, result, false);
+}
+
+fn apply_history_payload_to_slot_inner(
+    app: &mut PrimeAgentApp,
+    idx: usize,
+    result: &Value,
+    reconcile_running_cells: bool,
+) {
     if idx >= app.sessions.len() { return; }
     let slot_key = session_id_of_slot(app, idx).map(|s| canonical_session_id(app, &s));
     // Seed caches with toolCallId -> code from history BEFORE converting so toolResult cells resolve code.
@@ -3523,6 +3561,72 @@ pub(crate) fn apply_history_payload_to_slot(app: &mut PrimeAgentApp, idx: usize,
                     if code.trim().is_empty() && !hist_codes[pos].trim().is_empty() {
                         *code = hist_codes[pos].clone();
                         if persistent_vars.is_empty() { *persistent_vars = resolve_cell_persistent_vars(&[], code); }
+                    }
+                    pos += 1;
+                }
+            }
+        }
+        // 3) After a same-session `session.resynced` mid-turn, reconcile any `running` CodeCell
+        //    whose `tool_execution_end` was dropped under backpressure, without clearing history
+        //    or disturbing live streaming Thinking/AssistantText blocks.
+        if reconcile_running_cells {
+            let hist_cells: Vec<&Block> = blocks
+                .iter()
+                .filter(|b| matches!(b, Block::CodeCell { .. }))
+                .collect();
+            let live_blocks = &mut app.sessions[idx].blocks;
+            let mut pos = 0usize;
+            for b in live_blocks.iter_mut() {
+                if let Block::CodeCell {
+                    code,
+                    status,
+                    duration,
+                    result: res_out,
+                    stdout,
+                    stderr,
+                    persistent_vars,
+                    ..
+                } = b
+                {
+                    if status == "running" {
+                        if let Some(Block::CodeCell {
+                            code: hc,
+                            status: hst,
+                            duration: hdur,
+                            result: hres,
+                            stdout: hso,
+                            stderr: hse,
+                            persistent_vars: hpv,
+                            ..
+                        }) = hist_cells.get(pos).copied()
+                        {
+                            let code_compatible = code.trim().is_empty()
+                                || hc.trim().is_empty()
+                                || code.trim() == hc.trim();
+                            if hst != "running" && code_compatible {
+                                *status = hst.clone();
+                                if code.trim().is_empty() && !hc.trim().is_empty() {
+                                    *code = hc.clone();
+                                }
+                                if !hso.is_empty() && hso.len() >= stdout.len() {
+                                    *stdout = hso.clone();
+                                }
+                                if !hse.is_empty() && hse.len() >= stderr.len() {
+                                    *stderr = hse.clone();
+                                }
+                                if !hres.is_empty() {
+                                    *res_out = hres.clone();
+                                }
+                                if !hdur.is_empty() && hdur != "..." && hdur != "--" {
+                                    *duration = hdur.clone();
+                                }
+                                if !hpv.is_empty() {
+                                    *persistent_vars = hpv.clone();
+                                } else if persistent_vars.is_empty() && !code.trim().is_empty() {
+                                    *persistent_vars = resolve_cell_persistent_vars(&[], code);
+                                }
+                            }
+                        }
                     }
                     pos += 1;
                 }
@@ -3869,6 +3973,7 @@ fn is_realtime_stream_event(ev: &BridgeEvent) -> bool {
                 event.as_str(),
                 "session.closed"
                     | "session.replaced"
+                    | "session.resynced"
                     | "daemon.ready"
                     | "daemon.disconnected"
                     | "python.kernel_status"
@@ -4466,8 +4571,13 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                             }
                             __ev_changed = true;
                         }
-                        } else if tag.starts_with("history:") {
-                        let tag_sid = tag["history:".len()..].to_string();
+                        } else if tag.starts_with("history:") || tag.starts_with("resync_history:") {
+                        let is_resync_history = tag.starts_with("resync_history:");
+                        let tag_sid = if is_resync_history {
+                            tag["resync_history:".len()..].to_string()
+                        } else {
+                            tag["history:".len()..].to_string()
+                        };
                         let resp_sid_opt = result.get("activeSessionId").and_then(Value::as_str)
                             .or_else(|| result.get("sessionId").and_then(Value::as_str))
                             .filter(|s| !s.is_empty()).map(|s| s.to_string());
@@ -4483,7 +4593,7 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                         if ok {
                         let fallback_mismatch = matches!((tag_idx, resp_idx), (Some(t), Some(r)) if t != r);
                             if let Some(idx) = target_idx {
-                                apply_history_payload_to_slot(app, idx, &result);
+                                apply_history_payload_to_slot_inner(app, idx, &result, is_resync_history);
                                 let asid = session_id_of_slot(app, idx);
                                 if !fallback_mismatch {
                                     app.history_loaded_sids.insert(tag_sid.clone());
@@ -4948,119 +5058,213 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                     // If daemon emitted `agent_end` inside a `session_event` wrapper or custom event type ended turn,
                     // finished_turn already matched ev_type above via inner_ev extraction.
 
-                } else if event == "session.replaced" || event == "session.closed" {
-                    let is_replaced = event == "session.replaced";
+                } else if event == "session.replaced" || event == "session.resynced" || event == "session.closed" {
                     let replaced_sid = event_session_id(session_id.as_deref(), &data)
                         .or_else(|| data.get("state").and_then(|s| s.get("activeSessionId")).and_then(Value::as_str).map(|s| s.to_string()))
                         .or_else(|| data.get("snapshot").and_then(|s| s.get("state")).and_then(|st| st.get("activeSessionId")).and_then(Value::as_str).map(|s| s.to_string()));
                     if let Some(rs) = replaced_sid {
                         let canonical_rs = canonical_session_id(app, &rs);
-                        let new_psid = data.pointer("/state/sessionId")
-                            .or_else(|| data.pointer("/snapshot/state/sessionId"))
+                        let replaced_state = data
+                            .get("state")
+                            .or_else(|| data.pointer("/snapshot/state"));
+                        let new_psid = replaced_state
+                            .and_then(|st| st.get("sessionId"))
                             .and_then(Value::as_str)
                             .filter(|s| !s.is_empty());
                         let slot_opt = session_index_by_sid(app, &rs).or_else(|| session_index_by_sid(app, &canonical_rs));
-                        clear_session_live_tracking(&canonical_rs);
-                        clear_session_live_tracking(&rs);
-                        crate::components::inspect::clear_kernel_status_for(&rs);
-                        crate::components::inspect::clear_kernel_status_for(&canonical_rs);
-                        app.history_loaded_sids.remove(&rs);
-                        app.history_loaded_sids.remove(&canonical_rs);
-                        if let Some(ps) = new_psid {
-                            app.history_loaded_sids.remove(ps);
-                        }
-                        if let Some(ctrl) = app.bridge.as_ref() {
-                            if is_replaced {
-                                ctrl.prune_stale_aliases_for_active(&canonical_rs, new_psid);
-                                if rs != canonical_rs {
-                                    ctrl.prune_stale_aliases_for_active(&rs, new_psid);
-                                }
-                            }
-                            if let Ok(mut map) = ctrl.last_history_refresh.lock() {
-                                map.remove(&rs);
-                                map.remove(&canonical_rs);
-                                if let Some(ps) = new_psid { map.remove(ps); }
-                            }
-                        }
-                        if let Some(si) = slot_opt {
-                            clear_tool_code_cache_for_slot(app, si);
-                            if is_replaced {
-                                if let Some(ctrl) = app.bridge.as_ref() {
-                                    if let Ok(mut pmap) = ctrl.persistent_session_ids.lock() {
-                                        if let Some(old_ps) = pmap.remove(&si) {
-                                            app.history_loaded_sids.remove(&old_ps);
-                                            app.session_id_to_index.remove(&old_ps);
-                                        }
-                                        if let Some(ps) = new_psid {
-                                            pmap.insert(si, ps.to_string());
-                                            app.session_id_to_index.insert(ps.to_string(), si);
+                        let old_psid = slot_opt.and_then(|si| {
+                            app.bridge.as_ref().and_then(|ctrl| ctrl.persistent_session_id_for(si))
+                        });
+                        let psid_changed = matches!(
+                            (old_psid.as_deref(), new_psid),
+                            (Some(old_p), Some(new_p)) if old_p != new_p
+                        );
+                        // Distinguish same-session catch-up resyncs (backpressure / reconnect) from
+                        // wholesale session replacements (/new, /resume, /switch, in-place /fork).
+                        // Also handle legacy gui-host frames that emit `session.replaced` with
+                        // `data.type == "session_resynced"` for the same persistent session.
+                        let is_resync = (event == "session.resynced"
+                            || (event == "session.replaced"
+                                && data.get("type").and_then(Value::as_str) == Some("session_resynced")))
+                            && !psid_changed;
+                        let is_replaced = (event == "session.replaced" || event == "session.resynced") && !is_resync;
+
+                        if is_resync {
+                            // Non-destructive catch-up: NEVER clear `s.blocks`, context stats, or
+                            // tool caches on a same-session resync; doing so wipes history mid-turn
+                            // and causes the page to flash to an empty/new conversation until agent_end.
+                            let resync_model = replaced_state
+                                .and_then(|st| crate::mock::extract_model_label(st.get("model")))
+                                .filter(|m| !m.is_empty());
+                            let resync_tl = replaced_state.and_then(|st| {
+                                crate::thinking_levels::parse_thinking_level_value(st.get("thinkingLevel"))
+                            });
+                            let resync_avail = replaced_state
+                                .and_then(crate::thinking_levels::extract_available_levels_from_payload);
+                            let is_streaming = replaced_state
+                                .and_then(|st| st.get("isStreaming"))
+                                .and_then(Value::as_bool)
+                                .or_else(|| data.get("isStreaming").and_then(Value::as_bool));
+
+                            let mut needs_midstream_reconcile = false;
+                            if let Some(si) = slot_opt {
+                                if let Some(ps) = new_psid {
+                                    if let Some(ctrl) = app.bridge.as_ref() {
+                                        if let Ok(mut pmap) = ctrl.persistent_session_ids.lock() {
+                                            pmap.entry(si).or_insert_with(|| ps.to_string());
                                         }
                                     }
+                                    app.session_id_to_index.entry(ps.to_string()).or_insert(si);
                                 }
-                                let replaced_state = data
-                                    .get("state")
-                                    .or_else(|| data.pointer("/snapshot/state"));
-                                let replaced_model = replaced_state
-                                    .and_then(|st| crate::mock::extract_model_label(st.get("model")))
-                                    .filter(|m| !m.is_empty());
-                                let replaced_tl = replaced_state.and_then(|st| {
-                                    crate::thinking_levels::parse_thinking_level_value(st.get("thinkingLevel"))
-                                });
-                                let replaced_avail = replaced_state
-                                    .and_then(crate::thinking_levels::extract_available_levels_from_payload);
-                                let slot_key = format!("slot:{}", si);
-                                app.clear_session_thinking_tracking(&[&rs, &canonical_rs, &slot_key]);
                                 if let Some(s) = app.sessions.get_mut(si) {
-                                    s.blocks.clear();
-                                    s.status = AgentStatus::Idle;
-                                    s.ctx_percent = None;
-                                    s.ctx_label = "--%".into();
-                                    s.ctx_window = None;
-                                    s.thinking_level = None;
-                                    s.available_thinking_levels = None;
-                                    if let Some(ref m) = replaced_model {
+                                    if let Some(ref m) = resync_model {
                                         s.model = m.clone();
                                     }
+                                    match is_streaming {
+                                        Some(false) => {
+                                            s.status = AgentStatus::Idle;
+                                            finalize_running_cells_in_blocks(&mut s.blocks);
+                                        }
+                                        Some(true) => {
+                                            s.status = AgentStatus::Running;
+                                            needs_midstream_reconcile = s.blocks.is_empty()
+                                                || s.blocks.iter().any(|b| {
+                                                    matches!(b, Block::CodeCell { status, .. } if status == "running")
+                                                });
+                                        }
+                                        None => {
+                                            needs_midstream_reconcile = s.blocks.is_empty()
+                                                || (s.status == AgentStatus::Running
+                                                    && s.blocks.iter().any(|b| {
+                                                        matches!(b, Block::CodeCell { status, .. } if status == "running")
+                                                    }));
+                                        }
+                                    }
                                 }
-                                if let Some(m) = replaced_model {
+                                if let Some(m) = resync_model {
                                     if si == app.focus_agent_idx {
                                         app.model_name = m;
                                     }
                                 }
-                                if replaced_tl.is_some() || replaced_avail.is_some() {
-                                    app.apply_session_thinking_state(si, replaced_tl, replaced_avail);
-                                } else if si == app.focus_agent_idx {
-                                    app.thinking_level = "--".into();
+                                if resync_tl.is_some() || resync_avail.is_some() {
+                                    app.apply_session_thinking_state(si, resync_tl, resync_avail);
                                 }
-                                app.vars_by_session.remove(&rs);
-                                app.vars_by_session.remove(&canonical_rs);
-                                app.mark_vars_dirty(canonical_rs.clone());
+                                if is_streaming == Some(false) {
+                                    crate::components::activity_status::clear_activity_by_sid(app.sessions.len(), si);
+                                }
                             } else {
-                                let slot_key = format!("slot:{}", si);
-                                app.clear_session_thinking_tracking(&[&rs, &canonical_rs, &slot_key]);
+                                needs_midstream_reconcile = true;
                             }
+
+                            if is_streaming == Some(false) {
+                                crate::components::inspect::clear_kernel_status_for(&rs);
+                                crate::components::inspect::clear_kernel_status_for(&canonical_rs);
+                                request_history_for_sid(app, &canonical_rs);
+                                request_stats_for_sid(app, &canonical_rs);
+                            } else if needs_midstream_reconcile {
+                                request_resync_history_for_sid(app, &canonical_rs);
+                            }
+                            __ev_changed = true;
                         } else {
-                            app.clear_session_thinking_tracking(&[&rs, &canonical_rs]);
-                        }
-                        if is_replaced {
-                            let mut inv: Vec<&str> = vec![rs.as_str(), canonical_rs.as_str()];
+                            clear_session_live_tracking(&canonical_rs);
+                            clear_session_live_tracking(&rs);
+                            crate::components::inspect::clear_kernel_status_for(&rs);
+                            crate::components::inspect::clear_kernel_status_for(&canonical_rs);
+                            app.history_loaded_sids.remove(&rs);
+                            app.history_loaded_sids.remove(&canonical_rs);
                             if let Some(ps) = new_psid {
-                                inv.push(ps);
+                                app.history_loaded_sids.remove(ps);
                             }
-                            crate::ui_orchestrator::invalidate_context_stats_cache_for_sids(&inv);
-                            if slot_opt == Some(app.focus_agent_idx) {
-                                app.context_window = None;
-                                app.context_card_data = crate::ui_orchestrator::build_context_card_data_for_app(app);
+                            if let Some(ctrl) = app.bridge.as_ref() {
+                                if is_replaced {
+                                    ctrl.prune_stale_aliases_for_active(&canonical_rs, new_psid);
+                                    if rs != canonical_rs {
+                                        ctrl.prune_stale_aliases_for_active(&rs, new_psid);
+                                    }
+                                }
+                                if let Ok(mut map) = ctrl.last_history_refresh.lock() {
+                                    map.remove(&rs);
+                                    map.remove(&canonical_rs);
+                                    if let Some(ps) = new_psid { map.remove(ps); }
+                                }
                             }
-                            crate::components::sidebar::invalidate_saved_sessions_cache();
-                            request_history_for_sid(app, &canonical_rs);
-                            request_stats_for_sid(app, &canonical_rs);
-                            request_sessions_refresh(app, true);
-                        } else {
-                            request_history_for_sid(app, &canonical_rs);
-                            request_sessions_refresh(app, false);
+                            if let Some(si) = slot_opt {
+                                clear_tool_code_cache_for_slot(app, si);
+                                if is_replaced {
+                                    if let Some(ctrl) = app.bridge.as_ref() {
+                                        if let Ok(mut pmap) = ctrl.persistent_session_ids.lock() {
+                                            if let Some(old_ps) = pmap.remove(&si) {
+                                                app.history_loaded_sids.remove(&old_ps);
+                                                app.session_id_to_index.remove(&old_ps);
+                                            }
+                                            if let Some(ps) = new_psid {
+                                                pmap.insert(si, ps.to_string());
+                                                app.session_id_to_index.insert(ps.to_string(), si);
+                                            }
+                                        }
+                                    }
+                                    let replaced_model = replaced_state
+                                        .and_then(|st| crate::mock::extract_model_label(st.get("model")))
+                                        .filter(|m| !m.is_empty());
+                                    let replaced_tl = replaced_state.and_then(|st| {
+                                        crate::thinking_levels::parse_thinking_level_value(st.get("thinkingLevel"))
+                                    });
+                                    let replaced_avail = replaced_state
+                                        .and_then(crate::thinking_levels::extract_available_levels_from_payload);
+                                    let slot_key = format!("slot:{}", si);
+                                    app.clear_session_thinking_tracking(&[&rs, &canonical_rs, &slot_key]);
+                                    if let Some(s) = app.sessions.get_mut(si) {
+                                        s.blocks.clear();
+                                        s.status = AgentStatus::Idle;
+                                        s.ctx_percent = None;
+                                        s.ctx_label = "--%".into();
+                                        s.ctx_window = None;
+                                        s.thinking_level = None;
+                                        s.available_thinking_levels = None;
+                                        if let Some(ref m) = replaced_model {
+                                            s.model = m.clone();
+                                        }
+                                    }
+                                    if let Some(m) = replaced_model {
+                                        if si == app.focus_agent_idx {
+                                            app.model_name = m;
+                                        }
+                                    }
+                                    if replaced_tl.is_some() || replaced_avail.is_some() {
+                                        app.apply_session_thinking_state(si, replaced_tl, replaced_avail);
+                                    } else if si == app.focus_agent_idx {
+                                        app.thinking_level = "--".into();
+                                    }
+                                    app.vars_by_session.remove(&rs);
+                                    app.vars_by_session.remove(&canonical_rs);
+                                    app.mark_vars_dirty(canonical_rs.clone());
+                                } else {
+                                    let slot_key = format!("slot:{}", si);
+                                    app.clear_session_thinking_tracking(&[&rs, &canonical_rs, &slot_key]);
+                                }
+                            } else {
+                                app.clear_session_thinking_tracking(&[&rs, &canonical_rs]);
+                            }
+                            if is_replaced {
+                                let mut inv: Vec<&str> = vec![rs.as_str(), canonical_rs.as_str()];
+                                if let Some(ps) = new_psid {
+                                    inv.push(ps);
+                                }
+                                crate::ui_orchestrator::invalidate_context_stats_cache_for_sids(&inv);
+                                if slot_opt == Some(app.focus_agent_idx) {
+                                    app.context_window = None;
+                                    app.context_card_data = crate::ui_orchestrator::build_context_card_data_for_app(app);
+                                }
+                                crate::components::sidebar::invalidate_saved_sessions_cache();
+                                request_history_for_sid(app, &canonical_rs);
+                                request_stats_for_sid(app, &canonical_rs);
+                                request_sessions_refresh(app, true);
+                            } else {
+                                request_history_for_sid(app, &canonical_rs);
+                                request_sessions_refresh(app, false);
+                            }
+                            __ev_changed = true;
                         }
-                        __ev_changed = true;
                     }
                 } else if event == "daemon.disconnected" {
                     handle_bridge_disconnect(app, None);
@@ -9830,6 +10034,170 @@ print(ans)".to_string(), "print('direct-py')".to_string()]);
                 "got: {}",
                 err_toast.message
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn session_resynced_after_python_tool_preserves_history_and_reconciles_dropped_cell(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        setup_gpui(cx);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = Arc::new(BridgeClient::new_for_channel_test(rx));
+        let ctrl = Arc::new(BridgeController::new());
+        *ctrl.client.lock().unwrap() = Some(client);
+        ctrl.set_state(BridgeConnectionState::Connected);
+
+        let (entity, _vcx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        let ctrl_c = ctrl.clone();
+        entity.update(cx, |app, cx| {
+            app.bridge = Some(ctrl_c);
+            app.sessions = vec![AgentSessionData::new_pending("xdcli-works", "C:/work")];
+            app.sessions[0].status = AgentStatus::Running;
+            app.sessions[0].ctx_percent = Some(42);
+            app.sessions[0].ctx_label = "42%".into();
+            app.sessions[0].thinking_level = Some("high".into());
+            app.sessions[0].blocks = vec![
+                Block::UserText { text: "Historical user question".into(), time: "10:00".into() },
+                Block::AssistantText { text: "Historical assistant answer".into() },
+                Block::CodeCell {
+                    code: "print('hello from python')".into(),
+                    status: "ok".into(),
+                    duration: "120ms".into(),
+                    result: String::new(),
+                    stdout: "hello from python\n".into(),
+                    stderr: String::new(),
+                    persistent_vars: vec![],
+                    internal_tools: vec![],
+                },
+            ];
+            app.focus_agent_idx = 0;
+            app.active_session_id = Some("act-py".into());
+            app.session_id_to_index.insert("act-py".into(), 0);
+            app.session_id_to_index.insert("ps-py-1".into(), 0);
+            app.history_loaded_sids.insert("act-py".into());
+            ctrl.session_ids.lock().unwrap().insert(0, "act-py".into());
+            ctrl.persistent_session_ids.lock().unwrap().insert(0, "ps-py-1".into());
+
+            // 1. Mid-turn `session.resynced` right after a Python cell finishes must NEVER clear
+            //    historical blocks, status, context percentage, or thinking level.
+            tx.send(BridgeEvent::Notification {
+                event: "session.resynced".into(),
+                session_id: Some("act-py".into()),
+                data: json!({
+                    "activeSessionId": "act-py",
+                    "type": "session_resynced",
+                    "isStreaming": true,
+                    "state": {
+                        "activeSessionId": "act-py",
+                        "sessionId": "ps-py-1",
+                        "isStreaming": true,
+                    }
+                }),
+            })
+            .unwrap();
+            assert!(pump_bridge_events(app, cx));
+            assert_eq!(app.sessions[0].blocks.len(), 3, "session.resynced must never wipe history blocks");
+            assert_eq!(app.sessions[0].status, AgentStatus::Running, "must stay Running during mid-turn resync");
+            assert_eq!(app.sessions[0].ctx_percent, Some(42), "must preserve ctx_percent");
+            assert_eq!(app.sessions[0].thinking_level.as_deref(), Some("high"), "must preserve thinking_level");
+
+            // 2. Backward-compat: legacy `session.replaced` wrapping `type == "session_resynced"` for
+            //    the SAME persistent sessionId must also preserve all history blocks.
+            tx.send(BridgeEvent::Notification {
+                event: "session.replaced".into(),
+                session_id: Some("act-py".into()),
+                data: json!({
+                    "activeSessionId": "act-py",
+                    "type": "session_resynced",
+                    "snapshot": {
+                        "state": {
+                            "activeSessionId": "act-py",
+                            "sessionId": "ps-py-1",
+                            "isStreaming": true,
+                        }
+                    }
+                }),
+            })
+            .unwrap();
+            assert!(pump_bridge_events(app, cx));
+            assert_eq!(app.sessions[0].blocks.len(), 3, "legacy session_resynced frame must never wipe history blocks");
+            assert_eq!(app.sessions[0].status, AgentStatus::Running);
+
+            // 3. Dropped `tool_execution_end` mid-turn: a second cell is still `running`, and a live
+            //    assistant Thinking block has already started streaming at the tail. Receiving the
+            //    `resync_history:` response must reconcile the stuck `running` cell in-place WITHOUT
+            //    dropping history or clobbering the live streaming tail.
+            app.sessions[0].blocks.push(Block::CodeCell {
+                code: "x = 2 + 2; print(x)".into(),
+                status: "running".into(),
+                duration: "...".into(),
+                result: String::new(),
+                stdout: String::new(),
+                stderr: String::new(),
+                persistent_vars: vec![],
+                internal_tools: vec![],
+            });
+            app.sessions[0].blocks.push(Block::Thinking {
+                text: "Live streaming next reply...".into(),
+            });
+
+            ctrl.pending_ops
+                .lock()
+                .unwrap()
+                .insert("rpc-resync-hist".into(), "resync_history:act-py".into());
+            tx.send(BridgeEvent::Response {
+                id: "rpc-resync-hist".into(),
+                ok: true,
+                result: json!({
+                    "activeSessionId": "act-py",
+                    "messages": [
+                        { "role": "user", "content": [{ "type": "text", "text": "Historical user question" }] },
+                        { "role": "assistant", "content": [{ "type": "text", "text": "Historical assistant answer" }, { "type": "toolCall", "id": "tc-1", "name": "ipython", "arguments": { "code": "print('hello from python')" } }] },
+                        { "role": "toolResult", "toolCallId": "tc-1", "toolName": "ipython", "content": [{ "type": "text", "text": "hello from python\n" }], "details": { "durationMs": 120 } },
+                        { "role": "assistant", "content": [{ "type": "toolCall", "id": "tc-2", "name": "ipython", "arguments": { "code": "x = 2 + 2; print(x)" } }] },
+                        { "role": "toolResult", "toolCallId": "tc-2", "toolName": "ipython", "content": [{ "type": "text", "text": "4\n" }], "details": { "stdout": "4\n", "durationMs": 35 } }
+                    ]
+                }),
+                error: None,
+            })
+            .unwrap();
+            assert!(pump_bridge_events(app, cx));
+            assert_eq!(app.sessions[0].blocks.len(), 5, "all history + cells + live tail preserved");
+            match &app.sessions[0].blocks[3] {
+                Block::CodeCell { status, stdout, result, duration, .. } => {
+                    assert_eq!(status, "ok", "stuck running cell must reconcile to ok");
+                    assert!(
+                        stdout.contains('4') || result.contains('4'),
+                        "reconciled cell must contain output, got stdout={stdout:?} result={result:?}"
+                    );
+                    assert_ne!(duration, "...", "reconciled cell must carry final duration");
+                }
+                other => panic!("expected reconciled CodeCell at index 3, got {other:?}"),
+            }
+            match &app.sessions[0].blocks[4] {
+                Block::Thinking { text } => assert_eq!(text, "Live streaming next reply..."),
+                other => panic!("expected live streaming Thinking tail intact, got {other:?}"),
+            }
+
+            // 4. Genuine `session.replaced` with a DIFFERENT persistent sessionId MUST still clear old blocks.
+            tx.send(BridgeEvent::Notification {
+                event: "session.replaced".into(),
+                session_id: Some("act-py".into()),
+                data: json!({
+                    "activeSessionId": "act-py",
+                    "type": "session_replaced",
+                    "state": {
+                        "activeSessionId": "act-py",
+                        "sessionId": "ps-py-new-session",
+                        "isStreaming": false,
+                    }
+                }),
+            })
+            .unwrap();
+            assert!(pump_bridge_events(app, cx));
+            assert!(app.sessions[0].blocks.is_empty(), "genuine session.replaced must clear old session blocks");
+            assert_eq!(app.sessions[0].status, AgentStatus::Idle);
         });
     }
 }

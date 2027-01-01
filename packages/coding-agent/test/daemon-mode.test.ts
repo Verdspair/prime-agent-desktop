@@ -1063,6 +1063,61 @@ describe("daemon mode helpers", () => {
 		expect(client.catchupActiveSessionIds).not.toContain(state.activeSessionId);
 	});
 
+	it("configures a 1 MiB socket highWaterMark so routine 32 KiB bursts do not trip backpressure", async () => {
+		const { createConnection } = await import("node:net");
+		const dir = mkdtempSync(join(tmpdir(), "pa-daemon-hwm-"));
+		const sockPath =
+			process.platform === "win32"
+				? `\\\\.\\pipe\\pa-daemon-hwm-${process.pid}-${Date.now()}`
+				: join(dir, "daemon.sock");
+		const daemon = new AgentDaemon(sockPath, {
+			defaultSessionConfig: { agentDir: join(dir, "agent"), cwd: dir },
+			createRuntime: async () => {
+				throw new Error("unexpected runtime creation");
+			},
+		});
+		try {
+			await daemon.start();
+			const clientSocket = await new Promise<import("node:net").Socket>((resolveConn, rejectConn) => {
+				const s = createConnection(sockPath);
+				// Waiting for the server's initial hello frame guarantees handleConnection() registered the client.
+				s.once("data", () => resolveConn(s));
+				s.once("error", rejectConn);
+			});
+			try {
+				const internals = daemon as unknown as { clients: Set<DaemonSocketClient> };
+				expect(internals.clients.size).toBe(1);
+				const serverClient = [...internals.clients][0]!;
+				expect(serverClient.socket.writableHighWaterMark).toBeGreaterThanOrEqual(1024 * 1024);
+				// Two back-to-back 32 KiB frames (typical tool_execution_end + toolResult message_end)
+				// must be accepted without setting `client.backpressured`.
+				const frame = `${"x".repeat(32 * 1024)}\n`;
+				expect(serverClient.socket.write(frame)).toBe(true);
+				expect(serverClient.socket.write(frame)).toBe(true);
+				expect(serverClient.backpressured).toBe(false);
+			} finally {
+				clientSocket.destroy();
+			}
+		} finally {
+			const teardown = daemon as unknown as {
+				server?: { close: (cb: () => void) => void };
+				cronScheduler?: { stop: () => void };
+				summarizer?: { stop: () => void };
+				signalCleanupHandlers?: Array<() => void>;
+				cleanupSocketPath?: () => void;
+			};
+			teardown.summarizer?.stop();
+			for (const cleanup of teardown.signalCleanupHandlers ?? []) cleanup();
+			teardown.cronScheduler?.stop();
+			await new Promise<void>((resolveClose) => {
+				if (!teardown.server) resolveClose();
+				else teardown.server.close(() => resolveClose());
+			});
+			teardown.cleanupSocketPath?.();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("catches up on drain only after events are skipped behind a backpressured write", async () => {
 		const daemon = new AgentDaemon("/tmp/prime-agent-test.sock", {
 			defaultSessionConfig: { agentDir: "/tmp/prime-agent-test-agent", cwd: "/tmp" },

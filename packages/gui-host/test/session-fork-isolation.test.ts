@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -506,6 +506,121 @@ test("in-place session.fork (explicit entryId) prunes stale sessionAliases so re
 		await bridge.handleRequest("prompt.send", { sessionId: forkedPsid, text: "to fork by psid" });
 		assert.deepEqual(runtimes.get("act-old-reopened")?.prompts, ["to old by psid"]);
 		assert.deepEqual(slotRt.prompts, ["to fork by psid"]);
+
+		await bridge.dispose();
+	} finally {
+		if (prevSocket === undefined) delete process.env.PA_DAEMON_SOCKET;
+		else process.env.PA_DAEMON_SOCKET = prevSocket;
+		if (prevPrefs === undefined) delete process.env.PA_DESKTOP_PREFS_PATH;
+		else process.env.PA_DESKTOP_PREFS_PATH = prevPrefs;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("same-session session_resynced emits lightweight session.resynced without triggering session.replaced", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "pa-resync-isolation-"));
+	const sessionDir = join(dir, "sessions");
+	const workDir = join(dir, "work");
+	mkdirSync(sessionDir, { recursive: true });
+	mkdirSync(workDir, { recursive: true });
+
+	const prevSocket = process.env.PA_DAEMON_SOCKET;
+	const prevPrefs = process.env.PA_DESKTOP_PREFS_PATH;
+	process.env.PA_DAEMON_SOCKET = join(dir, "daemon.sock");
+	process.env.PA_DESKTOP_PREFS_PATH = join(dir, "prefs.json");
+
+	try {
+		const rt = makeFakeRuntime(
+			{
+				activeSessionId: "act-py",
+				sessionId: "ps-py-1",
+				sessionFile: join(sessionDir, "ps-py-1.jsonl"),
+				cwd: workDir,
+			},
+			[
+				{ role: "user", content: [{ type: "text", text: "historical turn 1" }] },
+				{ role: "assistant", content: [{ type: "text", text: "historical answer 1" }] },
+			],
+		);
+		const fakeClient: BridgeDaemonClient = {
+			isConnected: true,
+			async connect() {},
+			close() {},
+			onClose: () => () => {},
+			async waitForHello() {
+				return {};
+			},
+			async request(cmd) {
+				if (cmd.type === "list") {
+					return {
+						success: true,
+						data: {
+							sessions: [
+								{
+									id: "act-py",
+									activeSessionId: "act-py",
+									sessionId: rt.state.sessionId,
+									sessionFile: rt.state.sessionFile,
+									cwd: workDir,
+								},
+							],
+						},
+					};
+				}
+				return { success: true, data: {} };
+			},
+		};
+
+		const pushed: Array<{ event: string; sessionId?: string; data: Record<string, unknown> }> = [];
+		const bridge = new DaemonBridge({
+			createClient: () => fakeClient,
+			ensureDaemon: async () => {},
+			attach: async () => rt.connection,
+		});
+		bridge.setEventSink((ev) => {
+			pushed.push({
+				event: ev.event,
+				sessionId: ev.sessionId,
+				data: (ev.data ?? {}) as Record<string, unknown>,
+			});
+		});
+
+		await bridge.handleRequest("daemon.connect", { cwd: workDir, activeSessionId: "act-py" });
+		pushed.length = 0;
+
+		// 1) Mid-turn session_resynced for the SAME persistent sessionId (e.g. after >16 KiB tool output)
+		rt.emit({
+			type: "session_resynced",
+			snapshot: {
+				state: { ...rt.state, isStreaming: true },
+				messages: rt.messages,
+			},
+		} as unknown as AgentConnectionEvent);
+
+		const resyncEvents = pushed.filter((e) => e.event === "session.resynced");
+		const replacedAfterSameResync = pushed.filter((e) => e.event === "session.replaced");
+		assert.equal(resyncEvents.length, 1, "same-session resync must emit session.resynced");
+		assert.equal(replacedAfterSameResync.length, 0, "same-session resync must NEVER emit session.replaced");
+		assert.equal(resyncEvents[0]!.data.isStreaming, true);
+		assert.equal(resyncEvents[0]!.data.messageCount, 2);
+		assert.equal("snapshot" in resyncEvents[0]!.data, false, "must not dump full snapshot messages over pipe");
+		assert.equal("messages" in resyncEvents[0]!.data, false, "must not dump messages array over pipe");
+
+		// 2) session_resynced whose persistent sessionId actually changed MUST upgrade to session.replaced
+		pushed.length = 0;
+		rt.state = { ...rt.state, sessionId: "ps-py-swapped", isStreaming: false };
+		rt.emit({
+			type: "session_resynced",
+			snapshot: {
+				state: { ...rt.state },
+				messages: [],
+			},
+		} as unknown as AgentConnectionEvent);
+
+		const upgradedReplaced = pushed.filter((e) => e.event === "session.replaced");
+		assert.equal(upgradedReplaced.length, 1, "resync with changed persistent sessionId must emit session.replaced");
+		assert.equal((upgradedReplaced[0]!.data.state as Record<string, unknown>)?.sessionId, "ps-py-swapped");
+		assert.equal("messages" in upgradedReplaced[0]!.data, false, "session.replaced must omit giant messages array");
 
 		await bridge.dispose();
 	} finally {

@@ -434,7 +434,7 @@ export class GuiHostServer {
 			...(options.maxStreamBytes !== undefined ? { maxStreamBytes: options.maxStreamBytes } : {}),
 		};
 		this.bridge.setEventSink((event) => this.broadcastEvent(event));
-		this.server = createServer((socket) => this.acceptClient(socket));
+		this.server = createServer({ highWaterMark: 1024 * 1024 }, (socket) => this.acceptClient(socket));
 		this.server.on("error", (error) => {
 			process.stderr.write(`[gui-host] server error: ${error.message}\n`);
 		});
