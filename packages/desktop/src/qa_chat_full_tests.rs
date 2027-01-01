@@ -1052,11 +1052,11 @@ fn qa_model_dropdown_render_search_keyboard_and_select(cx: &mut TestAppContext) 
 
     let catalog = vec![
 
-        ModelOption { id: "claude-alpha".into(), name: "Claude Alpha".into(), provider: "prov-a".into(), context_window: Some(200_000), reasoning: true },
+        ModelOption { id: "claude-alpha".into(), name: "Claude Alpha".into(), provider: "prov-a".into(), context_window: Some(200_000), reasoning: true, supported_thinking_levels: None },
 
-        ModelOption { id: "kimi-k3".into(), name: "Kimi K3".into(), provider: "prov-b".into(), context_window: Some(128_000), reasoning: true },
+        ModelOption { id: "kimi-k3".into(), name: "Kimi K3".into(), provider: "prov-b".into(), context_window: Some(128_000), reasoning: true, supported_thinking_levels: None },
 
-        ModelOption { id: "gpt-zeta".into(), name: "GPT Zeta".into(), provider: "prov-c".into(), context_window: Some(400_000), reasoning: false },
+        ModelOption { id: "gpt-zeta".into(), name: "GPT Zeta".into(), provider: "prov-c".into(), context_window: Some(400_000), reasoning: false, supported_thinking_levels: None },
 
     ];
 
@@ -1161,9 +1161,9 @@ fn qa_model_popover_in_main_window_open(cx: &mut TestAppContext) {
 
     model_selector::set_models_catalog_cache(vec![
 
-        ModelOption { id: "m-one".into(), name: "M One".into(), provider: "p".into(), context_window: None, reasoning: true },
+        ModelOption { id: "m-one".into(), name: "M One".into(), provider: "p".into(), context_window: None, reasoning: true, supported_thinking_levels: None },
 
-        ModelOption { id: "m-two".into(), name: "M Two".into(), provider: "p".into(), context_window: None, reasoning: true },
+        ModelOption { id: "m-two".into(), name: "M Two".into(), provider: "p".into(), context_window: None, reasoning: true, supported_thinking_levels: None },
 
     ]);
 

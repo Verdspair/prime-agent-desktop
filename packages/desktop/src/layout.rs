@@ -217,11 +217,14 @@ pub(crate) fn render_leaf(app: &PrimeAgentApp, id: &str, pane_type: &PaneType, d
         let is_running = bound_session
             .map(|s| matches!(s.status, AgentStatus::Running))
             .unwrap_or(false);
+        let thinking_level = app.resolved_thinking_level_for_agent(effective_agent_idx);
+        let available_thinking_levels = app.resolved_thinking_levels_for_agent(effective_agent_idx);
         let props_c = ComposerProps {
             leaf_id: id.to_string(),
             agent_idx: effective_agent_idx,
             model_name,
-            thinking_level: app.thinking_level.clone(),
+            thinking_level,
+            available_thinking_levels,
             ctx_percent: if app.context_visible { ctx_percent } else { None },
             py_mode: app.py_mode,
             is_running,

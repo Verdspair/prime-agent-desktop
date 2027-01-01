@@ -4883,6 +4883,8 @@ mod runtime_tests {
                 role: crate::mock::AgentRole::Root,
                 parent_idx: None,
                 model: "test-model".into(),
+                thinking_level: None,
+                available_thinking_levels: None,
                 status: crate::mock::AgentStatus::Idle,
                 ctx_percent: None,
                 ctx_window: None,

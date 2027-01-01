@@ -1249,6 +1249,9 @@ export class HubRpcManager {
 					.catch(() => undefined);
 				if (stRes?.success && isRecord(stRes.data)) {
 					daemonInfo.thinkingLevel = stRes.data.thinkingLevel;
+					if (stRes.data.availableThinkingLevels !== undefined) {
+						daemonInfo.availableThinkingLevels = stRes.data.availableThinkingLevels;
+					}
 					daemonInfo.steeringMode = stRes.data.steeringMode;
 					daemonInfo.followUpMode = stRes.data.followUpMode;
 					daemonInfo.autoCompactionEnabled = stRes.data.autoCompactionEnabled;
@@ -1314,8 +1317,6 @@ export class HubRpcManager {
 							typeof v === "boolean"
 						) {
 							await sendCmd("set_auto_compaction", { enabled: v });
-						} else if (k === "defaultThinkingLevel" && typeof v === "string") {
-							await sendCmd("set_thinking_level", { level: v });
 						} else if ((k === "retry.enabled" || k === "retryEnabled") && typeof v === "boolean") {
 							await sendCmd("set_auto_retry", { enabled: v });
 						}

@@ -557,7 +557,18 @@ fn builtin_palette_items_uncached(app: &PrimeAgentApp, recent_workspaces: &[Stri
         ("open_settings", tr("palette.action.open_settings"), fmt_k("Ctrl+,")),
         ("toggle_sidebar", tr("palette.action.toggle_sidebar"), fmt_k("Alt+/")),
         ("switch_model", tr("palette.action.switch_model"), app.model_name.clone()),
-        ("cycle_thinking", tr("palette.action.cycle_thinking"), app.thinking_level.clone()),
+        (
+            "cycle_thinking",
+            tr("palette.action.cycle_thinking"),
+            {
+                let (avail, auth) = app.resolved_thinking_capabilities_for_agent(app.focus_agent_idx);
+                if auth && !crate::thinking_levels::supports_thinking(&avail) {
+                    "unsupported".to_string()
+                } else {
+                    app.resolved_thinking_level_for_agent(app.focus_agent_idx)
+                }
+            },
+        ),
         ("abort_agent", tr("palette.action.abort_agent"), "Esc".to_string()),
         ("fork_session", tr("palette.action.fork_session"), "/fork".to_string()),
         ("compact_context", tr("palette.action.compact_context"), "/compact".to_string()),

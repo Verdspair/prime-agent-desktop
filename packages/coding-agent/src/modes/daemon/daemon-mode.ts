@@ -5222,8 +5222,16 @@ export class AgentDaemon {
 
 			case "set_thinking_level": {
 				const state = this.getSessionState(command.activeSessionId);
+				const previousLevel = state.runtime.session.thinkingLevel;
 				state.runtime.session.setThinkingLevel(command.level);
-				return success(command.id, "set_thinking_level");
+				const effectiveLevel = state.runtime.session.thinkingLevel;
+				return success(command.id, "set_thinking_level", {
+					thinkingLevel: effectiveLevel,
+					availableThinkingLevels: state.runtime.session.getAvailableThinkingLevels(),
+					requestedLevel: command.level,
+					clamped: effectiveLevel !== command.level,
+					changed: effectiveLevel !== previousLevel,
+				});
 			}
 
 			case "set_service_tier": {

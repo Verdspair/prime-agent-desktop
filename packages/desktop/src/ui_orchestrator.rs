@@ -1106,14 +1106,8 @@ fn handle_command_palette_actions(app: &mut PrimeAgentApp, cx: &mut Context<Prim
                         open_model_dropdown_real(app, cx);
                     }
                     "cycle_thinking" => {
-                        let order = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-                        let cur = app.thinking_level.to_ascii_lowercase();
-                        let next = order
-                            .iter()
-                            .position(|l| *l == cur)
-                            .map(|i| order[(i + 1) % order.len()])
-                            .unwrap_or("medium");
-                        app.set_thinking_level(next.to_string(), cx);
+                        let target_idx = app.active_target_agent_idx();
+                        app.cycle_thinking_level_for_agent(target_idx, cx);
                     }
                     "abort_agent" => app.abort_current(cx),
                     "fork_session" => open_session_tree_real(app, true),

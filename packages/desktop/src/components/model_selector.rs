@@ -55,6 +55,7 @@ pub struct ModelOption {
     pub provider: String,
     pub context_window: Option<u64>,
     pub reasoning: bool,
+    pub supported_thinking_levels: Option<Vec<String>>,
 }
 
 impl ModelOption {
@@ -95,6 +96,7 @@ thread_local! {
     static SELECTOR_ACTIONS: RefCell<Vec<ModelSelectorAction>> = const { RefCell::new(Vec::new()) };
     static MODEL_CATALOG: RefCell<Vec<ModelOption>> = const { RefCell::new(Vec::new()) };
     static IMAGE_CAPABILITIES: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+    static THINKING_CAPABILITIES: RefCell<HashMap<String, Vec<String>>> = RefCell::new(HashMap::new());
     static SEARCH_INPUT: RefCell<Option<Entity<InputState>>> = const { RefCell::new(None) };
     static SEARCH_SUB: RefCell<Option<Subscription>> = const { RefCell::new(None) };
     static SEARCH_FH: RefCell<Option<FocusHandle>> = const { RefCell::new(None) };
@@ -121,7 +123,75 @@ thread_local! {
     static LAST_LIST_H: Cell<f32> = const { Cell::new(LIST_H) };
 }
 
+fn register_thinking_capability(
+    map: &mut HashMap<String, Vec<String>>,
+    provider: &str,
+    id: &str,
+    combined: &str,
+    levels: &[String],
+) {
+    if levels.is_empty() {
+        return;
+    }
+    let full_key = if !provider.is_empty() && !id.starts_with(&format!("{}/", provider)) {
+        format!("{}/{}", provider, id)
+    } else {
+        id.to_string()
+    };
+    map.insert(full_key, levels.to_vec());
+    if !combined.is_empty() {
+        map.entry(combined.to_string()).or_insert_with(|| levels.to_vec());
+    }
+}
+
+/// Look up cached supported thinking levels for a model reference (`provider/id`, `combined_id`, or unique bare `id`).
+pub fn supported_thinking_levels_for_model(model_ref: &str) -> Option<Vec<String>> {
+    let key = model_ref.trim();
+    if key.is_empty() || key == "..." {
+        return None;
+    }
+    THINKING_CAPABILITIES.with(|m| {
+        let g = m.borrow();
+        if let Some(levels) = g.get(key) {
+            return Some(levels.clone());
+        }
+        let lower = key.to_ascii_lowercase();
+        if let Some((_, levels)) = g.iter().find(|(k, _)| k.to_ascii_lowercase() == lower) {
+            return Some(levels.clone());
+        }
+        if !key.contains('/') {
+            let suffix = format!("/{}", lower);
+            let mut matched: Option<&Vec<String>> = None;
+            for (k, levels) in g.iter() {
+                if k.to_ascii_lowercase().ends_with(&suffix) {
+                    match matched {
+                        None => matched = Some(levels),
+                        Some(prev) if prev != levels => return None,
+                        _ => {}
+                    }
+                }
+            }
+            return matched.cloned();
+        }
+        None
+    })
+}
+
+#[cfg(all(test, feature = "test-support"))]
+pub fn clear_thinking_capabilities() {
+    THINKING_CAPABILITIES.with(|m| m.borrow_mut().clear());
+}
+
 pub fn set_models_catalog_cache(models: Vec<ModelOption>) {
+    THINKING_CAPABILITIES.with(|m| {
+        let mut g = m.borrow_mut();
+        g.clear();
+        for opt in &models {
+            if let Some(levels) = opt.supported_thinking_levels.as_deref() {
+                register_thinking_capability(&mut g, &opt.provider, &opt.id, &opt.combined_id(), levels);
+            }
+        }
+    });
     MODEL_CATALOG.with(|c| {
         let mut cur = c.borrow_mut();
         let same = cur.len() == models.len()
@@ -130,6 +200,7 @@ pub fn set_models_catalog_cache(models: Vec<ModelOption>) {
                     && a.name == b.name
                     && a.context_window == b.context_window
                     && a.reasoning == b.reasoning
+                    && a.supported_thinking_levels == b.supported_thinking_levels
             });
         if !same {
             *cur = models;
@@ -295,7 +366,7 @@ pub fn drain_model_selector_actions(app: &mut PrimeAgentApp, cx: &mut Context<Pr
                 } else {
                     combined
                 };
-                app.select_model_with_provider(target, None, cx);
+                app.select_model_with_provider(target, (!provider.is_empty()).then_some(provider), cx);
             }
             ModelSelectorAction::Closed => {
                 if !is_model_selector_open() {
@@ -347,6 +418,7 @@ pub fn parse_models_from_json(v: &serde_json::Value) -> Vec<ModelOption> {
                     provider,
                     context_window: None,
                     reasoning: false,
+                    supported_thinking_levels: None,
                 });
             }
             continue;
@@ -419,19 +491,29 @@ pub fn parse_models_from_json(v: &serde_json::Value) -> Vec<ModelOption> {
             });
         }
 
+        let supported_thinking_levels = crate::thinking_levels::compute_supported_levels_from_model_json(m);
+
         let key = if provider_clean.is_empty() {
             id_clean.clone()
         } else {
             format!("{}/{}", provider_clean, id_clean)
         };
         if !id_clean.is_empty() && seen.insert(key) {
-            out.push(ModelOption {
+            let opt = ModelOption {
                 id: id_clean,
                 name,
                 provider: provider_clean,
                 context_window,
                 reasoning,
-            });
+                supported_thinking_levels,
+            };
+            if let Some(levels) = opt.supported_thinking_levels.as_deref() {
+                let combined = opt.combined_id();
+                THINKING_CAPABILITIES.with(|cap| {
+                    register_thinking_capability(&mut cap.borrow_mut(), &opt.provider, &opt.id, &combined, levels);
+                });
+            }
+            out.push(opt);
         }
     }
     out
@@ -2055,6 +2137,7 @@ mod tests {
             provider: "anthropic".into(),
             context_window: Some(200_000),
             reasoning: true,
+            supported_thinking_levels: None,
         };
         let exact_short = score_model_match(&m, "claude-sonnet-4.6").unwrap();
         let exact_full = score_model_match(&m, "anthropic/claude-sonnet-4.6").unwrap();

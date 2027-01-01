@@ -10,6 +10,7 @@ pub mod bridge_client;
 pub mod i18n;
 pub mod i18n_gpui;
 pub mod bridge_state;
+pub mod thinking_levels;
 pub mod ui_orchestrator;
 mod app;
 mod icons;
@@ -716,3 +717,7 @@ mod a11y_diag_tests;
 #[cfg(all(test, feature = "test-support"))]
 #[path = "components/code_snapshot_fix_tests.rs"]
 mod code_snapshot_fix_tests;
+
+#[cfg(all(test, feature = "test-support"))]
+#[path = "components/thinking_levels_tests.rs"]
+mod thinking_levels_tests;

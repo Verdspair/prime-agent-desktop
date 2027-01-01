@@ -1609,7 +1609,7 @@ pub fn render_general_real_section(
         )
     });
     let model_name = app.model_name.clone();
-    let thinking = app.thinking_level.clone();
+    let thinking = app.resolved_thinking_level_for_agent(app.focus_agent_idx);
 
     let scope_opts = [
         ("active_daemon", "Active daemon only"),
@@ -1820,14 +1820,7 @@ pub fn render_model_real_section(
                 ),
             )
         });
-    let thinking_opts = [
-        ("off", "off"),
-        ("minimal", "minimal"),
-        ("low", "low"),
-        ("medium", "medium"),
-        ("high", "high"),
-        ("xhigh", "xhigh"),
-    ];
+    let thinking_opts = crate::thinking_levels::ALL_THINKING_LEVELS.map(|l| (l, l));
     let steering_opts = [("all", "all"), ("one-at-a-time", "one-at-a-time")];
     let follow_opts = [("all", "all"), ("one-at-a-time", "one-at-a-time")];
 
