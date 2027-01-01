@@ -4148,9 +4148,9 @@ export class DaemonBridge {
 			for (const v of vals) if (typeof v === "number" && Number.isFinite(v)) return v;
 			return null;
 		};
-		const primaryCu = statsCu ?? stateCu;
+		const primaryCu = statsCu ?? (stats.contextUsage === null ? undefined : stateCu);
 		const contextTokens = pickNumber(primaryCu?.tokens);
-		const contextWindow = pickNumber(primaryCu?.contextWindow, stateCu?.contextWindow, statsCu?.contextWindow);
+		const contextWindow = pickNumber(primaryCu?.contextWindow, statsCu?.contextWindow, stateCu?.contextWindow);
 		let contextPercent = pickNumber(primaryCu?.percent);
 		if (contextPercent === null && contextTokens !== null && contextWindow !== null && contextWindow > 0) {
 			contextPercent = (contextTokens / contextWindow) * 100;

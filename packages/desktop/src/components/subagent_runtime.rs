@@ -472,11 +472,7 @@ fn request_history_and_stats_for(app: &PrimeAgentApp, sid: &str) {
         serde_json::json!({ "sessionId": sid }),
         Some(format!("history:{}", sid)),
     );
-    ctrl.send_rpc_tracked(
-        "session.stats",
-        serde_json::json!({ "sessionId": sid }),
-        Some(format!("stats:{}", sid)),
-    );
+    crate::bridge_state::request_stats_for_sid(app, sid);
 }
 
 /// Recover stuck `session_loading` and optimistic saved-session wake states:

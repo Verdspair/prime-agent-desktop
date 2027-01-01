@@ -3006,7 +3006,7 @@ fn related_session_ids(app: &PrimeAgentApp, sid: &str) -> Vec<String> {
     out
 }
 
-fn canonical_session_id(app: &PrimeAgentApp, sid: &str) -> String {
+pub(crate) fn canonical_session_id(app: &PrimeAgentApp, sid: &str) -> String {
     if let Some(ctrl) = app.bridge.as_ref() {
         if let Ok(aliases) = ctrl.session_alias_ids.lock() {
             if let Some(asid) = aliases.get(sid).filter(|s| !s.is_empty()) { return asid.clone(); }
@@ -3323,16 +3323,18 @@ pub(crate) fn apply_history_payload_to_slot(app: &mut PrimeAgentApp, idx: usize,
 
 
 thread_local! {
-    static STATS_REQ_GEN: std::cell::RefCell<HashMap<String, u64>> = std::cell::RefCell::new(HashMap::new());
+    static STATS_REQ_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static STATS_APPLIED_GEN: std::cell::RefCell<HashMap<String, u64>> = std::cell::RefCell::new(HashMap::new());
 }
 
-pub(crate) fn next_stats_request_gen(sid: &str) -> u64 {
-    STATS_REQ_GEN.with(|m| {
-        let mut map = m.borrow_mut();
-        let entry = map.entry(sid.to_string()).or_insert(0);
-        *entry = entry.saturating_add(1);
-        *entry
+/// Process-wide monotonic request generation paired with per-canonical-session
+/// applied watermarks (`STATS_APPLIED_GEN`), so alias remaps or reconnects can
+/// never reset a newer request below an already-applied generation.
+pub(crate) fn next_stats_request_gen(_sid: &str) -> u64 {
+    STATS_REQ_GEN.with(|c| {
+        let next = c.get().saturating_add(1);
+        c.set(next);
+        next
     })
 }
 
@@ -3353,11 +3355,11 @@ fn should_apply_stats_gen(sid: &str, gen: Option<u64>) -> bool {
 
 #[cfg(test)]
 fn reset_stats_generations_for_test() {
-    STATS_REQ_GEN.with(|m| m.borrow_mut().clear());
+    STATS_REQ_GEN.with(|c| c.set(0));
     STATS_APPLIED_GEN.with(|m| m.borrow_mut().clear());
 }
 
-fn parse_stats_rpc_tag(rest: &str) -> (Option<u64>, &str) {
+pub(crate) fn parse_stats_rpc_tag(rest: &str) -> (Option<u64>, &str) {
     if let Some((gen_s, sid)) = rest.split_once(':') {
         if let Ok(g) = gen_s.parse::<u64>() {
             if !sid.is_empty() {
@@ -3452,7 +3454,7 @@ pub(crate) fn apply_session_stats_payload(
     changed
 }
 
-fn request_stats_for_sid(app: &PrimeAgentApp, sid: &str) {
+pub(crate) fn request_stats_for_sid(app: &PrimeAgentApp, sid: &str) {
     let Some(ctrl) = app.bridge.as_ref() else { return; };
     let canonical = canonical_session_id(app, sid);
     let gen = next_stats_request_gen(&canonical);
@@ -4301,15 +4303,19 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                         } else if error.as_deref().unwrap_or("").contains("method_not_found") {
                             // Fallback to daemon.get_session_stats / daemon.get_state via daemon.raw
                             if let Some(ctrl) = app.bridge.as_ref() {
-                                ctrl.send_rpc_tracked("daemon.raw", json!({ "type": "get_session_stats", "activeSessionId": sid }), Some(format!("stats_fallback:{}", sid)));
+                                let fb_tag = match gen {
+                                    Some(g) => format!("stats_fallback:{}:{}", g, sid),
+                                    None => format!("stats_fallback:{}", sid),
+                                };
+                                ctrl.send_rpc_tracked("daemon.raw", json!({ "type": "get_session_stats", "activeSessionId": sid }), Some(fb_tag));
                             }
                         }
                     } else if tag.starts_with("stats_fallback:") {
                         if ok {
-                            let sid = tag["stats_fallback:".len()..].to_string();
+                            let (gen, sid_ref) = parse_stats_rpc_tag(&tag["stats_fallback:".len()..]);
+                            let sid = sid_ref.to_string();
                             let data = result.get("data").cloned().unwrap_or_else(|| result.clone());
-                            if let Some(idx) = session_index_by_sid(app, &sid) {
-                                app.sessions[idx].set_context_percent(extract_context_percent(&data));
+                            if apply_session_stats_payload(app, &sid, &data, gen) {
                                 __ev_changed = true;
                             }
                         }
@@ -5087,7 +5093,13 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
         let prev_opt = old_by_sid.get(sid).or_else(|| {
             item.get("sessionId").and_then(Value::as_str).and_then(|psid| old_by_sid.get(psid))
         });
-        let has_incoming_ctx = item.get("contextUsage").is_some() || item.get("contextPercent").is_some();
+        let (has_incoming_ctx, _, _) = crate::mock::parse_context_usage_from_value(item);
+        if has_incoming_ctx {
+            crate::ui_orchestrator::sync_cached_context_usage_from_summary(sid, item);
+            if let Some(psid) = item.get("sessionId").and_then(Value::as_str).filter(|p| !p.is_empty() && *p != sid.as_str()) {
+                crate::ui_orchestrator::sync_cached_context_usage_from_summary(psid, item);
+            }
+        }
         if let Some(prev) = prev_opt {
             if !prev.blocks.is_empty() { s.blocks = prev.blocks.clone(); }
             // Trust incoming contextUsage/contextPercent from sessions.list (including post-compaction null);
@@ -5189,6 +5201,8 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
             if let Ok(mut cache) = ctrl.session_list_cache.lock() { cache.clear(); }
         }
         app.focus_agent_idx = 0;
+        app.context_window = None;
+        app.context_card_data = Default::default();
         app.history_loaded_sids.clear();
         cx.notify();
         return;
@@ -5262,6 +5276,8 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
 
     app.sessions = new_sessions;
     app.focus_agent_idx = focus_idx;
+    app.context_window = app.sessions.get(focus_idx).and_then(|s| s.ctx_window);
+    app.context_card_data = crate::ui_orchestrator::build_context_card_data_for_app(app);
     app.record_focused_session_path_for_reconnect();
     let model_pending_guard = app.model_change_pending_at.map(|t| t.elapsed() < std::time::Duration::from_secs(12)).unwrap_or(false);
     if !model_pending_guard {
@@ -6419,6 +6435,58 @@ mod stream_dedup_tests {
             );
             assert_eq!(app.sessions[1].ctx_percent, None);
             assert_eq!(app.sessions[1].ctx_label, "--%");
+
+            // 5. Alias-keyed request generation (persistent sess-A -> canonical act-A) never drops newer replies.
+            let g_alias = next_stats_request_gen("sess-A");
+            assert!(apply_session_stats_payload(
+                app,
+                "sess-A",
+                &json!({
+                    "activeSessionId": "act-A",
+                    "contextTokens": 102400,
+                    "contextWindow": 512000,
+                    "contextPercent": 20.0,
+                    "cost": 1.25,
+                    "contextUsage": { "tokens": 102400, "contextWindow": 512000, "percent": 20.0 }
+                }),
+                Some(g_alias),
+            ));
+            assert_eq!(app.sessions[0].ctx_percent, Some(20));
+            assert!((app.context_card_data.context_percent.unwrap_or(-1.0) - 20.0).abs() < 0.05);
+            assert_eq!(app.context_card_data.total_cost_usd, Some(1.25));
+
+            // 6. Focused post-compaction null via sessions.list clears popover cache occupancy while keeping cost.
+            apply_sessions_list_result(
+                app,
+                &json!({
+                    "sessions": [
+                        {
+                            "activeSessionId": "act-A",
+                            "sessionId": "sess-A",
+                            "sessionName": "sessA",
+                            "cwd": "C:/tmp",
+                            "contextUsage": { "tokens": null, "contextWindow": 512000, "percent": null }
+                        },
+                        {
+                            "activeSessionId": "act-B",
+                            "sessionId": "sess-B",
+                            "sessionName": "sessB",
+                            "cwd": "C:/tmp",
+                            "contextUsage": { "tokens": 40000, "contextWindow": 200000, "percent": 20.0 }
+                        }
+                    ]
+                }),
+                cx,
+            );
+            assert_eq!(app.sessions[0].ctx_percent, None);
+            assert_eq!(app.context_card_data.context_percent, None, "popover must clear stale occupancy on compaction");
+            assert_eq!(app.context_card_data.total_cost_usd, Some(1.25), "cumulative billing cost must survive compaction");
+
+            // 7. Switching focus immediately refreshes context_window and context_card_data without leaking act-A.
+            app.focus_agent(1, cx);
+            assert_eq!(app.context_window, Some(200_000));
+            assert!((app.context_card_data.context_percent.unwrap_or(-1.0) - 20.0).abs() < 0.05);
+            assert_eq!(app.context_card_data.total_cost_usd, None, "act-A billing cost must not leak into act-B");
         });
     }
 

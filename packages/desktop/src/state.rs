@@ -610,7 +610,20 @@ impl PrimeAgentApp {
                 }
             }
         }
+        self.sync_focused_context_state(true);
         cx.notify();
+    }
+
+    fn sync_focused_context_state(&mut self, request_refresh: bool) {
+        self.context_window = self.sessions.get(self.focus_agent_idx).and_then(|s| s.ctx_window);
+        self.context_card_data = crate::ui_orchestrator::build_context_card_data_for_app(self);
+        if request_refresh {
+            if let Some(sid) = self.session_id_for_agent(self.focus_agent_idx) {
+                if self.bridge.as_ref().map(|b| b.current_state().is_connected()).unwrap_or(false) {
+                    crate::bridge_state::request_stats_for_sid(self, &sid);
+                }
+            }
+        }
     }
 
     pub fn toggle_block(&mut self, key: &str, cx: &mut gpui_kit::Context<Self>) {
@@ -767,6 +780,7 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
             if let Some(sid) = self.session_id_for_agent(idx) {
                 self.active_session_id = Some(sid);
             }
+            self.sync_focused_context_state(true);
         }
         // Focus the input entity that actually belongs to a conversation pane showing `idx`,
         // never a shared entity used by another simultaneously rendered pane.
@@ -1508,6 +1522,7 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
                 self.request_session_history_for(&sid);
             }
         }
+        self.sync_focused_context_state(true);
         cx.notify();
     }
 

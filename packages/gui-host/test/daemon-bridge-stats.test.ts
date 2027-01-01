@@ -6,7 +6,7 @@ import test from "node:test";
 process.env.PA_DAEMON_SOCKET =
 	process.env.PA_DAEMON_SOCKET ||
 	(process.platform === "win32"
-		? "\\.pipepa-gui-host-stats-test-inert"
+		? "\\\\.\\pipe\\pa-gui-host-stats-test-inert"
 		: join(tmpdir(), "pa-gui-host-stats-test-inert.sock"));
 
 const { DaemonBridge } = await import("../src/daemon-bridge.ts");
@@ -100,4 +100,16 @@ test("session.stats falls back to getState() contextUsage when legacy get_sessio
 	assert.equal(res.contextTokens, 64_000);
 	assert.equal(res.contextWindow, 200_000);
 	assert.equal(res.contextPercent, 32);
+});
+
+test("session.stats treats explicit null contextUsage from live get_session_stats as authoritative instead of falling back to getState()", async () => {
+	const bridge = makeStatsBridge({
+		statsContextUsage: null,
+		stateContextUsage: { tokens: 138_311, contextWindow: 512_000, percent: 27.01 },
+	});
+	const res = (await bridge.handleRequest("session.stats", { sessionId: "act-1" })) as any;
+	assert.equal(res.contextTokens, null);
+	assert.equal(res.contextWindow, 512_000);
+	assert.equal(res.contextPercent, null);
+	assert.deepEqual(res.contextUsage, { tokens: null, contextWindow: 512_000, percent: null });
 });
