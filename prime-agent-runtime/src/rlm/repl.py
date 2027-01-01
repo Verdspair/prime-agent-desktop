@@ -18,6 +18,7 @@ import json
 import linecache
 import os
 import platform
+import re
 import signal
 import sys
 import threading
@@ -1073,6 +1074,87 @@ def _read_snapshot_records(fh: Any) -> dict[str, bytes]:
     return records
 
 
+_DILL_RLOCK_PATCH_LOCK = threading.Lock()
+_DILL_RLOCK_PATCHED = False
+_RLOCK_COUNT_RE = re.compile(r"\bcount=(-?\d+)\b")
+_RLOCK_OWNER_RE = re.compile(r"\bowner=(-?\d+|None)\b")
+
+
+def _ensure_dill_rlock_fix(dill_mod: Any) -> None:
+    """Fix dill 0.4.x RLock pickling/unpickling so unlocked RLocks never deadlock."""
+    global _DILL_RLOCK_PATCHED
+    if _DILL_RLOCK_PATCHED:
+        return
+    with _DILL_RLOCK_PATCH_LOCK:
+        if _DILL_RLOCK_PATCHED:
+            return
+        _dill = getattr(dill_mod, "_dill", None)
+        create_rlock = getattr(_dill, "_create_rlock", None)
+        rlock_type = getattr(_dill, "RLockType", None)
+        unpickling_error = getattr(_dill, "UnpicklingError", Exception)
+        if _dill is None or not callable(create_rlock) or rlock_type is None:
+            _DILL_RLOCK_PATCHED = True
+            return
+
+        if not getattr(create_rlock, "_prime_rlock_fixed", False):
+            def _create_rlock(count: int, owner: int | None, *args: Any) -> Any:
+                if type(count) is not int or count < 0:
+                    raise unpickling_error(f"Invalid RLock count: {count!r}")
+                lock = rlock_type()
+                if count > 0:
+                    if type(owner) is not int or owner <= 0 or owner != threading.get_ident():
+                        raise unpickling_error("Cannot acquire lock")
+                    lock._acquire_restore((count, owner))
+                return lock
+
+            _create_rlock.__module__ = create_rlock.__module__
+            _create_rlock.__name__ = "_create_rlock"
+            _create_rlock.__qualname__ = "_create_rlock"
+            _create_rlock._prime_rlock_fixed = True  # type: ignore[attr-defined]
+            _dill._create_rlock = _create_rlock
+
+        orig_save = getattr(_dill, "save_rlock", None)
+        pickler_cls = getattr(_dill, "Pickler", None)
+        if callable(orig_save) and pickler_cls is not None and not getattr(orig_save, "_prime_rlock_fixed", False):
+            logger = getattr(_dill, "logger", None)
+
+            def save_rlock(pickler: Any, obj: Any) -> None:
+                if logger is not None:
+                    logger.trace(pickler, "RL: %s", obj)
+                rep = rlock_type.__repr__(obj)
+                count_match = _RLOCK_COUNT_RE.search(rep)
+                if count_match is None:
+                    raise unpickling_error(f"Cannot parse RLock repr: {rep!r}")
+                count = int(count_match.group(1))
+                if count == 0:
+                    owner: int | None = None
+                else:
+                    owner_match = _RLOCK_OWNER_RE.search(rep)
+                    owner = None if owner_match is None or owner_match.group(1) == "None" else int(owner_match.group(1))
+                pickler.save_reduce(_dill._create_rlock, (count, owner), obj=obj)
+                if logger is not None:
+                    logger.trace(pickler, "# RL")
+
+            save_rlock.__module__ = _dill.__name__
+            save_rlock.__name__ = "save_rlock"
+            save_rlock.__qualname__ = "save_rlock"
+            save_rlock._prime_rlock_fixed = True  # type: ignore[attr-defined]
+            _dill.save_rlock = save_rlock
+            pickler_cls.dispatch[rlock_type] = save_rlock
+            stock_pickler = getattr(_dill, "StockPickler", None)
+            if stock_pickler is not None and stock_pickler.dispatch.get(rlock_type) is orig_save:
+                stock_pickler.dispatch[rlock_type] = save_rlock
+
+        _DILL_RLOCK_PATCHED = True
+
+
+def _import_dill() -> Any:
+    import dill
+
+    _ensure_dill_rlock_fix(dill)
+    return dill
+
+
 def _snapshot_state(
     ns: dict[str, Any],
     path: str,
@@ -1086,7 +1168,7 @@ def _snapshot_state(
     import tempfile
 
     try:
-        import dill
+        dill = _import_dill()
     except Exception as err:  # noqa: BLE001 - dill is provisioned by the host, not a hard dep
         return {"error": f"dill unavailable: {err}"}
     dill.settings["recurse"] = True
@@ -1338,7 +1420,7 @@ def _restore_state(
     if not os.path.exists(path):
         return {"restored": [], "failed": [], "reason": "snapshot not found"}
     try:
-        import dill
+        dill = _import_dill()
     except Exception as err:  # noqa: BLE001
         return {"error": f"dill unavailable: {err}"}
     try:

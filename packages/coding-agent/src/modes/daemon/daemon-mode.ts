@@ -4794,6 +4794,9 @@ export class AgentDaemon {
 			}
 
 			case "execute_python": {
+				if (command.runId !== undefined && (typeof command.runId !== "string" || command.runId.length === 0)) {
+					return failure(command.id, "execute_python", "Invalid runId: expected a non-empty string");
+				}
 				const state = this.getSessionState(command.activeSessionId);
 				const abortController = new AbortController();
 				const onDisconnect = () => abortController.abort();
@@ -4804,18 +4807,13 @@ export class AgentDaemon {
 					client.socket.on("error", onDisconnect);
 				}
 				try {
-					const runOptions: {
-						silent?: boolean;
-						runId?: string;
-						failIfBusy?: boolean;
-						signal?: AbortSignal;
-					} = {
+					const result = await state.runtime.session.runUserPython(command.code, {
 						silent: command.silent,
 						runId: command.runId,
 						failIfBusy: command.failIfBusy,
+						timeoutMs: command.timeoutMs,
 						signal: abortController.signal,
-					};
-					const result = await state.runtime.session.runUserPython(command.code, runOptions);
+					});
 					return success(command.id, "execute_python", result);
 				} catch (error) {
 					if (error instanceof Error && error.name === "KernelBusyError") {
@@ -4837,8 +4835,11 @@ export class AgentDaemon {
 			}
 
 			case "abort_python": {
+				if (command.runId !== undefined && (typeof command.runId !== "string" || command.runId.length === 0)) {
+					return failure(command.id, "abort_python", "Invalid runId: expected a non-empty string");
+				}
 				const state = this.getSessionState(command.activeSessionId);
-				state.runtime.session.abortUserPython();
+				state.runtime.session.abortUserPython(command.runId);
 				return success(command.id, "abort_python");
 			}
 

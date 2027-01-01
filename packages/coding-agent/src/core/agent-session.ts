@@ -38,7 +38,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { theme } from "../modes/interactive/theme/theme.js";
 import { stripFrontmatter } from "../utils/frontmatter.js";
-import { sleep } from "../utils/sleep.js";
+import { normalizeTimeoutMs, sleep } from "../utils/sleep.js";
 import {
 	AGENT_MESSAGE_CUSTOM_TYPE,
 	AGENT_MESSAGE_RECEIVED_PREVIEW_LABEL,
@@ -416,6 +416,13 @@ export interface RlmChildAgentSnapshot {
 type RlmChildStableSnapshot = Omit<RlmChildAgentSnapshot, "lastActivityAt" | "activityStaleMs">;
 
 export type CompactionReason = "manual" | "threshold" | "overflow" | "requested";
+
+export interface RunUserPythonOptions {
+	silent?: boolean;
+	runId?: string;
+	failIfBusy?: boolean;
+	timeoutMs?: number;
+}
 
 export interface UserPythonResult {
 	stdout: string;
@@ -1674,7 +1681,8 @@ export class AgentSession {
 	private _harnessDigestPending = false;
 
 	private _bashAbortControllers = new Set<AbortController>();
-	private _userPythonAbortControllers = new Set<AbortController>();
+	private _userPythonAbortControllers = new Map<AbortController, string | undefined>();
+	private _pendingUserPythonAborts = new Map<string, number>();
 	private _userBashRunning = false;
 	private _userBashAbortRequested = false;
 	private _pendingBashMessages: BashExecutionMessage[] = [];
@@ -14260,16 +14268,25 @@ export class AgentSession {
 	 * Non-silent runs emit user_python_start, user_python_output, and user_python_end
 	 * session events so every attached client can render the cell.
 	 */
+	private _consumePendingUserPythonAbort(runId: string): boolean {
+		const expiresAt = this._pendingUserPythonAborts.get(runId);
+		if (expiresAt === undefined) return false;
+		this._pendingUserPythonAborts.delete(runId);
+		return expiresAt > Date.now();
+	}
+
 	async runUserPython(
 		code: string,
-		opts?: { silent?: boolean; runId?: string; signal?: AbortSignal; failIfBusy?: boolean },
+		opts?: RunUserPythonOptions & { signal?: AbortSignal },
 	): Promise<UserPythonResult> {
 		const silent = opts?.silent ?? false;
-		const runId = opts?.runId;
+		const runId = typeof opts?.runId === "string" && opts.runId.length > 0 ? opts.runId : undefined;
+		const timeoutMs = normalizeTimeoutMs(opts?.timeoutMs);
 		const abortController = new AbortController();
+		if (runId !== undefined && this._consumePendingUserPythonAbort(runId)) {
+			abortController.abort();
+		}
 		const signal = opts?.signal ? AbortSignal.any([opts.signal, abortController.signal]) : abortController.signal;
-		this._userPythonAbortControllers.add(abortController);
-		if (!silent) this._emit({ type: "user_python_start", code, runId, silent });
 		const startedAt = Date.now();
 
 		const USER_PYTHON_OUTPUT_THROTTLE_MS = 75;
@@ -14279,8 +14296,10 @@ export class AgentSession {
 		let droppedStdout = 0;
 		let droppedStderr = 0;
 		let streamTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
+		let timeoutTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
+		let timedOut = false;
 		let lastStreamEmitAt = 0;
-		let streamClosed = false;
+		let streamClosed = signal.aborted;
 
 		const clearStreamTimer = () => {
 			if (streamTimer) {
@@ -14323,7 +14342,6 @@ export class AgentSession {
 			droppedStdout = 0;
 			droppedStderr = 0;
 		};
-		signal.addEventListener("abort", onStreamAbort, { once: true });
 
 		const handleUserPythonStream = (chunk: string, name: "stdout" | "stderr") => {
 			if (silent || streamClosed || signal.aborted || !chunk) return;
@@ -14359,7 +14377,38 @@ export class AgentSession {
 			}
 		};
 
+		const buildTimeoutError = () =>
+			timedOut && timeoutMs !== undefined
+				? {
+						ename: "TimeoutError",
+						evalue: `Python execution timed out after ${timeoutMs}ms`,
+						traceback: [] as string[],
+					}
+				: undefined;
+
+		this._userPythonAbortControllers.set(abortController, runId);
 		try {
+			if (!signal.aborted) {
+				signal.addEventListener("abort", onStreamAbort, { once: true });
+				if (timeoutMs !== undefined) {
+					timeoutTimer = globalThis.setTimeout(() => {
+						timedOut = true;
+						abortController.abort();
+					}, timeoutMs);
+					timeoutTimer.unref?.();
+				}
+			}
+			if (!silent) this._emit({ type: "user_python_start", code, runId, silent });
+			if (signal.aborted) {
+				const result: UserPythonResult = {
+					stdout: "",
+					stderr: "",
+					status: "aborted",
+					durationMs: Date.now() - startedAt,
+				};
+				if (!silent) this._emit({ type: "user_python_end", result, runId });
+				return result;
+			}
 			const provisioner = this._ipythonKernelProvisioner;
 			if (!provisioner) {
 				throw new Error("The Python kernel is not available in this session");
@@ -14383,8 +14432,8 @@ export class AgentSession {
 				stdout: r.stdout,
 				stderr: r.stderr,
 				result: r.result,
-				status: r.status,
-				error: r.error,
+				status: timedOut ? "aborted" : r.status,
+				error: r.error ?? buildTimeoutError(),
 				attachments: r.attachments,
 				backgroundOutput: r.backgroundOutput,
 				durationMs: r.durationMs,
@@ -14398,7 +14447,7 @@ export class AgentSession {
 				stdout: "",
 				stderr: "",
 				status: signal.aborted ? "aborted" : "error",
-				error: {
+				error: buildTimeoutError() ?? {
 					ename: error instanceof Error ? error.name : "Error",
 					evalue: error instanceof Error ? error.message : String(error),
 					traceback: [],
@@ -14408,6 +14457,9 @@ export class AgentSession {
 			if (!silent) this._emit({ type: "user_python_end", result, runId });
 			return result;
 		} finally {
+			if (timeoutTimer !== undefined) {
+				globalThis.clearTimeout(timeoutTimer);
+			}
 			streamClosed = true;
 			clearStreamTimer();
 			pendingStdout = "";
@@ -14420,9 +14472,24 @@ export class AgentSession {
 		}
 	}
 
-	abortUserPython(): void {
-		for (const controller of this._userPythonAbortControllers) {
+	abortUserPython(runId?: string): void {
+		let matched = false;
+		for (const [controller, controllerRunId] of this._userPythonAbortControllers) {
+			if (runId !== undefined && controllerRunId !== runId) continue;
+			matched = true;
 			controller.abort();
+		}
+		if (typeof runId === "string" && runId.length > 0 && !matched) {
+			const now = Date.now();
+			for (const [pendingId, expiresAt] of this._pendingUserPythonAborts) {
+				if (expiresAt <= now) this._pendingUserPythonAborts.delete(pendingId);
+			}
+			while (this._pendingUserPythonAborts.size >= 256) {
+				const oldest = this._pendingUserPythonAborts.keys().next().value;
+				if (oldest === undefined) break;
+				this._pendingUserPythonAborts.delete(oldest);
+			}
+			this._pendingUserPythonAborts.set(runId, now + 30_000);
 		}
 	}
 

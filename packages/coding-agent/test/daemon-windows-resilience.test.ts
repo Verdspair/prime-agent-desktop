@@ -979,6 +979,49 @@ describe("5. Backpressure, framing limits, timeout isolation, execute_python con
 		expect(abortedResponse.success).toBe(true);
 	});
 
+	it("forwards execute_python timeoutMs/runId, validates abort_python runId, and bounds workerRequestTimeoutMs", async () => {
+		const runUserPython = vi.fn(async () => ({ stdout: "", stderr: "", status: "ok" as const, durationMs: 1 }));
+		const abortUserPython = vi.fn();
+		const client = {
+			id: "client-py-boundary",
+			socket: Object.assign(new EventEmitter(), { destroyed: false }) as unknown as Socket,
+		} as DaemonSocketClient;
+		const daemon = Object.assign(Object.create(AgentDaemon.prototype), {
+			getSessionState: () =>
+				({ runtime: { session: { runUserPython, abortUserPython } } }) as unknown as ActiveSessionState,
+			scheduleRosterFlush: vi.fn(),
+		}) as { handleCommand(target: DaemonSocketClient, command: Record<string, unknown>): Promise<DaemonResponse> };
+		const send = (cmd: Record<string, unknown>) =>
+			daemon.handleCommand(client, { activeSessionId: "active-1", ...cmd });
+
+		const okRun = await send({
+			id: "p1",
+			type: "execute_python",
+			code: "1+1",
+			silent: true,
+			runId: "run-1",
+			timeoutMs: 250,
+		});
+		expect(okRun.success).toBe(true);
+		expect(runUserPython).toHaveBeenCalledWith(
+			"1+1",
+			expect.objectContaining({ silent: true, runId: "run-1", timeoutMs: 250 }),
+		);
+
+		const badAbort = await send({ id: "p2", type: "abort_python", runId: "" });
+		expect(badAbort.success).toBe(false);
+		expect(abortUserPython).not.toHaveBeenCalled();
+
+		const okAbort = await send({ id: "p3", type: "abort_python", runId: "run-1" });
+		expect(okAbort.success).toBe(true);
+		expect(abortUserPython).toHaveBeenCalledWith("run-1");
+
+		expect(
+			workerRequestTimeoutMs({ type: "execute_python", silent: true, failIfBusy: true, timeoutMs: 60_000 }),
+		).toBe(65_000);
+		expect(workerRequestTimeoutMs({ type: "execute_python", timeoutMs: 5_000 })).toBe(10_000);
+		expect(workerRequestTimeoutMs({ type: "execute_python", silent: true, failIfBusy: true })).toBe(45_000);
+	});
 	it("excludes silent execute_python from isDaemonMutatingCommand and compacts/expires CommandRecoveryJournal", () => {
 		expect(isDaemonMutatingCommand({ type: "execute_python", silent: true })).toBe(false);
 		expect(isDaemonMutatingCommand({ type: "execute_python", silent: false })).toBe(true);

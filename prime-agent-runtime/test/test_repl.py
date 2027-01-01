@@ -640,6 +640,69 @@ class ReplTest(unittest.TestCase):
             self.assertEqual(one(events, "result")["text"], "42")
             self.assertEqual(fresh.shutdown(), 0)
 
+    def test_snapshot_restore_rlock_and_legacy_zero_owner_roundtrip(self):
+        import dill, pickle
+        from rlm.repl import _SNAPSHOT_MAGIC, _read_snapshot_records
+
+        class _LegacyZeroOwnerRlock:
+            def __reduce__(self):
+                return (dill._dill._create_rlock, (0, 0))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path, manifest_path = os.path.join(tmp, "state.dill"), os.path.join(tmp, "state.json")
+            setup = (
+                "import concurrent.futures, io, threading, zipfile\n"
+                "lk = threading.RLock()\n"
+                "fut = concurrent.futures.Future(); fut.set_result(True)\n"
+                "zf = zipfile.ZipFile(io.BytesIO(), 'w')"
+            )
+            self.assertEqual(one(self.repl.execute("rl1", setup), "done")["status"], "ok")
+            self.repl.send({"type": "snapshot", "id": "rl2", "path": path, "manifest_path": manifest_path})
+            done = one(self.repl.until_done("rl2"), "done")
+            self.assertEqual(done["status"], "ok")
+            self.assertTrue({"lk", "fut", "zf"} <= set(done["saved"]))
+            with open(path, "rb") as fh:
+                self.assertEqual(fh.read(len(_SNAPSHOT_MAGIC)), _SNAPSHOT_MAGIC)
+                records = _read_snapshot_records(fh)
+            # Unpatched stock dill in this test process must deserialize unlocked RLocks without deadlocking.
+            stock_lk = dill.loads(records["lk"])
+            self.assertTrue(stock_lk.acquire(blocking=False))
+            stock_lk.release()
+            fresh = ReplProcess()
+            self.addCleanup(fresh.close)
+            fresh.ready()
+            fresh.send({"type": "restore", "id": "rl3", "path": path})
+            self.assertEqual(one(fresh.until_done("rl3"), "done")["status"], "ok")
+            verify = (
+                "import dill, gc, io, threading\n"
+                "assert lk.acquire(blocking=False); lk.release()\n"
+                "class CustomRLock(type(threading.RLock())):\n"
+                "    def __repr__(self): return 'custom-rlock'\n"
+                "sbuf = io.BytesIO(); dill._dill.save_rlock(dill._dill.Pickler(sbuf), CustomRLock())\n"
+                "assert fut._condition._lock.acquire(blocking=False); fut._condition._lock.release(); assert 'finished' in repr(fut)\n"
+                "assert zf._lock.acquire(blocking=False); zf._lock.release(); zf.writestr('a.txt', 'ok'); zf.close(); del zf; gc.collect()\n"
+                "buf = io.BytesIO(); dill._dill.StockPickler(buf).dump(threading.RLock())\n"
+                "sp_lk = dill.loads(buf.getvalue()); assert sp_lk.acquire(blocking=False); sp_lk.release()\n"
+                "rec = dill._dill._create_rlock(2, threading.get_ident())\n"
+                "rec.release(); rec.release()\n"
+                "try:\n    rec.release(); raise AssertionError('expected RuntimeError')\nexcept RuntimeError: pass\n"
+                "for bad in ((1, 0), (1, None), (-1, threading.get_ident()), (1, 999999999999)):\n"
+                "    try:\n        dill._dill._create_rlock(*bad); raise AssertionError(f'accepted {bad}')\n"
+                "    except dill.UnpicklingError: pass"
+            )
+            self.assertEqual(one(fresh.execute("rl4", verify), "done")["status"], "ok")
+            # Second snapshot/restore roundtrip stays idempotent.
+            path2 = os.path.join(tmp, "state2.dill")
+            fresh.send({"type": "snapshot", "id": "rl4b", "path": path2, "manifest_path": manifest_path})
+            self.assertEqual(one(fresh.until_done("rl4b"), "done")["status"], "ok")
+            legacy_path = os.path.join(tmp, "legacy.dill")
+            with open(legacy_path, "wb") as fh:
+                dill.dump({"legacy_lk": pickle.dumps(_LegacyZeroOwnerRlock())}, fh)
+            fresh.send({"type": "restore", "id": "rl5", "path": legacy_path})
+            self.assertEqual(one(fresh.until_done("rl5"), "done")["status"], "ok")
+            self.assertEqual(one(fresh.execute("rl6", "assert legacy_lk.acquire(blocking=False); legacy_lk.release()"), "done")["status"], "ok")
+            self.assertEqual(fresh.shutdown(), 0)
+
     def test_restore_skips_ipython_injected_names(self):
         import dill
 

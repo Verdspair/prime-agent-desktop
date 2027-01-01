@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ImageContent, ServiceTier, Transport } from "@earendil-works/pi-ai";
 import type { AgentSessionMessageReceipt, AgentSessionMessageSafetyStatus } from "../../core/agent-messages.js";
-import type { UserPythonResult } from "../../core/agent-session.js";
+import type { RunUserPythonOptions, UserPythonResult } from "../../core/agent-session.js";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.js";
 import type { AgentAutonomousStatus } from "../../core/autonomous.js";
 import type { BashResult } from "../../core/bash-executor.js";
@@ -465,15 +465,12 @@ export class InProcessAgentConnection implements AgentConnection {
 		this.session.abortBash();
 	}
 
-	async runUserPython(
-		code: string,
-		options?: { silent?: boolean; runId?: string; failIfBusy?: boolean },
-	): Promise<UserPythonResult> {
+	async runUserPython(code: string, options?: RunUserPythonOptions): Promise<UserPythonResult> {
 		return this.session.runUserPython(code, options);
 	}
 
-	async abortUserPython(): Promise<void> {
-		this.session.abortUserPython();
+	async abortUserPython(runId?: string): Promise<void> {
+		this.session.abortUserPython(runId);
 	}
 
 	async setModel(provider: string, modelId: string): Promise<AgentConnectionModel> {

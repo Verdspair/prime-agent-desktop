@@ -600,22 +600,53 @@ test("inspect.list and inspect.detail deduplicate in-flight requests per session
 });
 
 test("inspect.list NEVER falls back to inspectListPagedViaStdout on timeout, kernel_busy, transport error, or local busy guard", async () => {
-	for (const scenario of ["timeout", "kernel_busy", "transport"] as const) {
+	for (const scenario of [
+		"timeout_transport",
+		"timeout_daemon_reply",
+		"timeout_legacy_daemon",
+		"kernel_busy",
+		"transport",
+	] as const) {
 		let execCalls = 0;
+		let lastExecCmd: any;
+		let lastRpcTimeout: number | undefined;
+		const abortCmds: any[] = [];
 		const fakeClient = {
 			isConnected: true,
 			connect: async () => {},
 			close: () => {},
-			request: async (cmd: any) => {
+			supportsServerCapability: (cap: string) =>
+				scenario === "timeout_legacy_daemon" ? cap !== "scoped_python_abort" : true,
+			request: async (cmd: any, rpcTimeoutMs?: number) => {
 				if (cmd.type === "execute_python") {
 					execCalls++;
-					if (scenario === "timeout") {
-						throw new BridgeError("timeout", "Request timed out after 30000ms");
+					lastExecCmd = cmd;
+					lastRpcTimeout = rpcTimeoutMs;
+					if (scenario === "timeout_transport" || scenario === "timeout_legacy_daemon") {
+						throw new Error("Timed out after 30000ms waiting for daemon command execute_python");
+					}
+					if (scenario === "timeout_daemon_reply") {
+						return {
+							success: true,
+							data: {
+								stdout: "",
+								stderr: "",
+								status: "aborted",
+								error: {
+									ename: "TimeoutError",
+									evalue: "Python execution timed out after 30000ms",
+									traceback: [],
+								},
+							},
+						};
 					}
 					if (scenario === "kernel_busy") {
 						return { success: false, error: "Kernel is busy executing another cell" };
 					}
 					throw new Error("Socket closed unexpectedly");
+				}
+				if (cmd.type === "abort_python") {
+					abortCmds.push(cmd);
 				}
 				return { success: true, data: {} };
 			},
@@ -640,11 +671,23 @@ test("inspect.list NEVER falls back to inspectListPagedViaStdout on timeout, ker
 				if (scenario === "kernel_busy") {
 					assert.equal(err.code, "kernel_busy");
 					assert.match(err.message, /Kernel is busy/i);
+				} else if (scenario.startsWith("timeout")) {
+					assert.equal(err.code, "timeout");
 				}
 				return true;
 			},
 		);
 		assert.equal(execCalls, 1, `scenario=${scenario} must NOT invoke inspectListPagedViaStdout fallback`);
+		assert.equal(typeof lastExecCmd?.runId, "string");
+		assert.equal(lastExecCmd?.timeoutMs, 30_000);
+		assert.equal(lastRpcTimeout, scenario === "timeout_legacy_daemon" ? 30_000 : 35_000);
+		if (scenario === "timeout_transport") {
+			assert.equal(abortCmds.length, 1);
+			assert.equal(abortCmds[0].activeSessionId, "act-root");
+			assert.equal(abortCmds[0].runId, lastExecCmd.runId);
+		} else {
+			assert.equal(abortCmds.length, 0);
+		}
 		await bridge.dispose();
 	}
 

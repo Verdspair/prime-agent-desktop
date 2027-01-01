@@ -4199,6 +4199,24 @@ describe("DaemonAgentConnection deferred session events", () => {
 		]);
 		expect(capable.requestTimeouts[0]).toBe(24 * 60 * 60 * 1000);
 
+		// Scoped abortUserPython(runId) requires scoped_python_abort; timeoutMs bounds the client RPC timeout.
+		await expect(connection.abortUserPython("run-1")).rejects.toThrow("does not support scoped_python_abort");
+		capable.serverCapabilities.add("scoped_python_abort");
+		await connection.runUserPython("2 + 2", { silent: true, runId: "run-2", timeoutMs: 4_000 });
+		await connection.abortUserPython("run-2");
+		expect(capable.requests.slice(-2)).toEqual([
+			{
+				type: "execute_python",
+				activeSessionId: "active-1",
+				code: "2 + 2",
+				silent: true,
+				runId: "run-2",
+				timeoutMs: 4_000,
+			},
+			{ type: "abort_python", activeSessionId: "active-1", runId: "run-2" },
+		]);
+		expect(capable.requestTimeouts[2]).toBe(9_000);
+
 		const older = new FakeDaemonClient();
 		const olderConnection = new DaemonAgentConnection(asDaemonClient(older), "active-1");
 		await expect(olderConnection.runUserPython("1 + 1")).rejects.toThrow("does not support execute_python");

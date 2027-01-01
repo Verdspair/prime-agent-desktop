@@ -15,6 +15,7 @@ import {
 	isSessionPlaneDaemonCommand,
 	isSessionSummary,
 	salvageDaemonCommandId,
+	UPDATE_RESTART_DRAIN_COMMANDS,
 	WORKER_DAEMON_COMMAND_TYPES,
 } from "../src/modes/daemon/daemon-protocol.js";
 import {
@@ -289,6 +290,15 @@ describe("daemon protocol helpers", () => {
 			expect(isSessionPlaneDaemonCommand("abort_python")).toBe(true);
 			expect(DAEMON_COMMAND_TYPES.has("execute_python")).toBe(true);
 			expect(WORKER_DAEMON_COMMAND_TYPES.has("execute_python")).toBe(true);
+			expect(DAEMON_DEFAULT_SERVER_CAPABILITIES).toContain("scoped_python_abort");
+			expect(UPDATE_RESTART_DRAIN_COMMANDS.has("abort_python")).toBe(true);
+			expect(getDaemonCommandCompatibilities({ type: "abort_python", activeSessionId: "s1" })).toEqual([
+				{ minProtocol: 7, minSchemaRevision: 31, capability: "user_python_exec" },
+			]);
+			expect(getDaemonCommandCompatibilities({ type: "abort_python", activeSessionId: "s1", runId: "r1" })).toEqual([
+				{ minProtocol: 7, minSchemaRevision: 32, capability: "scoped_python_abort" },
+				{ minProtocol: 7, minSchemaRevision: 31, capability: "user_python_exec" },
+			]);
 		});
 	});
 });

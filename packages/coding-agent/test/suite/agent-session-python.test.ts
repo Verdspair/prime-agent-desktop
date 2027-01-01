@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentSessionRuntime } from "../../src/core/agent-session-runtime.js";
 import type { KernelClient } from "../../src/core/kernel/index.js";
+import { InProcessAgentConnection } from "../../src/modes/agent-connection/in-process-agent-connection.js";
 import { createHarness, type Harness } from "./harness.js";
 
 function deferred<T>() {
@@ -85,5 +87,77 @@ describe("AgentSession.runUserPython", () => {
 		expect(result.error?.evalue).toContain("not available");
 		expect(harness.eventsOfType("user_python_end")).toHaveLength(1);
 		expect(harness.events.every((event) => event.type !== "agent_start")).toBe(true);
+	});
+
+	it("enforces timeoutMs with structured TimeoutError, scopes abortUserPython by runId, and handles pre-registration aborts", async () => {
+		vi.useFakeTimers();
+		try {
+			const harness = await createHarness();
+			harnesses.push(harness);
+			const started = new Map<string, ReturnType<typeof deferred<void>>>();
+			const signals = new Map<string, AbortSignal>();
+			const execute = vi.fn((code: string, opts: { signal?: AbortSignal }) => {
+				if (opts.signal) signals.set(code, opts.signal);
+				started.get(code)?.resolve();
+				if (code === "fast") {
+					return Promise.resolve({ stdout: "ok", stderr: "", status: "ok" as const, durationMs: 1 });
+				}
+				return new Promise((resolve) => {
+					opts.signal?.addEventListener("abort", () =>
+						resolve({ stdout: "", stderr: "", status: "aborted" as const, durationMs: 1 }),
+					);
+				});
+			});
+			Reflect.set(harness.session, "_ipythonKernelProvisioner", {
+				ensure: async () => ({ execute }) as unknown as KernelClient,
+			});
+
+			// Timeout aborts cleanly and reports TimeoutError via InProcessAgentConnection as well.
+			const conn = new InProcessAgentConnection({
+				session: harness.session,
+				setRebindSession: () => {},
+			} as unknown as AgentSessionRuntime);
+			started.set("timed", deferred<void>());
+			const timedRun = conn.runUserPython("timed", { silent: true, runId: "r-time", timeoutMs: 250 });
+			await started.get("timed")!.promise;
+			await vi.advanceTimersByTimeAsync(249);
+			expect(signals.get("timed")?.aborted).toBe(false);
+			await vi.advanceTimersByTimeAsync(1);
+			const timedResult = await timedRun;
+			expect(signals.get("timed")?.aborted).toBe(true);
+			expect(timedResult.status).toBe("aborted");
+			expect(timedResult.error?.ename).toBe("TimeoutError");
+
+			// Invalid timeoutMs values are ignored and fast runs clean up timers without aborting.
+			for (const bad of [0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+				const fast = await harness.session.runUserPython("fast", { silent: true, timeoutMs: bad });
+				expect(fast.status).toBe("ok");
+			}
+
+			// Scoped abortUserPython(runId) aborts only the matching run; omitted runId aborts remaining runs.
+			started.set("cell-a", deferred<void>());
+			started.set("cell-b", deferred<void>());
+			const runA = harness.session.runUserPython("cell-a", { silent: true, runId: "run-a" });
+			const runB = harness.session.runUserPython("cell-b", { silent: true, runId: "run-b" });
+			await Promise.all([started.get("cell-a")!.promise, started.get("cell-b")!.promise]);
+			await conn.abortUserPython("run-a");
+			const resA = await runA;
+			expect(resA.status).toBe("aborted");
+			expect(resA.error).toBeUndefined();
+			expect(signals.get("cell-a")?.aborted).toBe(true);
+			expect(signals.get("cell-b")?.aborted).toBe(false);
+			await conn.abortUserPython();
+			expect((await runB).status).toBe("aborted");
+			expect(signals.get("cell-b")?.aborted).toBe(true);
+
+			// Pre-registration abortUserPython(runId) cancels before kernel execute is ever called.
+			const callsBefore = execute.mock.calls.length;
+			harness.session.abortUserPython("pre-aborted");
+			const preRes = await harness.session.runUserPython("never-runs", { silent: true, runId: "pre-aborted" });
+			expect(preRes.status).toBe("aborted");
+			expect(execute.mock.calls.length).toBe(callsBefore);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

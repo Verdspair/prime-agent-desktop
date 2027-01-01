@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync, readSync } from "node:fs";
 import { dirname, join as joinPath, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,7 +21,12 @@ import type {
 	AgentConnectionState,
 } from "../../coding-agent/src/modes/agent-connection/types.js";
 import { DaemonClient } from "../../coding-agent/src/modes/daemon/daemon-client.js";
-import { collectDaemonClientEnv, collectDaemonLaunchEnv } from "../../coding-agent/src/modes/daemon/daemon-protocol.js";
+import {
+	addTimeoutGrace,
+	collectDaemonClientEnv,
+	collectDaemonLaunchEnv,
+	normalizeTimeoutMs,
+} from "../../coding-agent/src/modes/daemon/daemon-protocol.js";
 import type { SessionSummary } from "../../coding-agent/src/modes/daemon/daemon-session-list.js";
 import { defaultDaemonSocketPath } from "../../coding-agent/src/modes/daemon/daemon-socket.js";
 import {
@@ -84,6 +90,7 @@ export interface BridgeDaemonClient {
 	): Promise<{ success: boolean; data?: unknown; error?: string }>;
 	waitForHello(timeoutMs?: number): Promise<unknown>;
 	supportsWorkerToken?(): boolean;
+	supportsServerCapability?(capability: string): boolean;
 	onClose(listener: (error: Error) => void): () => void;
 	onMessage?(listener: (message: unknown) => void): () => void;
 	enableAutoReconnect?(options: {
@@ -3369,6 +3376,11 @@ export class DaemonBridge {
 		return /kernel\s+is\s+busy|kernel_busy/i.test(msg);
 	}
 
+	private static isTimeoutError(error: unknown, msg: string): boolean {
+		if (error instanceof BridgeError && error.code === "timeout") return true;
+		return /\btimed?\s*out\b/i.test(msg);
+	}
+
 	private isEntryBusyForSilentInspect(entry: SessionEntry): boolean {
 		return Boolean(entry.pythonBusy || (entry.activePythonToolCalls && entry.activePythonToolCalls.size > 0));
 	}
@@ -3411,26 +3423,46 @@ export class DaemonBridge {
 		if (failIfBusy && this.isEntryBusyForSilentInspect(entry)) {
 			throw new BridgeError("kernel_busy", "Kernel is busy executing another Python cell");
 		}
+		const validTimeoutMs = normalizeTimeoutMs(timeoutMs);
 		if (entry.daemonPythonSupported !== false) {
 			const client = await this.ensureClient();
-			if (!entry.activeSessionId) {
+			const activeSessionId = entry.activeSessionId;
+			if (!activeSessionId) {
 				throw new BridgeError("session_not_found", "Target session has no activeSessionId");
 			}
 			const startedAt = Date.now();
+			const runId = `gui-py-${randomUUID()}`;
+			const supportsScopedAbort =
+				typeof client.supportsServerCapability === "function"
+					? client.supportsServerCapability("scoped_python_abort")
+					: true;
+			const rpcTimeoutMs =
+				validTimeoutMs !== undefined
+					? supportsScopedAbort
+						? addTimeoutGrace(validTimeoutMs)
+						: validTimeoutMs
+					: undefined;
+			let daemonReplied = false;
 			try {
 				const execCmd: Record<string, unknown> & { type: string } = {
 					type: "execute_python",
-					activeSessionId: entry.activeSessionId,
+					activeSessionId,
 					code,
 					silent: true,
+					runId,
+					...(validTimeoutMs !== undefined ? { timeoutMs: validTimeoutMs } : {}),
 					...(failIfBusy ? { failIfBusy: true } : {}),
 				};
-				const response = await client.request(execCmd, timeoutMs);
+				const response = await client.request(execCmd, rpcTimeoutMs);
+				daemonReplied = true;
 				if (response.success) {
 					entry.daemonPythonSupported = true;
 					const norm = this.normalizeDaemonExecuteResult(response.data, Date.now() - startedAt);
 					if (failIfBusy && norm.error && DaemonBridge.isKernelBusyMessage(norm.error)) {
 						throw new BridgeError("kernel_busy", norm.error);
+					}
+					if (norm.error && DaemonBridge.isTimeoutError(undefined, norm.error)) {
+						throw new BridgeError("timeout", norm.error);
 					}
 					return {
 						...norm,
@@ -3442,7 +3474,7 @@ export class DaemonBridge {
 				}
 				if (this.isUnknownCommandFailure(response)) {
 					entry.daemonPythonSupported = false;
-					this.push("python.kernel_source_changed", { kernelSource: "fallback-isolated" }, entry.activeSessionId);
+					this.push("python.kernel_source_changed", { kernelSource: "fallback-isolated" }, activeSessionId);
 				} else {
 					throw new BridgeError("daemon_error", response.error ?? "execute_python failed");
 				}
@@ -3451,8 +3483,11 @@ export class DaemonBridge {
 					throw error;
 				}
 				const msg = error instanceof Error ? error.message : String(error);
-				if (DaemonBridge.isKernelBusyMessage(msg)) {
-					throw new BridgeError("kernel_busy", msg);
+				if (DaemonBridge.isTimeoutError(error, msg)) {
+					if (!daemonReplied && supportsScopedAbort) {
+						void client.request({ type: "abort_python", activeSessionId, runId }, 5_000).catch(() => undefined);
+					}
+					throw error instanceof BridgeError ? error : new BridgeError("timeout", msg);
 				}
 				// Only fall back on unknown-command rejections (or capability errors), not execution bugs.
 				if (
@@ -3462,19 +3497,22 @@ export class DaemonBridge {
 				) {
 					throw error;
 				}
+				if (DaemonBridge.isKernelBusyMessage(msg)) {
+					throw new BridgeError("kernel_busy", msg);
+				}
 				if (
 					(isRecord(error) && typeof error.name === "string" && /CapabilityUnavailable/.test(error.name)) ||
 					DaemonBridge.isUnsupportedDaemonCommandMessage(msg)
 				) {
 					entry.daemonPythonSupported = false;
-					this.push("python.kernel_source_changed", { kernelSource: "fallback-isolated" }, entry.activeSessionId);
+					this.push("python.kernel_source_changed", { kernelSource: "fallback-isolated" }, activeSessionId);
 				} else {
 					throw error;
 				}
 			}
 		}
 		const kernel = await this.ensureFallbackKernelReady(entry);
-		const res = await kernel.execute(code, timeoutMs);
+		const res = await kernel.execute(code, validTimeoutMs ?? 60_000);
 		const inspectPayloads: Array<{ data: string; path?: string }> = [];
 		for (const display of res.displays) {
 			const raw = display[INSPECT_TRANSPORT_MIME];
@@ -3679,19 +3717,21 @@ export class DaemonBridge {
 		}
 	}
 
+	private dedupeInFlight<T>(map: Map<string, Promise<T>>, key: string, run: () => Promise<T>): Promise<T> {
+		const inFlight = map.get(key);
+		if (inFlight) return inFlight;
+		const work = run().finally(() => {
+			if (map.get(key) === work) map.delete(key);
+		});
+		map.set(key, work);
+		return work;
+	}
+
 	private async inspectList(params: Record<string, unknown>): Promise<unknown> {
 		const entry = await this.resolveEntryForInspect(params);
-		const dedupKey = entry.activeSessionId ?? entry.key;
-		const inFlight = this.inspectListInFlight.get(dedupKey);
-		if (inFlight) return inFlight;
-
-		const work = this.doInspectList(entry).finally(() => {
-			if (this.inspectListInFlight.get(dedupKey) === work) {
-				this.inspectListInFlight.delete(dedupKey);
-			}
-		});
-		this.inspectListInFlight.set(dedupKey, work);
-		return work;
+		return this.dedupeInFlight(this.inspectListInFlight, entry.activeSessionId ?? entry.key, () =>
+			this.doInspectList(entry),
+		);
 	}
 
 	private async doInspectList(entry: SessionEntry): Promise<unknown> {
@@ -4369,17 +4409,9 @@ export class DaemonBridge {
 	private async inspectDetail(params: Record<string, unknown>): Promise<unknown> {
 		const name = requireString(params.name ?? params.expr, "name");
 		const entry = await this.resolveEntryForInspect(params);
-		const dedupKey = `${entry.activeSessionId ?? entry.key}\0${name}`;
-		const inFlight = this.inspectDetailInFlight.get(dedupKey);
-		if (inFlight) return inFlight;
-
-		const work = this.doInspectDetail(entry, name).finally(() => {
-			if (this.inspectDetailInFlight.get(dedupKey) === work) {
-				this.inspectDetailInFlight.delete(dedupKey);
-			}
-		});
-		this.inspectDetailInFlight.set(dedupKey, work);
-		return work;
+		return this.dedupeInFlight(this.inspectDetailInFlight, `${entry.activeSessionId ?? entry.key}\0${name}`, () =>
+			this.doInspectDetail(entry, name),
+		);
 	}
 
 	private async doInspectDetail(entry: SessionEntry, name: string): Promise<unknown> {

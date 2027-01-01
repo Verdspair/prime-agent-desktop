@@ -5,7 +5,7 @@ import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core"
 import type { ImageContent, ServiceTier, Transport } from "@earendil-works/pi-ai";
 import { appendRotatingLog, getAgentLogPath, getDaemonLogPath } from "../../config.js";
 import type { AgentSessionMessageReceipt, AgentSessionMessageSafetyStatus } from "../../core/agent-messages.js";
-import type { AgentSessionEvent, UserPythonResult } from "../../core/agent-session.js";
+import type { AgentSessionEvent, RunUserPythonOptions, UserPythonResult } from "../../core/agent-session.js";
 import type { AgentSessionRuntimeConfig } from "../../core/agent-session-config.js";
 import type { AgentAutonomousStatus } from "../../core/autonomous.js";
 import type { BashResult } from "../../core/bash-executor.js";
@@ -31,6 +31,7 @@ import {
 } from "../daemon/daemon-client.js";
 import { deserializeDaemonError } from "../daemon/daemon-errors.js";
 import {
+	addTimeoutGrace,
 	collectDaemonClientEnv,
 	collectDaemonLaunchEnv,
 	type DaemonAttachResult,
@@ -43,6 +44,7 @@ import {
 	type DaemonSessionSnapshot,
 	isDaemonDialogExtensionUiRequest,
 	isUnknownDaemonCommandError,
+	normalizeTimeoutMs,
 } from "../daemon/daemon-protocol.js";
 import {
 	createDaemonSessionTransport,
@@ -1488,13 +1490,11 @@ export class DaemonAgentConnection implements AgentConnection {
 		}
 	}
 
-	async runUserPython(
-		code: string,
-		options?: { silent?: boolean; runId?: string; failIfBusy?: boolean },
-	): Promise<UserPythonResult> {
+	async runUserPython(code: string, options?: RunUserPythonOptions): Promise<UserPythonResult> {
 		if (!this.client.supportsServerCapability("user_python_exec")) {
 			throw new Error("the daemon does not support execute_python; restart the daemon and try again");
 		}
+		const timeoutMs = normalizeTimeoutMs(options?.timeoutMs);
 		return this.requestData<UserPythonResult>(
 			{
 				type: "execute_python",
@@ -1503,14 +1503,22 @@ export class DaemonAgentConnection implements AgentConnection {
 				silent: options?.silent,
 				runId: options?.runId,
 				...(options?.failIfBusy !== undefined ? { failIfBusy: options.failIfBusy } : {}),
+				...(timeoutMs !== undefined ? { timeoutMs } : {}),
 			},
-			DAEMON_LONG_RUNNING_REQUEST_TIMEOUT_MS,
+			timeoutMs !== undefined ? addTimeoutGrace(timeoutMs) : DAEMON_LONG_RUNNING_REQUEST_TIMEOUT_MS,
 		);
 	}
 
-	async abortUserPython(): Promise<void> {
+	async abortUserPython(runId?: string): Promise<void> {
+		if (runId !== undefined && !this.client.supportsServerCapability("scoped_python_abort")) {
+			throw new Error("the daemon does not support scoped_python_abort; restart the daemon and try again");
+		}
 		try {
-			await this.requestOk({ type: "abort_python", activeSessionId: this.activeSessionId });
+			await this.requestOk({
+				type: "abort_python",
+				activeSessionId: this.activeSessionId,
+				...(runId !== undefined ? { runId } : {}),
+			});
 		} catch (error) {
 			if (isUnknownDaemonCommandError(error, "abort_python")) {
 				throw new Error("the daemon is running an older build; restart the daemon and try again");
