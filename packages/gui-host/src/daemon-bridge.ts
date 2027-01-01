@@ -4140,16 +4140,18 @@ export class DaemonBridge {
 		}
 
 		// Context occupancy is window-scoped and distinct from cumulative session billing tokens.
-		// Merge partial contextUsage from state and get_session_stats without letting null overwrite numbers.
+		// Live get_session_stats is authoritative over cached getState() snapshots so stale cached
+		// percentages cannot override fresh stats or resurrect pre-compaction numbers over null.
 		const stateCu = isRecord(state?.contextUsage) ? state.contextUsage : undefined;
 		const statsCu = isRecord(stats.contextUsage) ? stats.contextUsage : undefined;
 		const pickNumber = (...vals: unknown[]): number | null => {
 			for (const v of vals) if (typeof v === "number" && Number.isFinite(v)) return v;
 			return null;
 		};
-		const contextTokens = pickNumber(stateCu?.tokens, statsCu?.tokens);
-		const contextWindow = pickNumber(stateCu?.contextWindow, statsCu?.contextWindow);
-		let contextPercent = pickNumber(stateCu?.percent, statsCu?.percent);
+		const primaryCu = statsCu ?? stateCu;
+		const contextTokens = pickNumber(primaryCu?.tokens);
+		const contextWindow = pickNumber(primaryCu?.contextWindow, stateCu?.contextWindow, statsCu?.contextWindow);
+		let contextPercent = pickNumber(primaryCu?.percent);
 		if (contextPercent === null && contextTokens !== null && contextWindow !== null && contextWindow > 0) {
 			contextPercent = (contextTokens / contextWindow) * 100;
 		}

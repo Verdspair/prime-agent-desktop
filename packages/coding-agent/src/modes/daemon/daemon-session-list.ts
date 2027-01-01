@@ -5,6 +5,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import { compactRlmText } from "../../core/agent-session.js";
 import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.js";
 import { type AgentCronJob, isHeartbeatCronJob } from "../../core/cron-jobs.js";
+import type { ContextUsage } from "../../core/extensions/types.js";
 import type { SessionActionSnapshot } from "../../core/session-action-store.js";
 import type { AgentStatus, AgentTaskState, SessionInfo } from "../../core/session-manager.js";
 import type { SessionUsageSummary } from "../../core/usage.js";
@@ -56,6 +57,8 @@ export interface SessionSummary {
 	isBashRunning?: boolean;
 	hasRunningRlmChildren?: boolean;
 	usage?: SessionUsageSummary;
+	/** Current context window occupancy snapshot (distinct from cumulative billing usage). */
+	contextUsage?: ContextUsage;
 	/** True while the agent is streaming with tool calls pending; drives the "running tools" label. */
 	isRunningTools?: boolean;
 	attachedClients: number;
@@ -258,6 +261,9 @@ interface SummaryComposeFingerprint {
 	// summaryState, streamingMessage), or structural (sessionActions,
 	// diagnostics: post-construction changes replace the array or append).
 	usage: SessionUsageSummary | undefined;
+	contextTokens: number | null | undefined;
+	contextWindow: number | undefined;
+	contextPercent: number | null | undefined;
 	model: Model<Api> | undefined;
 	thinkingLevel: ThinkingLevel | undefined;
 	streamingMessage: AgentMessage | undefined;
@@ -326,6 +332,8 @@ export function summaryForActiveSession(
 		(metadata.prompt ? compactRlmText(metadata.prompt, 120) : undefined) ??
 		firstUserMessageText(session);
 
+	const contextUsage = session.getContextUsage?.();
+
 	const fingerprint: SummaryComposeFingerprint = {
 		hasActiveHeartbeat,
 		hasRegisteredHeartbeat,
@@ -342,6 +350,9 @@ export function summaryForActiveSession(
 		directAttachedClients,
 		messageCount: session.messages.length,
 		usage: session.getOwnUsageSummary?.(),
+		contextTokens: contextUsage?.tokens,
+		contextWindow: contextUsage?.contextWindow,
+		contextPercent: contextUsage?.percent,
 		model: session.model as Model<Api> | undefined,
 		thinkingLevel: session.thinkingLevel,
 		streamingMessage: session.state.streamingMessage,
@@ -396,6 +407,7 @@ export function summaryForActiveSession(
 		isBashRunning: session.isBashRunning,
 		hasRunningRlmChildren: session.hasRunningRlmChildren(),
 		usage: session.getOwnUsageSummary?.(),
+		...(contextUsage !== undefined ? { contextUsage } : {}),
 		isRunningTools: session.isStreaming && session.state.pendingToolCalls.size > 0,
 		attachedClients: activeSession.clients.size,
 		...(directAttachedClients > 0 ? { directAttachedClients } : {}),
