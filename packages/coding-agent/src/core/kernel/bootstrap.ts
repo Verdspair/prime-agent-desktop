@@ -423,26 +423,45 @@ function isBatchShim(command: string): boolean {
 	return process.platform === "win32" && /\.(cmd|bat)$/i.test(command);
 }
 
-function run(command: string, args: string[], options: { stdio?: "ignore" | "inherit" } = {}): Promise<void> {
+const COMPATIBLE_PYTHON_CHECK = "import sys; assert sys.version_info >= (3, 11)";
+const MISSING_SKILL_SPECS_SCRIPT =
+	"import importlib.util as u, json, sys; print(json.dumps([n for n in sys.argv[1:] if not (n and all(n.split('.')) and all((s := u.find_spec('.'.join(n.split('.')[:i+1]))) is not None and (i + 1 == len(n.split('.')) or s.submodule_search_locations is not None) for i in range(len(n.split('.')))))]))";
+
+function runProcess(
+	command: string,
+	args: string[],
+	options: { stdio?: "ignore" | "inherit"; captureStdout?: boolean } = {},
+): Promise<string> {
 	return new Promise((resolve, reject) => {
 		// CPython must read UTF-8 .pth files even under a Windows legacy code page.
 		const env = { ...process.env, ...(process.platform === "win32" ? { PYTHONUTF8: "1" } : {}) };
 		const batch = isBatchShim(command) ? buildBatchShimInvocation(command, args, env) : undefined;
 		const child = spawnHidden(batch ? (process.env.ComSpec ?? "cmd.exe") : command, batch?.args ?? args, {
 			env: batch?.env ?? env,
-			stdio: options.stdio ?? "ignore",
+			stdio: options.captureStdout ? ["ignore", "pipe", "ignore"] : (options.stdio ?? "ignore"),
 			...(batch ? { windowsVerbatimArguments: true } : {}),
 		});
+		let stdout = "";
+		if (options.captureStdout && child.stdout) {
+			child.stdout.setEncoding("utf8");
+			child.stdout.on("data", (chunk: string) => {
+				stdout += chunk;
+			});
+		}
 		child.on("error", reject);
 		child.on("exit", (code, signal) => {
 			if (code === 0) {
-				resolve();
+				resolve(stdout);
 				return;
 			}
 			const reason = signal ? `signal ${signal}` : `exit code ${code}`;
 			reject(new Error(`${command} ${args.join(" ")} failed with ${reason}`));
 		});
 	});
+}
+
+async function run(command: string, args: string[], options: { stdio?: "ignore" | "inherit" } = {}): Promise<void> {
+	await runProcess(command, args, options);
 }
 
 async function pythonImports(python: string, moduleName: string): Promise<boolean> {
@@ -454,13 +473,52 @@ async function pythonImports(python: string, moduleName: string): Promise<boolea
 	}
 }
 
-async function hasPrimeAgentRuntime(python: string): Promise<boolean> {
+function buildRuntimeReadyCheck(requiredSkillImportNames: readonly string[]): string {
+	if (requiredSkillImportNames.length === 0) return RUNTIME_READY_CHECK;
+	return `${RUNTIME_READY_CHECK}; import importlib.util as _iu; assert all(_iu.find_spec(_n) is not None for _n in ${JSON.stringify(requiredSkillImportNames)})`;
+}
+
+async function hasPrimeAgentRuntime(
+	python: string,
+	requiredSkillImportNames: readonly string[] = [],
+): Promise<boolean> {
 	try {
-		await run(python, ["-c", RUNTIME_READY_CHECK], { stdio: "ignore" });
+		await run(python, ["-c", buildRuntimeReadyCheck(requiredSkillImportNames)], { stdio: "ignore" });
 		return true;
 	} catch {
 		return false;
 	}
+}
+
+async function isCompatibleVenvPython(python: string): Promise<boolean> {
+	if (!existsSync(python)) return false;
+	try {
+		await run(python, ["-c", COMPATIBLE_PYTHON_CHECK], { stdio: "ignore" });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function missingSkillSpecNames(python: string, importNames: readonly string[]): Promise<Set<string> | null> {
+	if (importNames.length === 0) return new Set();
+	try {
+		const output = await runProcess(python, ["-c", MISSING_SKILL_SPECS_SCRIPT, ...importNames], {
+			captureStdout: true,
+		});
+		const parsed: unknown = JSON.parse(output.trim());
+		if (Array.isArray(parsed) && parsed.every((item): item is string => typeof item === "string")) {
+			return new Set(parsed);
+		}
+	} catch {
+		// Fall back cleanly when a test shim or non-JSON probe cannot report individual specs.
+	}
+	return null;
+}
+
+async function hasBaseRuntimeDeps(python: string): Promise<boolean> {
+	if (!(await pythonImports(python, STATE_SNAPSHOT_REQUIREMENT))) return false;
+	return (await missingRlmExtraImportLabels(python)).length === 0;
 }
 
 async function missingRlmExtraImportLabels(python: string): Promise<string[]> {
@@ -651,16 +709,21 @@ function extraUvArgsMatch(a: string[] | undefined, b: string[] | undefined): boo
 	return a.every((v, i) => v === b[i]);
 }
 
-// The marker lists skills in install order and the caller in path order, so compare by key, not index.
-function pythonSkillsMatch(a: BootstrapPythonSkill[] | undefined, b: readonly BootstrapPythonSkill[]): boolean {
-	const recorded = new Map((a ?? []).map((skill) => [pythonSkillKey(skill), skill]));
+function pythonSkillEqual(a: BootstrapPythonSkill | undefined, b: BootstrapPythonSkill): boolean {
 	return (
-		recorded.size === b.length &&
-		b.every((skill) => {
-			const match = recorded.get(pythonSkillKey(skill));
-			return match?.pyprojectPath === skill.pyprojectPath && match.pyprojectHash === skill.pyprojectHash;
-		})
+		a !== undefined &&
+		a.importName === b.importName &&
+		a.packagePath === b.packagePath &&
+		a.pyprojectPath === b.pyprojectPath &&
+		a.pyprojectHash === b.pyprojectHash
 	);
+}
+
+// Subset match keyed by importName: a venv carrying extra skills (e.g. root's
+// `refine` or another workspace's local skill) already satisfies a smaller caller.
+function pythonSkillsMatch(a: BootstrapPythonSkill[] | undefined, b: readonly BootstrapPythonSkill[]): boolean {
+	const recorded = new Map((a ?? []).map((skill) => [skill.importName, skill]));
+	return b.every((skill) => pythonSkillEqual(recorded.get(skill.importName), skill));
 }
 
 function bootstrapVersionCurrent(
@@ -726,17 +789,22 @@ async function writeBootstrapVersion(
 	throw lastError;
 }
 
-// Incremental marker write that merges fresh entries into the skills already
-// recorded on disk. A missing or corrupt marker contributes no base entries.
+// Cumulative marker write keyed by importName: preserves unrelated skills
+// already recorded on disk, supersedes moved/updated skill paths without
+// duplicates, and removes any skills that failed to install during this sync.
 async function writeMergedBootstrapVersion(
 	venv: string,
 	runtimeIdentity: string,
 	pythonSkills: readonly BootstrapPythonSkill[],
+	removedImportNames: Iterable<string> = [],
 ): Promise<void> {
 	const version = await readBootstrapVersion(venv);
-	const merged = new Map((version?.pythonSkills ?? []).map((skill) => [pythonSkillKey(skill), skill]));
+	const merged = new Map((version?.pythonSkills ?? []).map((skill) => [skill.importName, skill]));
+	for (const importName of removedImportNames) {
+		merged.delete(importName);
+	}
 	for (const skill of pythonSkills) {
-		merged.set(pythonSkillKey(skill), skill);
+		merged.set(skill.importName, skill);
 	}
 	await writeBootstrapVersion(venv, runtimeIdentity, [...merged.values()]);
 }
@@ -806,12 +874,12 @@ export function kernelVenvPython(venv: string, platform: NodeJS.Platform = proce
 }
 
 async function bootstrapVenv(
+	uv: string,
 	venv: string,
 	pythonSkills: readonly BootstrapPythonSkill[],
 	options: EnsureKernelPythonOptions,
 ): Promise<void> {
 	await mkdir(path.dirname(venv), { recursive: true });
-	const uv = await ensureUv(options);
 	const python = kernelVenvPython(venv);
 	const sourceDir = await resolveRuntimeSourceDir();
 	const runtimeRequirement = sourceDir ?? RUNTIME_REQUIREMENT;
@@ -834,7 +902,90 @@ async function bootstrapVenv(
 	// must leave the next one on the skills-only path instead of wiping the
 	// venv and re-paying the runtime install.
 	await writeBootstrapVersion(venv, runtimeIdentity, []);
-	await syncPythonSkills(uv, venv, python, runtimeIdentity, pythonSkills, options);
+	if (pythonSkills.length > 0) {
+		await syncPythonSkills(uv, venv, python, runtimeIdentity, pythonSkills, options);
+	}
+}
+
+async function resolveForceReinstallSkills(
+	python: string,
+	recordedSkills: readonly BootstrapPythonSkill[] | undefined,
+	requestedSkills: readonly BootstrapPythonSkill[],
+	markerCurrent: boolean,
+): Promise<Set<string>> {
+	const recorded = new Map((recordedSkills ?? []).map((skill) => [skill.importName, skill]));
+	const probeNames = markerCurrent
+		? requestedSkills.map((skill) => skill.importName)
+		: requestedSkills
+				.filter((skill) => pythonSkillEqual(recorded.get(skill.importName), skill))
+				.map((skill) => skill.importName);
+	if (probeNames.length === 0) return new Set();
+	const missing = await missingSkillSpecNames(python, probeNames);
+	return missing ?? (markerCurrent ? new Set(probeNames) : new Set());
+}
+
+async function upgradeVenvBaseInPlace(
+	venv: string,
+	python: string,
+	runtimeIdentity: string,
+	existingVersion: BootstrapVersion | null,
+	pythonSkills: readonly BootstrapPythonSkill[],
+	options: EnsureKernelPythonOptions,
+): Promise<boolean> {
+	const uv = await ensureUv(options);
+	const sourceDir = await resolveRuntimeSourceDir();
+	const runtimeRequirement = sourceDir ?? RUNTIME_REQUIREMENT;
+
+	reportProgress(options, "› updating python kernel runtime…");
+	try {
+		await run(uv, [
+			"pip",
+			"install",
+			"--python",
+			python,
+			"--reinstall-package",
+			RUNTIME_REQUIREMENT,
+			runtimeRequirement,
+			STATE_SNAPSHOT_REQUIREMENT,
+			...DEFAULT_RLM_EXTRA_UV_ARGS,
+		]);
+	} catch (onlineError) {
+		if (sourceDir && (await hasBaseRuntimeDeps(python))) {
+			try {
+				await run(uv, [
+					"pip",
+					"install",
+					"--offline",
+					"--python",
+					python,
+					"--reinstall-package",
+					RUNTIME_REQUIREMENT,
+					sourceDir,
+				]);
+			} catch (offlineError) {
+				// Never wipe a still-working venv (and its user packages) on offline/network errors.
+				if (await hasPrimeAgentRuntime(python)) throw offlineError;
+				return false;
+			}
+		} else {
+			if (await hasPrimeAgentRuntime(python)) throw onlineError;
+			return false;
+		}
+	}
+
+	if (!(await hasPrimeAgentRuntime(python))) return false;
+
+	const preservedSkills =
+		existingVersion?.schema === BOOTSTRAP_SCHEMA && Array.isArray(existingVersion.pythonSkills)
+			? existingVersion.pythonSkills
+			: [];
+	await writeBootstrapVersion(venv, runtimeIdentity, preservedSkills);
+
+	if (pythonSkills.length > 0) {
+		const forceReinstallNames = await resolveForceReinstallSkills(python, preservedSkills, pythonSkills, false);
+		await syncPythonSkills(uv, venv, python, runtimeIdentity, pythonSkills, options, forceReinstallNames);
+	}
+	return true;
 }
 
 async function syncPythonSkills(
@@ -844,10 +995,13 @@ async function syncPythonSkills(
 	runtimeIdentity: string,
 	pythonSkills: readonly BootstrapPythonSkill[],
 	options: EnsureKernelPythonOptions,
+	forceReinstallNames: ReadonlySet<string> = new Set(),
 ): Promise<void> {
 	const version = await readBootstrapVersion(venv);
 	const installedPythonSkills: BootstrapPythonSkill[] = [];
-	const currentPythonSkills = new Map((version?.pythonSkills ?? []).map((skill) => [pythonSkillKey(skill), skill]));
+	const failedImportNames = new Set<string>();
+	let markerDirty = false;
+	const currentPythonSkills = new Map((version?.pythonSkills ?? []).map((skill) => [skill.importName, skill]));
 	const pythonSkillsByProjectName = new Map(
 		pythonSkills.map((skill) => [readPythonSkillProjectName(skill).replaceAll("_", "-").toLowerCase(), skill]),
 	);
@@ -865,8 +1019,8 @@ async function syncPythonSkills(
 	);
 
 	for (const skill of sortPythonSkillsForInstall(pythonSkills)) {
-		const existingSkill = currentPythonSkills.get(pythonSkillKey(skill));
-		if (existingSkill?.pyprojectPath === skill.pyprojectPath && existingSkill.pyprojectHash === skill.pyprojectHash) {
+		const existingSkill = currentPythonSkills.get(skill.importName);
+		if (!forceReinstallNames.has(skill.importName) && pythonSkillEqual(existingSkill, skill)) {
 			installedPythonSkills.push(skill);
 			continue;
 		}
@@ -874,18 +1028,13 @@ async function syncPythonSkills(
 		const localDependencies = dependenciesBySkill.get(skill) ?? [];
 		const localDependencyArgs = localDependencies
 			.filter((dependency) => {
-				const installedDependency = currentPythonSkills.get(pythonSkillKey(dependency));
-				const installedThisSync = installedPythonSkills.some(
-					(installed) =>
-						installed.importName === dependency.importName &&
-						installed.packagePath === dependency.packagePath &&
-						installed.pyprojectPath === dependency.pyprojectPath &&
-						installed.pyprojectHash === dependency.pyprojectHash,
+				const installedDependency = currentPythonSkills.get(dependency.importName);
+				const installedThisSync = installedPythonSkills.some((installed) =>
+					pythonSkillEqual(installed, dependency),
 				);
 				return !(
 					installedThisSync ||
-					(installedDependency?.pyprojectPath === dependency.pyprojectPath &&
-						installedDependency.pyprojectHash === dependency.pyprojectHash)
+					(!forceReinstallNames.has(dependency.importName) && pythonSkillEqual(installedDependency, dependency))
 				);
 			})
 			.flatMap(formatPythonSkillInstallArgs);
@@ -900,30 +1049,37 @@ async function syncPythonSkills(
 				...localDependencyArgs,
 			]);
 		} catch (error) {
+			failedImportNames.add(skill.importName);
+			markerDirty = true;
 			reportProgress(
 				options,
 				`Warning: Python skill ${skill.importName} failed to install and will be unavailable: ${errorMessage(error)}`,
 			);
 			continue;
 		}
+		failedImportNames.delete(skill.importName);
+		for (const dependency of localDependencies) {
+			failedImportNames.delete(dependency.importName);
+		}
 		installedPythonSkills.push(
 			skill,
 			...localDependencies.filter((dependency) => !installedPythonSkills.includes(dependency)),
 		);
-		// Persist progress after every completed install so a killed session
-		// resumes at the first missing skill instead of re-syncing from scratch.
-		// Merge with the on-disk marker so skills already recorded but not yet
-		// visited this sync (they sit later in install order) survive this
-		// incremental write; the final write below stays an authoritative replace.
-		await writeMergedBootstrapVersion(venv, runtimeIdentity, installedPythonSkills);
+		// Persist cumulatively after every completed install so a killed session
+		// resumes at the next missing skill while preserving unrelated skills
+		// (e.g. root's `refine` or another workspace's local skills).
+		await writeMergedBootstrapVersion(venv, runtimeIdentity, installedPythonSkills, failedImportNames);
+		markerDirty = false;
 	}
-	await writeBootstrapVersion(venv, runtimeIdentity, installedPythonSkills);
+	if (markerDirty) {
+		await writeMergedBootstrapVersion(venv, runtimeIdentity, installedPythonSkills, failedImportNames);
+	}
 }
 
 async function kernelBaseReady(python: string, venv: string, runtimeIdentity: string): Promise<boolean> {
 	return (
-		(await hasPrimeAgentRuntime(python)) &&
-		bootstrapBaseVersionCurrent(await readBootstrapVersion(venv), runtimeIdentity)
+		bootstrapBaseVersionCurrent(await readBootstrapVersion(venv), runtimeIdentity) &&
+		(await hasPrimeAgentRuntime(python))
 	);
 }
 
@@ -934,8 +1090,11 @@ async function kernelReady(
 	pythonSkills: readonly BootstrapPythonSkill[],
 ): Promise<boolean> {
 	return (
-		(await hasPrimeAgentRuntime(python)) &&
-		bootstrapVersionCurrent(await readBootstrapVersion(venv), runtimeIdentity, pythonSkills)
+		bootstrapVersionCurrent(await readBootstrapVersion(venv), runtimeIdentity, pythonSkills) &&
+		(await hasPrimeAgentRuntime(
+			python,
+			pythonSkills.map((skill) => skill.importName),
+		))
 	);
 }
 
@@ -1002,10 +1161,38 @@ async function ensureKernelPythonUncached(
 	try {
 		if (await readyForCaller()) return python;
 		if (await kernelBaseReady(python, venv, runtimeIdentity)) {
-			await syncPythonSkills(await ensureUv(options), venv, python, runtimeIdentity, pythonSkills, options);
+			const version = await readBootstrapVersion(venv);
+			const forceReinstallNames = await resolveForceReinstallSkills(
+				python,
+				version?.pythonSkills,
+				pythonSkills,
+				bootstrapVersionCurrent(version, runtimeIdentity, pythonSkills),
+			);
+			await syncPythonSkills(
+				await ensureUv(options),
+				venv,
+				python,
+				runtimeIdentity,
+				pythonSkills,
+				options,
+				forceReinstallNames,
+			);
 			return python;
 		}
 
+		const existingVersion = await readBootstrapVersion(venv);
+		const canUpgradeInPlace =
+			(existingVersion === null || existingVersion.schema === BOOTSTRAP_SCHEMA) &&
+			(await isCompatibleVenvPython(python));
+		if (
+			canUpgradeInPlace &&
+			(await upgradeVenvBaseInPlace(venv, python, runtimeIdentity, existingVersion, pythonSkills, options))
+		) {
+			reportProgress(options, "✓ ready");
+			return python;
+		}
+
+		const uv = await ensureUv(options);
 		const hadVenv = existsSync(venv);
 		reportProgress(options, "› setting up python kernel (one-time, ~30s)…");
 		if (hadVenv) {
@@ -1013,7 +1200,7 @@ async function ensureKernelPythonUncached(
 			await rm(venv, { recursive: true, force: true });
 		}
 
-		await bootstrapVenv(venv, pythonSkills, options);
+		await bootstrapVenv(uv, venv, pythonSkills, options);
 	} catch (error) {
 		throw formatBootstrapFailure(error);
 	} finally {

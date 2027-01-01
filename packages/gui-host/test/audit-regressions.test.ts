@@ -120,7 +120,7 @@ test("P0-1: installParentExitWatchdog detects parent ESRCH and optional stdin EO
 	dispose3();
 });
 
-test("P0-1 & P2-2: pack-portable.mjs does not pre-spawn orphan gui-host in .vbs and guards PRIME_AGENT_KERNEL_PYTHON", () => {
+test("P0-1 & P2-2: pack-portable.mjs does not pre-spawn orphan gui-host in .vbs and never auto-exports PRIME_AGENT_KERNEL_PYTHON", () => {
 	const scriptPath = join(process.cwd(), "..", "desktop", "scripts", "pack-portable.mjs");
 	const source = readFileSync(scriptPath, "utf8");
 	const vbsStart = source.indexOf("const vbsLines = [");
@@ -139,12 +139,32 @@ test("P0-1 & P2-2: pack-portable.mjs does not pre-spawn orphan gui-host in .vbs 
 		"Prime Agent Desktop.vbs should not sleep waiting for an external gui-host pre-spawn",
 	);
 	assert.ok(
-		vbsSection.includes("if fso.FileExists(kvPy) then"),
-		"Prime Agent Desktop.vbs must guard PRIME_AGENT_KERNEL_PYTHON with fso.FileExists(kvPy)",
+		vbsSection.includes("PRIME_AGENT_KERNEL_VENV"),
+		"Prime Agent Desktop.vbs must export PRIME_AGENT_KERNEL_VENV for isolation",
+	);
+	assert.equal(
+		vbsSection.includes("PRIME_AGENT_KERNEL_PYTHON"),
+		false,
+		"Prime Agent Desktop.vbs must not auto-export PRIME_AGENT_KERNEL_PYTHON (bypasses skill sync & runtime upgrades)",
 	);
 	assert.ok(
-		source.includes('if not defined PRIME_AGENT_KERNEL_PYTHON if exist "%PRIME_AGENT_KERNEL_VENV%\\\\Scripts\\\\python.exe"'),
-		"prime-agent-gui-host.cmd must guard PRIME_AGENT_KERNEL_PYTHON with if exist",
+		source.includes(
+			'set "PRIME_AGENT_KERNEL_VENV=%USERPROFILE%\\\\.local\\\\share\\\\prime-agent-desktop\\\\kernel-venv"',
+		),
+		"prime-agent-gui-host.cmd must set PRIME_AGENT_KERNEL_VENV",
+	);
+	assert.ok(
+		source.includes('set "PRIME_AGENT_KERNEL_PYTHON="'),
+		"prime-agent-gui-host.cmd must clear inherited PRIME_AGENT_KERNEL_PYTHON by default",
+	);
+	assert.ok(
+		source.includes('if defined PA_KERNEL_PYTHON set "PRIME_AGENT_KERNEL_PYTHON=%PA_KERNEL_PYTHON%"'),
+		"prime-agent-gui-host.cmd must honor explicit PA_KERNEL_PYTHON opt-in",
+	);
+	assert.equal(
+		source.includes('if exist "%PRIME_AGENT_KERNEL_VENV%\\\\Scripts\\\\python.exe" set "PRIME_AGENT_KERNEL_PYTHON='),
+		false,
+		"prime-agent-gui-host.cmd must not auto-assign PRIME_AGENT_KERNEL_PYTHON from kernel-venv\\Scripts\\python.exe",
 	);
 });
 

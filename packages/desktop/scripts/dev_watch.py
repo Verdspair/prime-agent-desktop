@@ -74,16 +74,13 @@ def resolve_runtime_dir(env: dict[str, str]) -> pathlib.Path:
     return pathlib.Path(f"/tmp/prime-agent-desktop-{uid}")
 
 
-def resolve_kernel_python(venv: pathlib.Path) -> pathlib.Path:
-    if sys.platform == "win32":
-        return venv / "Scripts" / "python.exe"
-    py3 = venv / "bin" / "python3"
-    py = venv / "bin" / "python"
-    if py3.exists():
-        return py3
-    if py.exists():
-        return py
-    return py3
+def apply_desktop_kernel_env(env: dict[str, str], kernel_venv: pathlib.Path) -> None:
+    env["PRIME_AGENT_KERNEL_VENV"] = str(kernel_venv)
+    opt_in = env.get("PA_KERNEL_PYTHON", "").strip()
+    if opt_in:
+        env["PRIME_AGENT_KERNEL_PYTHON"] = opt_in
+    else:
+        env.pop("PRIME_AGENT_KERNEL_PYTHON", None)
 
 
 def snapshot() -> dict[str, int]:
@@ -114,8 +111,8 @@ def dev_env() -> dict[str, str]:
     env["PA_DESKTOP_PREFS_PATH"] = str(desktop_home / "gui-desktop-prefs.json")
     env["PRIME_AGENT_CODING_AGENT_DIR"] = str(agent_home)
     env["PRIME_AGENT_SESSION_DIR"] = str(sessions_dir)
-    env["PRIME_AGENT_KERNEL_VENV"] = str(kernel_venv)
     env["PYTHONUTF8"] = "1"
+    apply_desktop_kernel_env(env, kernel_venv)
 
     if sys.platform == "win32":
         env["PA_DAEMON_SOCKET"] = r"\\.\pipe\prime-agent-desktop-daemon"
@@ -126,11 +123,6 @@ def dev_env() -> dict[str, str]:
         env["PA_DAEMON_SOCKET"] = str(runtime_dir / "daemon.sock")
         env["PA_GUI_PIPE"] = str(runtime_dir / "gui.sock")
         env["PA_GUI_PIPE_FILE"] = str(runtime_dir / "gui.pipe")
-
-    if not env.get("PRIME_AGENT_KERNEL_PYTHON"):
-        kernel_py = resolve_kernel_python(kernel_venv)
-        if kernel_py.exists():
-            env["PRIME_AGENT_KERNEL_PYTHON"] = str(kernel_py)
 
     # Point dev exe at freshly built gui-host bundle or repo dist
     gh_dist = ROOT.parent / "gui-host" / "dist" / "gui-host.mjs"

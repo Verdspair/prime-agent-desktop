@@ -284,8 +284,8 @@ const guiHostCmd = [
 
 	'set "PRIME_AGENT_KERNEL_VENV=%USERPROFILE%\\.local\\share\\prime-agent-desktop\\kernel-venv"',
 
+	'set "PRIME_AGENT_KERNEL_PYTHON="',
 	'if defined PA_KERNEL_PYTHON set "PRIME_AGENT_KERNEL_PYTHON=%PA_KERNEL_PYTHON%"',
-	'if not defined PRIME_AGENT_KERNEL_PYTHON if exist "%PRIME_AGENT_KERNEL_VENV%\\Scripts\\python.exe" set "PRIME_AGENT_KERNEL_PYTHON=%PRIME_AGENT_KERNEL_VENV%\\Scripts\\python.exe"',
 
 	'node "%~dp0prime-agent-gui-host.mjs"',
 
@@ -321,13 +321,12 @@ fs.writeFileSync(path.join(stagingDir, "start-prime-agent-desktop.cmd"), startDe
 
 const vbsLines = [
 	"Option Explicit",
-	"Dim sh, fso, appDir, agentHome, cliEntry, kvVenv, kvPy",
+	"Dim sh, fso, appDir, agentHome, cliEntry, kvVenv",
 	"Set sh = CreateObject(\"WScript.Shell\")",
 	"Set fso = CreateObject(\"Scripting.FileSystemObject\")",
 	"appDir = fso.GetParentFolderName(WScript.ScriptFullName)",
 	"agentHome = sh.ExpandEnvironmentStrings(\"%USERPROFILE%\") & \"\\.local\\share\\prime-agent-desktop\\agent-home\"",
 	"kvVenv = sh.ExpandEnvironmentStrings(\"%USERPROFILE%\") & \"\\.local\\share\\prime-agent-desktop\\kernel-venv\"",
-	"kvPy = kvVenv & \"\\Scripts\\python.exe\"",
 	"if fso.FileExists(appDir & \"\\runtime\\dist\\bundle\\cli.js\") then",
 	"\tcliEntry = appDir & \"\\runtime\\dist\\bundle\\cli.js\"",
 	"else",
@@ -343,9 +342,6 @@ const vbsLines = [
 	"sh.Environment(\"PROCESS\").Item(\"PRIME_AGENT_SESSION_DIR\") = agentHome & \"\\sessions\"",
 	"sh.Environment(\"PROCESS\").Item(\"PA_DESKTOP_MODE\") = \"1\"",
 	"sh.Environment(\"PROCESS\").Item(\"PRIME_AGENT_KERNEL_VENV\") = kvVenv",
-	"if fso.FileExists(kvPy) then",
-	"\tsh.Environment(\"PROCESS\").Item(\"PRIME_AGENT_KERNEL_PYTHON\") = kvPy",
-	"end if",
 	"sh.Environment(\"PROCESS\").Item(\"PYTHONUTF8\") = \"1\"",
 	"sh.Run Chr(34) & appDir & \"\\prime-agent-desktop.exe\" & Chr(34), 1, False",
 	"",

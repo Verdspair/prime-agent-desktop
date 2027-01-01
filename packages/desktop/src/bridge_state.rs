@@ -752,6 +752,28 @@ impl RespawnBackoff {
     }
 }
 
+/// Apply desktop kernel-venv isolation env vars to a spawned `gui-host` command.
+///
+/// Desktop isolates its managed Python venv solely through `PRIME_AGENT_KERNEL_VENV` so
+/// `coding-agent`'s bootstrap retains full ownership of runtime upgrades and Python skill syncing.
+/// Any inherited `PRIME_AGENT_KERNEL_PYTHON` is cleared unless explicitly opted in via
+/// a non-empty `PA_KERNEL_PYTHON`.
+fn apply_desktop_kernel_env(
+    cmd: &mut Command,
+    kernel_venv: &std::path::Path,
+    opt_in_kernel_python: Option<&str>,
+) {
+    cmd.env("PRIME_AGENT_KERNEL_VENV", kernel_venv);
+    match opt_in_kernel_python.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(python) => {
+            cmd.env("PRIME_AGENT_KERNEL_PYTHON", python);
+        }
+        None => {
+            cmd.env_remove("PRIME_AGENT_KERNEL_PYTHON");
+        }
+    }
+}
+
 fn spawn_gui_host_child() -> Result<(), String> {
     let bridge_endpoint = crate::platform::default_bridge_endpoint();
     // Avoid spawning duplicates if a gui-host endpoint is already listening.
@@ -773,7 +795,6 @@ fn spawn_gui_host_child() -> Result<(), String> {
     let desktop_daemon_socket = crate::platform::default_desktop_daemon_socket();
     let pipe_file = crate::platform::default_bridge_pipe_file();
     let kernel_venv = crate::platform::desktop_kernel_venv_dir();
-    let kernel_python = crate::platform::kernel_venv_python(&kernel_venv);
 
     let mut cmd = Command::new(&node_bin);
     cmd.arg(&script);
@@ -789,7 +810,6 @@ fn spawn_gui_host_child() -> Result<(), String> {
         .env("PA_DAEMON_SOCKET", &desktop_daemon_socket)
         .env("PRIME_AGENT_CODING_AGENT_DIR", &desktop_agent_dir)
         .env("PRIME_AGENT_SESSION_DIR", &desktop_session_dir)
-        .env("PRIME_AGENT_KERNEL_VENV", &kernel_venv)
         .env("PYTHONUTF8", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -808,13 +828,8 @@ fn spawn_gui_host_child() -> Result<(), String> {
         cmd.env("PATH", augmented);
     }
 
-    // Only set PRIME_AGENT_KERNEL_PYTHON when the venv executable already exists so
-    // first-run bootstrap can create the isolated venv cleanly under PRIME_AGENT_KERNEL_VENV.
-    if kernel_python.exists() {
-        cmd.env("PRIME_AGENT_KERNEL_PYTHON", &kernel_python);
-    } else {
-        cmd.env_remove("PRIME_AGENT_KERNEL_PYTHON");
-    }
+    let opt_in_kernel_python = std::env::var("PA_KERNEL_PYTHON").ok();
+    apply_desktop_kernel_env(&mut cmd, &kernel_venv, opt_in_kernel_python.as_deref());
 
     if let Some(cli_entry) = crate::platform::resolve_cli_entry() {
         cmd.env("PA_CLI_ENTRY", &cli_entry);
@@ -9427,6 +9442,64 @@ print(ans)".to_string(), "print('direct-py')".to_string()]);
             );
             assert_eq!(app.sessions[0].blocks.len(), 1, "old session history must stay untouched");
         });
+    }
+
+    #[test]
+    fn desktop_kernel_env_sets_venv_and_clears_python_unless_opted_in() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pa-desktop-kernel-env-test-{}",
+            std::process::id()
+        ));
+        let kernel_venv = tmp.join("kernel-venv");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(kernel_venv.join("bin")).unwrap();
+        std::fs::create_dir_all(kernel_venv.join("Scripts")).unwrap();
+        // Simulate an already-bootstrapped venv with python binaries present on disk.
+        std::fs::write(kernel_venv.join("bin").join("python"), b"").unwrap();
+        std::fs::write(kernel_venv.join("bin").join("python3"), b"").unwrap();
+        std::fs::write(kernel_venv.join("Scripts").join("python.exe"), b"").unwrap();
+
+        let env_map = |cmd: &Command| -> HashMap<String, Option<String>> {
+            cmd.get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|val| val.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        };
+
+        // Default: PRIME_AGENT_KERNEL_VENV is exported; PRIME_AGENT_KERNEL_PYTHON is explicitly removed.
+        let mut cmd_default = Command::new("node");
+        apply_desktop_kernel_env(&mut cmd_default, &kernel_venv, None);
+        let envs_default = env_map(&cmd_default);
+        assert_eq!(
+            envs_default.get("PRIME_AGENT_KERNEL_VENV"),
+            Some(&Some(kernel_venv.to_string_lossy().into_owned()))
+        );
+        assert_eq!(envs_default.get("PRIME_AGENT_KERNEL_PYTHON"), Some(&None));
+
+        // Whitespace-only PA_KERNEL_PYTHON is treated as unset.
+        let mut cmd_blank = Command::new("node");
+        apply_desktop_kernel_env(&mut cmd_blank, &kernel_venv, Some("   \t "));
+        let envs_blank = env_map(&cmd_blank);
+        assert_eq!(envs_blank.get("PRIME_AGENT_KERNEL_PYTHON"), Some(&None));
+
+        // Explicit non-empty PA_KERNEL_PYTHON opt-in is trimmed and forwarded.
+        let mut cmd_opt_in = Command::new("node");
+        apply_desktop_kernel_env(&mut cmd_opt_in, &kernel_venv, Some("  /opt/custom/python3.11  "));
+        let envs_opt_in = env_map(&cmd_opt_in);
+        assert_eq!(
+            envs_opt_in.get("PRIME_AGENT_KERNEL_VENV"),
+            Some(&Some(kernel_venv.to_string_lossy().into_owned()))
+        );
+        assert_eq!(
+            envs_opt_in.get("PRIME_AGENT_KERNEL_PYTHON"),
+            Some(&Some("/opt/custom/python3.11".to_string()))
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

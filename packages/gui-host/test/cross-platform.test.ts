@@ -238,55 +238,63 @@ test("isDesktopDaemonSocket matches explicit desktop socket and substring across
 	);
 });
 
-test("desktopDaemonEnv always exports PRIME_AGENT_KERNEL_VENV and resolves platform venv python", () => {
-	// Windows: venv without python yet -> VENV set, stale PYTHON deleted
-	const winMissing = desktopDaemonEnv(
+test("desktopDaemonEnv always exports PRIME_AGENT_KERNEL_VENV and omits PRIME_AGENT_KERNEL_PYTHON unless opted in", () => {
+	// Windows: inherited host PRIME_AGENT_KERNEL_PYTHON is stripped even when Scripts\python.exe exists
+	const winPresent = desktopDaemonEnv(
 		{
 			PA_DAEMON_SOCKET: "\\\\.\\pipe\\prime-agent-desktop-daemon",
 			PRIME_AGENT_KERNEL_PYTHON: "C:\\host\\python.exe",
 		},
-		{ platform: "win32", homeDir: "C:\\Users\\alice", existsFn: () => false },
+		{ platform: "win32", homeDir: "C:\\Users\\alice", existsFn: () => true },
 	);
-	assert.equal(winMissing.PRIME_AGENT_KERNEL_VENV, "C:\\Users\\alice\\.local\\share\\prime-agent-desktop\\kernel-venv");
-	assert.equal(winMissing.PRIME_AGENT_KERNEL_PYTHON, undefined);
-
-	// Windows: Scripts\python.exe exists
-	const winPy = "C:\\Users\\alice\\.local\\share\\prime-agent-desktop\\kernel-venv\\Scripts\\python.exe";
-	const winPresent = desktopDaemonEnv(
-		{ PA_DAEMON_SOCKET: "\\\\.\\pipe\\prime-agent-desktop-daemon" },
-		{ platform: "win32", homeDir: "C:\\Users\\alice", existsFn: (p) => p === winPy },
+	assert.equal(
+		winPresent.PRIME_AGENT_KERNEL_VENV,
+		"C:\\Users\\alice\\.local\\share\\prime-agent-desktop\\kernel-venv",
 	);
-	assert.equal(winPresent.PRIME_AGENT_KERNEL_VENV, "C:\\Users\\alice\\.local\\share\\prime-agent-desktop\\kernel-venv");
-	assert.equal(winPresent.PRIME_AGENT_KERNEL_PYTHON, winPy);
+	assert.equal(winPresent.PRIME_AGENT_KERNEL_PYTHON, undefined);
 
-	// macOS: bin/python exists
+	// macOS: bin/python exists -> still omits PRIME_AGENT_KERNEL_PYTHON so bootstrap manages skills/upgrades
 	const macVenv = "/Users/alice/Library/Application Support/prime-agent-desktop/kernel-venv";
-	const macPy = `${macVenv}/bin/python`;
 	const macEnv = desktopDaemonEnv(
-		{ PA_DAEMON_SOCKET: "/tmp/prime-agent-desktop-501/daemon.sock" },
-		{ platform: "darwin", homeDir: "/Users/alice", uid: 501, existsFn: (p) => p === macPy },
+		{
+			PA_DAEMON_SOCKET: "/tmp/prime-agent-desktop-501/daemon.sock",
+			PRIME_AGENT_KERNEL_PYTHON: "/usr/local/bin/python3",
+		},
+		{ platform: "darwin", homeDir: "/Users/alice", uid: 501, existsFn: () => true },
 	);
 	assert.equal(macEnv.PRIME_AGENT_KERNEL_VENV, macVenv);
-	assert.equal(macEnv.PRIME_AGENT_KERNEL_PYTHON, macPy);
-	assert.equal(macEnv.PRIME_AGENT_CODING_AGENT_DIR, "/Users/alice/Library/Application Support/prime-agent-desktop/agent-home");
+	assert.equal(macEnv.PRIME_AGENT_KERNEL_PYTHON, undefined);
+	assert.equal(
+		macEnv.PRIME_AGENT_CODING_AGENT_DIR,
+		"/Users/alice/Library/Application Support/prime-agent-desktop/agent-home",
+	);
 
-	// Linux: bin/python3 fallback when bin/python is absent
+	// Linux: bin/python3 exists or fresh install -> VENV always set, PYTHON omitted
 	const linVenv = "/home/alice/.local/share/prime-agent-desktop/kernel-venv";
-	const linPy3 = `${linVenv}/bin/python3`;
 	const linEnv = desktopDaemonEnv(
 		{ PA_DAEMON_SOCKET: "/tmp/prime-agent-desktop-1000/daemon.sock" },
-		{ platform: "linux", homeDir: "/home/alice", uid: 1000, existsFn: (p) => p === linPy3 },
+		{ platform: "linux", homeDir: "/home/alice", uid: 1000, existsFn: () => true },
 	);
 	assert.equal(linEnv.PRIME_AGENT_KERNEL_VENV, linVenv);
-	assert.equal(linEnv.PRIME_AGENT_KERNEL_PYTHON, linPy3);
+	assert.equal(linEnv.PRIME_AGENT_KERNEL_PYTHON, undefined);
 
-	// Linux: fresh install before bootstrap -> VENV always set, PYTHON omitted
 	const linFresh = desktopDaemonEnv(
-		{ PA_DAEMON_SOCKET: "/tmp/prime-agent-desktop-1000/daemon.sock" },
+		{ PA_DAEMON_SOCKET: "/tmp/prime-agent-desktop-1000/daemon.sock", PA_KERNEL_PYTHON: "   " },
 		{ platform: "linux", homeDir: "/home/alice", uid: 1000, existsFn: () => false },
 	);
 	assert.equal(linFresh.PRIME_AGENT_KERNEL_VENV, linVenv);
 	assert.equal(linFresh.PRIME_AGENT_KERNEL_PYTHON, undefined);
+
+	// Explicit PA_KERNEL_PYTHON opt-in is trimmed and forwarded
+	const optIn = desktopDaemonEnv(
+		{
+			PA_DAEMON_SOCKET: "/tmp/prime-agent-desktop-501/daemon.sock",
+			PA_KERNEL_PYTHON: "  /opt/custom/bin/python3.11  ",
+		},
+		{ platform: "darwin", homeDir: "/Users/alice", uid: 501, existsFn: () => true },
+	);
+	assert.equal(optIn.PRIME_AGENT_KERNEL_VENV, macVenv);
+	assert.equal(optIn.PRIME_AGENT_KERNEL_PYTHON, "/opt/custom/bin/python3.11");
 });
 
 test("daemonEnvForSocket isolates desktop sockets and strips desktop vars when targeting Host", () => {
@@ -856,6 +864,32 @@ test("isDirectEntryModule matches canonical and symlinked entry paths", () => {
 		assert.equal(isDirectEntryModule(fileUrl, realFile), true);
 		assert.equal(isDirectEntryModule(fileUrl, undefined), false);
 		assert.equal(isDirectEntryModule(fileUrl, join(dir, "other.mjs")), false);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("desktopDaemonEnv keeps PRIME_AGENT_KERNEL_PYTHON unset even when real kernel-venv python exists on disk", () => {
+	const dir = mkdtempSync(join(tmpdir(), "pa-desktop-venv-disk-"));
+	try {
+		const desktopRoot = join(dir, "Application Support", "prime-agent-desktop");
+		const venvDir = join(desktopRoot, "kernel-venv");
+		mkdirSync(join(venvDir, "bin"), { recursive: true });
+		mkdirSync(join(venvDir, "Scripts"), { recursive: true });
+		writeFileSync(join(venvDir, "bin", "python"), "");
+		writeFileSync(join(venvDir, "Scripts", "python.exe"), "");
+
+		const env = desktopDaemonEnv(
+			{
+				PA_DAEMON_SOCKET: process.platform === "win32"
+					? "\\\\.\\pipe\\prime-agent-desktop-daemon"
+					: "/tmp/prime-agent-desktop-501/daemon.sock",
+				PA_DESKTOP_HOME: desktopRoot,
+				PRIME_AGENT_KERNEL_PYTHON: "/host/venv/bin/python",
+			},
+		);
+		assert.equal(env.PRIME_AGENT_KERNEL_VENV, venvDir);
+		assert.equal(env.PRIME_AGENT_KERNEL_PYTHON, undefined);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

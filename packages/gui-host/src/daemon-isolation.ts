@@ -1,7 +1,6 @@
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, posix as posixPath, resolve, win32 as win32Path } from "node:path";
-import { kernelVenvPython } from "../../coding-agent/src/core/kernel/bootstrap.js";
 import {
 	getCurrentUid,
 	isDesktopDaemonMode,
@@ -130,24 +129,14 @@ export function augmentDarwinPath(
 	return merged.join(":");
 }
 
-function resolveDesktopVenvPython(
-	desktopVenv: string,
-	platform: NodeJS.Platform,
-	existsFn: (p: string) => boolean,
-): string | undefined {
-	if (platform === "win32") {
-		const py = platform === process.platform
-			? kernelVenvPython(desktopVenv, platform)
-			: win32Path.join(desktopVenv, "Scripts", "python.exe");
-		return existsFn(py) ? py : undefined;
+function applyDesktopKernelEnv(env: NodeJS.ProcessEnv, desktopVenv: string, baseEnv: NodeJS.ProcessEnv): void {
+	env.PRIME_AGENT_KERNEL_VENV = desktopVenv;
+	const explicitKernelPython = baseEnv.PA_KERNEL_PYTHON?.trim();
+	if (explicitKernelPython) {
+		env.PRIME_AGENT_KERNEL_PYTHON = explicitKernelPython;
+	} else {
+		delete env.PRIME_AGENT_KERNEL_PYTHON;
 	}
-	const primary = platform === process.platform
-		? kernelVenvPython(desktopVenv, platform)
-		: posixPath.join(desktopVenv, "bin", "python");
-	if (existsFn(primary)) return primary;
-	const py3 = posixPath.join(desktopVenv, "bin", "python3");
-	if (existsFn(py3)) return py3;
-	return undefined;
 }
 
 /**
@@ -172,25 +161,17 @@ export function desktopDaemonEnv(
 	env.PA_DESKTOP_AGENT_DIR = agentDir;
 	env.PA_DESKTOP_HOME = desktopRoot;
 
-	// Never let the desktop daemon share/bootstrap the host CLI's kernel-venv: both daemons
-	// ship slightly different `prime-agent-runtime` hashes and would otherwise race to wipe
-	// `kernel-venv` (unlink python.exe -> EPERM when any kernel process is running).
-	// Always export PRIME_AGENT_KERNEL_VENV so first-run bootstrap targets the desktop venv,
-	// and only set PRIME_AGENT_KERNEL_PYTHON when the venv executable already exists.
+	// Isolate desktop's Python kernel venv solely via PRIME_AGENT_KERNEL_VENV so
+	// coding-agent's bootstrap retains full ownership of runtime upgrades and Python
+	// skill syncing. Clear any inherited PRIME_AGENT_KERNEL_PYTHON unless explicitly
+	// opted in via PA_KERNEL_PYTHON.
 	const existingVenv = baseEnv.PRIME_AGENT_KERNEL_VENV?.trim();
 	const keepExistingVenv = Boolean(
 		existingVenv &&
 		(existingVenv.toLowerCase().includes("prime-agent-desktop") || isPathInside(existingVenv, desktopRoot, platform)),
 	);
 	const desktopVenv = keepExistingVenv ? existingVenv! : p.join(desktopRoot, "kernel-venv");
-	env.PRIME_AGENT_KERNEL_VENV = desktopVenv;
-
-	const desktopPy = resolveDesktopVenvPython(desktopVenv, platform, existsFn);
-	if (desktopPy) {
-		env.PRIME_AGENT_KERNEL_PYTHON = desktopPy;
-	} else {
-		delete env.PRIME_AGENT_KERNEL_PYTHON;
-	}
+	applyDesktopKernelEnv(env, desktopVenv, baseEnv);
 	if (platform === "darwin") {
 		const resolvedHome = options?.homeDir !== undefined
 			? options.homeDir
