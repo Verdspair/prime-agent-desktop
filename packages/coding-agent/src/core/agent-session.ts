@@ -30,10 +30,11 @@ import {
 	clampServiceTier,
 	clampThinkingLevel,
 	cleanupSessionResources,
+	type completeSimple,
 	getSupportedThinkingLevels,
 	isContextOverflow,
 	modelsAreEqual,
-	resetApiProviders,
+	streamSimple,
 	supportsServiceTier,
 } from "@earendil-works/pi-ai";
 import { theme } from "../modes/interactive/theme/theme.js";
@@ -1797,6 +1798,9 @@ export class AgentSession {
 	private _postCompactionContinuationMessages: AgentMessage[] = [];
 	private _scheduledPostCompactionContinuationMessages: AgentMessage[] = [];
 	private _queuedAutonomousThresholdContinuations = new WeakMap<AssistantMessage, AgentMessage>();
+	private readonly _extensionRegisteredProviders = new Set<string>();
+	private readonly _completeSimple: typeof completeSimple = (model, context, options) =>
+		this._modelRegistry.completeSimple(model, context, options);
 	private _queuedAutonomousContinuationSnapshots = new WeakMap<AgentMessage, AutonomousRuntimeSnapshot>();
 	private _pendingThresholdCompactionAutonomousMessages: AgentMessage[] = [];
 	private _queuedGoalThresholdContinuation: AgentMessage | undefined;
@@ -1863,7 +1867,11 @@ export class AgentSession {
 			parentSessionId: config.semanticParentSessionId,
 			spawnedByRequestId: config.semanticSpawnedByRequestId,
 		});
-		this.agent.streamFn = wrapStreamFnWithSemanticEdges(this.agent.streamFn, this._semanticEdges);
+		const baseStreamFn: typeof this.agent.streamFn =
+			this.agent.streamFn === streamSimple
+				? (model, context, options) => this._modelRegistry.streamSimple(model, context, options)
+				: this.agent.streamFn;
+		this.agent.streamFn = wrapStreamFnWithSemanticEdges(baseStreamFn, this._semanticEdges);
 		// A resumed child may have replied before this process started; false would
 		// claim knowledge that is not present in the session transcript.
 		this._repliedToParentSinceTask =
@@ -8989,6 +8997,7 @@ export class AgentSession {
 					summaryCall,
 					providerRetryPolicy(this.settingsManager),
 					this.sessionId,
+					this._completeSimple,
 				));
 			}
 
@@ -9578,6 +9587,7 @@ export class AgentSession {
 			this.thinkingLevel,
 			providerRetryPolicy(this.settingsManager),
 			this.sessionId,
+			this._completeSimple,
 		);
 	}
 
@@ -9992,7 +10002,7 @@ export class AgentSession {
 			history,
 			refinementModel.model,
 			refinementModel.apiKey,
-			{ ...options, retry: providerRetryPolicy(this.settingsManager) },
+			{ ...options, retry: providerRetryPolicy(this.settingsManager), completeSimple: this._completeSimple },
 			refinementModel.headers,
 			signal,
 			this.thinkingLevel,
@@ -10731,9 +10741,12 @@ export class AgentSession {
 			{
 				registerProvider: (name, config) => {
 					this._modelRegistry.registerProvider(name, config);
+					this._extensionRegisteredProviders.add(name);
 					this._refreshCurrentModelFromRegistry();
 				},
 				unregisterProvider: (name) => {
+					this._extensionRegisteredProviders.delete(name);
+					this._resourceLoader.getExtensions().runtime.registeredProviderNames?.delete(name);
 					this._modelRegistry.unregisterProvider(name);
 					this._refreshCurrentModelFromRegistry();
 				},
@@ -10927,6 +10940,11 @@ export class AgentSession {
 		}
 		if (this._extensionRunnerRef) {
 			this._extensionRunnerRef.current = this._extensionRunner;
+		}
+		if (extensionsResult.runtime.registeredProviderNames) {
+			for (const name of extensionsResult.runtime.registeredProviderNames) {
+				this._extensionRegisteredProviders.add(name);
+			}
 		}
 		this._bindExtensionCore(this._extensionRunner);
 		this._applyExtensionBindings(this._extensionRunner);
@@ -11149,7 +11167,13 @@ export class AgentSession {
 		// Re-read auth.json: a login saved by the client process (daemon mode) must be
 		// visible here so MCP skill gating sees the new credentials.
 		this._modelRegistry.authStorage.reload();
-		resetApiProviders();
+		if (this._extensionRegisteredProviders.size > 0) {
+			const previousProviders = Array.from(this._extensionRegisteredProviders);
+			this._extensionRegisteredProviders.clear();
+			for (const name of previousProviders) {
+				this._modelRegistry.unregisterProvider(name);
+			}
+		}
 		this._mcpManager?.refresh();
 		await this._resourceLoader.reload();
 		this._buildRuntime({
@@ -14952,6 +14976,7 @@ export class AgentSession {
 					replaceInstructions,
 					reserveTokens: branchSummarySettings.reserveTokens,
 					retry: providerRetryPolicy(this.settingsManager),
+					completeSimple: this._completeSimple,
 				});
 				if (result.aborted) {
 					return { cancelled: true, aborted: true };

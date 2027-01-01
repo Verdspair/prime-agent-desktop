@@ -30,7 +30,7 @@ import {
 	isCommandPositional,
 	PROMPT_RUN_FLAGS,
 } from "./global-flags.js";
-import { createCliSubprocessEnv, formatCurrentCliCommand } from "./subprocess-launch.js";
+import { createCliSubprocessEnv, formatCurrentCliCommand, resolveSubprocessExecutable } from "./subprocess-launch.js";
 
 const DAEMON_STARTUP_TIMEOUT_MS = 30_000;
 const DAEMON_STARTUP_LOG_TAIL_BYTES = 4 * 1024;
@@ -352,7 +352,11 @@ async function shutdownStaleDaemonIfNotBusy(socketPath: string): Promise<StaleDa
 	return (await shutdownConnectedDaemonAndWait(client, socketPath, 5000, hello)) ? "stopped" : "busy";
 }
 
-async function ensureDaemonRunning(socketPath: string, spawnCwd?: string, launchEnv?: NodeJS.ProcessEnv): Promise<void> {
+async function ensureDaemonRunning(
+	socketPath: string,
+	spawnCwd?: string,
+	launchEnv?: NodeJS.ProcessEnv,
+): Promise<void> {
 	const probeStartedAt = Date.now();
 	let probe = await probeDaemonVersion(socketPath);
 	if (probe.status === "unresponsive") {
@@ -401,7 +405,7 @@ Then retry the original command.`,
 
 	const logOffset = currentDaemonLogSize(socketPath);
 	const child = spawnHidden(
-		process.execPath,
+		resolveSubprocessExecutable(process.execPath, { env }),
 		[...process.execArgv, entrypoint, "--mode", "daemon", "--daemon-socket", socketPath],
 		{
 			cwd: spawnCwd ?? process.cwd(),
@@ -495,7 +499,11 @@ const ensurePromises = new Map<string, Promise<void>>();
  * main.ts share one probe/spawn; failed attempts are forgotten so a later call
  * retries (and surfaces the real error at its await site).
  */
-export function ensureInteractiveDaemonRunning(socketPath: string, spawnCwd?: string, launchEnv?: NodeJS.ProcessEnv): Promise<void> {
+export function ensureInteractiveDaemonRunning(
+	socketPath: string,
+	spawnCwd?: string,
+	launchEnv?: NodeJS.ProcessEnv,
+): Promise<void> {
 	let promise = ensurePromises.get(socketPath);
 	if (!promise) {
 		promise = ensureDaemonRunning(socketPath, spawnCwd, launchEnv);

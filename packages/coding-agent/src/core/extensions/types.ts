@@ -1335,6 +1335,8 @@ export interface ExtensionRuntimeState {
 	getExecEnv?: () => Record<string, string | undefined> | undefined;
 	/** Provider registrations queued during extension loading, processed when runner binds */
 	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; extensionPath: string }>;
+	/** Provider names already flushed from pendingProviderRegistrations into a ModelRegistry before bindCore() */
+	registeredProviderNames?: Set<string>;
 	/** Throws when this extension instance is stale after runtime replacement. */
 	assertActive: () => void;
 	/** Marks this extension instance as stale after runtime replacement or reload. */

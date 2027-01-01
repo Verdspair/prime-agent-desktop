@@ -559,7 +559,18 @@ fn one_line_preview(text: &str, max_chars: usize) -> String {
 
 /// Render the pending Queue / Steer panel above the composer input card.
 /// Returns `None` when the session has no pending queued/steering prompts (zero layout footprint).
+#[allow(dead_code)]
 pub(crate) fn render_queue_panel(
+    slot_idx: usize,
+    agent_fallback_sid: Option<String>,
+    p: &ThemePalette,
+    cx: &mut Context<crate::state::PrimeAgentApp>,
+) -> Option<AnyElement> {
+    render_queue_panel_for_leaf("default", slot_idx, agent_fallback_sid, p, cx)
+}
+
+pub(crate) fn render_queue_panel_for_leaf(
+    leaf_id: &str,
     slot_idx: usize,
     agent_fallback_sid: Option<String>,
     p: &ThemePalette,
@@ -722,9 +733,9 @@ pub(crate) fn render_queue_panel(
         .child(header);
 
     if !is_collapsed {
-        let scroll_handle = queue_panel_scroll_handle(slot_idx);
+        let scroll_handle = queue_panel_scroll_handle_for_leaf(leaf_id, slot_idx);
         let mut list_col = div()
-            .id(SharedString::from(format!("queue-panel-list-{}", slot_idx)))
+            .id(SharedString::from(format!("queue-panel-list-{}-{}", leaf_id, slot_idx)))
             .w_full()
             .flex()
             .flex_col()
@@ -892,12 +903,18 @@ pub(crate) fn render_queue_panel(
 }
 
 thread_local! {
-    static QUEUE_SCROLL_HANDLES: std::cell::RefCell<std::collections::HashMap<usize, gpui_kit::ScrollHandle>> = std::cell::RefCell::new(std::collections::HashMap::new());
+    static QUEUE_SCROLL_HANDLES: std::cell::RefCell<std::collections::HashMap<String, gpui_kit::ScrollHandle>> = std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
+#[allow(dead_code)]
 pub(crate) fn queue_panel_scroll_handle(slot_idx: usize) -> gpui_kit::ScrollHandle {
+    queue_panel_scroll_handle_for_leaf("default", slot_idx)
+}
+
+pub(crate) fn queue_panel_scroll_handle_for_leaf(leaf_id: &str, slot_idx: usize) -> gpui_kit::ScrollHandle {
+    let key = format!("{}:{}", leaf_id, slot_idx);
     QUEUE_SCROLL_HANDLES.with(|m| {
-        m.borrow_mut().entry(slot_idx).or_insert_with(gpui_kit::ScrollHandle::new).clone()
+        m.borrow_mut().entry(key).or_insert_with(gpui_kit::ScrollHandle::new).clone()
     })
 }
 
