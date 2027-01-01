@@ -696,6 +696,11 @@ function normalizeCapabilities(
 	return normalized;
 }
 
+function sessionPathKey(sessionPath: string): string {
+	const canonical = canonicalSessionPath(sessionPath);
+	return process.platform === "win32" ? canonical.toLowerCase() : canonical;
+}
+
 export async function runDaemonSupervisorMode(options: DaemonSupervisorOptions): Promise<never> {
 	const socketPath = normalizeSocketPath(options.socketPath ?? defaultDaemonSocketPath());
 	const supervisor = new DaemonSupervisor(socketPath, options);
@@ -2802,34 +2807,49 @@ export class DaemonSupervisor {
 				return this.forwardToWorker(match.worker, command);
 			}
 			case "rename_saved_session": {
-				const target = await this.savedSessionNameReservationInput(command.sessionPath, command.name.trim());
+				const trimmedName = command.name.trim();
+				if (!trimmedName) {
+					throw new Error("Session name cannot be empty");
+				}
+				const target = await this.savedSessionNameReservationInput(command.sessionPath, trimmedName);
 				return await this.withSessionNameReservation(target, async () => {
 					await this.assertSupervisorSavedSessionNameAvailable(command.sessionPath, target.name);
-					if (!command.activeSessionId) {
-						await this.catalog.rename(command.sessionPath, command.name);
-						// Third rename write point: an offline saved-session rename
-						// changes the name the ledger carries for that child.
-						await this.rlmSpawnLedger()
-							.appendRenameByChildPath(command.sessionPath, target.name)
-							.catch((error) => {
-								this.log(
-									`failed to append RLM ledger rename: ${error instanceof Error ? error.message : String(error)}`,
-								);
+					// Resolve owning worker by target sessionPath FIRST (mirroring delete_saved_session),
+					// regardless of any caller-supplied activeSessionId which may belong to another worker.
+					const owner = this.findWorkerBySessionFile(command.sessionPath);
+					if (owner) {
+						this.assertWorkerAccessibleToClient(client, owner, command.sessionPath);
+						if (owner.client && !this.isWorkerStopping(owner)) {
+							return await this.forwardToWorker(owner, {
+								...command,
+								sessionPath: this.resolveWorkerSessionPath(owner, command.sessionPath),
+								activeSessionId: undefined,
 							});
-						const entry = this.roster().bySessionFile(canonicalSessionPath(command.sessionPath));
-						if (entry) {
-							this.writeRosterEntry({ ...entry, summary: { ...entry.summary, sessionName: target.name } });
 						}
-						// Heartbeat rows carry the owning session's display name;
-						// drop the snapshot so the next list shows the new one.
-						this.invalidatePassiveScheduledJobs();
-						return success(command.id, command.type);
+						if (!(await this.reclaimStaleWorkerRegistration(owner))) {
+							throw new Error(
+								`Session worker is ${this.effectiveWorkerState(owner)}; retry the rename once it is reachable`,
+							);
+						}
 					}
-					const match = await this.findWorkerForClient(client, command.activeSessionId);
-					return await this.forwardToWorker(match.worker, {
-						...command,
-						activeSessionId: match.summary.activeSessionId ?? match.summary.id,
-					});
+					await this.catalog.rename(command.sessionPath, command.name);
+					// Third rename write point: an offline saved-session rename
+					// changes the name the ledger carries for that child.
+					await this.rlmSpawnLedger()
+						.appendRenameByChildPath(command.sessionPath, target.name)
+						.catch((error) => {
+							this.log(
+								`failed to append RLM ledger rename: ${error instanceof Error ? error.message : String(error)}`,
+							);
+						});
+					const entry = this.findRosterEntryBySessionFile(command.sessionPath);
+					if (entry) {
+						this.writeRosterEntry({ ...entry, summary: { ...entry.summary, sessionName: target.name } });
+					}
+					// Heartbeat rows carry the owning session's display name;
+					// drop the snapshot so the next list shows the new one.
+					this.invalidatePassiveScheduledJobs();
+					return success(command.id, command.type);
 				});
 			}
 			case "delete_saved_session":
@@ -4851,8 +4871,39 @@ export class DaemonSupervisor {
 		return stored;
 	}
 
+	private findRosterEntryBySessionFile(sessionPath: string): AgentRosterEntry | undefined {
+		const canonical = canonicalSessionPath(sessionPath);
+		const exact = this.roster().bySessionFile(canonical);
+		if (exact || process.platform !== "win32") return exact;
+		const targetKey = canonical.toLowerCase();
+		for (const entry of this.roster().values()) {
+			if (entry.summary.sessionFile && sessionPathKey(entry.summary.sessionFile) === targetKey) {
+				return entry;
+			}
+		}
+		return undefined;
+	}
+
+	private resolveWorkerSessionPath(worker: ResidentWorker, sessionPath: string): string {
+		const targetKey = sessionPathKey(sessionPath);
+		const rosterEntry = this.findRosterEntryBySessionFile(sessionPath);
+		if (rosterEntry?.workerId === worker.descriptor.workerId && rosterEntry.summary.sessionFile) {
+			return rosterEntry.summary.sessionFile;
+		}
+		if (worker.descriptor.sessionFile && sessionPathKey(worker.descriptor.sessionFile) === targetKey) {
+			return worker.descriptor.sessionFile;
+		}
+		if (
+			worker.descriptor.createCommand.sessionPath &&
+			sessionPathKey(worker.descriptor.createCommand.sessionPath) === targetKey
+		) {
+			return worker.descriptor.createCommand.sessionPath;
+		}
+		return sessionPath;
+	}
+
 	private workerOwnedRosterSummaryForPath(canonicalPath: string): SessionSummary | undefined {
-		const entry = this.roster().bySessionFile(canonicalPath);
+		const entry = this.findRosterEntryBySessionFile(canonicalPath);
 		if (!entry || entry.workerId === undefined || !this.workers.has(entry.workerId)) return undefined;
 		return sessionSummaryFromRosterEntry(entry);
 	}
@@ -5228,10 +5279,11 @@ export class DaemonSupervisor {
 		name: string,
 	): Promise<{ name: string; depth: number; parentSessionId?: string; parentSessionPath?: string }> {
 		const targetPath = canonicalSessionPath(sessionPath);
+		const targetKey = sessionPathKey(sessionPath);
 		const active = this.workerOwnedRosterSummaryForPath(targetPath);
 		if (active) return this.summaryNameReservationInput(active, name);
 		const siblings = await this.rlmLedgerSiblings(sessionPath);
-		const saved = siblings.find((info) => canonicalSessionPath(info.path) === targetPath);
+		const saved = siblings.find((info) => sessionPathKey(info.path) === targetKey);
 		if (!saved) throw new Error(`Session not found: ${sessionPath}`);
 		return {
 			name,
@@ -5255,10 +5307,11 @@ export class DaemonSupervisor {
 
 	private async assertSupervisorSavedSessionNameAvailable(sessionPath: string, name: string): Promise<void> {
 		const targetPath = canonicalSessionPath(sessionPath);
+		const targetKey = sessionPathKey(sessionPath);
 		const active = this.workerOwnedRosterSummaryForPath(targetPath);
 		if (active) return this.assertSupervisorSessionNameAvailable(active, name);
 		const siblings = await this.rlmLedgerSiblings(sessionPath);
-		const saved = siblings.find((info) => canonicalSessionPath(info.path) === targetPath);
+		const saved = siblings.find((info) => sessionPathKey(info.path) === targetKey);
 		if (!saved) throw new Error(`Session not found: ${sessionPath}`);
 		if (saved.parentSessionPath && (saved.rlmDepth ?? 0) > 0) {
 			this.assertSavedSiblingNameAvailable(siblings, saved, name);
@@ -5640,20 +5693,20 @@ export class DaemonSupervisor {
 	}
 
 	private findWorkerBySessionFile(sessionFile: string, exclude?: ResidentWorker): ResidentWorker | undefined {
-		const target = canonicalSessionPath(sessionFile);
-		const targetEntry = this.roster().bySessionFile(target);
+		const targetKey = sessionPathKey(sessionFile);
+		const targetEntry = this.findRosterEntryBySessionFile(sessionFile);
 		const matches = new Set<ResidentWorker>();
 		for (const worker of this.workers.values()) {
 			if (worker === exclude) continue;
 			// The roster is the one live ownership source; the stale pull cache must not resurrect a match.
 			const summaryMatches = targetEntry?.workerId === worker.descriptor.workerId;
 			const descriptorPath = worker.descriptor.sessionFile
-				? canonicalSessionPath(worker.descriptor.sessionFile)
+				? sessionPathKey(worker.descriptor.sessionFile)
 				: undefined;
 			const configuredPath = worker.descriptor.createCommand.sessionPath
-				? canonicalSessionPath(worker.descriptor.createCommand.sessionPath)
+				? sessionPathKey(worker.descriptor.createCommand.sessionPath)
 				: undefined;
-			if (!summaryMatches && descriptorPath !== target && configuredPath !== target) continue;
+			if (!summaryMatches && descriptorPath !== targetKey && configuredPath !== targetKey) continue;
 			if (descriptorPath && configuredPath && descriptorPath !== configuredPath) {
 				throw new Error(`Conflicting resident session paths for worker ${worker.descriptor.workerId}`);
 			}
@@ -5685,9 +5738,42 @@ export class DaemonSupervisor {
 		}
 		if (command.type === "rename" && response.success && isSessionSummary(response.data)) {
 			this.writeRosterEntry(workerRosterEntryFromSummary(response.data), worker);
+			this.invalidatePassiveScheduledJobs();
 			return { ...response, id: command.id, data: this.publicSummary(worker, response.data) };
 		}
+		if (response.success && (command.type === "set_session_name" || command.type === "rename_saved_session")) {
+			this.syncRosterNameAfterWorkerRename(worker, command);
+		}
 		return responseWithId(response, command.id);
+	}
+
+	private syncRosterNameAfterWorkerRename(
+		worker: ResidentWorker,
+		command: Extract<DaemonCommand, { type: "set_session_name" | "rename_saved_session" }>,
+	): void {
+		const trimmedName = command.name.trim();
+		let entry =
+			command.type === "set_session_name"
+				? this.workerRosterEntries(worker).find(
+						(candidate) =>
+							candidate.summary.activeSessionId === command.activeSessionId ||
+							candidate.summary.id === command.activeSessionId ||
+							candidate.agentId === command.activeSessionId,
+					)
+				: undefined;
+		if (!entry && command.type === "rename_saved_session") {
+			const targetKey = sessionPathKey(command.sessionPath);
+			entry =
+				this.workerRosterEntries(worker).find(
+					(candidate) =>
+						candidate.summary.sessionFile !== undefined &&
+						sessionPathKey(candidate.summary.sessionFile) === targetKey,
+				) ?? this.findRosterEntryBySessionFile(command.sessionPath);
+		}
+		if (!entry) return;
+		const ownerWorker = entry.workerId === worker.descriptor.workerId ? worker : undefined;
+		this.writeRosterEntry({ ...entry, summary: { ...entry.summary, sessionName: trimmedName } }, ownerWorker);
+		this.invalidatePassiveScheduledJobs();
 	}
 
 	private async attachClient(

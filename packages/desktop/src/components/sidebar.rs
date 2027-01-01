@@ -1593,6 +1593,28 @@ fn open_session_manager_for_path_only(
     cx.refresh_windows();
 }
 
+/// Optimistically update a saved session's display name in the local cache so sidebar
+/// rows reflect the rename immediately without waiting for the 15s saved-sessions TTL.
+pub fn update_saved_session_name_optimistic(path: &str, name: &str) {
+    let np = norm_path_key(path);
+    if np.is_empty() {
+        return;
+    }
+    let mut updated = false;
+    SAVED_SESSIONS_CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        for it in &mut g.items {
+            if norm_path_key(&it.path) == np && it.name != name {
+                it.name = name.to_string();
+                updated = true;
+            }
+        }
+    });
+    if updated {
+        SAVED_CACHE_DIRTY.with(|d| d.set(true));
+    }
+}
+
 /// Mark a saved session hidden/removed locally after optimistic delete confirmation.
 pub fn mark_saved_session_deleted_optimistic(path: &str) {
     let np = norm_path_key(path);
@@ -5116,6 +5138,43 @@ mod tests {
             assert_eq!(v.len(), 1);
             assert!(v[0].0.contains("SessionB"));
         });
+    }
+
+    #[test]
+    fn update_saved_session_name_optimistic_matches_normalized_windows_paths() {
+        SAVED_SESSIONS_CACHE.with(|c| {
+            let mut g = c.borrow_mut();
+            g.items.retain(|it| norm_path_key(&it.path) != norm_path_key(r"C:\Work\RenameTarget.jsonl"));
+            g.items.push(SavedSessionItem {
+                path: r"C:\Work\RenameTarget.jsonl".into(),
+                id: "sid-rename-target".into(),
+                name: "Old Saved Name".into(),
+                cwd: r"C:\Work".into(),
+                summary: String::new(),
+                model: String::new(),
+                parent_session_path: String::new(),
+                parent_session_id: String::new(),
+                created_ms: None,
+                modified_ms: None,
+                cost: None,
+                input_tokens: None,
+                context_percent: None,
+                message_count: None,
+                daemon_label: None,
+                daemon_socket: None,
+            });
+        });
+        SAVED_CACHE_DIRTY.with(|d| d.set(false));
+
+        update_saved_session_name_optimistic("c:/work/renametarget.jsonl", "New Saved Name");
+        assert!(SAVED_CACHE_DIRTY.with(|d| d.get()));
+        let found = find_saved_item_by_path(r"C:\Work\RenameTarget.jsonl").expect("saved item");
+        assert_eq!(found.name, "New Saved Name");
+
+        // Re-applying identical name must not re-dirty the cache.
+        SAVED_CACHE_DIRTY.with(|d| d.set(false));
+        update_saved_session_name_optimistic("c:/work/renametarget.jsonl", "New Saved Name");
+        assert!(!SAVED_CACHE_DIRTY.with(|d| d.get()));
     }
 }
 

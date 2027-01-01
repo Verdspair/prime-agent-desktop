@@ -745,24 +745,8 @@ export class DaemonBridge {
 					params.instructions === undefined ? undefined : String(params.instructions),
 				);
 			}
-			case "session.rename": {
-				const name = requireString(params.name ?? params.sessionName, "name");
-				const sessionPath = params.sessionPath !== undefined ? String(params.sessionPath) : undefined;
-				if (sessionPath) {
-					const entry = this.primary;
-					if (entry) {
-						await entry.connection.renameSavedSession(sessionPath, name);
-					} else {
-						await this.ensureDaemon();
-						const client = await this.ensureClient();
-						unwrapDaemonData(await client.request({ type: "rename_saved_session", sessionPath, name }));
-					}
-					return { renamed: true, sessionPath, name };
-				}
-				const entry = this.requireEntry(params.sessionId);
-				await entry.connection.setSessionName(name);
-				return { renamed: true, name };
-			}
+			case "session.rename":
+				return this.sessionRename(params);
 			case "session.watch":
 				return this.sessionWatch(params);
 			case "session.unwatch":
@@ -2213,6 +2197,66 @@ export class DaemonBridge {
 			(e) =>
 				e.activeSessionId === trimmed || e.sessionId === trimmed || e.key === trimmed || e.sessionFile === trimmed,
 		);
+	}
+
+	private async sessionRename(params: Record<string, unknown>): Promise<unknown> {
+		const name = requireString(params.name ?? params.sessionName, "name").trim();
+		if (!name) {
+			throw new BridgeError("invalid_params", "Session name cannot be empty");
+		}
+		const rawSid = asString(params.sessionId)?.trim() || asString(params.activeSessionId)?.trim() || undefined;
+		const sessionPath = asString(params.sessionPath)?.trim() || undefined;
+
+		if (rawSid) {
+			const attached = this.findEntryByAnySessionId(rawSid);
+			if (attached) {
+				await attached.connection.setSessionName(name);
+				return {
+					renamed: true,
+					sessionId: attached.activeSessionId,
+					...(sessionPath ? { sessionPath } : {}),
+					name,
+				};
+			}
+			await this.ensureDaemon(this.primaryCwd);
+			const client = await this.ensureClient();
+			const canonical = await this.resolveCanonicalActiveSessionId(rawSid, client);
+			if (canonical) {
+				const resp = await client.request({ type: "set_session_name", activeSessionId: canonical, name }, 15_000);
+				if (resp.success) {
+					return {
+						renamed: true,
+						sessionId: canonical,
+						...(sessionPath ? { sessionPath } : {}),
+						name,
+					};
+				}
+				const isMissingActive = /unknown active session|session not found|not active/i.test(resp.error ?? "");
+				if (isMissingActive) {
+					this.lastActiveSummaries = this.lastActiveSummaries.filter((s) => s.activeSessionId !== canonical);
+				}
+				if (!sessionPath || !isMissingActive) {
+					unwrapDaemonData(resp);
+				}
+			}
+			if (!sessionPath) {
+				unwrapDaemonData(await client.request({ type: "set_session_name", activeSessionId: rawSid, name }, 15_000));
+				return { renamed: true, sessionId: rawSid, name };
+			}
+		}
+
+		if (sessionPath) {
+			await this.ensureDaemon(this.primaryCwd);
+			const client = await this.ensureClient();
+			// Never stamp primary.activeSessionId onto rename_saved_session: the supervisor
+			// resolves the owning worker (or offline saved file) from sessionPath directly.
+			unwrapDaemonData(await client.request({ type: "rename_saved_session", sessionPath, name }, 15_000));
+			return { renamed: true, sessionPath, name };
+		}
+
+		const entry = this.requireEntry(undefined);
+		await entry.connection.setSessionName(name);
+		return { renamed: true, sessionId: entry.activeSessionId, name };
 	}
 
 	private async agentAbort(params: Record<string, unknown>): Promise<unknown> {
