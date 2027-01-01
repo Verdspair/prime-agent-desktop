@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement;
+use crate::components::scroll_scope::{scroll_id, scroll_id_2, ScopedScrollableElement};
 use gpui_kit::component::Sizable;
 use gpui_kit::{
     anchored, deferred, div, point, prelude::*, px, Anchor, AnchoredPositionMode, AnyElement,
@@ -948,7 +948,7 @@ fn render_raw_block_for_node(
         );
     }
     let body = div()
-        .w_full().min_w_0().max_h(px(max_h_px)).overflow_y_scrollbar()
+        .w_full().min_w_0().max_h(px(max_h_px)).overflow_y_scrollbar_id(scroll_id("rv-raw-scroll", sanitize_id(&node_dom_id(&node.path, instance_id))))
         .rounded(px(5.)).bg(p.c(&p.code_bg)).px(px(9.)).py(px(7.))
         .child(col);
 
@@ -1299,9 +1299,8 @@ fn render_table(tbl: &RichTableData, value: &RichValue, query: &str, p: &ThemePa
     };
 
     div()
-        .id(SharedString::from(format!("rv-table-scroll-{}", value.path.replace('$', "root").replace('.', "-"))))
         .w_full().min_w_0().max_h(px(460.))
-        .overflow_scrollbar()
+        .overflow_scrollbar_id(scroll_id_2("rv-table-scroll", sanitize_id(instance_id), sanitize_id(&value.path)))
         .rounded(px(5.)).bg(p.c(&p.bg_card)).border_1().border_color(p.c(&p.border_subtle))
         .flex().flex_col()
         .child(
@@ -1339,10 +1338,9 @@ fn render_tree_body(
     render_node_rows(value, None, 0, instance_id, query, compact, p, cx, &mut rows);
 
     div()
-        .id(SharedString::from(format!("rv-tree-scroll-{}", sanitize_id(instance_id))))
         .w_full().min_w_0()
         .max_h(if compact { px(320.) } else { px(520.) })
-        .overflow_y_scrollbar()
+        .overflow_y_scrollbar_id(scroll_id("rv-tree-scroll", sanitize_id(instance_id)))
         .rounded(px(5.)).bg(p.c(&p.bg_card)).border_1().border_color(p.c(&p.border_subtle))
         .py(px(3.)).flex().flex_col()
         .child(if rows.is_empty() {
@@ -1452,7 +1450,7 @@ fn render_node_rows(
                 }).collect();
                 leaf = leaf.child(
                     div()
-                        .flex_1().min_w_0().max_h(px(220.)).overflow_y_scrollbar()
+                        .flex_1().min_w_0().max_h(px(220.)).overflow_y_scrollbar_id(scroll_id("rv-strexp-scroll", sanitize_id(&node_dom_id(&v.path, instance_id))))
                         .rounded(px(4.)).bg(p.c(&p.code_bg)).px(px(8.)).py(px(6.))
                         .font_family(FONT_MONO).text_size(px(11.5)).line_height(px(18.))
                         .text_color(type_color(RichKind::Str, p))

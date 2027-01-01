@@ -1,4 +1,4 @@
-use gpui_kit::component::scroll::ScrollableElement;
+use crate::components::scroll_scope::{scroll_id, ScopedScrollableElement};
 
 use gpui_kit::{
 
@@ -1997,8 +1997,6 @@ fn render_tab_content(
 
             div()
 
-                .id(SharedString::from(format!("settings-tab-scroll-{open_tab}")))
-
                 .debug_selector(|| format!("settings-tab-scroll-{}", open_tab))
 
                 .w_full()
@@ -2009,7 +2007,7 @@ fn render_tab_content(
 
                 .min_h_0()
 
-                .overflow_y_scrollbar()
+                .overflow_y_scrollbar_id(scroll_id("settings-tab-scroll", open_tab))
 
                 .child(
 

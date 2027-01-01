@@ -56,3 +56,4 @@ pub mod background_tasks_panel;
 pub mod inline_var_tooltip;
 pub mod app_updater;
 pub mod graph_perf;
+pub mod scroll_scope;

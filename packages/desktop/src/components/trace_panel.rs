@@ -19,7 +19,8 @@ use std::path::PathBuf;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::base::ElementExt as _;
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode, ScrollableElement};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use crate::components::scroll_scope::{scroll_id, scroll_id_2, ScopedScrollableElement};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Sizable;
 use gpui_kit::{
@@ -29,7 +30,7 @@ use gpui_kit::{
 use gpui_kit::prelude::*;
 
 use crate::components::cards;
-use crate::components::markdown::render_markdown;
+use crate::components::markdown::render_markdown_with_id;
 use crate::components::types::DiffProps;
 use crate::icons::icon;
 use crate::mock::{AgentStatus, Block};
@@ -2238,9 +2239,10 @@ pub fn render_trace_panel(
 
     match blocks.get(selected_node.block_index) {
         Some(Block::Thinking { text }) => {
+            let md_id = format!("trace-md-{}-{}", agent_idx, selected_node.id);
             content_col = content_col.child(
                 div().w_full().text_size(px(12.)).line_height(px(18.)).text_color(p.c(&p.text_secondary))
-                    .child(crate::components::markdown::render_markdown(text, &p, cx))
+                    .child(render_markdown_with_id(&md_id, text, None, &p, cx))
             );
         }
         Some(Block::CodeCell {
@@ -2285,10 +2287,12 @@ pub fn render_trace_panel(
                         .child(time.clone()),
                 );
             }
-            content_col = content_col.child(render_markdown(text, &p, cx));
+            let md_id = format!("trace-md-{}-{}", agent_idx, selected_node.id);
+            content_col = content_col.child(render_markdown_with_id(&md_id, text, None, &p, cx));
         }
         Some(Block::AssistantText { text }) => {
-            content_col = content_col.child(render_markdown(text, &p, cx));
+            let md_id = format!("trace-md-{}-{}", agent_idx, selected_node.id);
+            content_col = content_col.child(render_markdown_with_id(&md_id, text, None, &p, cx));
         }
         Some(Block::AgentMessage {
             direction,
@@ -2369,7 +2373,8 @@ pub fn render_trace_panel(
                 ));
             }
 
-            content_col = content_col.child(peer_row).child(render_markdown(body, &p, cx));
+            let md_id = format!("trace-md-{}-{}", agent_idx, selected_node.id);
+            content_col = content_col.child(peer_row).child(render_markdown_with_id(&md_id, body, None, &p, cx));
         }
         Some(Block::Spawn { child_name, child_agent_idx, task, model }) => {
             let mut meta = div()
@@ -2412,7 +2417,8 @@ pub fn render_trace_panel(
                         )),
                 );
             }
-            content_col = content_col.child(meta).child(render_markdown(task, &p, cx));
+            let md_id = format!("trace-md-{}-{}", agent_idx, selected_node.id);
+            content_col = content_col.child(meta).child(render_markdown_with_id(&md_id, task, None, &p, cx));
         }
         Some(Block::DiffCard { file, adds, dels, lines }) => {
             let props = DiffProps {
@@ -2421,18 +2427,18 @@ pub fn render_trace_panel(
                 dels: *dels,
                 lines: lines.clone(),
             };
-            content_col = content_col.child(cards::diff_card(&p, &props));
+            let diff_key = format!("trace-{}-{}", agent_idx, selected_node.id);
+            content_col = content_col.child(cards::diff_card_with_key(&p, &diff_key, &props));
         }
         Some(Block::ImageCard { path, caption, dimensions }) => {
             let path_buf = PathBuf::from(path);
             let exists = path_buf.exists();
             let image_box: AnyElement = if exists {
                 div()
-                    .id(SharedString::from(format!("trace-img-scroll-{}", selected_node.id)))
                     .w_full()
                     .min_w_0()
                     .max_h(px(480.))
-                    .overflow_y_scrollbar()
+                    .overflow_y_scrollbar_id(scroll_id_2("trace-img-scroll", agent_idx, &selected_node.id))
                     .rounded(px(6.))
                     .bg(p.c(&p.code_bg))
                     .border_1()
@@ -2474,9 +2480,10 @@ pub fn render_trace_panel(
             content_col = content_col.child(image_box).child(meta);
         }
         Some(Block::Refinement { summary, scope, .. }) => {
+            let md_id = format!("trace-md-{}-{}", agent_idx, selected_node.id);
             content_col = content_col
                 .child(div().text_size(px(11.)).text_color(p.c(&p.accent)).child(format!("Refinement ({})", scope)))
-                .child(render_markdown(summary, &p, cx));
+                .child(render_markdown_with_id(&md_id, summary, None, &p, cx));
         }
         None => {}
     }
@@ -2610,11 +2617,10 @@ fn render_trace_waterfall_view(
         );
 
     let body = div()
-        .id(SharedString::from(format!("trace-waterfall-scroll-{}", agent_idx)))
         .w_full()
         .flex_1()
         .min_h_0()
-        .overflow_y_scrollbar()
+        .overflow_y_scrollbar_id(scroll_id("trace-waterfall-scroll", agent_idx))
         .on_scroll(|_ev, _w, cx| cx.stop_propagation())
         .p(px(8.))
         .child(crate::components::activity_waterfall::render_activity_waterfall(&lanes, 60_000, p, cx));

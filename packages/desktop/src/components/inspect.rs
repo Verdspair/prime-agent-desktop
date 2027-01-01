@@ -17,7 +17,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement;
+use crate::components::scroll_scope::{scroll_id, scroll_id_2, ScopedScrollableElement};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Sizable;
 use gpui_kit::{
@@ -1689,11 +1689,10 @@ fn render_target_bar(
 
     if menu_open {
         let mut menu = div()
-            .id("inspect-target-dropdown-scroll")
             .w_full()
             .max_h(px(220.))
             .on_scroll(|_ev, _w, cx| cx.stop_propagation())
-            .overflow_y_scrollbar()
+            .overflow_y_scrollbar_id(scroll_id("inspect-target-dropdown-scroll", agent_idx))
             .p_1()
             .flex()
             .flex_col()
@@ -2415,12 +2414,11 @@ fn render_variable_list(
     }
 
     let scroll = div()
-        .id("inspect-vars-scroll")
         .w_full()
         .flex_1()
         .min_h_0()
         .on_scroll(|_ev, _w, cx| { cx.stop_propagation(); })
-        .overflow_y_scrollbar()
+        .overflow_y_scrollbar_id(scroll_id("inspect-vars-scroll", target_agent_idx))
         .px_1()
         .pb_2()
         .flex()
@@ -4081,13 +4079,12 @@ fn render_detail_drawer(
         );
 
     let mut body = div()
-        .id("insp-detail-body-scroll")
         .debug_selector(|| "insp-detail-body-scroll".to_string())
         .w_full()
         .flex_1()
         .min_h_0()
         .on_scroll(|_ev, _w, cx| { cx.stop_propagation(); })
-        .overflow_y_scrollbar()
+        .overflow_y_scrollbar_id(scroll_id_2("insp-detail-body-scroll", target_agent_idx, &sel_path))
         .px_2()
         .py_1p5()
         .flex()
@@ -4675,13 +4672,12 @@ fn render_eval_strip(
             true, 10., 14., eval_col, alpha_color(accent, 0.38), 500,
         );
         let res_scroll = div()
-            .id("insp-eval-result-scroll")
             .on_scroll(|_ev, _w, cx| { cx.stop_propagation(); })
             .debug_selector(|| "insp-eval-result-scroll".to_string())
             .flex_1()
             .min_w_0()
             .max_h(px(96.))
-            .overflow_y_scrollbar()
+            .overflow_y_scrollbar_id(scroll_id("insp-eval-result-scroll", app.focus_agent_idx))
             .font_family(FONT_MONO)
             .text_size(px(10.))
             .text_color(text_primary)

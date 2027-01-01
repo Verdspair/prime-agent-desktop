@@ -6,7 +6,7 @@ use gpui_kit::{
 use std::cell::RefCell;
 use std::ops::Range;
 use gpui_kit::prelude::*;
-use gpui_kit::component::scroll::ScrollableElement;
+use crate::components::scroll_scope::{scroll_id_2, ScopedScrollableElement};
 use crate::components::types::{AgentMessageProps, CodeCellProps, DiffProps, SpawnProps};
 use crate::icons::icon;
 use crate::state::PrimeAgentApp;
@@ -1732,7 +1732,9 @@ pub(crate) fn code_cell_card_ref(
             }
 
             // Build the content column ONCE in either Raw text mode OR Rich segment mode (never both).
+            let stdout_content_dbg = format!("code-stdout-content-{}", card_key);
             let mut content_col = div()
+                .debug_selector(move || stdout_content_dbg.clone())
                 .w_full()
                 .min_w_0()
                 .flex()
@@ -1785,13 +1787,21 @@ pub(crate) fn code_cell_card_ref(
             if is_long_stdout && !stdout_expanded {
                 // Collapsed preview keeps a bounded height WITH internal vertical scroll so all
                 // output stays reachable/selectable, plus the Show full output button above.
+                let stdout_scroll_id = scroll_id_2("code-stdout-scroll", session_idx_for_block, &card_key);
+                let stdout_scroll_dbg = stdout_scroll_id.to_string();
                 out_col = out_col.child(
                     div()
+                        .debug_selector(move || stdout_scroll_dbg.clone())
                         .w_full()
                         .min_w_0()
-                        .max_h(px(300.))
-                        .overflow_y_scrollbar()
-                        .child(content_col),
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .max_h(px(300.))
+                                .overflow_y_scrollbar_id(stdout_scroll_id)
+                                .child(content_col),
+                        ),
                 );
             } else {
                 // Either short output or explicitly expanded: show full height without clipping.
@@ -2460,19 +2470,62 @@ fn inline_interactive_code_line(
     }
 }
 
-/// File diff card with 26px header, Copy button, and horizontally scrollable `+`/`-` gutter lines.
-pub fn diff_card(p: &ThemePalette, c: &DiffProps) -> impl IntoElement {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for b in c.file.as_bytes() {
-        hash ^= *b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
+fn fnv_mix_bytes(hash: &mut u64, bytes: &[u8]) {
+    for b in bytes {
+        *hash ^= *b as u64;
+        *hash = hash.wrapping_mul(0x100000001b3);
     }
-    hash ^= (c.lines.len() as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    *hash ^= 0xff;
+    *hash = hash.wrapping_mul(0x100000001b3);
+}
+
+fn diff_card_hash(card_key: &str, c: &DiffProps) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    fnv_mix_bytes(&mut hash, card_key.as_bytes());
+    fnv_mix_bytes(&mut hash, c.file.as_bytes());
+    hash ^= (c.adds as u64).wrapping_mul(0x9e3779b97f4a7c15);
+    hash = hash.wrapping_mul(0x100000001b3);
+    hash ^= (c.dels as u64).wrapping_mul(0xbf58476d1ce4e5b9);
+    hash = hash.wrapping_mul(0x100000001b3);
+    hash ^= (c.lines.len() as u64).wrapping_mul(0x94d049bb133111eb);
+    hash = hash.wrapping_mul(0x100000001b3);
+    for (mark, content) in &c.lines {
+        hash ^= *mark as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+        fnv_mix_bytes(&mut hash, content.as_bytes());
+    }
+    hash
+}
+
+pub(crate) fn diff_card_scroll_id(card_key: &str, c: &DiffProps) -> SharedString {
+    SharedString::from(format!("diff-scroll-{:016x}", diff_card_hash(card_key, c)))
+}
+
+/// File diff card with 26px header, Copy button, and horizontally scrollable `+`/`-` gutter lines.
+#[allow(dead_code)]
+pub fn diff_card(p: &ThemePalette, c: &DiffProps) -> impl IntoElement {
+    diff_card_with_key(p, "", c)
+}
+
+/// File diff card scoped by `card_key` so sibling diffs to the same file never share scroll state.
+pub fn diff_card_with_key(p: &ThemePalette, card_key: &str, c: &DiffProps) -> impl IntoElement {
+    let hash = diff_card_hash(card_key, c);
     let diff_copy_key = format!("diff-copy-{:016x}", hash);
-    let diff_scroll_id = format!("diff-scroll-{:016x}", hash);
+    let diff_scroll_id = diff_card_scroll_id(card_key, c);
+    let diff_vp_dbg = if card_key.is_empty() {
+        diff_scroll_id.to_string()
+    } else {
+        format!("diff-scroll-vp-{}", card_key)
+    };
+    let diff_content_dbg = if card_key.is_empty() {
+        format!("diff-scroll-content-{:016x}", hash)
+    } else {
+        format!("diff-scroll-content-{}", card_key)
+    };
 
     let mut diff_text = String::new();
     let mut code_col = div()
+        .debug_selector(move || diff_content_dbg.clone())
         .min_w_full()
         .font_family(MONO_FONT)
         .text_size(px(11.))
@@ -2506,7 +2559,7 @@ pub fn diff_card(p: &ThemePalette, c: &DiffProps) -> impl IntoElement {
         };
 
         let row_div = div()
-            .w_full()
+            .min_w_full()
             .h(px(18.));
 
         let row_div = match row_bg {
@@ -2532,7 +2585,7 @@ pub fn diff_card(p: &ThemePalette, c: &DiffProps) -> impl IntoElement {
                 )
                 .child(
                     div()
-                        .flex_1()
+                        .flex_shrink_0()
                         .pr(px(12.))
                         .whitespace_nowrap()
                         .text_color(p.c(&p.text_primary))
@@ -2599,11 +2652,14 @@ pub fn diff_card(p: &ThemePalette, c: &DiffProps) -> impl IntoElement {
     }
 
     let scroll_wrap = div()
-        .id(SharedString::from(diff_scroll_id))
+        .id(diff_scroll_id)
+        .debug_selector(move || diff_vp_dbg.clone())
         .w_full()
         .min_w_0()
+        .flex()
+        .flex_row()
         .overflow_x_scroll()
-        .child(code_col);
+        .child(code_col.flex_shrink_0());
 
     div()
         .w_full()
@@ -2747,6 +2803,33 @@ mod inline_output_tests {
         assert!(st3.code_open && st3.output_open);
         let st4 = resolve_code_cell_open(k1, false, false);
         assert!(st4.code_open && st4.output_open, "after c.expanded clears, state persists cleanly");
+    }
+
+    #[test]
+    fn diff_card_scroll_ids_do_not_collide_for_same_file_and_line_count() {
+        use super::{diff_card_scroll_id, DiffProps};
+        let a = DiffProps {
+            file: "src/main.rs".into(),
+            adds: 1,
+            dels: 1,
+            lines: vec![('-', "old a".into()), ('+', "new a".into())],
+        };
+        let b = DiffProps {
+            file: "src/main.rs".into(),
+            adds: 1,
+            dels: 1,
+            lines: vec![('-', "old b".into()), ('+', "new b".into())],
+        };
+        assert_ne!(
+            diff_card_scroll_id("leaf:0", &a),
+            diff_card_scroll_id("leaf:1", &a),
+            "different card keys on identical diffs must not share scroll IDs"
+        );
+        assert_ne!(
+            diff_card_scroll_id("", &a),
+            diff_card_scroll_id("", &b),
+            "same file + same line count with different content must not share scroll IDs"
+        );
     }
 
     #[test]
