@@ -1,11 +1,19 @@
 import type * as childProcess from "node:child_process";
+import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	buildBatchShimInvocation,
+	DEFAULT_RLM_EXTRA_UV_ARGS,
 	ensureKernelPython,
+	getKernelVenvDir,
+	type KernelPythonSkill,
+	kernelVenvPython,
+	resolveRuntimeIdentity,
 	windowsExecutableCandidates,
 } from "../src/core/kernel/bootstrap.js";
 import { ReplKernelManager } from "../src/core/kernel/repl-manager.js";
@@ -212,5 +220,290 @@ describe("Windows kernel subprocesses", () => {
 		await expect(ensureKernelPython()).rejects.toThrow("PRIME_AGENT_KERNEL_PYTHON");
 		expect(spawn.mock.calls[0]?.[0]).toBe(python);
 		expect(spawn.mock.calls[0]?.[2]?.env?.PYTHONUTF8).toBe("0");
+	});
+});
+
+function createFakeChild(options: {
+	exitCode: number;
+	stdoutData?: string;
+	emitExitBeforeStdout?: boolean;
+}): childProcess.ChildProcess {
+	const child = new EventEmitter() as unknown as childProcess.ChildProcess;
+	const stdout = new PassThrough();
+	(child as { stdout: PassThrough | null }).stdout = options.stdoutData !== undefined ? stdout : null;
+	queueMicrotask(() => {
+		if (options.emitExitBeforeStdout && options.stdoutData !== undefined) {
+			child.emit("exit", options.exitCode, null);
+			queueMicrotask(() => {
+				stdout.end(options.stdoutData);
+				child.emit("close", options.exitCode, null);
+			});
+			return;
+		}
+		if (options.stdoutData !== undefined) {
+			stdout.end(options.stdoutData);
+		}
+		child.emit("exit", options.exitCode, null);
+		child.emit("close", options.exitCode, null);
+	});
+	return child;
+}
+
+function makeSkillFixture(rootDir: string, name: string): KernelPythonSkill {
+	const packagePath = join(rootDir, "skills", name);
+	const importName = name.replaceAll("-", "_");
+	const pyprojectPath = join(packagePath, "pyproject.toml");
+	mkdirSync(join(packagePath, "src", importName), { recursive: true });
+	writeFileSync(pyprojectPath, `[project]\nname = "${name}"\nversion = "0.1.0"\n`, "utf8");
+	writeFileSync(join(packagePath, "src", importName, "__init__.py"), "def ok(): return True\n", "utf8");
+	return { name, importName, packagePath, pyprojectPath };
+}
+
+function hashFile(filePath: string): string {
+	return `sha256:${createHash("sha256").update(readFileSync(filePath)).digest("hex")}`;
+}
+
+describe("kernel bootstrap cross-platform edge cases", () => {
+	const originalPlatform = process.platform;
+	let originalEnv: NodeJS.ProcessEnv;
+	let runtimeIdentity = "";
+
+	beforeEach(async () => {
+		runtimeIdentity = await resolveRuntimeIdentity();
+		originalEnv = { ...process.env };
+		spawn.mockReset();
+		delete process.env.PRIME_AGENT_KERNEL_PYTHON;
+		delete process.env.PRIME_AGENT_KERNEL_VENV;
+	});
+
+	afterEach(() => {
+		Object.defineProperty(process, "platform", { value: originalPlatform });
+		process.env = originalEnv;
+		spawn.mockReset();
+	});
+
+	it("drains piped stdout until close even when exit fires before stdout chunks arrive", async () => {
+		const venv = join(tempDir, "kernel-venv");
+		const python = kernelVenvPython(venv);
+		const binDir = join(tempDir, "fake-bin");
+		const uvExe = join(binDir, process.platform === "win32" ? "uv.exe" : "uv");
+		mkdirSync(binDir, { recursive: true });
+		mkdirSync(join(venv, process.platform === "win32" ? "Scripts" : "bin"), { recursive: true });
+		writeFileSync(uvExe, "");
+		chmodSync(uvExe, 0o755);
+		writeFileSync(python, "");
+
+		const skillA = makeSkillFixture(tempDir, "agent-a");
+		const skillB = makeSkillFixture(tempDir, "agent-b");
+		writeFileSync(
+			join(venv, ".bootstrap-version"),
+			`${JSON.stringify({
+				schema: 9,
+				runtime: runtimeIdentity,
+				snapshot: "dill",
+				extraUvArgs: DEFAULT_RLM_EXTRA_UV_ARGS,
+				pythonSkills: [skillA, skillB].map((skill) => ({
+					importName: skill.importName,
+					packagePath: resolve(skill.packagePath),
+					pyprojectPath: resolve(skill.pyprojectPath),
+					pyprojectHash: hashFile(skill.pyprojectPath),
+				})),
+			})}\n`,
+		);
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+		process.env.PATH = binDir;
+
+		const uvCalls: string[][] = [];
+		spawn.mockImplementation((command, args) => {
+			const argv = Array.isArray(args) ? args.map(String) : [];
+			if (command === uvExe) {
+				uvCalls.push(argv);
+				return createFakeChild({ exitCode: 0 });
+			}
+			const code = argv[1] ?? "";
+			if (code.includes("json.dumps") && code.includes("find_spec")) {
+				return createFakeChild({
+					exitCode: 0,
+					stdoutData: '["agent_b"]\n',
+					emitExitBeforeStdout: true,
+				});
+			}
+			if (code.includes("_harness_methods") && code.includes("find_spec")) {
+				return createFakeChild({ exitCode: 1 });
+			}
+			return createFakeChild({ exitCode: 0 });
+		});
+
+		await expect(ensureKernelPython({ pythonSkills: [skillA, skillB] })).resolves.toBe(python);
+		expect(uvCalls).toEqual([["pip", "install", "--python", python, "--editable", resolve(skillB.packagePath)]]);
+	});
+
+	it("falls back to --offline when online editable skill installation fails", async () => {
+		const venv = join(tempDir, "kernel-venv");
+		const python = kernelVenvPython(venv);
+		const binDir = join(tempDir, "fake-bin");
+		const uvExe = join(binDir, process.platform === "win32" ? "uv.exe" : "uv");
+		mkdirSync(binDir, { recursive: true });
+		mkdirSync(join(venv, process.platform === "win32" ? "Scripts" : "bin"), { recursive: true });
+		writeFileSync(uvExe, "");
+		chmodSync(uvExe, 0o755);
+		writeFileSync(python, "");
+
+		const skillA = makeSkillFixture(tempDir, "edit");
+		writeFileSync(
+			join(venv, ".bootstrap-version"),
+			`${JSON.stringify({
+				schema: 9,
+				runtime: runtimeIdentity,
+				snapshot: "dill",
+				extraUvArgs: DEFAULT_RLM_EXTRA_UV_ARGS,
+				pythonSkills: [],
+			})}\n`,
+		);
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+		process.env.PATH = binDir;
+
+		const uvCalls: string[][] = [];
+		spawn.mockImplementation((command, args) => {
+			const argv = Array.isArray(args) ? args.map(String) : [];
+			if (command === uvExe) {
+				uvCalls.push(argv);
+				return createFakeChild({ exitCode: argv.includes("--offline") ? 0 : 1 });
+			}
+			return createFakeChild({ exitCode: 0 });
+		});
+
+		await expect(ensureKernelPython({ pythonSkills: [skillA] })).resolves.toBe(python);
+		expect(uvCalls).toEqual([
+			["pip", "install", "--python", python, "--editable", resolve(skillA.packagePath)],
+			["pip", "install", "--offline", "--python", python, "--editable", resolve(skillA.packagePath)],
+		]);
+		const marker = JSON.parse(readFileSync(join(venv, ".bootstrap-version"), "utf8"));
+		expect(marker.pythonSkills.map((s: { importName: string }) => s.importName)).toEqual(["edit"]);
+	});
+
+	it("rebuilds a legacy schema-4 unhashed pythonSkills marker on Python 3.11+ instead of upgrading in-place", async () => {
+		const venv = join(tempDir, "kernel-venv");
+		const python = kernelVenvPython(venv);
+		const binDir = join(tempDir, "fake-bin");
+		const uvExe = join(binDir, process.platform === "win32" ? "uv.exe" : "uv");
+		mkdirSync(binDir, { recursive: true });
+		mkdirSync(join(venv, process.platform === "win32" ? "Scripts" : "bin"), { recursive: true });
+		writeFileSync(uvExe, "");
+		chmodSync(uvExe, 0o755);
+		writeFileSync(python, "");
+
+		const legacySkill = makeSkillFixture(tempDir, "legacy-skill");
+		writeFileSync(
+			join(venv, ".bootstrap-version"),
+			`${JSON.stringify({
+				schema: 4,
+				runtime: "prime-agent-runtime",
+				extraUvArgs: DEFAULT_RLM_EXTRA_UV_ARGS,
+				pythonSkills: [
+					{
+						importName: legacySkill.importName,
+						packagePath: legacySkill.packagePath,
+						pyprojectPath: legacySkill.pyprojectPath,
+					},
+				],
+			})}\n`,
+		);
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+		process.env.PATH = binDir;
+
+		const uvCalls: string[][] = [];
+		spawn.mockImplementation((command, args) => {
+			const argv = Array.isArray(args) ? args.map(String) : [];
+			if (command === uvExe) {
+				uvCalls.push(argv);
+				if (argv[0] === "venv") {
+					mkdirSync(join(venv, process.platform === "win32" ? "Scripts" : "bin"), { recursive: true });
+					writeFileSync(python, "");
+				}
+				return createFakeChild({ exitCode: 0 });
+			}
+			return createFakeChild({ exitCode: 0 });
+		});
+
+		await expect(ensureKernelPython({ onProgress: () => {} })).resolves.toBe(python);
+		expect(uvCalls.some((argv) => argv[0] === "venv" && argv[1] === venv)).toBe(true);
+		expect(uvCalls.some((argv) => argv.includes("--reinstall-package"))).toBe(false);
+	});
+
+	it("ignores whitespace-only PRIME_AGENT_KERNEL_PYTHON / PRIME_AGENT_KERNEL_VENV and trims padded overrides", async () => {
+		const venv = join(tempDir, "kernel-venv");
+		const python = kernelVenvPython(venv);
+		mkdirSync(join(venv, process.platform === "win32" ? "Scripts" : "bin"), { recursive: true });
+		writeFileSync(python, "");
+		writeFileSync(
+			join(venv, ".bootstrap-version"),
+			`${JSON.stringify({
+				schema: 9,
+				runtime: runtimeIdentity,
+				snapshot: "dill",
+				extraUvArgs: DEFAULT_RLM_EXTRA_UV_ARGS,
+				pythonSkills: [],
+			})}\n`,
+		);
+
+		// Whitespace-only PRIME_AGENT_KERNEL_PYTHON falls through to managed venv.
+		process.env.PRIME_AGENT_KERNEL_PYTHON = "   \t ";
+		process.env.PRIME_AGENT_KERNEL_VENV = `  ${venv}  `;
+		spawn.mockImplementation(() => createFakeChild({ exitCode: 0 }));
+		await expect(ensureKernelPython()).resolves.toBe(python);
+
+		// Whitespace-only PRIME_AGENT_KERNEL_VENV falls back to default venv dir; Windows ~\ expands homedir.
+		process.env.PRIME_AGENT_KERNEL_VENV = "   ";
+		expect(getKernelVenvDir()).toBe(join(homedir(), ".prime", "agent", "kernel-venv"));
+		Object.defineProperty(process, "platform", { value: "win32" });
+		process.env.PRIME_AGENT_KERNEL_VENV = "  ~\\custom-desktop-venv  ";
+		expect(getKernelVenvDir()).toBe(resolve(join(homedir(), "custom-desktop-venv")));
+
+		// Padded PRIME_AGENT_KERNEL_PYTHON override is trimmed before validation.
+		Object.defineProperty(process, "platform", { value: originalPlatform });
+		const customPy = join(tempDir, "custom-python");
+		process.env.PRIME_AGENT_KERNEL_PYTHON = `  ${customPy}  `;
+		await expect(ensureKernelPython()).resolves.toBe(resolve(customPy));
+	});
+
+	it("matches recorded Windows skill paths case-insensitively without invoking uv", async () => {
+		Object.defineProperty(process, "platform", { value: "win32" });
+		const venv = join(tempDir, "kernel-venv");
+		const python = kernelVenvPython(venv, "win32");
+		mkdirSync(join(venv, "Scripts"), { recursive: true });
+		writeFileSync(python, "");
+
+		const skill = makeSkillFixture(tempDir, "edit");
+		const resolvedPkg = resolve(skill.packagePath);
+		const resolvedPyproject = resolve(skill.pyprojectPath);
+		const flippedCase = (p: string): string =>
+			[...p].map((ch) => (ch === ch.toLowerCase() ? ch.toUpperCase() : ch.toLowerCase())).join("");
+		writeFileSync(
+			join(venv, ".bootstrap-version"),
+			`${JSON.stringify({
+				schema: 9,
+				runtime: runtimeIdentity,
+				snapshot: "dill",
+				extraUvArgs: DEFAULT_RLM_EXTRA_UV_ARGS,
+				pythonSkills: [
+					{
+						importName: skill.importName,
+						packagePath: flippedCase(resolvedPkg),
+						pyprojectPath: flippedCase(resolvedPyproject),
+						pyprojectHash: hashFile(skill.pyprojectPath),
+					},
+				],
+			})}\n`,
+		);
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+
+		spawn.mockImplementation((command) => {
+			if (command === python) return createFakeChild({ exitCode: 0 });
+			throw new Error(`unexpected spawn of ${command}`);
+		});
+
+		await expect(ensureKernelPython({ pythonSkills: [skill] })).resolves.toBe(python);
+		expect(spawn).toHaveBeenCalledTimes(1);
 	});
 });

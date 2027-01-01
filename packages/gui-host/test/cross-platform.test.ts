@@ -894,3 +894,67 @@ test("desktopDaemonEnv keeps PRIME_AGENT_KERNEL_PYTHON unset even when real kern
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("desktopDaemonEnv and daemonEnvForSocket handle mixed-case Windows env keys without leaks or duplicates", () => {
+	// Default Windows desktop launch strips mixed-case PRIME_AGENT_KERNEL_PYTHON and deduplicates PRIME_AGENT_KERNEL_VENV
+	const winDesktop = desktopDaemonEnv(
+		{
+			PA_DAEMON_SOCKET: "\\\\.\\pipe\\prime-agent-desktop-daemon",
+			Prime_Agent_Kernel_Python: "C:\\host\\python.exe",
+			prime_agent_kernel_venv: "C:\\host\\.prime\\agent\\kernel-venv",
+		},
+		{ platform: "win32", homeDir: "C:\\Users\\alice", existsFn: () => true },
+	);
+	assert.equal(
+		winDesktop.PRIME_AGENT_KERNEL_VENV,
+		"C:\\Users\\alice\\.local\\share\\prime-agent-desktop\\kernel-venv",
+	);
+	assert.equal(
+		Object.keys(winDesktop).filter((k) => k.toLowerCase() === "prime_agent_kernel_venv").length,
+		1,
+	);
+	assert.equal(
+		Object.keys(winDesktop).some((k) => k.toLowerCase() === "prime_agent_kernel_python"),
+		false,
+	);
+
+	// Mixed-case PA_KERNEL_PYTHON opt-in is honored and canonicalized on Windows
+	const winOptIn = desktopDaemonEnv(
+		{
+			PA_DAEMON_SOCKET: "\\\\.\\pipe\\prime-agent-desktop-daemon",
+			Prime_Agent_Kernel_Python: "C:\\host\\python.exe",
+			Pa_Kernel_Python: "  C:\\custom\\python311\\python.exe  ",
+		},
+		{ platform: "win32", homeDir: "C:\\Users\\alice", existsFn: () => true },
+	);
+	assert.equal(winOptIn.PRIME_AGENT_KERNEL_PYTHON, "C:\\custom\\python311\\python.exe");
+	assert.equal(
+		Object.keys(winOptIn).filter((k) => k.toLowerCase() === "prime_agent_kernel_python").length,
+		1,
+	);
+
+	// Host socket on Windows strips mixed-case desktop control & kernel env vars
+	const winHost = daemonEnvForSocket(
+		"\\\\.\\pipe\\prime-agent-daemon",
+		{
+			Pa_Desktop_Mode: "1",
+			PA_DAEMON_SOCKET: "\\\\.\\pipe\\prime-agent-desktop-daemon",
+			Prime_Agent_Kernel_Venv: "C:\\Users\\alice\\.local\\share\\prime-agent-desktop\\kernel-venv",
+			Prime_Agent_Kernel_Python: "C:\\Users\\alice\\.local\\share\\prime-agent-desktop\\kernel-venv\\Scripts\\python.exe",
+		},
+		{ platform: "win32", homeDir: "C:\\Users\\alice", existsFn: () => false },
+	);
+	assert.equal(winHost.PA_DAEMON_SOCKET, "\\\\.\\pipe\\prime-agent-daemon");
+	assert.equal(
+		Object.keys(winHost).some((k) => k.toLowerCase() === "pa_desktop_mode"),
+		false,
+	);
+	assert.equal(
+		Object.keys(winHost).some((k) => k.toLowerCase() === "prime_agent_kernel_venv"),
+		false,
+	);
+	assert.equal(
+		Object.keys(winHost).some((k) => k.toLowerCase() === "prime_agent_kernel_python"),
+		false,
+	);
+});

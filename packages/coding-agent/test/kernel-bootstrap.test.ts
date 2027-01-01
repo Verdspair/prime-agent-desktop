@@ -930,4 +930,68 @@ describe("kernel bootstrap", () => {
 		const log = readFileSync(logPath, "utf8");
 		expect(log).toContain(`venv ${venv} --python 3.11`);
 	});
+
+	it("falls back to --offline when editable Python skill sync fails online", async () => {
+		const logPath = installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		const python = join(venv, "bin", "python");
+		const skillA = createPythonSkill("edit");
+		mkdirSync(join(venv, "bin"), { recursive: true });
+		writeCompatibleFakePython(python);
+		writeBootstrapVersion(venv, []);
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+		process.env.UV_FAIL_ONLINE = "1";
+
+		await expect(ensureKernelPython({ pythonSkills: [skillA] })).resolves.toBe(python);
+
+		const log = readFileSync(logPath, "utf8");
+		expect(log).not.toContain(`venv ${venv} `);
+		expect(log).toContain(`pip install --offline --python ${python} --editable ${skillA.packagePath}`);
+		const version = JSON.parse(readFileSync(join(venv, ".bootstrap-version"), "utf8"));
+		expect(version.pythonSkills.map((s: { importName: string }) => s.importName)).toEqual([skillA.importName]);
+	});
+
+	it("rebuilds a legacy schema-4 unhashed pythonSkills marker even on compatible Python 3.11", async () => {
+		const logPath = installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		const python = join(venv, "bin", "python");
+		const skill = createPythonSkill("legacy-skill");
+		mkdirSync(join(venv, "bin"), { recursive: true });
+		writeCompatibleFakePython(python);
+		writeFileSync(
+			join(venv, ".bootstrap-version"),
+			`${JSON.stringify({
+				schema: 4,
+				runtime: "prime-agent-runtime",
+				extraUvArgs: DEFAULT_RLM_EXTRA_UV_ARGS,
+				pythonSkills: [
+					{
+						importName: skill.importName,
+						packagePath: skill.packagePath,
+						pyprojectPath: skill.pyprojectPath,
+					},
+				],
+			})}\n`,
+		);
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+
+		await expect(ensureKernelPython()).resolves.toBe(python);
+
+		const log = readFileSync(logPath, "utf8");
+		expect(log).toContain(`venv ${venv} --python 3.11`);
+		expect(log).not.toContain("--reinstall-package");
+	});
+
+	it("ignores whitespace-only PRIME_AGENT_KERNEL_PYTHON and falls through to managed venv", async () => {
+		installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		const python = join(venv, "bin", "python");
+		mkdirSync(join(venv, "bin"), { recursive: true });
+		writeCompatibleFakePython(python);
+		writeBootstrapVersion(venv, []);
+		process.env.PRIME_AGENT_KERNEL_VENV = `  ${venv}  `;
+		process.env.PRIME_AGENT_KERNEL_PYTHON = "   \t ";
+
+		await expect(ensureKernelPython()).resolves.toBe(python);
+	});
 });

@@ -159,7 +159,9 @@ async function isExecutable(filePath: string): Promise<boolean> {
 
 function expandHome(filePath: string): string {
 	if (filePath === "~") return os.homedir();
-	if (filePath.startsWith("~/")) return path.join(os.homedir(), filePath.slice(2));
+	if (filePath.startsWith("~/") || (process.platform === "win32" && filePath.startsWith("~\\"))) {
+		return path.join(os.homedir(), filePath.slice(2));
+	}
 	return filePath;
 }
 
@@ -374,26 +376,31 @@ function formatPythonSkillInstallArgs(skill: BootstrapPythonSkill): string[] {
 	return ["--editable", skill.packagePath];
 }
 
+function trimmedEnv(name: string): string | undefined {
+	const value = process.env[name]?.trim();
+	return value ? value : undefined;
+}
+
 function ensureKernelPythonKey(pythonSkills: readonly BootstrapPythonSkill[]): string {
 	return [
-		process.env.PRIME_AGENT_KERNEL_PYTHON ?? "",
-		process.env.PRIME_AGENT_KERNEL_VENV ?? "",
+		trimmedEnv("PRIME_AGENT_KERNEL_PYTHON") ?? "",
+		trimmedEnv("PRIME_AGENT_KERNEL_VENV") ?? "",
 		process.env.HOME ?? "",
+		process.env.USERPROFILE ?? "",
 		process.env.XDG_DATA_HOME ?? "",
 		JSON.stringify(pythonSkills),
 	].join("\0");
 }
 
 export function getKernelVenvDir(): string {
-	const override = process.env.PRIME_AGENT_KERNEL_VENV;
+	const override = trimmedEnv("PRIME_AGENT_KERNEL_VENV");
 	if (override) return path.resolve(expandHome(override));
 	return path.join(os.homedir(), ".prime", "agent", "kernel-venv");
 }
 
 function getXdgKernelVenvDir(): string {
-	const dataHome = process.env.XDG_DATA_HOME
-		? path.resolve(expandHome(process.env.XDG_DATA_HOME))
-		: path.join(os.homedir(), ".local", "share");
+	const xdgDataHome = trimmedEnv("XDG_DATA_HOME");
+	const dataHome = xdgDataHome ? path.resolve(expandHome(xdgDataHome)) : path.join(os.homedir(), ".local", "share");
 	return path.join(dataHome, "prime", "agent", "kernel-venv");
 }
 
@@ -403,7 +410,7 @@ async function resolveWritableKernelVenvDir(): Promise<string> {
 		await mkdir(path.dirname(primary), { recursive: true });
 		return primary;
 	} catch (primaryError) {
-		if (process.env.PRIME_AGENT_KERNEL_VENV) {
+		if (trimmedEnv("PRIME_AGENT_KERNEL_VENV")) {
 			throw new Error(`couldn't create kernel venv parent directory for ${primary}: ${errorMessage(primaryError)}`);
 		}
 
@@ -449,7 +456,9 @@ function runProcess(
 			});
 		}
 		child.on("error", reject);
-		child.on("exit", (code, signal) => {
+		// Wait for `close` when capturing stdout over a pipe so buffered output
+		// finishes flushing before resolving (on Windows `exit` often precedes pipe drain).
+		child.on(options.captureStdout ? "close" : "exit", (code, signal) => {
 			if (code === 0) {
 				resolve(stdout);
 				return;
@@ -668,6 +677,9 @@ async function readBootstrapVersion(venv: string): Promise<BootstrapVersion | nu
 		const raw = await readFile(path.join(venv, BOOTSTRAP_VERSION_FILE), "utf8");
 		const parsed: unknown = JSON.parse(raw);
 		if (!isRecord(parsed) || typeof parsed.schema !== "number") return null;
+		if (parsed.schema !== BOOTSTRAP_SCHEMA) {
+			return { schema: parsed.schema };
+		}
 		const extraUvArgs =
 			Array.isArray(parsed.extraUvArgs) &&
 			parsed.extraUvArgs.every((v: unknown): v is string => typeof v === "string")
@@ -709,12 +721,16 @@ function extraUvArgsMatch(a: string[] | undefined, b: string[] | undefined): boo
 	return a.every((v, i) => v === b[i]);
 }
 
+function pathsEqual(a: string, b: string): boolean {
+	return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
 function pythonSkillEqual(a: BootstrapPythonSkill | undefined, b: BootstrapPythonSkill): boolean {
 	return (
 		a !== undefined &&
 		a.importName === b.importName &&
-		a.packagePath === b.packagePath &&
-		a.pyprojectPath === b.pyprojectPath &&
+		pathsEqual(a.packagePath, b.packagePath) &&
+		pathsEqual(a.pyprojectPath, b.pyprojectPath) &&
 		a.pyprojectHash === b.pyprojectHash
 	);
 }
@@ -1039,23 +1055,21 @@ async function syncPythonSkills(
 			})
 			.flatMap(formatPythonSkillInstallArgs);
 
+		const editableArgs = [...formatPythonSkillInstallArgs(skill), ...localDependencyArgs];
 		try {
-			await run(uv, [
-				"pip",
-				"install",
-				"--python",
-				python,
-				...formatPythonSkillInstallArgs(skill),
-				...localDependencyArgs,
-			]);
-		} catch (error) {
-			failedImportNames.add(skill.importName);
-			markerDirty = true;
-			reportProgress(
-				options,
-				`Warning: Python skill ${skill.importName} failed to install and will be unavailable: ${errorMessage(error)}`,
-			);
-			continue;
+			await run(uv, ["pip", "install", "--python", python, ...editableArgs]);
+		} catch (onlineError) {
+			try {
+				await run(uv, ["pip", "install", "--offline", "--python", python, ...editableArgs]);
+			} catch {
+				failedImportNames.add(skill.importName);
+				markerDirty = true;
+				reportProgress(
+					options,
+					`Warning: Python skill ${skill.importName} failed to install and will be unavailable: ${errorMessage(onlineError)}`,
+				);
+				continue;
+			}
 		}
 		failedImportNames.delete(skill.importName);
 		for (const dependency of localDependencies) {
@@ -1111,7 +1125,7 @@ async function ensureKernelPythonUncached(
 	options: EnsureKernelPythonOptions,
 	pythonSkills: readonly BootstrapPythonSkill[],
 ): Promise<string> {
-	const override = process.env.PRIME_AGENT_KERNEL_PYTHON;
+	const override = trimmedEnv("PRIME_AGENT_KERNEL_PYTHON");
 	if (override) {
 		const python = path.resolve(expandHome(override));
 		if (isBatchShim(python)) {
@@ -1160,7 +1174,7 @@ async function ensureKernelPythonUncached(
 	const releaseLock = await acquireBootstrapLock(venv);
 	try {
 		if (await readyForCaller()) return python;
-		if (await kernelBaseReady(python, venv, runtimeIdentity)) {
+		if (pythonSkills.length > 0 && (await kernelBaseReady(python, venv, runtimeIdentity))) {
 			const version = await readBootstrapVersion(venv);
 			const forceReinstallNames = await resolveForceReinstallSkills(
 				python,
