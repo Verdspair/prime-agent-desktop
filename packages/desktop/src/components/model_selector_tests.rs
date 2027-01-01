@@ -374,3 +374,155 @@ fn e2e_capability_flags_parsed_and_rendered_without_faking(_cx: &mut TestAppCont
     assert!(parsed[0].reasoning);
     assert!(!parsed[1].reasoning);
 }
+
+#[gpui_kit::test]
+fn e2e_multipane_model_button_opens_stays_open_anchors_to_clicked_pane_and_targets_session(
+    cx: &mut TestAppContext,
+) {
+    setup(cx);
+    TRIGGER_BOUNDS_BY_LEAF.with(|m| m.borrow_mut().clear());
+    set_models_catalog_cache(seed_catalog());
+
+    let (app_ent, wcx) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+    crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_ent.downgrade()));
+    wcx.simulate_resize(size(px(1400.), px(900.)));
+
+    app_ent.update(wcx, |a, cx| {
+        a.sidebar_open = false;
+        a.settings_open = false;
+        let mut s0 = fixture_session("openai/gpt-5-codex");
+        s0.status = crate::mock::AgentStatus::Running;
+        let mut s1 = fixture_session("anthropic/claude-haiku");
+        s1.name = "child".into();
+        a.sessions = vec![s0, s1];
+        a.focus_agent_idx = 0;
+        a.composer_target_agent = Some(0);
+        a.model_name = "openai/gpt-5-codex".into();
+        a.bindings.clear();
+        a.bindings.insert("conv-a".into(), 0);
+        a.bindings.insert("conv-b".into(), 1);
+        let split_tree = crate::state::TileNode::Split {
+            horizontal: true,
+            ratio: 0.5,
+            first: Box::new(crate::state::TileNode::Leaf {
+                id: "conv-a".into(),
+                pane_type: crate::state::PaneType::Conversation,
+                agent_idx: 0,
+            }),
+            second: Box::new(crate::state::TileNode::Leaf {
+                id: "conv-b".into(),
+                pane_type: crate::state::PaneType::Conversation,
+                agent_idx: 1,
+            }),
+        };
+        a.preset_idx = 0;
+        if a.bundle.trees.is_empty() {
+            a.bundle.trees.push(split_tree);
+        } else {
+            a.bundle.trees[0] = split_tree;
+        }
+        cx.notify();
+    });
+    // Seed running activity strip + 3 pending steer prompts on session 0 to mirror the real streaming repro.
+    crate::components::activity_status::on_session_activity_event(0, "agent_start", &serde_json::json!({}));
+    crate::components::queue_panel::note_slot_session_id(0, "sid-mp-0");
+    let _ = crate::components::queue_panel::on_queue_rpc_response(
+        "queue.list:sid-mp-0",
+        true,
+        &serde_json::json!({
+            "steering": [
+                {"id": "st-1", "text": "steer 1", "lane": "steering"},
+                {"id": "st-2", "text": "steer 2", "lane": "steering"},
+                {"id": "st-3", "text": "steer 3", "lane": "steering"}
+            ],
+            "followUp": []
+        }),
+        None,
+    );
+    redraw(&app_ent, wcx);
+
+    let btn_a = wcx
+        .debug_bounds("composer-model-btn-conv-a")
+        .expect("conv-a model button bounds");
+    let btn_b = wcx
+        .debug_bounds("composer-model-btn-conv-b")
+        .expect("conv-b model button bounds");
+    assert!(btn_b.origin.x > btn_a.origin.x + px(400.), "two side-by-side conversation panes");
+
+    // 1. Click conv-a's model button: must stay open across repeated streaming redraws and anchor to conv-a.
+    wcx.simulate_click(btn_a.center(), Modifiers::default());
+    wcx.run_until_parked();
+    redraw(&app_ent, wcx);
+    assert!(is_model_selector_open(), "clicking conv-a model button must open selector in multi-pane layout");
+    assert_eq!(
+        crate::components::composer::model_dropdown_leaf().as_deref(),
+        Some("conv-a")
+    );
+    let pop_a = wcx
+        .debug_bounds("model-selector-popover")
+        .expect("popover rendered for conv-a");
+    assert!(
+        (pop_a.origin.x - btn_a.origin.x).abs() <= px(16.),
+        "conv-a popover x {:?} should align with conv-a button x {:?}",
+        pop_a.origin.x,
+        btn_a.origin.x
+    );
+    // Simulate repeated streaming ticks notifying PrimeAgentApp: popover must NOT self-destruct.
+    for _ in 0..4 {
+        app_ent.update(wcx, |_a, cx| cx.notify());
+        redraw(&app_ent, wcx);
+    }
+    assert!(is_model_selector_open(), "popover must survive streaming redraw ticks");
+    assert!(wcx.debug_bounds("model-selector-popover").is_some());
+
+    // Close via second click on conv-a.
+    wcx.simulate_click(btn_a.center(), Modifiers::default());
+    wcx.run_until_parked();
+    redraw(&app_ent, wcx);
+    assert!(!is_model_selector_open());
+
+    // 2. Click conv-b's model button: must open anchored to conv-b (NOT conv-a!) and switch focus to session 1.
+    wcx.simulate_click(btn_b.center(), Modifiers::default());
+    wcx.run_until_parked();
+    redraw(&app_ent, wcx);
+    assert!(is_model_selector_open(), "clicking conv-b model button must open selector in multi-pane layout");
+    assert_eq!(
+        crate::components::composer::model_dropdown_leaf().as_deref(),
+        Some("conv-b")
+    );
+    let pop_b = wcx
+        .debug_bounds("model-selector-popover")
+        .expect("popover rendered for conv-b");
+    assert!(
+        pop_b.origin.x > btn_a.origin.x + px(300.),
+        "conv-b popover x {:?} must anchor in right pane near conv-b {:?}, not conv-a {:?}",
+        pop_b.origin.x,
+        btn_b.origin.x,
+        btn_a.origin.x
+    );
+    let focus_after_b = wcx.update(|_w, app| app_ent.read(app).focus_agent_idx);
+    assert_eq!(focus_after_b, 1, "opening conv-b model selector targets conv-b's session");
+
+    // 3. Programmatic Cmd+L toggle closes when already open, and reopens bound to a single leaf.
+    app_ent.update(wcx, |a, cx| {
+        assert!(crate::ui_orchestrator::try_dispatch_named_ui_action(a, "model_dropdown", cx));
+    });
+    redraw(&app_ent, wcx);
+    assert!(!is_model_selector_open(), "Cmd+L toggles open model selector closed");
+
+    app_ent.update(wcx, |a, cx| {
+        assert!(crate::ui_orchestrator::try_dispatch_named_ui_action(a, "model_dropdown", cx));
+    });
+    redraw(&app_ent, wcx);
+    assert!(is_model_selector_open(), "Cmd+L reopens model selector");
+    assert!(
+        crate::components::composer::model_dropdown_leaf().is_some(),
+        "programmatic open binds an explicit owner leaf"
+    );
+
+    // 4. macOS window close/reopen cache cleanup clears window-bound selector state cleanly.
+    crate::state::clear_window_input_caches_for_reopen();
+    assert!(!is_model_selector_open());
+    assert!(model_selector_trigger_bounds().is_none());
+    assert!(trigger_bounds_for_leaf("conv-b").is_none());
+}

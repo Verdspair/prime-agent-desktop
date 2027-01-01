@@ -211,6 +211,7 @@ pub fn clear_window_input_caches_for_reopen() {
     SPARE_LEAF_INPUTS.with(|s| s.borrow_mut().clear());
     PREBUILT_PRIMARY_INPUT.with(|p| *p.borrow_mut() = None);
     crate::components::composer::clear_window_input_caches();
+    crate::components::model_selector::clear_window_input_caches();
     crate::ui_orchestrator::clear_window_input_caches();
 }
 
@@ -1496,6 +1497,11 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         self.composer_target_agent = None;
         let m = self.sessions[target_idx].model.clone();
         if m != "..." && !m.is_empty() { self.model_name = m; }
+        if self.open_dropdown.as_deref() == Some("composer-model")
+            || crate::components::model_selector::is_model_selector_open()
+        {
+            crate::components::composer::close_model_dropdown_state();
+        }
         self.open_dropdown = None;
         if let Some(sid) = self.session_id_for_agent(target_idx) {
             self.active_session_id = Some(sid.clone());
@@ -1816,9 +1822,40 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         cx.notify();
     }
 
-    fn open_composer_model_dropdown(&mut self, cx: &mut gpui_kit::Context<Self>) {
+    pub(crate) fn open_composer_model_dropdown(&mut self, cx: &mut gpui_kit::Context<Self>) {
+        let target_leaf = {
+            let focused = self.focused_leaf_id_real();
+            let tree = self.bundle.trees.get(self.preset_idx);
+            let is_conv = |leaf: &str| -> bool {
+                fn find(n: &TileNode, id: &str) -> bool {
+                    match n {
+                        TileNode::Leaf {
+                            id: lid,
+                            pane_type: PaneType::Conversation,
+                            ..
+                        } => lid == id,
+                        TileNode::Leaf { .. } => false,
+                        TileNode::Split { first, second, .. } => find(first, id) || find(second, id),
+                    }
+                }
+                tree.map(|t| find(t, leaf)).unwrap_or(false)
+            };
+            if let Some(zoom) = self.zoomed_leaf.as_deref().filter(|z| is_conv(z)) {
+                Some(zoom.to_string())
+            } else if !focused.is_empty() && is_conv(&focused) {
+                Some(focused)
+            } else {
+                tree.and_then(first_conv_leaf_id_in)
+                    .or_else(crate::components::composer::primary_leaf_hint)
+            }
+        };
+        if let Some(leaf_id) = target_leaf {
+            crate::components::composer::open_model_dropdown_for_leaf(&leaf_id);
+        } else {
+            crate::components::composer::MODEL_DROPDOWN_OPEN.with(|o| o.set(true));
+            crate::components::model_selector::set_model_selector_open(true);
+        }
         self.open_dropdown = Some("composer-model".into());
-        crate::components::composer::MODEL_DROPDOWN_OPEN.with(|o| o.set(true));
         self.request_models_catalog(cx);
         cx.notify();
     }

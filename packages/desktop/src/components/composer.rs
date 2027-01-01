@@ -438,23 +438,111 @@ pub fn clear_model_dropdown_state() {
     MODEL_DROPDOWN_LEAF.with(|l| *l.borrow_mut() = None);
 }
 
-fn focus_composer_session(this: &mut crate::state::PrimeAgentApp, cx: &mut gpui_kit::Context<crate::state::PrimeAgentApp>) {
-    if let Some((leaf_id, agent_idx)) = RENDERING_COMPOSER_LEAF.with(|l| l.borrow().clone()) {
-        if agent_idx < this.sessions.len() && this.focus_agent_idx != agent_idx {
-            this.bind_leaf_agent(&leaf_id, agent_idx, cx);
+pub fn model_dropdown_leaf() -> Option<String> {
+    MODEL_DROPDOWN_LEAF.with(|l| l.borrow().clone())
+}
+
+/// Open the model selector popover bound to a specific conversation leaf.
+pub fn open_model_dropdown_for_leaf(leaf_id: &str) {
+    MODEL_DROPDOWN_OPEN.with(|o| o.set(true));
+    MODEL_DROPDOWN_LEAF.with(|l| *l.borrow_mut() = Some(leaf_id.to_string()));
+    crate::components::model_selector::set_model_selector_open(true);
+}
+
+/// Close the model selector dropdown cleanly across composer + model_selector state.
+pub fn close_model_dropdown_state() {
+    clear_model_dropdown_state();
+    crate::components::model_selector::set_model_selector_open(false);
+}
+
+/// Frame-level reconciliation between global model-dropdown state and the currently
+/// rendered conversation leaves. Returns `true` if an orphaned open state was closed.
+pub fn reconcile_model_dropdown_with_tree(
+    tree: &crate::state::TileNode,
+    zoomed_leaf: Option<&str>,
+) -> bool {
+    let open = MODEL_DROPDOWN_OPEN.with(|o| o.get());
+    let selector_open = crate::components::model_selector::is_model_selector_open();
+    if !open && !selector_open {
+        return false;
+    }
+
+    fn collect_conv_leaves(n: &crate::state::TileNode, out: &mut Vec<String>) {
+        match n {
+            crate::state::TileNode::Leaf {
+                id,
+                pane_type: crate::state::PaneType::Conversation,
+                ..
+            } => out.push(id.clone()),
+            crate::state::TileNode::Leaf { .. } => {}
+            crate::state::TileNode::Split { first, second, .. } => {
+                collect_conv_leaves(first, out);
+                collect_conv_leaves(second, out);
+            }
+        }
+    }
+
+    let mut visible = Vec::new();
+    collect_conv_leaves(tree, &mut visible);
+    if let Some(zoom_id) = zoomed_leaf {
+        if visible.iter().any(|id| id == zoom_id) {
+            visible.retain(|id| id == zoom_id);
+        }
+    }
+
+    if visible.is_empty() {
+        close_model_dropdown_state();
+        return true;
+    }
+
+    // Legacy tests/callers may flip MODEL_DROPDOWN_OPEN directly without calling
+    // set_model_selector_open(true); sync once at frame level (never per-leaf false).
+    if open && !selector_open {
+        crate::components::model_selector::set_model_selector_open(true);
+    } else if !open && selector_open {
+        MODEL_DROPDOWN_OPEN.with(|o| o.set(true));
+    }
+
+    let current_owner = MODEL_DROPDOWN_LEAF.with(|l| l.borrow().clone());
+    match current_owner {
+        Some(ref owner) if visible.iter().any(|id| id == owner) => false,
+        Some(_) => {
+            close_model_dropdown_state();
+            true
+        }
+        None => {
+            let fallback = primary_leaf_hint()
+                .filter(|hint| visible.iter().any(|id| id == hint))
+                .or_else(|| visible.first().cloned());
+            if let Some(target) = fallback {
+                MODEL_DROPDOWN_LEAF.with(|l| *l.borrow_mut() = Some(target));
+                false
+            } else {
+                close_model_dropdown_state();
+                true
+            }
         }
     }
 }
 
+fn focus_composer_session_for_leaf(
+    leaf_id: &str,
+    agent_idx: usize,
+    this: &mut crate::state::PrimeAgentApp,
+    cx: &mut gpui_kit::Context<crate::state::PrimeAgentApp>,
+) {
+    if agent_idx < this.sessions.len() && this.focus_agent_idx != agent_idx {
+        this.bind_leaf_agent(leaf_id, agent_idx, cx);
+    }
+}
+
 /// Called by layout render (outside entity borrow) to mirror real catalog data into composer.
-pub fn sync_composer_render_cache(available_models: &[String], model_dropdown_open: bool) {
+/// Must NOT mutate global model-dropdown open flags (doing so from non-owner leaves in a
+/// multi-pane layout would clobber the active owner leaf's open state in the same frame).
+pub fn sync_composer_render_cache(available_models: &[String]) {
     MODEL_RENDER_CACHE.with(|c| {
         *c.borrow_mut() = available_models.to_vec();
     });
-    MODEL_DROPDOWN_OPEN.with(|open| open.set(model_dropdown_open));
-    if crate::components::model_selector::is_model_selector_open() != model_dropdown_open {
-        crate::components::model_selector::set_model_selector_open(model_dropdown_open);
-    }
 }
 
 const THINKING_LEVELS: [&str; 4] = ["low", "high", "xhigh", "max"];
@@ -755,15 +843,15 @@ fn command_label_row(
 
 
 pub fn is_model_dropdown_open_for(leaf_id: &str) -> bool {
-    let open = MODEL_DROPDOWN_OPEN.with(|o| o.get());
-    if !open { return false; }
+    if !MODEL_DROPDOWN_OPEN.with(|o| o.get()) {
+        return false;
+    }
     let owner = MODEL_DROPDOWN_LEAF.with(|l| l.borrow().clone());
     match owner {
         Some(ref o) => o == leaf_id,
-        None => is_focused_or_default_leaf(leaf_id),
+        None => primary_leaf_hint().as_deref().map(|p| p == leaf_id).unwrap_or(true),
     }
 }
-fn is_focused_or_default_leaf(_leaf_id: &str) -> bool { true }
 pub fn render_composer(
     p: &ThemePalette,
     props: &ComposerProps,
@@ -799,10 +887,14 @@ pub fn render_composer(
     let chip_dot_color = p.c(&p.accent);
     let chevron_color = p.c(&p.text_muted);
 
-    let model_dropdown_open = MODEL_DROPDOWN_OPEN.with(|open| open.get());
-    let model_btn = div()
+    let model_dropdown_open = is_model_dropdown_open_for(&props.leaf_id);
+    let btn_leaf_id = props.leaf_id.clone();
+    let btn_agent_idx = props.agent_idx;
+    let btn_bounds_leaf_id = props.leaf_id.clone();
+    let btn_dbg_leaf_id = props.leaf_id.clone();
+    let model_btn_inner = div()
         .id("composer-model-btn")
-            .debug_selector(|| "composer-model-btn".to_string())
+        .debug_selector(|| "composer-model-btn".to_string())
         .h(px(22.))
         .px_1p5()
         .rounded(px(4.))
@@ -812,19 +904,33 @@ pub fn render_composer(
         .flex()
         .items_center()
         .gap_1p5()
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+            cx.stop_propagation();
+        })
         .on_click(cx.listener(move |this, _, _, cx| {
             cx.stop_propagation();
-            let leaf_key = RENDERING_COMPOSER_LEAF.with(|l| l.borrow().as_ref().map(|(id, _)| id.clone()));
-            let next = MODEL_DROPDOWN_OPEN.with(|open| {
-                let next = !open.get();
-                open.set(next);
-                next
-            });
-            MODEL_DROPDOWN_LEAF.with(|l| *l.borrow_mut() = if next { leaf_key } else { None });
-            crate::components::model_selector::set_model_selector_open(next);
-            this.open_dropdown = if next { Some("composer-model".into()) } else { None };
-            if next {
+            let was_open_here = is_model_dropdown_open_for(&btn_leaf_id);
+            if !was_open_here {
+                if btn_agent_idx < this.sessions.len() {
+                    this.bindings.insert(btn_leaf_id.clone(), btn_agent_idx);
+                    this.focus_agent_idx = btn_agent_idx;
+                    this.composer_target_agent = Some(btn_agent_idx);
+                    let m = this.sessions[btn_agent_idx].model.clone();
+                    if m != "..." && !m.is_empty() {
+                        this.model_name = m;
+                    }
+                    if let Some(sid) = this.session_id_for_agent(btn_agent_idx) {
+                        this.active_session_id = Some(sid);
+                    }
+                }
+                open_model_dropdown_for_leaf(&btn_leaf_id);
+                this.open_dropdown = Some("composer-model".into());
                 this.request_models_catalog(cx);
+            } else {
+                close_model_dropdown_state();
+                if this.open_dropdown.as_deref() == Some("composer-model") {
+                    this.open_dropdown = None;
+                }
             }
             cx.notify();
         }))
@@ -864,6 +970,25 @@ pub fn render_composer(
         )
         .child(icon("chevron-down", 11.0, chevron_color));
 
+    let model_btn = div()
+        .relative()
+        .flex_shrink_0()
+        .debug_selector(move || format!("composer-model-btn-{}", btn_dbg_leaf_id))
+        .child(model_btn_inner)
+        .child(
+            gpui_kit::canvas(
+                move |bounds: gpui_kit::Bounds<gpui_kit::Pixels>, _w, _cx| {
+                    crate::components::model_selector::set_trigger_bounds_for_leaf(&btn_bounds_leaf_id, bounds);
+                },
+                |_b, _p, _w, _cx| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .w_full()
+            .h_full(),
+        );
+
     let mut thinking_pill = div()
         .h(px(22.))
         .px_0p5()
@@ -879,6 +1004,8 @@ pub fn render_composer(
         let fg = if is_active { p.c(&p.text_primary) } else { p.c(&p.text_muted) };
         let hover_fg = p.c(&p.text_primary);
         let level_str = level.to_string();
+        let think_leaf_id = props.leaf_id.clone();
+        let think_agent_idx = props.agent_idx;
         thinking_pill = thinking_pill.child(
             div()
                 .id(SharedString::from(format!("thinking-{}", level)))
@@ -896,7 +1023,7 @@ pub fn render_composer(
                 .text_color(fg)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    focus_composer_session(this, cx);
+                    focus_composer_session_for_leaf(&think_leaf_id, think_agent_idx, this, cx);
                     this.set_thinking_level(level_str.clone(), cx);
                 }))
                 .child(level),
@@ -1472,17 +1599,13 @@ pub fn render_composer(
     }
 
     if model_dropdown_open {
-        let popover = div()
-            .absolute()
-            .bottom(px(78.))
-            .left(px(8.))
-            .right(px(8.))
-            .child(crate::components::model_selector::render_model_selector_popover(
-                crate::components::model_selector::POPOVER_WIDTH,
-                &props.model_name,
-                p,
-                cx,
-            ));
+        let popover = crate::components::model_selector::render_model_selector_popover_for_leaf(
+            Some(props.leaf_id.as_str()),
+            crate::components::model_selector::POPOVER_WIDTH,
+            &props.model_name,
+            p,
+            cx,
+        );
         card_shell = card_shell.child(popover);
     }
 

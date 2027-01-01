@@ -1191,11 +1191,7 @@ fn handle_command_palette_actions(app: &mut PrimeAgentApp, cx: &mut Context<Prim
 }
 
 fn open_model_dropdown_real(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgentApp>) {
-    // state.rs `open_composer_model_dropdown` is private; replicate its exact body here.
-    app.open_dropdown = Some("composer-model".into());
-    crate::components::composer::MODEL_DROPDOWN_OPEN.with(|o| o.set(true));
-    app.request_models_catalog(cx);
-    cx.notify();
+    app.open_composer_model_dropdown(cx);
 }
 
 fn persist_theme_pref(app: &PrimeAgentApp) {
@@ -2057,7 +2053,15 @@ pub fn try_dispatch_named_ui_action(
             }
         }
         "model_dropdown" => {
-            if !any_overlay_open(app) {
+            if crate::components::model_selector::is_model_selector_open()
+                || app.open_dropdown.as_deref() == Some("composer-model")
+            {
+                crate::components::composer::close_model_dropdown_state();
+                if app.open_dropdown.as_deref() == Some("composer-model") {
+                    app.open_dropdown = None;
+                }
+                cx.notify();
+            } else if !any_overlay_open(app) {
                 open_model_dropdown_real(app, cx);
             } else {
                 return false;

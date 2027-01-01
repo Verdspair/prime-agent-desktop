@@ -407,9 +407,12 @@ pub fn bind_global_keys(cx: &mut App) {
                 this.heartbeat_panel_open = false;
                 consumed = true;
                 restore_focus = true;
-            } else if this.open_dropdown.is_some() {
+            } else if this.open_dropdown.is_some()
+                || crate::components::model_selector::is_model_selector_open()
+                || crate::components::composer::MODEL_DROPDOWN_OPEN.with(|o| o.get())
+            {
                 this.open_dropdown = None;
-                crate::components::composer::clear_model_dropdown_state();
+                crate::components::composer::close_model_dropdown_state();
                 consumed = true;
             } else if this.sidebar_menu.is_some() {
                 this.sidebar_menu = None;

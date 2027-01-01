@@ -229,12 +229,7 @@ pub(crate) fn render_leaf(app: &PrimeAgentApp, id: &str, pane_type: &PaneType, d
             placeholder: "Message agent...  /  type / for commands".into(),
         };
         crate::components::composer::set_rendering_composer_target(id, effective_agent_idx);
-        // Decouple dropdown open state from background-polled app.open_dropdown to avoid polling flicker.
-        let model_open = crate::components::composer::is_model_dropdown_open_for(id);
-        crate::components::composer::sync_composer_render_cache(
-            &app.available_models,
-            model_open,
-        );
+        crate::components::composer::sync_composer_render_cache(&app.available_models);
         pane = pane
             .child(
                 div().flex_1().w_full().min_w_0().min_h_0().flex().flex_col().overflow_hidden()
@@ -1670,9 +1665,12 @@ impl PrimeAgentApp {
         cx.notify();
         return;
     }
-    if self.open_dropdown.is_some() {
+    if self.open_dropdown.is_some()
+        || crate::components::model_selector::is_model_selector_open()
+        || crate::components::composer::MODEL_DROPDOWN_OPEN.with(|o| o.get())
+    {
         self.open_dropdown = None;
-        crate::components::composer::clear_model_dropdown_state();
+        crate::components::composer::close_model_dropdown_state();
         cx.notify();
         return;
     }
