@@ -34,8 +34,8 @@ describe("owned session worker CLI routing", () => {
 	});
 
 	it("preserves the current runtime flags and CLI entrypoint", () => {
-		expect(createOwnedWorkerLaunchSpec(["--mode", "rpc"], "/node", ["--loader", "tsx"], "/cli.ts")).toEqual({
-			command: "/node",
+		expect(createOwnedWorkerLaunchSpec(["--mode", "rpc"], process.execPath, ["--loader", "tsx"], "/cli.ts")).toEqual({
+			command: process.execPath,
 			args: ["--loader", "tsx", "/cli.ts", "--mode", "rpc"],
 		});
 	});

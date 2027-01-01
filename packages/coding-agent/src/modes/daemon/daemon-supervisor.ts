@@ -3589,7 +3589,6 @@ export class DaemonSupervisor {
 			existing?.descriptor.recoveryJournalPath ?? join(this.descriptorDir, `${workerId}.recovery.jsonl`);
 		const orphanProcessJournalPath =
 			existing?.descriptor.orphanProcessJournalPath ?? join(this.descriptorDir, `${workerId}.orphans.jsonl`);
-		const launch = createCliSubprocessLaunchSpec(["--mode", "daemon", "--daemon-socket", socketPath]);
 		const workerEnvironment = createCliSubprocessEnv({
 			...process.env,
 			...launchEnv,
@@ -3605,6 +3604,13 @@ export class DaemonSupervisor {
 			[SESSION_LEASE_OWNER_ID_ENV]: rootActiveSessionId,
 		});
 		delete workerEnvironment.RLM_DEPTH;
+		const launch = createCliSubprocessLaunchSpec(
+			["--mode", "daemon", "--daemon-socket", socketPath],
+			undefined,
+			undefined,
+			undefined,
+			{ env: workerEnvironment },
+		);
 		await this.assertRecoveryAllowed();
 		const child: ChildProcess = spawnHidden(launch.command, launch.args, {
 			cwd: createCommand.config?.cwd ?? process.cwd(),
