@@ -1882,20 +1882,33 @@ pub fn session_mgmt_pump_tick(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Contex
                     let key = session_path.clone().or_else(|| session_id.clone()).unwrap_or_default();
                     if let Some(sp) = &session_path {
                         params["sessionPath"] = json!(sp);
-                    } else if let Some(sid) = &session_id {
+                    }
+                    if let Some(sid) = &session_id {
                         params["sessionId"] = json!(sid);
                     }
                     b.send_rpc_tracked("session.rename", params, Some(format!("session.rename:{}", key)));
-                    // Optimistic update of matching session name in sidebar
+                    // Optimistic update of matching active session AND saved-session cache in sidebar.
+                    let mut updated_active = false;
                     if let Some(sid_ref) = session_id.as_deref() {
                         for i in 0..app.sessions.len() {
                             if app.session_id_for_agent(i).as_deref() == Some(sid_ref) {
                                 if let Some(s) = app.sessions.get_mut(i) {
                                     s.name = name.clone();
+                                    updated_active = true;
                                 }
                                 break;
                             }
                         }
+                    }
+                    if let Some(sp) = session_path.as_deref() {
+                        if !updated_active {
+                            if let Some(&idx) = app.session_id_to_index.get(sp) {
+                                if let Some(s) = app.sessions.get_mut(idx) {
+                                    s.name = name.clone();
+                                }
+                            }
+                        }
+                        crate::components::sidebar::update_saved_session_name_optimistic(sp, &name);
                     }
                     push_modal_toast(app, format!("Renaming session to {}...", name), "info");
                 }

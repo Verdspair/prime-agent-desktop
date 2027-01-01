@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -841,5 +841,124 @@ describe("daemon supervisor passive subagent topology", () => {
 			supervisor.workers.clear();
 			await supervisor.cleanupSupervisorResources();
 		}
+	});
+
+	it("routes rename_saved_session by sessionPath owner and synchronously updates supervisor roster for live and offline renames", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "prime-supervisor-rename-routing-"));
+		tempDirs.push(directory);
+		const socketPath = join(directory, "daemon.sock");
+		const supervisor = new DaemonSupervisor(socketPath, {
+			defaultSessionConfig: { agentDir: directory, cwd: directory },
+			descriptorDir: join(directory, "workers"),
+		}) as unknown as SupervisorInternals & {
+			roster(): {
+				get(id: string): { summary: SessionSummary } | undefined;
+				byActiveSessionId(id: string): { summary: SessionSummary } | undefined;
+			};
+			catalog: { rename: ReturnType<typeof vi.fn> };
+		};
+
+		const aPath = join(directory, "a.jsonl");
+		const bPath = join(directory, "b.jsonl");
+		const offlinePath = join(directory, "offline.jsonl");
+		writeFileSync(
+			offlinePath,
+			`${JSON.stringify({ type: "session", version: 3, id: "sess-offline", timestamp: "2027-01-01T00:00:00.000Z", cwd: directory })}\n`,
+		);
+		const aSummary = summary({
+			id: "act-a",
+			activeSessionId: "act-a",
+			sessionId: "sess-a",
+			sessionFile: aPath,
+			sessionName: "Session A",
+		});
+		const bSummary = summary({
+			id: "act-b",
+			activeSessionId: "act-b",
+			sessionId: "sess-b",
+			sessionFile: bPath,
+			sessionName: "Session B",
+		});
+		const offlineSummary = summary({
+			id: "sess-offline",
+			sessionId: "sess-offline",
+			sessionFile: offlinePath,
+			sessionName: "Offline Old",
+			lifecycle: "passive",
+		});
+
+		const workerA = worker("worker-a", [aSummary]);
+		const workerB = worker("worker-b", [bSummary]);
+		workerA.client.request.mockResolvedValue(success(undefined, "set_session_name"));
+		workerB.client.request.mockResolvedValue(success(undefined, "rename_saved_session"));
+		const catalogRename = vi.spyOn(supervisor.catalog, "rename").mockResolvedValue(undefined);
+		vi.spyOn(
+			supervisor.catalog as unknown as { list: (...args: unknown[]) => Promise<unknown[]> },
+			"list",
+		).mockResolvedValue([]);
+
+		supervisor.workers.set("worker-a", workerA);
+		supervisor.workers.set("worker-b", workerB);
+		seedSupervisorRoster(supervisor, workerA, workerB);
+		const rosterInternals = supervisor as unknown as {
+			writeRosterEntry(entry: { agentId: string; summary: SessionSummary }): void;
+		};
+		rosterInternals.writeRosterEntry({ agentId: "sess-offline", summary: offlineSummary });
+
+		// 1. rename_saved_session carrying foreign primary activeSessionId ("act-a") for workerB's file:
+		//    must route to workerB (without foreign activeSessionId), NOT workerA, and sync roster immediately.
+		const r1 = await supervisor.handleCommand(
+			{},
+			{
+				id: "req-1",
+				type: "rename_saved_session",
+				activeSessionId: "act-a",
+				sessionPath: bPath,
+				name: "Renamed B",
+			},
+		);
+		expect(r1).toMatchObject({ success: true });
+		expect(workerA.client.request).not.toHaveBeenCalled();
+		expect(workerB.client.request).toHaveBeenCalledWith(
+			expect.objectContaining({
+				type: "rename_saved_session",
+				sessionPath: bPath,
+				name: "Renamed B",
+				activeSessionId: undefined,
+			}),
+			expect.any(Number),
+		);
+		expect(supervisor.roster().byActiveSessionId("act-b")?.summary.sessionName).toBe("Renamed B");
+
+		// 2. set_session_name on workerA without async roster_delta still synchronously updates roster.
+		const r2 = await supervisor.handleCommand(
+			{},
+			{
+				id: "req-2",
+				type: "set_session_name",
+				activeSessionId: "act-a",
+				name: "Renamed A",
+			},
+		);
+		expect(r2).toMatchObject({ success: true });
+		expect(supervisor.roster().byActiveSessionId("act-a")?.summary.sessionName).toBe("Renamed A");
+
+		// 3. Offline saved session rename carrying primary activeSessionId ("act-a") must use offline catalog.rename,
+		//    NOT forward to workerA, and must update passive roster synchronously.
+		workerA.client.request.mockClear();
+		const r3 = await supervisor.handleCommand(
+			{},
+			{
+				id: "req-3",
+				type: "rename_saved_session",
+				activeSessionId: "act-a",
+				sessionPath: offlinePath,
+				name: "Offline Renamed",
+			},
+		);
+		expect(r3).toMatchObject({ success: true });
+		expect(workerA.client.request).not.toHaveBeenCalled();
+		expect(catalogRename).toHaveBeenCalledWith(offlinePath, "Offline Renamed");
+		expect(supervisor.roster().get("sess-offline")?.summary.sessionName).toBe("Offline Renamed");
 	});
 });

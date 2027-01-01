@@ -1916,7 +1916,7 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
             return;
         }
 
-        let is_known_canonical = crate::protocol::CANONICAL_BUILTIN_SLASH_COMMANDS.iter().any(|c| *c == raw_cmd);
+        let is_known_canonical = crate::protocol::resolve_builtin_slash_name(raw_cmd).is_some();
         let local_extras = ["layout", "theme", "agent", "agents", "context", "usage", "hotkeys", "py", "steer", "queue"];
         if !is_known_canonical && !local_extras.contains(&raw_cmd) {
             self.push_slash_notice(

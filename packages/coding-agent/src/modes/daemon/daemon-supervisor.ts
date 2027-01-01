@@ -2805,31 +2805,41 @@ export class DaemonSupervisor {
 				const target = await this.savedSessionNameReservationInput(command.sessionPath, command.name.trim());
 				return await this.withSessionNameReservation(target, async () => {
 					await this.assertSupervisorSavedSessionNameAvailable(command.sessionPath, target.name);
-					if (!command.activeSessionId) {
-						await this.catalog.rename(command.sessionPath, command.name);
-						// Third rename write point: an offline saved-session rename
-						// changes the name the ledger carries for that child.
-						await this.rlmSpawnLedger()
-							.appendRenameByChildPath(command.sessionPath, target.name)
-							.catch((error) => {
-								this.log(
-									`failed to append RLM ledger rename: ${error instanceof Error ? error.message : String(error)}`,
-								);
+					// Resolve owning worker by target sessionPath FIRST (mirroring delete_saved_session),
+					// regardless of any caller-supplied activeSessionId which may belong to another worker.
+					const owner = this.findWorkerBySessionFile(command.sessionPath);
+					if (owner) {
+						this.assertWorkerAccessibleToClient(client, owner, command.sessionPath);
+						if (owner.client && !this.isWorkerStopping(owner)) {
+							return await this.forwardToWorker(owner, {
+								...command,
+								activeSessionId: undefined,
 							});
-						const entry = this.roster().bySessionFile(canonicalSessionPath(command.sessionPath));
-						if (entry) {
-							this.writeRosterEntry({ ...entry, summary: { ...entry.summary, sessionName: target.name } });
 						}
-						// Heartbeat rows carry the owning session's display name;
-						// drop the snapshot so the next list shows the new one.
-						this.invalidatePassiveScheduledJobs();
-						return success(command.id, command.type);
+						if (!(await this.reclaimStaleWorkerRegistration(owner))) {
+							throw new Error(
+								`Session worker is ${this.effectiveWorkerState(owner)}; retry the rename once it is reachable`,
+							);
+						}
 					}
-					const match = await this.findWorkerForClient(client, command.activeSessionId);
-					return await this.forwardToWorker(match.worker, {
-						...command,
-						activeSessionId: match.summary.activeSessionId ?? match.summary.id,
-					});
+					await this.catalog.rename(command.sessionPath, command.name);
+					// Third rename write point: an offline saved-session rename
+					// changes the name the ledger carries for that child.
+					await this.rlmSpawnLedger()
+						.appendRenameByChildPath(command.sessionPath, target.name)
+						.catch((error) => {
+							this.log(
+								`failed to append RLM ledger rename: ${error instanceof Error ? error.message : String(error)}`,
+							);
+						});
+					const entry = this.roster().bySessionFile(canonicalSessionPath(command.sessionPath));
+					if (entry) {
+						this.writeRosterEntry({ ...entry, summary: { ...entry.summary, sessionName: target.name } });
+					}
+					// Heartbeat rows carry the owning session's display name;
+					// drop the snapshot so the next list shows the new one.
+					this.invalidatePassiveScheduledJobs();
+					return success(command.id, command.type);
 				});
 			}
 			case "delete_saved_session":
@@ -5677,9 +5687,41 @@ export class DaemonSupervisor {
 		}
 		if (command.type === "rename" && response.success && isSessionSummary(response.data)) {
 			this.writeRosterEntry(workerRosterEntryFromSummary(response.data), worker);
+			this.invalidatePassiveScheduledJobs();
 			return { ...response, id: command.id, data: this.publicSummary(worker, response.data) };
 		}
+		if (response.success && (command.type === "set_session_name" || command.type === "rename_saved_session")) {
+			this.syncRosterNameAfterWorkerRename(worker, command);
+		}
 		return responseWithId(response, command.id);
+	}
+
+	private syncRosterNameAfterWorkerRename(
+		worker: ResidentWorker,
+		command: Extract<DaemonCommand, { type: "set_session_name" | "rename_saved_session" }>,
+	): void {
+		const trimmedName = command.name.trim();
+		let entry =
+			command.type === "set_session_name"
+				? this.workerRosterEntries(worker).find(
+						(candidate) =>
+							candidate.summary.activeSessionId === command.activeSessionId ||
+							candidate.summary.id === command.activeSessionId ||
+							candidate.agentId === command.activeSessionId,
+					)
+				: undefined;
+		if (!entry && command.type === "rename_saved_session") {
+			const canonicalPath = canonicalSessionPath(command.sessionPath);
+			entry =
+				this.workerRosterEntries(worker).find(
+					(candidate) =>
+						candidate.summary.sessionFile !== undefined &&
+						canonicalSessionPath(candidate.summary.sessionFile) === canonicalPath,
+				) ?? this.roster().bySessionFile(canonicalPath);
+		}
+		if (!entry) return;
+		this.writeRosterEntry({ ...entry, summary: { ...entry.summary, sessionName: trimmedName } }, worker);
+		this.invalidatePassiveScheduledJobs();
 	}
 
 	private async attachClient(
