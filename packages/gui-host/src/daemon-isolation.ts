@@ -1,7 +1,6 @@
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, posix as posixPath, resolve, win32 as win32Path } from "node:path";
-import { kernelVenvPython } from "../../coding-agent/src/core/kernel/bootstrap.js";
 import {
 	getCurrentUid,
 	isDesktopDaemonMode,
@@ -130,24 +129,47 @@ export function augmentDarwinPath(
 	return merged.join(":");
 }
 
-function resolveDesktopVenvPython(
-	desktopVenv: string,
-	platform: NodeJS.Platform,
-	existsFn: (p: string) => boolean,
-): string | undefined {
-	if (platform === "win32") {
-		const py = platform === process.platform
-			? kernelVenvPython(desktopVenv, platform)
-			: win32Path.join(desktopVenv, "Scripts", "python.exe");
-		return existsFn(py) ? py : undefined;
+function getEnvValue(env: NodeJS.ProcessEnv, key: string, platform: NodeJS.Platform): string | undefined {
+	if (platform !== "win32") return env[key];
+	if (Object.hasOwn(env, key)) return env[key];
+	const target = key.toLowerCase();
+	for (const candidate of Object.keys(env)) {
+		if (candidate.toLowerCase() === target) return env[candidate];
 	}
-	const primary = platform === process.platform
-		? kernelVenvPython(desktopVenv, platform)
-		: posixPath.join(desktopVenv, "bin", "python");
-	if (existsFn(primary)) return primary;
-	const py3 = posixPath.join(desktopVenv, "bin", "python3");
-	if (existsFn(py3)) return py3;
 	return undefined;
+}
+
+function deleteEnvKey(env: NodeJS.ProcessEnv, key: string, platform: NodeJS.Platform): void {
+	if (platform !== "win32") {
+		delete env[key];
+		return;
+	}
+	const target = key.toLowerCase();
+	for (const candidate of Object.keys(env)) {
+		if (candidate.toLowerCase() === target) delete env[candidate];
+	}
+}
+
+function setEnvValue(env: NodeJS.ProcessEnv, key: string, value: string, platform: NodeJS.Platform): void {
+	if (platform === "win32") {
+		deleteEnvKey(env, key, platform);
+	}
+	env[key] = value;
+}
+
+function applyDesktopKernelEnv(
+	env: NodeJS.ProcessEnv,
+	desktopVenv: string,
+	baseEnv: NodeJS.ProcessEnv,
+	platform: NodeJS.Platform,
+): void {
+	setEnvValue(env, "PRIME_AGENT_KERNEL_VENV", desktopVenv, platform);
+	const explicitKernelPython = getEnvValue(baseEnv, "PA_KERNEL_PYTHON", platform)?.trim();
+	if (explicitKernelPython) {
+		setEnvValue(env, "PRIME_AGENT_KERNEL_PYTHON", explicitKernelPython, platform);
+	} else {
+		deleteEnvKey(env, "PRIME_AGENT_KERNEL_PYTHON", platform);
+	}
 }
 
 /**
@@ -167,30 +189,27 @@ export function desktopDaemonEnv(
 	if (!agentDir) return env;
 
 	const desktopRoot = resolveDesktopHomeDir(platform, baseEnv, options?.homeDir, existsFn);
-	env.PRIME_AGENT_CODING_AGENT_DIR = agentDir;
-	env.PRIME_AGENT_SESSION_DIR = baseEnv.PA_DESKTOP_SESSION_DIR?.trim() || p.join(agentDir, "sessions");
-	env.PA_DESKTOP_AGENT_DIR = agentDir;
-	env.PA_DESKTOP_HOME = desktopRoot;
+	setEnvValue(env, "PRIME_AGENT_CODING_AGENT_DIR", agentDir, platform);
+	setEnvValue(
+		env,
+		"PRIME_AGENT_SESSION_DIR",
+		getEnvValue(baseEnv, "PA_DESKTOP_SESSION_DIR", platform)?.trim() || p.join(agentDir, "sessions"),
+		platform,
+	);
+	setEnvValue(env, "PA_DESKTOP_AGENT_DIR", agentDir, platform);
+	setEnvValue(env, "PA_DESKTOP_HOME", desktopRoot, platform);
 
-	// Never let the desktop daemon share/bootstrap the host CLI's kernel-venv: both daemons
-	// ship slightly different `prime-agent-runtime` hashes and would otherwise race to wipe
-	// `kernel-venv` (unlink python.exe -> EPERM when any kernel process is running).
-	// Always export PRIME_AGENT_KERNEL_VENV so first-run bootstrap targets the desktop venv,
-	// and only set PRIME_AGENT_KERNEL_PYTHON when the venv executable already exists.
-	const existingVenv = baseEnv.PRIME_AGENT_KERNEL_VENV?.trim();
+	// Isolate desktop's Python kernel venv solely via PRIME_AGENT_KERNEL_VENV so
+	// coding-agent's bootstrap retains full ownership of runtime upgrades and Python
+	// skill syncing. Clear any inherited PRIME_AGENT_KERNEL_PYTHON unless explicitly
+	// opted in via PA_KERNEL_PYTHON.
+	const existingVenv = getEnvValue(baseEnv, "PRIME_AGENT_KERNEL_VENV", platform)?.trim();
 	const keepExistingVenv = Boolean(
 		existingVenv &&
 		(existingVenv.toLowerCase().includes("prime-agent-desktop") || isPathInside(existingVenv, desktopRoot, platform)),
 	);
 	const desktopVenv = keepExistingVenv ? existingVenv! : p.join(desktopRoot, "kernel-venv");
-	env.PRIME_AGENT_KERNEL_VENV = desktopVenv;
-
-	const desktopPy = resolveDesktopVenvPython(desktopVenv, platform, existsFn);
-	if (desktopPy) {
-		env.PRIME_AGENT_KERNEL_PYTHON = desktopPy;
-	} else {
-		delete env.PRIME_AGENT_KERNEL_PYTHON;
-	}
+	applyDesktopKernelEnv(env, desktopVenv, baseEnv, platform);
 	if (platform === "darwin") {
 		const resolvedHome = options?.homeDir !== undefined
 			? options.homeDir
@@ -232,35 +251,46 @@ export function daemonEnvForSocket(
 	const uid = options?.uid ?? getCurrentUid();
 
 	if (desktopAgentDirForSocket(socketPath, baseEnv, options)) {
-		return desktopDaemonEnv(
-			socketPath ? { ...baseEnv, PA_DAEMON_SOCKET: socketPath } : baseEnv,
-			options,
-		);
+		if (!socketPath) {
+			return desktopDaemonEnv(baseEnv, options);
+		}
+		const desktopBase: NodeJS.ProcessEnv = { ...baseEnv };
+		setEnvValue(desktopBase, "PA_DAEMON_SOCKET", socketPath, platform);
+		return desktopDaemonEnv(desktopBase, options);
 	}
 
 	const env: NodeJS.ProcessEnv = { ...baseEnv };
 	const desktopRoot = resolveDesktopHomeDir(platform, baseEnv, options?.homeDir, existsFn);
 	const desktopAgent = resolveDesktopAgentDir(baseEnv, options);
-	const wasDesktopMode = isDesktopDaemonMode(baseEnv, platform, uid) || Boolean(baseEnv.PA_DESKTOP_AGENT_DIR?.trim());
+	const wasDesktopMode =
+		isDesktopDaemonMode(baseEnv, platform, uid) ||
+		getEnvValue(baseEnv, "PA_DESKTOP_MODE", platform) === "1" ||
+		Boolean(getEnvValue(baseEnv, "PA_DESKTOP_AGENT_DIR", platform)?.trim());
 
 	for (const key of DESKTOP_CONTROL_ENV_KEYS) {
-		delete env[key];
+		deleteEnvKey(env, key, platform);
 	}
 	if (socketPath) {
-		env.PA_DAEMON_SOCKET = socketPath;
-	} else if (isDesktopDaemonSocket(env.PA_DAEMON_SOCKET, platform, baseEnv, uid)) {
-		delete env.PA_DAEMON_SOCKET;
+		setEnvValue(env, "PA_DAEMON_SOCKET", socketPath, platform);
+	} else if (isDesktopDaemonSocket(getEnvValue(env, "PA_DAEMON_SOCKET", platform), platform, baseEnv, uid)) {
+		deleteEnvKey(env, "PA_DAEMON_SOCKET", platform);
 	}
 
 	for (const key of DESKTOP_SCOPED_PRIME_KEYS) {
-		const val = env[key];
-		if (!val) continue;
-		const pointsIntoDesktop =
-			val.toLowerCase().includes("prime-agent-desktop") ||
-			isPathInside(val, desktopRoot, platform) ||
-			(desktopAgent ? isPathInside(val, desktopAgent, platform) : false);
-		if (wasDesktopMode || pointsIntoDesktop) {
-			delete env[key];
+		const matchingKeys =
+			platform === "win32"
+				? Object.keys(env).filter((candidate) => candidate.toLowerCase() === key.toLowerCase())
+				: [key];
+		for (const candidate of matchingKeys) {
+			const val = env[candidate];
+			if (!val) continue;
+			const pointsIntoDesktop =
+				val.toLowerCase().includes("prime-agent-desktop") ||
+				isPathInside(val, desktopRoot, platform) ||
+				(desktopAgent ? isPathInside(val, desktopAgent, platform) : false);
+			if (wasDesktopMode || pointsIntoDesktop) {
+				delete env[candidate];
+			}
 		}
 	}
 	return env;

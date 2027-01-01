@@ -123,6 +123,68 @@ function writeFakePython(
 	);
 }
 
+function writeCompatibleFakePython(
+	filePath: string,
+	options: {
+		importableModules?: readonly string[];
+		runtimeReady?: boolean;
+		missingSpecsFile?: string;
+	} = {},
+): void {
+	const importableModules = options.importableModules ?? ["rlm", "dill", ...DEFAULT_RLM_EXTRA_IMPORT_NAMES];
+	const runtimeReady = options.runtimeReady ?? true;
+	const missingSpecsFile = options.missingSpecsFile ?? "";
+	const importCases = importableModules.map((moduleName) => `    "import ${moduleName}") exit 0 ;;`);
+	const specGuard = missingSpecsFile
+		? [
+				'    *"json.dumps"*"find_spec"*)',
+				"      shift 2",
+				'      out="["',
+				'      sep=""',
+				'      for name in "$@"; do',
+				`        if [ -f "${missingSpecsFile}" ] && grep -Fxq "$name" "${missingSpecsFile}"; then`,
+				'          out="$out$sep\\"$name\\""',
+				'          sep=","',
+				"        fi",
+				"      done",
+				'      printf "%s]\\n" "$out"',
+				"      exit 0 ;;",
+			]
+		: [];
+	const runtimeCase = runtimeReady
+		? missingSpecsFile
+			? [
+					'    *"_harness_methods"*"find_spec"*)',
+					`      if [ -f "${missingSpecsFile}" ]; then`,
+					`        while IFS= read -r missing_mod; do`,
+					'          [ -z "$missing_mod" ] && continue',
+					'          case "$2" in *"\\"$missing_mod\\""*) exit 1 ;; esac',
+					`        done < "${missingSpecsFile}"`,
+					"      fi",
+					"      exit 0 ;;",
+					'    *"_harness_methods"*) exit 0 ;;',
+				]
+			: ['    *"_harness_methods"*) exit 0 ;;']
+		: [];
+	writeExecutable(
+		filePath,
+		[
+			"#!/bin/sh",
+			'if [ "$1" = "-c" ]; then',
+			'  case "$2" in',
+			'    *"sys.version_info >= (3, 11)"*) exit 0 ;;',
+			...specGuard,
+			...importCases,
+			...runtimeCase,
+			"    *) exit 1 ;;",
+			"  esac",
+			"fi",
+			"exit 0",
+			"",
+		].join("\n"),
+	);
+}
+
 function installFakeUv(): string {
 	const binDir = join(tempDir, "bin");
 	mkdirSync(binDir, { recursive: true });
@@ -161,6 +223,7 @@ function installFakeUv(): string {
 			'  marker_file=""',
 			'  seen_editable=""',
 			'  prev=""',
+			'  seen_offline=""',
 			'  for arg in "$@"; do',
 			'    if [ "$prev" = "--python" ]; then',
 			'      marker_file="$(dirname "$arg")/../.bootstrap-version"',
@@ -168,14 +231,28 @@ function installFakeUv(): string {
 			'    if [ "$arg" = "--editable" ]; then',
 			"      seen_editable=1",
 			"    fi",
+			'    if [ "$arg" = "--offline" ]; then',
+			"      seen_offline=1",
+			"    fi",
 			'    if [ "$UV_HANG_ARG" != "" ] && [ "$arg" = "$UV_HANG_ARG" ]; then',
 			"      sleep 30",
 			"    fi",
 			'    if [ "$UV_FAIL_ARG" != "" ] && [ "$arg" = "$UV_FAIL_ARG" ]; then',
 			"      exit 1",
 			"    fi",
+			'    if [ "$prev" = "--editable" ] && [ "$UV_MISSING_SPECS_FILE" != "" ] && [ -f "$UV_MISSING_SPECS_FILE" ]; then',
+			'      installed_mod=$(basename "$arg" | tr "-" "_")',
+			'      grep -Fxv "$installed_mod" "$UV_MISSING_SPECS_FILE" > "$UV_MISSING_SPECS_FILE.tmp" || true',
+			'      mv "$UV_MISSING_SPECS_FILE.tmp" "$UV_MISSING_SPECS_FILE"',
+			"    fi",
 			'    prev="$arg"',
 			"  done",
+			'  if [ "$UV_FAIL_ALL_PIP" = "1" ]; then',
+			"    exit 1",
+			"  fi",
+			'  if [ "$UV_FAIL_ONLINE" = "1" ] && [ "$seen_offline" = "" ]; then',
+			"    exit 1",
+			"  fi",
 			'  if [ "$seen_editable" != "" ] && [ "$marker_file" != "" ]; then',
 			'    if [ -f "$marker_file" ]; then',
 			'      printf "MARKER %s\n" "$(cat "$marker_file")" >> "$UV_LOG"',
@@ -570,5 +647,351 @@ describe("kernel bootstrap", () => {
 		const venv = join(tempDir, "kernel-venv");
 		expect(kernelVenvPython(venv, "win32")).toBe(join(venv, "Scripts", "python.exe"));
 		expect(kernelVenvPython(venv, "linux")).toBe(join(venv, "bin", "python"));
+	});
+
+	it("syncs built-in and newly added skills after a base-only bootstrap without recreating the venv", async () => {
+		const logPath = installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		const skillA = createPythonSkill("edit");
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+
+		// Step 1: Base-only bootstrap (e.g. DirectReplKernel / postinstall)
+		await expect(ensureKernelPython()).resolves.toBe(join(venv, "bin", "python"));
+
+		// Step 2: First real session syncs built-in skill
+		await expect(ensureKernelPython({ pythonSkills: [skillA] })).resolves.toBe(join(venv, "bin", "python"));
+
+		// Step 3: Later session adds a skill under a path containing spaces
+		const spacedDir = join(tempDir, "Prime Agent Desktop.app", "Contents", "Resources", "skills", "agent-message");
+		const spacedPyproject = join(spacedDir, "pyproject.toml");
+		mkdirSync(join(spacedDir, "src", "agent_message"), { recursive: true });
+		writeFileSync(spacedPyproject, '[project]\nname = "agent-message"\nversion = "0.1.0"\n');
+		writeFileSync(join(spacedDir, "src", "agent_message", "__init__.py"), "def ok(): return True\n");
+		const skillB: KernelPythonSkill = {
+			name: "agent-message",
+			importName: "agent_message",
+			packagePath: spacedDir,
+			pyprojectPath: spacedPyproject,
+		};
+		await expect(ensureKernelPython({ pythonSkills: [skillA, skillB] })).resolves.toBe(join(venv, "bin", "python"));
+
+		const logLines = readFileSync(logPath, "utf8").split("\n");
+		expect(logLines.filter((line) => line.startsWith(`venv ${venv} `))).toHaveLength(1);
+		expect(logLines.filter((line) => line.includes(`--editable ${skillA.packagePath}`))).toHaveLength(1);
+		expect(logLines.filter((line) => line.includes(`--editable ${skillB.packagePath}`))).toHaveLength(1);
+		const version = JSON.parse(readFileSync(join(venv, ".bootstrap-version"), "utf8"));
+		expect(version.pythonSkills.map((s: { importName: string }) => s.importName).sort()).toEqual([
+			"agent_message",
+			"edit",
+		]);
+	});
+
+	it("satisfies subset callers without thrashing .bootstrap-version or re-invoking uv", async () => {
+		const logPath = installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		const skillA = createPythonSkill("agent-message");
+		const skillB = createPythonSkill("refine");
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+
+		// Root session installs both skills
+		await expect(ensureKernelPython({ pythonSkills: [skillA, skillB] })).resolves.toBe(join(venv, "bin", "python"));
+		const syncedLog = readFileSync(logPath, "utf8");
+		await utimes(join(venv, ".bootstrap-version"), 0, 0);
+
+		// Child subagent omits `refine`, then next root session requests both again
+		await expect(ensureKernelPython({ pythonSkills: [skillA] })).resolves.toBe(join(venv, "bin", "python"));
+		await expect(ensureKernelPython({ pythonSkills: [skillA, skillB] })).resolves.toBe(join(venv, "bin", "python"));
+
+		expect(readFileSync(logPath, "utf8")).toBe(syncedLog);
+		expect((await stat(join(venv, ".bootstrap-version"))).mtimeMs).toBe(0);
+	});
+
+	it("supersedes moved skill paths by importName (including spaces) while preserving unrelated skills", async () => {
+		const logPath = installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		const skillA = createPythonSkill("agent-message");
+		const skillB = createPythonSkill("refine");
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+
+		await expect(ensureKernelPython({ pythonSkills: [skillA, skillB] })).resolves.toBe(join(venv, "bin", "python"));
+
+		const relocatedBase = join(
+			tempDir,
+			"Prime Agent Desktop.app",
+			"Contents",
+			"Resources",
+			"runtime-root",
+			"runtime",
+			"dist",
+			"skills",
+			"agent-message",
+		);
+		const relocatedPyproject = join(relocatedBase, "pyproject.toml");
+		mkdirSync(join(relocatedBase, "src", "agent_message"), { recursive: true });
+		writeFileSync(relocatedPyproject, '[project]\nname = "agent-message"\nversion = "0.2.0"\n');
+		writeFileSync(join(relocatedBase, "src", "agent_message", "__init__.py"), "async def run():\n    return 'ok'\n");
+		const relocatedSkillA: KernelPythonSkill = {
+			name: "agent-message",
+			importName: "agent_message",
+			packagePath: relocatedBase,
+			pyprojectPath: relocatedPyproject,
+		};
+
+		await expect(ensureKernelPython({ pythonSkills: [relocatedSkillA] })).resolves.toBe(join(venv, "bin", "python"));
+
+		const logLines = readFileSync(logPath, "utf8").split("\n");
+		expect(logLines.filter((line) => line.startsWith(`venv ${venv} `))).toHaveLength(1);
+		expect(logLines.filter((line) => line.includes(`--editable ${relocatedSkillA.packagePath}`))).toHaveLength(1);
+
+		const version = JSON.parse(readFileSync(join(venv, ".bootstrap-version"), "utf8"));
+		expect(version.pythonSkills).toHaveLength(2);
+		expect(
+			version.pythonSkills.find((s: { importName: string }) => s.importName === "agent_message")?.packagePath,
+		).toBe(relocatedSkillA.packagePath);
+		expect(version.pythonSkills.find((s: { importName: string }) => s.importName === "refine")?.packagePath).toBe(
+			skillB.packagePath,
+		);
+	});
+
+	it("purges a previously recorded skill when its update fails while keeping unrelated skills", async () => {
+		installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		const skillA = createPythonSkill("agent-a");
+		const skillB = createPythonSkill("agent-b");
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+
+		await expect(ensureKernelPython({ pythonSkills: [skillA, skillB] })).resolves.toBe(join(venv, "bin", "python"));
+
+		writeFileSync(skillA.pyprojectPath, '[project]\nname = "agent-a"\nversion = "0.2.0"\n');
+		process.env.UV_FAIL_ARG = skillA.packagePath;
+		const warnings: string[] = [];
+		await expect(
+			ensureKernelPython({ pythonSkills: [skillA], onProgress: (msg) => warnings.push(msg) }),
+		).resolves.toBe(join(venv, "bin", "python"));
+
+		expect(warnings.some((w) => w.includes("agent_a failed to install"))).toBe(true);
+		const version = JSON.parse(readFileSync(join(venv, ".bootstrap-version"), "utf8"));
+		expect(version.pythonSkills.map((s: { importName: string }) => s.importName)).toEqual(["agent_b"]);
+	});
+
+	it("self-heals a recorded skill whose ModuleSpec is missing without rebuilding the venv", async () => {
+		const logPath = installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		const python = join(venv, "bin", "python");
+		const missingSpecsFile = join(tempDir, "missing-specs.txt");
+		const skillA = createPythonSkill("agent-a");
+		const skillB = createPythonSkill("agent-b");
+		mkdirSync(join(venv, "bin"), { recursive: true });
+		writeFileSync(missingSpecsFile, "agent_b\n");
+		writeCompatibleFakePython(python, { missingSpecsFile });
+		writeBootstrapVersion(venv, [skillA, skillB]);
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+		process.env.UV_MISSING_SPECS_FILE = missingSpecsFile;
+
+		await expect(ensureKernelPython({ pythonSkills: [skillA, skillB] })).resolves.toBe(python);
+
+		const logLines = readFileSync(logPath, "utf8").split("\n");
+		expect(logLines.some((line) => line.startsWith(`venv ${venv} `))).toBe(false);
+		expect(logLines.filter((line) => line.includes(`--editable ${skillA.packagePath}`))).toHaveLength(0);
+		expect(logLines.filter((line) => line.includes(`--editable ${skillB.packagePath}`))).toHaveLength(1);
+
+		// Subsequent warm call performs zero uv work now that spec is restored
+		const afterHealLog = readFileSync(logPath, "utf8");
+		await expect(ensureKernelPython({ pythonSkills: [skillA, skillB] })).resolves.toBe(python);
+		expect(readFileSync(logPath, "utf8")).toBe(afterHealLog);
+	});
+
+	it.each([
+		{ name: "missing .bootstrap-version", writeMarker: false },
+		{ name: "stale runtime hash", writeMarker: true },
+	])(
+		"upgrades a compatible Python 3.11 venv in-place on $name without wiping user packages",
+		async ({ writeMarker }) => {
+			const logPath = installFakeUv();
+			const venv = join(tempDir, "kernel-venv");
+			const python = join(venv, "bin", "python");
+			const sentinel = join(venv, "lib", "python3.11", "site-packages", "user_pkg_sentinel.py");
+			const skillA = createPythonSkill("agent-message");
+			mkdirSync(join(venv, "bin"), { recursive: true });
+			mkdirSync(join(venv, "lib", "python3.11", "site-packages"), { recursive: true });
+			writeCompatibleFakePython(python);
+			writeFileSync(sentinel, "USER_PACKAGE = True\n");
+			if (writeMarker) {
+				writeFileSync(
+					join(venv, ".bootstrap-version"),
+					`${JSON.stringify({
+						schema: 9,
+						runtime: "sha256:stale",
+						snapshot: "dill",
+						extraUvArgs: DEFAULT_RLM_EXTRA_UV_ARGS,
+						pythonSkills: [],
+					})}\n`,
+				);
+			}
+			process.env.PRIME_AGENT_KERNEL_VENV = venv;
+
+			await expect(ensureKernelPython({ pythonSkills: [skillA] })).resolves.toBe(python);
+
+			expect(existsSync(sentinel)).toBe(true);
+			const log = readFileSync(logPath, "utf8");
+			expect(log).not.toContain(`venv ${venv} `);
+			expect(log).toContain("--reinstall-package prime-agent-runtime");
+			expect(log).toContain(`--editable ${skillA.packagePath}`);
+			const version = JSON.parse(readFileSync(join(venv, ".bootstrap-version"), "utf8"));
+			expect(version.runtime).toBe(runtimeIdentity);
+			expect(version.pythonSkills.map((s: { importName: string }) => s.importName)).toEqual([skillA.importName]);
+		},
+	);
+
+	it("falls back to offline local runtime reinstall when online uv pip install fails and extras are present", async () => {
+		const logPath = installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		const python = join(venv, "bin", "python");
+		const sentinel = join(venv, "lib", "python3.11", "site-packages", "user_pkg_sentinel.py");
+		const existingSkill = createPythonSkill("edit");
+		mkdirSync(join(venv, "bin"), { recursive: true });
+		mkdirSync(join(venv, "lib", "python3.11", "site-packages"), { recursive: true });
+		writeCompatibleFakePython(python);
+		writeFileSync(sentinel, "USER_PACKAGE = True\n");
+		writeFileSync(
+			join(venv, ".bootstrap-version"),
+			`${JSON.stringify({
+				schema: 9,
+				runtime: "sha256:stale",
+				snapshot: "dill",
+				extraUvArgs: DEFAULT_RLM_EXTRA_UV_ARGS,
+				pythonSkills: [
+					{
+						importName: existingSkill.importName,
+						packagePath: existingSkill.packagePath,
+						pyprojectPath: existingSkill.pyprojectPath,
+						pyprojectHash: pyprojectHash(existingSkill.pyprojectPath),
+					},
+				],
+			})}\n`,
+		);
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+		process.env.UV_FAIL_ONLINE = "1";
+
+		await expect(ensureKernelPython({ pythonSkills: [existingSkill] })).resolves.toBe(python);
+
+		expect(existsSync(sentinel)).toBe(true);
+		const log = readFileSync(logPath, "utf8");
+		expect(log).not.toContain(`venv ${venv} `);
+		expect(log).toContain("pip install --offline --python");
+		expect(log).toContain("--reinstall-package prime-agent-runtime");
+		const version = JSON.parse(readFileSync(join(venv, ".bootstrap-version"), "utf8"));
+		expect(version.runtime).toBe(runtimeIdentity);
+		expect(version.pythonSkills.map((s: { importName: string }) => s.importName)).toEqual([existingSkill.importName]);
+	});
+
+	it("preserves a working venv and user packages when in-place upgrade fails offline", async () => {
+		const logPath = installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		const python = join(venv, "bin", "python");
+		const sentinel = join(venv, "lib", "python3.11", "site-packages", "user_pkg_sentinel.py");
+		mkdirSync(join(venv, "bin"), { recursive: true });
+		mkdirSync(join(venv, "lib", "python3.11", "site-packages"), { recursive: true });
+		writeCompatibleFakePython(python, { runtimeReady: true });
+		writeFileSync(sentinel, "USER_PACKAGE = True\n");
+		writeFileSync(
+			join(venv, ".bootstrap-version"),
+			`${JSON.stringify({
+				schema: 9,
+				runtime: "sha256:stale",
+				snapshot: "dill",
+				extraUvArgs: DEFAULT_RLM_EXTRA_UV_ARGS,
+				pythonSkills: [],
+			})}\n`,
+		);
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+		process.env.UV_FAIL_ALL_PIP = "1";
+
+		await expect(ensureKernelPython()).rejects.toThrow(/Failed to set up the Python kernel runtime/);
+
+		expect(existsSync(venv)).toBe(true);
+		expect(existsSync(sentinel)).toBe(true);
+		const log = readFileSync(logPath, "utf8");
+		expect(log).not.toContain(`venv ${venv} `);
+	});
+
+	it("falls back to full rebuild when a compatible Python 3.11 venv has a broken runtime that fails in-place upgrade", async () => {
+		const logPath = installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		const python = join(venv, "bin", "python");
+		mkdirSync(join(venv, "bin"), { recursive: true });
+		writeCompatibleFakePython(python, { runtimeReady: false });
+		writeBootstrapVersion(venv);
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+		process.env.UV_FAIL_ARG = "--reinstall-package";
+
+		await expect(ensureKernelPython()).resolves.toBe(python);
+
+		const log = readFileSync(logPath, "utf8");
+		expect(log).toContain(`venv ${venv} --python 3.11`);
+	});
+
+	it("falls back to --offline when editable Python skill sync fails online", async () => {
+		const logPath = installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		const python = join(venv, "bin", "python");
+		const skillA = createPythonSkill("edit");
+		mkdirSync(join(venv, "bin"), { recursive: true });
+		writeCompatibleFakePython(python);
+		writeBootstrapVersion(venv, []);
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+		process.env.UV_FAIL_ONLINE = "1";
+
+		await expect(ensureKernelPython({ pythonSkills: [skillA] })).resolves.toBe(python);
+
+		const log = readFileSync(logPath, "utf8");
+		expect(log).not.toContain(`venv ${venv} `);
+		expect(log).toContain(`pip install --offline --python ${python} --editable ${skillA.packagePath}`);
+		const version = JSON.parse(readFileSync(join(venv, ".bootstrap-version"), "utf8"));
+		expect(version.pythonSkills.map((s: { importName: string }) => s.importName)).toEqual([skillA.importName]);
+	});
+
+	it("rebuilds a legacy schema-4 unhashed pythonSkills marker even on compatible Python 3.11", async () => {
+		const logPath = installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		const python = join(venv, "bin", "python");
+		const skill = createPythonSkill("legacy-skill");
+		mkdirSync(join(venv, "bin"), { recursive: true });
+		writeCompatibleFakePython(python);
+		writeFileSync(
+			join(venv, ".bootstrap-version"),
+			`${JSON.stringify({
+				schema: 4,
+				runtime: "prime-agent-runtime",
+				extraUvArgs: DEFAULT_RLM_EXTRA_UV_ARGS,
+				pythonSkills: [
+					{
+						importName: skill.importName,
+						packagePath: skill.packagePath,
+						pyprojectPath: skill.pyprojectPath,
+					},
+				],
+			})}\n`,
+		);
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+
+		await expect(ensureKernelPython()).resolves.toBe(python);
+
+		const log = readFileSync(logPath, "utf8");
+		expect(log).toContain(`venv ${venv} --python 3.11`);
+		expect(log).not.toContain("--reinstall-package");
+	});
+
+	it("ignores whitespace-only PRIME_AGENT_KERNEL_PYTHON and falls through to managed venv", async () => {
+		installFakeUv();
+		const venv = join(tempDir, "kernel-venv");
+		const python = join(venv, "bin", "python");
+		mkdirSync(join(venv, "bin"), { recursive: true });
+		writeCompatibleFakePython(python);
+		writeBootstrapVersion(venv, []);
+		process.env.PRIME_AGENT_KERNEL_VENV = `  ${venv}  `;
+		process.env.PRIME_AGENT_KERNEL_PYTHON = "   \t ";
+
+		await expect(ensureKernelPython()).resolves.toBe(python);
 	});
 });
