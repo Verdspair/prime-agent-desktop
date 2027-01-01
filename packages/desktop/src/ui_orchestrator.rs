@@ -86,8 +86,8 @@ thread_local! {
     static PALETTE_WAS_OPEN: Cell<bool> = const { Cell::new(false) };
     static PALETTE_PENDING_FOCUS: Cell<bool> = const { Cell::new(false) };
     static LAST_ESC_MS: Cell<u64> = const { Cell::new(0) };
-    static CONTEXT_STATS_REQ_AT: Cell<Option<Instant>> = const { Cell::new(None) };
-    static CONTEXT_STATS_CACHE: RefCell<Option<(String, Value)>> = const { RefCell::new(None) };
+    static CONTEXT_STATS_REQ_AT: RefCell<HashMap<String, Instant>> = RefCell::new(HashMap::new());
+    static CONTEXT_STATS_CACHE: RefCell<HashMap<String, Value>> = RefCell::new(HashMap::new());
     static CONTEXT_CARD_WAS_OPEN: Cell<bool> = const { Cell::new(false) };
     static QUEUED_SLASH_SUBMITS: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
 }
@@ -269,11 +269,7 @@ fn request_history_refresh(app: &PrimeAgentApp, sid: &str) {
             json!({ "sessionId": sid }),
             Some(format!("history:{}", sid)),
         );
-        ctrl.send_rpc_tracked(
-            "session.stats",
-            json!({ "sessionId": sid }),
-            Some(format!("stats:{}", sid)),
-        );
+        crate::bridge_state::request_stats_for_sid(app, sid);
         ctrl.send_rpc_tracked("sessions.list", json!({}), Some("sessions.list.refresh".into()));
     }
 }
@@ -620,15 +616,97 @@ fn open_session_tree_real(app: &mut PrimeAgentApp, fork_mode: bool) {
     start_session_tree_fetch(app, fork_mode);
 }
 
+pub(crate) fn set_cached_context_stats(sid: &str, val: Value) {
+    if sid.is_empty() {
+        return;
+    }
+    CONTEXT_STATS_CACHE.with(|c| {
+        c.borrow_mut().insert(sid.to_string(), val);
+    });
+}
+
+pub(crate) fn cached_context_stats_for(sid: &str) -> Option<Value> {
+    if sid.is_empty() {
+        return None;
+    }
+    CONTEXT_STATS_CACHE.with(|c| c.borrow().get(sid).cloned())
+}
+
+/// Sync context occupancy fields in an already-cached `session.stats` entry from an
+/// authoritative `sessions.list` summary (including post-compaction `null`), while
+/// preserving cumulative billing totals (`tokens`, `cost`, message counters).
+pub(crate) fn sync_cached_context_usage_from_summary(sid: &str, item: &Value) {
+    if sid.is_empty() {
+        return;
+    }
+    let (has_ctx, parsed_pct, parsed_win) = crate::mock::parse_context_usage_from_value(item);
+    if !has_ctx {
+        return;
+    }
+    let parsed_tokens = [
+        "/contextTokens",
+        "/contextUsage/tokens",
+        "/stats/contextUsage/tokens",
+        "/context/tokens",
+    ]
+    .into_iter()
+    .find_map(|ptr| {
+        item.pointer(ptr)
+            .and_then(Value::as_f64)
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            .map(|t| t.round() as u64)
+    });
+    let tokens_val = if parsed_pct.is_some() {
+        parsed_tokens.map(Value::from).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let pct_val = parsed_pct
+        .and_then(serde_json::Number::from_f64)
+        .map(Value::Number)
+        .unwrap_or(Value::Null);
+
+    CONTEXT_STATS_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if let Some(Value::Object(obj)) = map.get_mut(sid) {
+            let win_val = parsed_win
+                .map(Value::from)
+                .or_else(|| obj.get("contextWindow").cloned())
+                .unwrap_or(Value::Null);
+            obj.insert("contextTokens".into(), tokens_val.clone());
+            obj.insert("contextPercent".into(), pct_val.clone());
+            if !win_val.is_null() {
+                obj.insert("contextWindow".into(), win_val.clone());
+            }
+            obj.insert(
+                "contextUsage".into(),
+                json!({
+                    "tokens": tokens_val,
+                    "contextWindow": win_val,
+                    "percent": pct_val,
+                }),
+            );
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn clear_context_stats_cache_for_test() {
+    CONTEXT_STATS_CACHE.with(|c| c.borrow_mut().clear());
+    CONTEXT_STATS_REQ_AT.with(|c| c.borrow_mut().clear());
+}
+
 fn request_context_card_stats(app: &PrimeAgentApp, force: bool) {
     let sid = active_daemon_sid(app);
     if sid.is_empty() {
         return;
     }
+    let canonical = crate::bridge_state::canonical_session_id(app, &sid);
     let due = CONTEXT_STATS_REQ_AT.with(|c| {
-        let ready = force || c.get().map(|t| t.elapsed() >= Duration::from_secs(3)).unwrap_or(true);
+        let mut map = c.borrow_mut();
+        let ready = force || map.get(&canonical).map(|t| t.elapsed() >= Duration::from_secs(3)).unwrap_or(true);
         if ready {
-            c.set(Some(Instant::now()));
+            map.insert(canonical.clone(), Instant::now());
         }
         ready
     });
@@ -636,18 +714,24 @@ fn request_context_card_stats(app: &PrimeAgentApp, force: bool) {
         return;
     }
     if let (Some(client), Some(tx)) = (bridge_client(app), worker_tx(app)) {
+        let gen = crate::bridge_state::next_stats_request_gen(&canonical);
+        let req_sid = sid.clone();
+        let tag_sid = canonical.clone();
         std::thread::Builder::new()
             .name("pa-orch-ctx-stats".into())
             .spawn(move || {
                 let res = client.call_blocking(
                     "session.stats",
-                    json!({ "sessionId": sid }),
+                    json!({ "sessionId": req_sid }),
                     Duration::from_secs(10),
                 );
-                let _ = tx.send(WorkerEvent::RawDaemonDone { tag: "context_card_stats".into(), result: res });
+                let _ = tx.send(WorkerEvent::RawDaemonDone {
+                    tag: format!("context_card_stats:{}:{}", gen, tag_sid),
+                    result: res,
+                });
             })
             .ok();
-            }
+    }
 }
 
 fn handle_heartbeat_actions(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgentApp>) {
@@ -1379,11 +1463,23 @@ fn pump_worker_events(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgentApp>) 
                 cx.notify();
             }
             WorkerEvent::RawDaemonDone { tag, result } => {
+                if let Some(rest) = tag.strip_prefix("context_card_stats:") {
+                    if let Ok(val) = result {
+                        let (gen, req_sid) = crate::bridge_state::parse_stats_rpc_tag(rest);
+                        if !req_sid.is_empty()
+                            && crate::bridge_state::apply_session_stats_payload(app, req_sid, &val, gen)
+                        {
+                            cx.notify();
+                        }
+                    }
+                    continue;
+                }
                 match (tag.as_str(), result) {
                 ("context_card_stats", Ok(val)) => {
                     let sid = active_daemon_sid(app);
-                    if !sid.is_empty() {
-                        CONTEXT_STATS_CACHE.with(|c| *c.borrow_mut() = Some((sid, val)));
+                    if !sid.is_empty()
+                        && crate::bridge_state::apply_session_stats_payload(app, &sid, &val, None)
+                    {
                         cx.notify();
                     }
                 }
@@ -1434,7 +1530,7 @@ fn pump_worker_events(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgentApp>) 
                             app.history_loaded_sids.remove(&path);
                             if let Some(ctrl) = app.bridge.as_ref().filter(|b| b.current_state().is_connected()) {
                                 ctrl.send_rpc_tracked("session.history", json!({ "sessionId": asid }), Some(format!("history:{}", asid)));
-                                ctrl.send_rpc_tracked("session.stats", json!({ "sessionId": asid }), Some(format!("stats:{}", asid)));
+                                crate::bridge_state::request_stats_for_sid(app, &asid);
                                 ctrl.send_rpc("session.watch", json!({ "sessionId": asid }));
                             }
                         }
@@ -1581,17 +1677,19 @@ fn clear_palette_input_via_window(cx: &mut Context<PrimeAgentApp>) {
 // Context card stats helpers (read-only real backend stats cache)
 // ---------------------------------------------------------------------------
 
+pub(crate) fn build_context_card_data_for_app(app: &PrimeAgentApp) -> ContextCardData {
+    build_context_card_data(app)
+}
+
 fn build_context_card_data(app: &PrimeAgentApp) -> ContextCardData {
     let focus_idx = app.focus_agent_idx.min(app.sessions.len().saturating_sub(1));
     let session = app.sessions.get(focus_idx);
     let active_sid = active_daemon_sid(app);
-    let cached_stats = CONTEXT_STATS_CACHE.with(|c| c.borrow().clone());
+    let canonical_sid = crate::bridge_state::canonical_session_id(app, &active_sid);
+    let cached_stats = cached_context_stats_for(&active_sid)
+        .or_else(|| (canonical_sid != active_sid).then(|| cached_context_stats_for(&canonical_sid)).flatten());
     let empty = Value::Null;
-    let stats_ref: &Value = cached_stats
-        .as_ref()
-        .filter(|(sid, _)| sid == &active_sid)
-        .map(|(_, v)| v)
-        .unwrap_or(&empty);
+    let stats_ref: &Value = cached_stats.as_ref().unwrap_or(&empty);
 
     let model_fallback = session.map(|s| s.model.clone()).filter(|m| !m.is_empty() && m != "...").unwrap_or_else(|| app.model_name.clone());
     let mut data = context_card::context_card_data_from_stats(
@@ -1600,7 +1698,9 @@ fn build_context_card_data(app: &PrimeAgentApp) -> ContextCardData {
         &model_fallback,
         session.map(|s| s.status == AgentStatus::Running).unwrap_or(false),
     );
-    if data.context_window.is_none() { data.context_window = app.context_window; }
+    if data.context_window.is_none() {
+        data.context_window = session.and_then(|s| s.ctx_window).or(app.context_window);
+    }
     if data.context_percent.is_none() && data.context_tokens.is_some() {
         if let (Some(t), Some(w)) = (data.context_tokens, data.context_window.filter(|w| *w > 0)) {
             data.context_percent = Some((t as f32 / w as f32) * 100.0);

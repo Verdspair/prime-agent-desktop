@@ -73,6 +73,7 @@ pub struct AgentSessionData {
     pub model: String,
     pub status: AgentStatus,
     pub ctx_percent: Option<u32>,
+    pub ctx_window: Option<u64>,
     pub ctx_label: String,
     pub summary: String,
     pub cwd: String,
@@ -99,6 +100,7 @@ impl AgentSessionData {
             model: "...".into(),
             status: AgentStatus::Inactive,
             ctx_percent: None,
+            ctx_window: None,
             ctx_label: "--%".into(),
             summary: String::new(),
             cwd: cwd.to_string(),
@@ -133,19 +135,23 @@ impl AgentSessionData {
             .chars()
             .take(160)
             .collect();
-        Self {
+        let (_has_ctx, parsed_pct, parsed_win) = parse_context_usage_from_value(item);
+        let mut s = Self {
             name,
             role,
             parent_idx: None,
             model: if model.is_empty() { "...".into() } else { model },
             status: if streaming { AgentStatus::Running } else { AgentStatus::Idle },
             ctx_percent: None,
+            ctx_window: parsed_win,
             ctx_label: "--%".into(),
             summary,
             cwd,
             blocks: Vec::new(),
             vars: Vec::new(),
-        }
+        };
+        s.set_context_percent(parsed_pct);
+        s
     }
 
     pub fn set_context_percent(&mut self, pct: Option<f64>) {
@@ -161,6 +167,78 @@ impl AgentSessionData {
             }
         }
     }
+}
+
+/// Extract context occupancy `(has_context_field, percent, context_window)` from a
+/// `sessions.list` summary, `session.stats` response, or daemon connection state payload.
+///
+/// `has_context_field == true` with `percent == None` distinguishes an authoritative
+/// post-compaction `null` from a payload that omitted context fields altogether.
+pub fn parse_context_usage_from_value(v: &serde_json::Value) -> (bool, Option<f64>, Option<u64>) {
+    use serde_json::Value;
+
+    let window = [
+        "/contextWindow",
+        "/contextUsage/contextWindow",
+        "/stats/contextUsage/contextWindow",
+        "/context/contextWindow",
+        "/model/contextWindow",
+    ]
+    .into_iter()
+    .find_map(|ptr| {
+        v.pointer(ptr)
+            .and_then(Value::as_f64)
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .map(|w| w.round() as u64)
+    });
+
+    let has_field = v.get("contextPercent").is_some()
+        || v.get("contextUsage").is_some()
+        || v.pointer("/stats/contextUsage").is_some()
+        || v.get("context").is_some();
+
+    if let Some(n) = v.get("contextPercent").and_then(Value::as_f64).filter(|n| n.is_finite()) {
+        return (true, Some(n), window);
+    }
+    if v.get("contextPercent").map(|x| x.is_null()).unwrap_or(false) {
+        return (true, None, window);
+    }
+    for path in [
+        "/contextUsage/percent",
+        "/stats/contextUsage/percent",
+        "/context/percent",
+        "/usage/percent",
+        "/contextUsage/contextPercent",
+    ] {
+        if let Some(n) = v.pointer(path).and_then(Value::as_f64).filter(|n| n.is_finite()) {
+            return (true, Some(n), window);
+        }
+    }
+    for base in ["/contextUsage", "/stats/contextUsage", "/context"] {
+        if let Some(u) = v.pointer(base) {
+            if u.is_null() {
+                return (true, None, window);
+            }
+            let tokens = u
+                .get("tokens")
+                .and_then(Value::as_f64)
+                .or_else(|| u.get("used").and_then(Value::as_f64))
+                .or_else(|| u.get("totalTokens").and_then(Value::as_f64))
+                .filter(|t| t.is_finite());
+            let win = u
+                .get("contextWindow")
+                .and_then(Value::as_f64)
+                .or_else(|| u.get("maxTokens").and_then(Value::as_f64))
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .or_else(|| window.map(|w| w as f64));
+            if let (Some(t), Some(w)) = (tokens, win) {
+                if w > 0.0 {
+                    return (true, Some(t * 100.0 / w), Some(w.round() as u64));
+                }
+            }
+        }
+    }
+    (has_field, None, window)
 }
 
 /// Extract a human-readable model label (`id` or `name`, optionally `provider/id`) from a model value.

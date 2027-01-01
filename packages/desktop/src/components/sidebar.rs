@@ -4164,13 +4164,7 @@ pub fn render_sidebar(
                 model: s.model.clone(),
                 status: s.status.clone(),
                 recovering,
-                ctx_percent: s.ctx_percent.or_else(|| {
-                    if i == app.focus_agent_idx {
-                        app.context_card_data.context_percent.map(|v| v.round().clamp(0.0, 100.0) as u32)
-                    } else {
-                        None
-                    }
-                }),
+                ctx_percent: s.ctx_percent,
                 cwd: s.cwd.clone(),
                 session_file: sfile,
                 summary_preview: s.summary.chars().take(140).collect(),
@@ -4891,6 +4885,7 @@ mod runtime_tests {
                 model: "test-model".into(),
                 status: crate::mock::AgentStatus::Idle,
                 ctx_percent: None,
+                ctx_window: None,
                 ctx_label: "--%".into(),
                 summary: String::new(),
                 cwd: "/work/project-0".into(),

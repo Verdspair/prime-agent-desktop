@@ -791,6 +791,50 @@ describe("resolveAttachModelFallbackMessage", () => {
 	});
 });
 
+describe("summaryForActiveSession contextUsage", () => {
+	it("exposes live contextUsage, invalidates memo on occupancy/window changes, and preserves post-compaction null", () => {
+		let currentUsage: { tokens: number | null; contextWindow: number; percent: number | null } | undefined = {
+			tokens: 72_400,
+			contextWindow: 512_000,
+			percent: 14.140625,
+		};
+		const active = makeState({ activeSessionId: "act-ctx-1" });
+		(active.runtime.session as unknown as { getContextUsage: () => typeof currentUsage }).getContextUsage = () =>
+			currentUsage ? { ...currentUsage } : undefined;
+
+		const first = summaryForActiveSession(active);
+		expect(first.contextUsage).toEqual({
+			tokens: 72_400,
+			contextWindow: 512_000,
+			percent: 14.140625,
+		});
+
+		// Same primitive values hit the memo and return the identical object reference.
+		const memoized = summaryForActiveSession(active);
+		expect(memoized).toBe(first);
+
+		// Context occupancy changes force a fresh compose even with identical messageCount.
+		currentUsage = { tokens: 228_890, contextWindow: 512_000, percent: 44.705078125 };
+		const updated = summaryForActiveSession(active);
+		expect(updated).not.toBe(first);
+		expect(updated.contextUsage).toEqual({
+			tokens: 228_890,
+			contextWindow: 512_000,
+			percent: 44.705078125,
+		});
+
+		// Post-compaction null tokens/percent invalidates memo and emits explicit null fields.
+		currentUsage = { tokens: null, contextWindow: 512_000, percent: null };
+		const compacted = summaryForActiveSession(active);
+		expect(compacted).not.toBe(updated);
+		expect(compacted.contextUsage).toEqual({
+			tokens: null,
+			contextWindow: 512_000,
+			percent: null,
+		});
+	});
+});
+
 interface StateOptions {
 	activeSessionId: string;
 	model?: { provider: string; id: string };

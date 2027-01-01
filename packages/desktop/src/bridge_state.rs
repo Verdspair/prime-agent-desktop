@@ -3006,7 +3006,7 @@ fn related_session_ids(app: &PrimeAgentApp, sid: &str) -> Vec<String> {
     out
 }
 
-fn canonical_session_id(app: &PrimeAgentApp, sid: &str) -> String {
+pub(crate) fn canonical_session_id(app: &PrimeAgentApp, sid: &str) -> String {
     if let Some(ctrl) = app.bridge.as_ref() {
         if let Ok(aliases) = ctrl.session_alias_ids.lock() {
             if let Some(asid) = aliases.get(sid).filter(|s| !s.is_empty()) { return asid.clone(); }
@@ -3322,9 +3322,147 @@ pub(crate) fn apply_history_payload_to_slot(app: &mut PrimeAgentApp, idx: usize,
 }
 
 
-fn request_stats_for_sid(app: &PrimeAgentApp, sid: &str) {
+thread_local! {
+    static STATS_REQ_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static STATS_APPLIED_GEN: std::cell::RefCell<HashMap<String, u64>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// Process-wide monotonic request generation paired with per-canonical-session
+/// applied watermarks (`STATS_APPLIED_GEN`), so alias remaps or reconnects can
+/// never reset a newer request below an already-applied generation.
+pub(crate) fn next_stats_request_gen(_sid: &str) -> u64 {
+    STATS_REQ_GEN.with(|c| {
+        let next = c.get().saturating_add(1);
+        c.set(next);
+        next
+    })
+}
+
+fn should_apply_stats_gen(sid: &str, gen: Option<u64>) -> bool {
+    let Some(g) = gen else {
+        return true;
+    };
+    STATS_APPLIED_GEN.with(|m| {
+        let mut map = m.borrow_mut();
+        let last = map.get(sid).copied().unwrap_or(0);
+        if g < last {
+            return false;
+        }
+        map.insert(sid.to_string(), g);
+        true
+    })
+}
+
+#[cfg(test)]
+fn reset_stats_generations_for_test() {
+    STATS_REQ_GEN.with(|c| c.set(0));
+    STATS_APPLIED_GEN.with(|m| m.borrow_mut().clear());
+}
+
+pub(crate) fn parse_stats_rpc_tag(rest: &str) -> (Option<u64>, &str) {
+    if let Some((gen_s, sid)) = rest.split_once(':') {
+        if let Ok(g) = gen_s.parse::<u64>() {
+            if !sid.is_empty() {
+                return (Some(g), sid);
+            }
+        }
+    }
+    (None, rest)
+}
+
+/// Single authoritative Desktop stats ingestion path shared by `stats:{gen}:{sid}`
+/// background refreshes and popover `context_card_stats:{gen}:{sid}` fetches.
+pub(crate) fn apply_session_stats_payload(
+    app: &mut PrimeAgentApp,
+    requested_sid: &str,
+    result: &Value,
+    gen: Option<u64>,
+) -> bool {
+    let raw_sid = if !requested_sid.is_empty() {
+        requested_sid.to_string()
+    } else {
+        result
+            .get("activeSessionId")
+            .or_else(|| result.get("sessionId"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    if raw_sid.is_empty() {
+        return false;
+    }
+    let effective_sid = canonical_session_id(app, &raw_sid);
+    if !should_apply_stats_gen(&effective_sid, gen) {
+        return false;
+    }
+    // Always keep the per-session stats JSON cache in sync under both requested and canonical keys.
+    crate::ui_orchestrator::set_cached_context_stats(&effective_sid, result.clone());
+    if raw_sid != effective_sid {
+        crate::ui_orchestrator::set_cached_context_stats(&raw_sid, result.clone());
+    }
+
+    let (has_ctx, pct, win) = crate::mock::parse_context_usage_from_value(result);
+    let mut changed = false;
+    let resolved_idx = session_index_by_sid(app, &effective_sid)
+        .or_else(|| session_index_by_sid(app, &raw_sid));
+    if let Some(idx) = resolved_idx {
+        if has_ctx {
+            app.sessions[idx].set_context_percent(pct);
+        }
+        if let Some(w) = win {
+            app.sessions[idx].ctx_window = Some(w);
+        }
+        if let Some(st) = result.get("isStreaming").and_then(Value::as_bool) {
+            if st {
+                app.sessions[idx].status = AgentStatus::Running;
+            } else if !crate::components::activity_status::is_send_grace_active(idx, 4000)
+                && crate::components::activity_status::activity_for_agent(idx).is_none()
+            {
+                app.sessions[idx].status = AgentStatus::Idle;
+            }
+        }
+        if let Some(m) = crate::mock::extract_model_label(result.get("model")) {
+            let pending_guard = app
+                .model_change_pending_at
+                .map(|t| t.elapsed() < std::time::Duration::from_secs(12))
+                .unwrap_or(false);
+            if !pending_guard {
+                app.sessions[idx].model = m.clone();
+                if idx == app.focus_agent_idx {
+                    app.model_name = m;
+                }
+            }
+        }
+        if let Some(tl) = result.get("thinkingLevel").and_then(Value::as_str) {
+            if idx == app.focus_agent_idx {
+                app.thinking_level = tl.to_string();
+            }
+        }
+        changed = true;
+    }
+
+    let is_focused_sid = resolved_idx == Some(app.focus_agent_idx)
+        || app.active_session_id.as_deref() == Some(effective_sid.as_str())
+        || app.active_session_id.as_deref() == Some(raw_sid.as_str());
+    if is_focused_sid {
+        if let Some(w) = win {
+            app.context_window = Some(w);
+        }
+        app.context_card_data = crate::ui_orchestrator::build_context_card_data_for_app(app);
+        changed = true;
+    }
+    changed
+}
+
+pub(crate) fn request_stats_for_sid(app: &PrimeAgentApp, sid: &str) {
     let Some(ctrl) = app.bridge.as_ref() else { return; };
-    ctrl.send_rpc_tracked("session.stats", json!({ "sessionId": sid }), Some(format!("stats:{}", sid)));
+    let canonical = canonical_session_id(app, sid);
+    let gen = next_stats_request_gen(&canonical);
+    ctrl.send_rpc_tracked(
+        "session.stats",
+        json!({ "sessionId": sid }),
+        Some(format!("stats:{}:{}", gen, canonical)),
+    );
 }
 
 const PUMP_TIME_BUDGET: Duration = Duration::from_millis(8);
@@ -4158,48 +4296,28 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                         __ev_changed = true;
 
                     } else if tag.starts_with("stats:") {
-                        let sid = tag["stats:".len()..].to_string();
+                        let (gen, sid_ref) = parse_stats_rpc_tag(&tag["stats:".len()..]);
+                        let sid = sid_ref.to_string();
                         if ok {
-                            let pct = extract_context_percent(&result);
-                            if let Some(idx) = session_index_by_sid(app, &sid) {
-                                app.sessions[idx].set_context_percent(pct);
-                                if let Some(st) = result.get("isStreaming").and_then(Value::as_bool) {
-                                    if st {
-                                        app.sessions[idx].status = AgentStatus::Running;
-                                    } else if !crate::components::activity_status::is_send_grace_active(idx, 4000)
-                                        && crate::components::activity_status::activity_for_agent(idx).is_none() {
-                                        app.sessions[idx].status = AgentStatus::Idle;
-                                    }
-                                }
-                                if let Some(m) = crate::mock::extract_model_label(result.get("model")) {
-                                    let pending_guard = app.model_change_pending_at.map(|t| t.elapsed() < std::time::Duration::from_secs(12)).unwrap_or(false);
-                                    if !pending_guard {
-                                        app.sessions[idx].model = m.clone();
-                                        if idx == app.focus_agent_idx { app.model_name = m; }
-                                    }
-                                }
-                                if let Some(tl) = result.get("thinkingLevel").and_then(Value::as_str) {
-                                    if idx == app.focus_agent_idx { app.thinking_level = tl.to_string(); }
-                                }
+                            if apply_session_stats_payload(app, &sid, &result, gen) {
                                 __ev_changed = true;
-                            }
-                            if app.active_session_id.as_deref() == Some(sid.as_str()) {
-                                if let Some(w) = result.pointer("/contextWindow").and_then(Value::as_f64) {
-                                    app.context_window = Some(w as u64);
-                                }
                             }
                         } else if error.as_deref().unwrap_or("").contains("method_not_found") {
                             // Fallback to daemon.get_session_stats / daemon.get_state via daemon.raw
                             if let Some(ctrl) = app.bridge.as_ref() {
-                                ctrl.send_rpc_tracked("daemon.raw", json!({ "type": "get_session_stats", "activeSessionId": sid }), Some(format!("stats_fallback:{}", sid)));
+                                let fb_tag = match gen {
+                                    Some(g) => format!("stats_fallback:{}:{}", g, sid),
+                                    None => format!("stats_fallback:{}", sid),
+                                };
+                                ctrl.send_rpc_tracked("daemon.raw", json!({ "type": "get_session_stats", "activeSessionId": sid }), Some(fb_tag));
                             }
                         }
                     } else if tag.starts_with("stats_fallback:") {
                         if ok {
-                            let sid = tag["stats_fallback:".len()..].to_string();
+                            let (gen, sid_ref) = parse_stats_rpc_tag(&tag["stats_fallback:".len()..]);
+                            let sid = sid_ref.to_string();
                             let data = result.get("data").cloned().unwrap_or_else(|| result.clone());
-                            if let Some(idx) = session_index_by_sid(app, &sid) {
-                                app.sessions[idx].set_context_percent(extract_context_percent(&data));
+                            if apply_session_stats_payload(app, &sid, &data, gen) {
                                 __ev_changed = true;
                             }
                         }
@@ -4503,7 +4621,7 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                             request_stats_for_sid(app, sid);
                         }
                         __ev_changed = true;
-                    } else if ev_type == "tool_execution_end" || ev_type == "message_end" || ev_type == "user_python_end" {
+                    } else if matches!(ev_type.as_str(), "tool_execution_end" | "message_end" | "user_python_end" | "compaction_end" | "turn_end") {
                         let is_python_tool_end = if ev_type == "user_python_end" {
                             true
                         } else if ev_type == "tool_execution_end" {
@@ -5057,11 +5175,23 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
         let prev_opt = old_by_sid.get(sid).or_else(|| {
             item.get("sessionId").and_then(Value::as_str).and_then(|psid| old_by_sid.get(psid))
         });
+        let (has_incoming_ctx, _, _) = crate::mock::parse_context_usage_from_value(item);
+        if has_incoming_ctx {
+            crate::ui_orchestrator::sync_cached_context_usage_from_summary(sid, item);
+            if let Some(psid) = item.get("sessionId").and_then(Value::as_str).filter(|p| !p.is_empty() && *p != sid.as_str()) {
+                crate::ui_orchestrator::sync_cached_context_usage_from_summary(psid, item);
+            }
+        }
         if let Some(prev) = prev_opt {
             if !prev.blocks.is_empty() { s.blocks = prev.blocks.clone(); }
-            if prev.ctx_percent.is_some() {
+            // Trust incoming contextUsage/contextPercent from sessions.list (including post-compaction null);
+            // only carry forward prev.ctx_percent when the summary omitted context usage entirely.
+            if !has_incoming_ctx && prev.ctx_percent.is_some() {
                 s.ctx_percent = prev.ctx_percent;
                 s.ctx_label = prev.ctx_label.clone();
+            }
+            if s.ctx_window.is_none() {
+                s.ctx_window = prev.ctx_window;
             }
             if s.vars.is_empty() { s.vars = prev.vars.clone(); }
             // During model.set pending window, keep optimistic model on this session if the
@@ -5153,6 +5283,8 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
             if let Ok(mut cache) = ctrl.session_list_cache.lock() { cache.clear(); }
         }
         app.focus_agent_idx = 0;
+        app.context_window = None;
+        app.context_card_data = Default::default();
         app.history_loaded_sids.clear();
         cx.notify();
         return;
@@ -5226,6 +5358,8 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
 
     app.sessions = new_sessions;
     app.focus_agent_idx = focus_idx;
+    app.context_window = app.sessions.get(focus_idx).and_then(|s| s.ctx_window);
+    app.context_card_data = crate::ui_orchestrator::build_context_card_data_for_app(app);
     app.record_focused_session_path_for_reconnect();
     let model_pending_guard = app.model_change_pending_at.map(|t| t.elapsed() < std::time::Duration::from_secs(12)).unwrap_or(false);
     if !model_pending_guard {
@@ -5307,13 +5441,11 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
     let mut to_load: Vec<String> = Vec::new();
     if let Some(fsid) = new_ids.get(&focus_idx).cloned() { to_load.push(fsid); }
     // Also prefetch other sessions with messageCount > 0 so switching agent is instant.
-    for (i, item) in arr.iter().enumerate() {
+    for (i, &(item, ref sid)) in valid_items.iter().enumerate() {
         if i == focus_idx { continue; }
         let count = item.get("messageCount").and_then(Value::as_u64).unwrap_or(0);
-        if count > 0 {
-            if let Some(sid) = new_ids.get(&i) {
-                if !app.history_loaded_sids.contains(sid) { to_load.push(sid.clone()); }
-            }
+        if count > 0 && !app.history_loaded_sids.contains(sid) {
+            to_load.push(sid.clone());
         }
     }
     for sid in to_load {
@@ -5455,9 +5587,14 @@ pub fn sync_app_connection(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<P
         let stats_due = ctrl.last_stats_refresh.lock().map(|t| t.elapsed() >= Duration::from_secs(5)).unwrap_or(false);
         if stats_due {
             if let Ok(mut t) = ctrl.last_stats_refresh.lock() { *t = Instant::now(); }
-            // Refresh stats for active session and any streaming session.
+            // Refresh stats for active session, visible split-pane sessions, and any streaming session.
             let mut sids: Vec<String> = Vec::new();
             if let Some(s) = session_id_of_slot(app, app.focus_agent_idx) { sids.push(s); }
+            for &bound_idx in app.bindings.values() {
+                if let Some(sid) = session_id_of_slot(app, bound_idx) {
+                    if !sids.contains(&sid) { sids.push(sid); }
+                }
+            }
             for (i, sess) in app.sessions.iter().enumerate() {
                 if sess.status == AgentStatus::Running {
                     if let Some(sid) = session_id_of_slot(app, i) {
@@ -6256,6 +6393,183 @@ mod stream_dedup_tests {
     }
     fn tx(blocks: &[Block]) -> Vec<String> {
         blocks.iter().filter_map(|b| match b { Block::AssistantText { text } => Some(text.clone()), _ => None }).collect()
+    }
+
+    #[gpui_kit::test]
+    fn context_usage_syncs_sidebar_popover_guards_focus_switch_out_of_order_and_compaction(
+        cx: &mut TestAppContext,
+    ) {
+        reset_stats_generations_for_test();
+        crate::ui_orchestrator::clear_context_stats_cache_for_test();
+        let (entity, _ctrl) = make_app_with_two_sessions(cx);
+        entity.update(cx, |app, cx| {
+            app.focus_agent_idx = 0;
+            app.active_session_id = Some("act-A".into());
+            app.sessions[0].set_context_percent(Some(27.0));
+            app.sessions[1].set_context_percent(Some(27.0));
+
+            // 1. Popover/stats payload for focused act-A updates BOTH sidebar slot AND popover data.
+            let g1 = next_stats_request_gen("act-A");
+            assert!(apply_session_stats_payload(
+                app,
+                "act-A",
+                &json!({
+                    "activeSessionId": "act-A",
+                    "contextTokens": 72400,
+                    "contextWindow": 512000,
+                    "contextPercent": 14.14,
+                    "contextUsage": { "tokens": 72400, "contextWindow": 512000, "percent": 14.14 }
+                }),
+                Some(g1),
+            ));
+            assert_eq!(app.sessions[0].ctx_percent, Some(14));
+            assert_eq!(app.sessions[0].ctx_window, Some(512_000));
+            assert_eq!(app.context_window, Some(512_000));
+            let card_pct = app.context_card_data.context_percent.expect("context_card_data synced");
+            assert!((card_pct - 14.14).abs() < 0.05);
+
+            // 2. Switching focus to act-B while an in-flight request for act-A returns must NOT poison act-B.
+            let g2 = next_stats_request_gen("act-A");
+            app.focus_agent_idx = 1;
+            app.active_session_id = Some("act-B".into());
+            app.sessions[1].set_context_percent(None);
+            assert!(apply_session_stats_payload(
+                app,
+                "act-A",
+                &json!({
+                    "activeSessionId": "act-A",
+                    "contextUsage": { "tokens": 138311, "contextWindow": 512000, "percent": 27.01 }
+                }),
+                Some(g2),
+            ));
+            assert_eq!(app.sessions[0].ctx_percent, Some(27));
+            assert_eq!(app.sessions[1].ctx_percent, None, "act-B must not be poisoned by act-A stats reply");
+
+            // 3. Monotonic generation guard drops stale out-of-order reply.
+            let old_gen = next_stats_request_gen("act-A");
+            let new_gen = next_stats_request_gen("act-A");
+            assert!(apply_session_stats_payload(
+                app,
+                "act-A",
+                &json!({ "contextUsage": { "tokens": 230400, "contextWindow": 512000, "percent": 45.0 } }),
+                Some(new_gen),
+            ));
+            assert_eq!(app.sessions[0].ctx_percent, Some(45));
+            assert!(!apply_session_stats_payload(
+                app,
+                "act-A",
+                &json!({ "contextUsage": { "tokens": 138311, "contextWindow": 512000, "percent": 27.0 } }),
+                Some(old_gen),
+            ));
+            assert_eq!(app.sessions[0].ctx_percent, Some(45), "older stats reply must be ignored");
+
+            // 4. sessions.list updates unfocused idle act-B from contextUsage, and clears to None post-compaction.
+            app.focus_agent_idx = 0;
+            app.active_session_id = Some("act-A".into());
+            app.sessions[1].set_context_percent(Some(27.0));
+            apply_sessions_list_result(
+                app,
+                &json!({
+                    "sessions": [
+                        {
+                            "activeSessionId": "act-A",
+                            "sessionId": "sess-A",
+                            "sessionName": "sessA",
+                            "cwd": "C:/tmp",
+                            "contextUsage": { "tokens": 230400, "contextWindow": 512000, "percent": 45.0 }
+                        },
+                        {
+                            "activeSessionId": "act-B",
+                            "sessionId": "sess-B",
+                            "sessionName": "sessB",
+                            "cwd": "C:/tmp",
+                            "contextUsage": { "tokens": 72400, "contextWindow": 512000, "percent": 14.14 }
+                        }
+                    ]
+                }),
+                cx,
+            );
+            assert_eq!(app.sessions[1].ctx_percent, Some(14));
+            assert_eq!(app.sessions[1].ctx_window, Some(512_000));
+
+            // Post-compaction null contextUsage must clear stale 14% instead of carrying prev.ctx_percent forward.
+            apply_sessions_list_result(
+                app,
+                &json!({
+                    "sessions": [
+                        {
+                            "activeSessionId": "act-A",
+                            "sessionId": "sess-A",
+                            "sessionName": "sessA",
+                            "cwd": "C:/tmp",
+                            "contextUsage": { "tokens": 230400, "contextWindow": 512000, "percent": 45.0 }
+                        },
+                        {
+                            "activeSessionId": "act-B",
+                            "sessionId": "sess-B",
+                            "sessionName": "sessB",
+                            "cwd": "C:/tmp",
+                            "contextUsage": { "tokens": null, "contextWindow": 512000, "percent": null }
+                        }
+                    ]
+                }),
+                cx,
+            );
+            assert_eq!(app.sessions[1].ctx_percent, None);
+            assert_eq!(app.sessions[1].ctx_label, "--%");
+
+            // 5. Alias-keyed request generation (persistent sess-A -> canonical act-A) never drops newer replies.
+            let g_alias = next_stats_request_gen("sess-A");
+            assert!(apply_session_stats_payload(
+                app,
+                "sess-A",
+                &json!({
+                    "activeSessionId": "act-A",
+                    "contextTokens": 102400,
+                    "contextWindow": 512000,
+                    "contextPercent": 20.0,
+                    "cost": 1.25,
+                    "contextUsage": { "tokens": 102400, "contextWindow": 512000, "percent": 20.0 }
+                }),
+                Some(g_alias),
+            ));
+            assert_eq!(app.sessions[0].ctx_percent, Some(20));
+            assert!((app.context_card_data.context_percent.unwrap_or(-1.0) - 20.0).abs() < 0.05);
+            assert_eq!(app.context_card_data.total_cost_usd, Some(1.25));
+
+            // 6. Focused post-compaction null via sessions.list clears popover cache occupancy while keeping cost.
+            apply_sessions_list_result(
+                app,
+                &json!({
+                    "sessions": [
+                        {
+                            "activeSessionId": "act-A",
+                            "sessionId": "sess-A",
+                            "sessionName": "sessA",
+                            "cwd": "C:/tmp",
+                            "contextUsage": { "tokens": null, "contextWindow": 512000, "percent": null }
+                        },
+                        {
+                            "activeSessionId": "act-B",
+                            "sessionId": "sess-B",
+                            "sessionName": "sessB",
+                            "cwd": "C:/tmp",
+                            "contextUsage": { "tokens": 40000, "contextWindow": 200000, "percent": 20.0 }
+                        }
+                    ]
+                }),
+                cx,
+            );
+            assert_eq!(app.sessions[0].ctx_percent, None);
+            assert_eq!(app.context_card_data.context_percent, None, "popover must clear stale occupancy on compaction");
+            assert_eq!(app.context_card_data.total_cost_usd, Some(1.25), "cumulative billing cost must survive compaction");
+
+            // 7. Switching focus immediately refreshes context_window and context_card_data without leaking act-A.
+            app.focus_agent(1, cx);
+            assert_eq!(app.context_window, Some(200_000));
+            assert!((app.context_card_data.context_percent.unwrap_or(-1.0) - 20.0).abs() < 0.05);
+            assert_eq!(app.context_card_data.total_cost_usd, None, "act-A billing cost must not leak into act-B");
+        });
     }
 
     #[gpui_kit::test]
