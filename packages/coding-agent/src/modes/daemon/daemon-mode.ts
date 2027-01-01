@@ -276,6 +276,7 @@ export { defaultDaemonSocketPath } from "./daemon-socket.js";
 
 const structuredLog = getLogger("coding-agent.daemon");
 const WORKER_SNAPSHOT_TERMINAL_DRAIN_TIMEOUT_MS = 1_000;
+const SHUTDOWN_SERVER_CLOSE_GRACE_MS = 250;
 const UPDATE_RESTART_PREPARE_TIMEOUT_MS = 90_000;
 const MAX_SESSION_SNAPSHOT_STABILIZATION_RETRIES = 3;
 // Orphaned-worker garbage collection: a session worker whose supervisor stays
@@ -7911,6 +7912,7 @@ export class AgentDaemon {
 	}
 
 	private registerSignalHandlers(): void {
+		this.unregisterSignalHandlers();
 		const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM"];
 		if (process.platform !== "win32") {
 			signals.push("SIGHUP");
@@ -7929,13 +7931,60 @@ export class AgentDaemon {
 		this.signalCleanupHandlers.push(() => process.off("exit", exitHandler));
 	}
 
+	private unregisterSignalHandlers(): void {
+		for (const cleanup of this.signalCleanupHandlers.splice(0)) {
+			cleanup();
+		}
+	}
+
+	private async closeServerWithGrace(): Promise<void> {
+		const server = this.server;
+		if (!server) {
+			return;
+		}
+		await new Promise<void>((resolveClose) => {
+			let settled = false;
+			let graceTimer: NodeJS.Timeout | undefined;
+			const finish = () => {
+				if (settled) {
+					return;
+				}
+				settled = true;
+				if (graceTimer) {
+					clearTimeout(graceTimer);
+					graceTimer = undefined;
+				}
+				resolveClose();
+			};
+			graceTimer = setTimeout(() => {
+				graceTimer = undefined;
+				for (const client of [...this.clients]) {
+					try {
+						client.socket.destroy();
+					} catch {
+						// Best-effort teardown of stuck half-open client sockets.
+					}
+				}
+				finish();
+			}, SHUTDOWN_SERVER_CLOSE_GRACE_MS);
+			graceTimer.unref();
+			try {
+				server.close(() => finish());
+			} catch {
+				finish();
+			}
+		});
+	}
+
 	private getShutdownClosingReason(): DaemonClosingReason {
 		return this.updateRestart?.phase === "publishing" ? "update" : "shutdown";
 	}
 
 	private async shutdown(exitCode: number): Promise<never> {
 		if (this.shuttingDown) {
-			process.exit(exitCode);
+			this.cleanupSocketPath();
+			this.unregisterSignalHandlers();
+			return process.exit(exitCode);
 		}
 		this.shuttingDown = true;
 		this.peerAdmissionsFenced = true;
@@ -7961,27 +8010,28 @@ export class AgentDaemon {
 			this.write(client, { type: "daemon_closing", reason: closingReason });
 		}
 
-		this.summarizer.stop();
-		for (const cleanup of this.signalCleanupHandlers) {
-			cleanup();
-		}
-		this.cronScheduler.stop();
-		for (const state of [...this.sessions.values()]) {
-			await this.closeSession(state, closingReason);
-		}
-		for (const client of this.clients) {
-			client.detachInput();
-			client.socket.end();
-		}
-		await new Promise<void>((resolveClose) => {
-			if (!this.server) {
-				resolveClose();
-				return;
+		try {
+			this.summarizer.stop();
+			this.cronScheduler.stop();
+			for (const state of [...this.sessions.values()]) {
+				try {
+					await this.closeSession(state, closingReason);
+				} catch (error) {
+					this.log(
+						`failed closing session ${state.activeSessionId ?? "unknown"} during shutdown: ${String(error)}`,
+					);
+				}
 			}
-			this.server.close(() => resolveClose());
-		});
-		this.cleanupSocketPath();
-		process.exit(exitCode);
+			for (const client of [...this.clients]) {
+				client.detachInput();
+				client.socket.end();
+			}
+			await this.closeServerWithGrace();
+		} finally {
+			this.cleanupSocketPath();
+			this.unregisterSignalHandlers();
+		}
+		return process.exit(exitCode);
 	}
 }
 

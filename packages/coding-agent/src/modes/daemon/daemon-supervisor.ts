@@ -1,8 +1,18 @@
 import type { ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	unlinkSync,
+} from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { Writable } from "node:stream";
 import { getLogger } from "@earendil-works/pi-ai";
 import { createCliSubprocessEnv, createCliSubprocessLaunchSpec } from "../../cli/subprocess-launch.js";
@@ -655,12 +665,109 @@ export function idleEvictionSweepIntervalMs(idleEvictionMinutes: IdleEvictionMin
 	);
 }
 
-function workerSocketPath(supervisorSocketPath: string, workerId: string): string {
+function posixWorkerSocketFileName(supervisorSocketPath: string, workerId: string): string {
+	return `worker-${descriptorKey(supervisorSocketPath)}-${workerId.slice(0, 12)}.sock`;
+}
+
+export function workerSocketPath(supervisorSocketPath: string, workerId: string): string {
 	const key = descriptorKey(supervisorSocketPath);
 	if (process.platform === "win32") {
 		return `\\\\.\\pipe\\prime-agent-worker-${key}-${workerId.slice(0, 12)}`;
 	}
-	return join(defaultDaemonSocketDir(), `worker-${key}-${workerId.slice(0, 12)}.sock`);
+	return join(defaultDaemonSocketDir(), posixWorkerSocketFileName(supervisorSocketPath, workerId));
+}
+
+export interface StaleWorkerSocketValidationOptions {
+	socketPath: string;
+	workerId: string;
+	supervisorSocketPath: string;
+	workerSocketDir?: string;
+	activeWorkerSocketPaths?: Iterable<string>;
+	platform?: NodeJS.Platform;
+}
+
+/**
+ * Validates that a persisted worker descriptor POSIX socket path belongs strictly
+ * to this supervisor and worker inside the worker socket directory, is not the
+ * supervisor socket or another active worker socket, and does not traverse through
+ * a symlinked directory. Returns the canonical path to lstat/unlink, or undefined.
+ */
+export function resolveSafeStalePosixWorkerSocketPath(options: StaleWorkerSocketValidationOptions): string | undefined {
+	const platform = options.platform ?? process.platform;
+	const { socketPath, workerId, supervisorSocketPath } = options;
+	if (
+		platform === "win32" ||
+		!socketPath ||
+		!workerId ||
+		socketPath.includes("\0") ||
+		socketPath.endsWith("/") ||
+		socketPath.endsWith("\\") ||
+		socketPath.split(/[\\/]/).includes("..") ||
+		workerId.includes("/") ||
+		workerId.includes("\\") ||
+		workerId.includes("\0") ||
+		isWindowsNamedPipePath(socketPath) ||
+		!isAbsolute(socketPath)
+	) {
+		return undefined;
+	}
+	const resolvedSocketPath = resolve(socketPath);
+	const resolvedSupervisorPath = resolve(supervisorSocketPath);
+	if (resolvedSocketPath === resolvedSupervisorPath) {
+		return undefined;
+	}
+	const expectedDir = resolve(options.workerSocketDir ?? defaultDaemonSocketDir());
+	const expectedBaseName = posixWorkerSocketFileName(supervisorSocketPath, workerId);
+	if (basename(resolvedSocketPath) !== expectedBaseName) {
+		return undefined;
+	}
+	let realExpectedDir: string;
+	let realSocketDir: string;
+	try {
+		if (!lstatSync(expectedDir).isDirectory()) {
+			return undefined;
+		}
+		realExpectedDir = realpathSync(expectedDir);
+		const socketParentDir = dirname(resolvedSocketPath);
+		if (!lstatSync(socketParentDir).isDirectory()) {
+			return undefined;
+		}
+		realSocketDir = realpathSync(socketParentDir);
+	} catch {
+		return undefined;
+	}
+	if (realSocketDir !== realExpectedDir) {
+		return undefined;
+	}
+	const canonicalSocketPath = join(realSocketDir, expectedBaseName);
+	try {
+		const supervisorParentReal = realpathSync(dirname(resolvedSupervisorPath));
+		if (join(supervisorParentReal, basename(resolvedSupervisorPath)) === canonicalSocketPath) {
+			return undefined;
+		}
+	} catch {
+		// Supervisor socket parent may not exist on disk; lexical comparison above still applies.
+	}
+	if (options.activeWorkerSocketPaths) {
+		for (const activePath of options.activeWorkerSocketPaths) {
+			if (!activePath || isWindowsNamedPipePath(activePath)) {
+				continue;
+			}
+			const resolvedActive = resolve(activePath);
+			if (resolvedActive === resolvedSocketPath) {
+				return undefined;
+			}
+			try {
+				const activeParentReal = realpathSync(dirname(resolvedActive));
+				if (join(activeParentReal, basename(resolvedActive)) === canonicalSocketPath) {
+					return undefined;
+				}
+			} catch {
+				// Ignore unresolvable paths from unrelated entries.
+			}
+		}
+	}
+	return canonicalSocketPath;
 }
 
 function isFinalizedTranscriptEvent(eventType: string | undefined): boolean {
@@ -1734,13 +1841,58 @@ export class DaemonSupervisor {
 		writeFileAtomicSync(worker.descriptorPath, `${JSON.stringify(persisted, null, 2)}\n`, { mode: 0o600 });
 	}
 
+	private removeStaleWorkerSocket(worker: { descriptor: DaemonWorkerDescriptor }): void {
+		const socketPath = worker.descriptor.socketPath;
+		if (
+			!socketPath ||
+			!Number.isInteger(worker.descriptor.pid) ||
+			worker.descriptor.pid <= 0 ||
+			process.platform === "win32" ||
+			isWindowsNamedPipePath(socketPath)
+		) {
+			return;
+		}
+		const activeWorkerSocketPaths: string[] = [];
+		for (const other of this.workers?.values() ?? []) {
+			if (other.descriptor.workerId !== worker.descriptor.workerId && other.descriptor.socketPath) {
+				activeWorkerSocketPaths.push(other.descriptor.socketPath);
+			}
+		}
+		const safeSocketPath = resolveSafeStalePosixWorkerSocketPath({
+			socketPath,
+			workerId: worker.descriptor.workerId,
+			supervisorSocketPath: this.socketPath,
+			activeWorkerSocketPaths,
+		});
+		if (!safeSocketPath) {
+			return;
+		}
+		// Never unlink a socket if the worker process might still be alive or its identity is unverifiable.
+		const identity = this.processIdentity(worker.descriptor.pid, worker.descriptor.processStartId);
+		if (identity !== "gone" && identity !== "replaced") {
+			return;
+		}
+		try {
+			if (lstatSync(safeSocketPath).isSocket()) {
+				unlinkSync(safeSocketPath);
+			}
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+				this.log(`Failed to remove stale worker socket ${safeSocketPath}: ${String(error)}`);
+			}
+		}
+	}
+
 	private deleteWorkerDescriptor(worker: { descriptorPath: string; descriptor: DaemonWorkerDescriptor }): void {
 		try {
 			rmSync(worker.descriptorPath, { force: true });
-			rmSync(worker.descriptor.recoveryJournalPath, { force: true });
+			if (worker.descriptor.recoveryJournalPath) {
+				rmSync(worker.descriptor.recoveryJournalPath, { force: true });
+			}
 			if (worker.descriptor.orphanProcessJournalPath) {
 				rmSync(worker.descriptor.orphanProcessJournalPath, { force: true });
 			}
+			this.removeStaleWorkerSocket(worker);
 		} catch (error) {
 			this.log(`Failed to remove worker descriptor ${worker.descriptorPath}: ${String(error)}`);
 		}
@@ -3411,10 +3563,7 @@ export class DaemonSupervisor {
 			if (identity === "gone" || identity === "replaced") {
 				current.intentionalStop = true;
 				await this.recoverUncertainWorkerOperations(current);
-				this.invalidateWorkerSessionInputPauses(current, "Session worker stopped while input was paused");
-				this.workers.delete(current.descriptor.workerId);
-				this.flipWorkerRosterEntriesInactive(current);
-				this.deleteWorkerDescriptor(current);
+				this.retireDeadWorker(current);
 				this.log(`Reclaimed dead worker ${current.descriptor.workerId} during create for ${sessionPath}`);
 				return undefined;
 			}
@@ -3511,10 +3660,7 @@ export class DaemonSupervisor {
 			}
 			worker.intentionalStop = true;
 			await this.recoverUncertainWorkerOperations(worker);
-			this.invalidateWorkerSessionInputPauses(worker, "Session worker stopped while input was paused");
-			this.workers.delete(worker.descriptor.workerId);
-			this.flipWorkerRosterEntriesInactive(worker);
-			this.deleteWorkerDescriptor(worker);
+			this.retireDeadWorker(worker);
 			return true;
 		}
 		// Fail fast before waiting on anything: only a confirmed-dead process is
@@ -3960,11 +4106,18 @@ export class DaemonSupervisor {
 			return;
 		}
 		let observedProcessStartId: string | undefined;
+		let adoptionIdentity: "current" | "replaced" | "gone" | "unknown" | undefined;
 		try {
-			if (!isProcessAlive(worker.descriptor.pid)) {
+			adoptionIdentity = this.processIdentity(worker.descriptor.pid, worker.descriptor.processStartId);
+			if (adoptionIdentity === "gone") {
 				throw new Error("Session worker process is no longer running");
 			}
-			observedProcessStartId = getProcessStartId(worker.descriptor.pid);
+			if (adoptionIdentity === "replaced") {
+				throw new Error("Session worker process pid was replaced by another process");
+			}
+			if (worker.descriptor.processStartId === undefined) {
+				observedProcessStartId = getProcessStartId(worker.descriptor.pid);
+			}
 			await this.connectWorker(worker, WORKER_ADOPTION_PROBE_TIMEOUT_MS);
 			await this.subscribeWorker(worker, worker.descriptor.rootActiveSessionId);
 			await this.refreshWorkerSummaries(worker, true);
@@ -3994,7 +4147,10 @@ export class DaemonSupervisor {
 					this.log(`Could not restart pre-roster worker ${worker.descriptor.workerId}: ${String(restartError)}`);
 				}
 			}
-			const identityNow = this.processIdentity(worker.descriptor.pid, worker.descriptor.processStartId);
+			const identityNow =
+				adoptionIdentity === "gone" || adoptionIdentity === "replaced"
+					? adoptionIdentity
+					: this.processIdentity(worker.descriptor.pid, worker.descriptor.processStartId);
 			if (isDaemonWorkerProbeTimeout(error) && (identityNow === "current" || identityNow === "unknown")) {
 				worker.descriptor.lifecycle = "recovering";
 				worker.descriptor.lastError = error instanceof Error ? error.message : String(error);
@@ -4004,7 +4160,11 @@ export class DaemonSupervisor {
 				);
 				return;
 			}
-			await this.recoverWorker(worker);
+			if (identityNow === "gone" || identityNow === "replaced") {
+				await this.recoverWorker(worker, { immediate: true });
+			} else {
+				await this.recoverWorker(worker);
+			}
 		}
 	}
 
@@ -4429,23 +4589,97 @@ export class DaemonSupervisor {
 		}
 	}
 
-	private async recoverWorker(worker: ResidentWorker): Promise<void> {
-		if (this.isWorkerRecoveryCancelled(worker)) {
+	private hasRetainedOrphanProcessJournal(worker: ResidentWorker): boolean {
+		const orphanPath = worker.descriptor.orphanProcessJournalPath;
+		if (!orphanPath) {
+			return false;
+		}
+		try {
+			return readActiveOrphanProcesses(orphanPath, worker.descriptor.pid).some(
+				(orphan) => orphan.processStartId !== undefined,
+			);
+		} catch {
+			// Fail closed: keep descriptor and orphan journal if we cannot verify it is empty.
+			return true;
+		}
+	}
+
+	private disposeWorkerSnapshotResources(worker: ResidentWorker): void {
+		const transferError = new Error("Session worker stopped during snapshot transfer");
+		const generationTranscripts = new Set<SnapshotTranscriptCache>();
+		for (const [activeSessionId, generations] of [...(worker.snapshotGenerations ?? new Map())]) {
+			for (const generation of [...generations.values()]) {
+				generationTranscripts.add(generation.transcript);
+				if (generation.incoming || !generation.transcript.complete || generation.validation) {
+					this.failSnapshotGeneration(worker, activeSessionId, generation, transferError);
+				} else {
+					generation.transcript.dispose();
+					this.deleteSnapshotGeneration(worker, activeSessionId, generation);
+				}
+			}
+		}
+		for (const transcript of worker.transcriptCaches?.values() ?? []) {
+			if (!generationTranscripts.has(transcript) && !transcript.complete) {
+				transcript.markFailed(transferError);
+			}
+			transcript.dispose();
+		}
+		worker.transcriptCaches?.clear();
+		worker.snapshotCache?.clear();
+		worker.snapshotGenerations?.clear();
+		worker.snapshotLoads?.clear();
+	}
+
+	private retireDeadWorker(worker: ResidentWorker, options?: { notifyHeartbeats?: boolean }): void {
+		if (this.workers.get(worker.descriptor.workerId) !== worker) {
 			return;
 		}
-		if (worker.descriptor.ownerClientId && !worker.launchEnv && !isProcessAlive(worker.descriptor.pid)) {
-			worker.descriptor.lifecycle = "failed";
-			worker.descriptor.lastError = "Waiting for the owning client to reconnect";
-			this.persistWorker(worker);
+		if (worker.ownerCleanupTimer) {
+			clearTimeout(worker.ownerCleanupTimer);
+			worker.ownerCleanupTimer = undefined;
+		}
+		worker.intentionalStop = true;
+		if (worker.pendingClient) {
+			worker.pendingClient.close();
+			worker.pendingClient = undefined;
+		}
+		if (worker.client) {
+			worker.client.close();
+			worker.client = undefined;
+		}
+		this.disposeWorkerSnapshotResources(worker);
+		this.invalidateWorkerSessionInputPauses?.(worker, "Session worker stopped while input was paused");
+		this.workers.delete(worker.descriptor.workerId);
+		this.flipWorkerRosterEntriesInactive(worker);
+		this.deleteWorkerDescriptor(worker);
+		if (options?.notifyHeartbeats) {
+			this.broadcastHeartbeatsChanged?.();
+		}
+	}
+
+	private async recoverWorker(worker: ResidentWorker, options?: { immediate?: boolean }): Promise<void> {
+		if (this.isWorkerRecoveryCancelled(worker)) {
 			return;
 		}
 		if (worker.recovery) {
 			return worker.recovery;
 		}
+		if (worker.descriptor.ownerClientId && !worker.launchEnv) {
+			const ownerWorkerIdentity = this.processIdentity(worker.descriptor.pid, worker.descriptor.processStartId);
+			if (ownerWorkerIdentity === "gone" || ownerWorkerIdentity === "replaced") {
+				worker.descriptor.lifecycle = "failed";
+				worker.descriptor.lastError = "Waiting for the owning client to reconnect";
+				this.persistWorker(worker);
+				this.markWorkerRosterEntries(worker, "failed");
+				return;
+			}
+		}
 		worker.recovery = (async () => {
 			let keepProbingLiveWorker = false;
-			for (const retryDelay of WORKER_RETRY_DELAYS_MS) {
-				await delay(retryDelay);
+			for (let attempt = 0; attempt < WORKER_RETRY_DELAYS_MS.length; attempt += 1) {
+				if (!(attempt === 0 && options?.immediate === true)) {
+					await delay(WORKER_RETRY_DELAYS_MS[attempt]!);
+				}
 				keepProbingLiveWorker = false;
 				if (this.isWorkerRecoveryCancelled(worker)) {
 					return;
@@ -4499,14 +4733,27 @@ export class DaemonSupervisor {
 					const recoveryCommand = worker.descriptor.ownerClientId ? worker.transientCreateCommand : undefined;
 					if (!recoveryCommand || !worker.launchEnv) {
 						await this.recoverUncertainWorkerOperations(worker);
+						await this.assertRecoveryAllowed();
+						if (this.isWorkerRecoveryCancelled(worker)) {
+							return;
+						}
+						const hasLiveSummaries = (worker.summaries?.size ?? 0) > 0;
+						const canRetireDeadWorker =
+							(identityNow === "gone" || identityNow === "replaced") &&
+							worker.descriptor.ownerClientId === undefined &&
+							!hasLiveSummaries &&
+							!this.hasRetainedOrphanProcessJournal(worker);
+						if (canRetireDeadWorker) {
+							this.retireDeadWorker(worker, { notifyHeartbeats: this.startupComplete && !this.shuttingDown });
+							this.log(
+								`Cleaned up dead worker ${worker.descriptor.workerId} (pid ${worker.descriptor.pid}, identity=${identityNow})`,
+							);
+							return;
+						}
 						worker.descriptor.lifecycle = "failed";
 						worker.descriptor.lastError = "Waiting for a client with fresh runtime context";
 						this.persistWorker(worker);
-						if (worker.summaries.size === 0) {
-							// Persisted worker process was already dead when this supervisor started (e.g., clean
-							// shutdown, reboot, or app upgrade) and has no launchEnv to auto-relaunch. Passivate
-							// the temporary startup placeholder so dead workers do not linger as phantom active
-							// sessions; reopening the session via history/`create` reclaims the descriptor cleanly.
+						if (!hasLiveSummaries) {
 							this.flipWorkerRosterEntriesInactive(worker);
 						} else {
 							this.markWorkerRosterEntries(worker, "failed");
@@ -7324,28 +7571,7 @@ export class DaemonSupervisor {
 			}
 			this.reportCleanupFailure(`worker rollback state ${worker.descriptor.workerId}`, error);
 		}
-		const transferError = new Error("Session worker stopped during snapshot transfer");
-		const generationTranscripts = new Set<SnapshotTranscriptCache>();
-		for (const [activeSessionId, generations] of [...(worker.snapshotGenerations ?? new Map())]) {
-			for (const generation of [...generations.values()]) {
-				generationTranscripts.add(generation.transcript);
-				if (generation.incoming || !generation.transcript.complete || generation.validation) {
-					this.failSnapshotGeneration(worker, activeSessionId, generation, transferError);
-				} else {
-					generation.transcript.dispose();
-					this.deleteSnapshotGeneration(worker, activeSessionId, generation);
-				}
-			}
-		}
-		for (const transcript of worker.transcriptCaches.values()) {
-			if (!generationTranscripts.has(transcript) && !transcript.complete) {
-				transcript.markFailed(transferError);
-			}
-			transcript.dispose();
-		}
-		worker.transcriptCaches.clear();
-		worker.snapshotCache.clear();
-		worker.snapshotGenerations?.clear();
+		this.disposeWorkerSnapshotResources(worker);
 		if (worker.client) {
 			if (archiveSession) {
 				await worker.client
