@@ -3556,7 +3556,9 @@ export class DaemonSupervisor {
 		const hint =
 			errno === "EMFILE" || errno === "ENFILE"
 				? ` (${this.workers.size} resident session workers are holding file descriptors; stop unused sessions or raise the open-file limit (ulimit -n))`
-				: "";
+				: errno === "ENOENT"
+					? " (the Node runtime executable may have been upgraded or moved while the daemon was running; restart the daemon if this persists)"
+					: "";
 		return new Error(`Failed to spawn session worker: ${error.message}${hint}`);
 	}
 
@@ -3587,7 +3589,6 @@ export class DaemonSupervisor {
 			existing?.descriptor.recoveryJournalPath ?? join(this.descriptorDir, `${workerId}.recovery.jsonl`);
 		const orphanProcessJournalPath =
 			existing?.descriptor.orphanProcessJournalPath ?? join(this.descriptorDir, `${workerId}.orphans.jsonl`);
-		const launch = createCliSubprocessLaunchSpec(["--mode", "daemon", "--daemon-socket", socketPath]);
 		const workerEnvironment = createCliSubprocessEnv({
 			...process.env,
 			...launchEnv,
@@ -3603,6 +3604,13 @@ export class DaemonSupervisor {
 			[SESSION_LEASE_OWNER_ID_ENV]: rootActiveSessionId,
 		});
 		delete workerEnvironment.RLM_DEPTH;
+		const launch = createCliSubprocessLaunchSpec(
+			["--mode", "daemon", "--daemon-socket", socketPath],
+			undefined,
+			undefined,
+			undefined,
+			{ env: workerEnvironment },
+		);
 		await this.assertRecoveryAllowed();
 		const child: ChildProcess = spawnHidden(launch.command, launch.args, {
 			cwd: createCommand.config?.cwd ?? process.cwd(),
