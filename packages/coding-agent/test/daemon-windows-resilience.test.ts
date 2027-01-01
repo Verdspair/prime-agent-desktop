@@ -383,7 +383,7 @@ describe("3. Startup adoption budget and placeholder recovering roster entries",
 		expect(internals.rosterEntriesForClient()[0]?.summary.workerState).toBe("failed");
 	});
 
-	it("passivates dead-on-startup placeholder from active list when process is already gone with no launchEnv", async () => {
+	it("retires dead-on-startup worker metadata, journals, and coverage when process is already gone with no launchEnv", async () => {
 		const root = createTempDir("prime-dead-on-startup-");
 		const descriptorDir = join(root, "workers");
 		mkdirSync(descriptorDir, { recursive: true });
@@ -393,18 +393,21 @@ describe("3. Startup adoption budget and placeholder recovering roster entries",
 			process.platform === "win32"
 				? `\\\\.\\pipe\\prime-test-dead-${randomUUID().slice(0, 8)}`
 				: join(root, "supervisor.sock");
+		const workerSocketPath =
+			process.platform === "win32"
+				? `\\\\.\\pipe\\prime-test-dead-w-${randomUUID().slice(0, 8)}`
+				: join(root, "worker-dead.sock");
+		const descriptorPath = join(descriptorDir, "worker-dead.json");
+		const recoveryJournalPath = join(descriptorDir, "worker-dead.recovery.jsonl");
 		const now = new Date().toISOString();
 		writeFileSync(
-			join(descriptorDir, "worker-dead.json"),
+			descriptorPath,
 			JSON.stringify({
 				version: 2,
 				workerId: "worker-dead",
 				pid: 999999,
-				socketPath:
-					process.platform === "win32"
-						? `\\\\.\\pipe\\prime-test-dead-w-${randomUUID().slice(0, 8)}`
-						: join(root, "worker-dead.sock"),
-				recoveryJournalPath: join(descriptorDir, "worker-dead.recovery.jsonl"),
+				socketPath: workerSocketPath,
+				recoveryJournalPath,
 				orphanProcessJournalPath: join(descriptorDir, "worker-dead.orphans.jsonl"),
 				supervisorSocketPath: socketPath,
 				authenticationToken: "tok-dead",
@@ -420,6 +423,7 @@ describe("3. Startup adoption budget and placeholder recovering roster entries",
 				consecutiveFailures: 0,
 			}),
 		);
+		writeFileSync(recoveryJournalPath, "");
 
 		const supervisor = new DaemonSupervisor(socketPath, {
 			descriptorDir,
@@ -435,6 +439,7 @@ describe("3. Startup adoption budget and placeholder recovering roster entries",
 			assertRecoveryAllowed: ReturnType<typeof vi.fn>;
 			recoverUncertainWorkerOperations: ReturnType<typeof vi.fn>;
 			recoverWorker(worker: unknown): Promise<void>;
+			sessionFileCovered(path: string): boolean;
 			handleList(
 				client: unknown,
 				command: { id: string; type: "list" },
@@ -447,10 +452,13 @@ describe("3. Startup adoption budget and placeholder recovering roster entries",
 
 		const worker = internals.workers.get("worker-dead")!;
 		expect(worker.summaries.size).toBe(0);
+		expect(internals.sessionFileCovered(sessionFile)).toBe(true);
 		await internals.recoverWorker(worker);
 
-		expect(worker.descriptor.lifecycle).toBe("failed");
-		expect(worker.descriptor.lastError).toBe("Waiting for a client with fresh runtime context");
+		expect(internals.workers.has("worker-dead")).toBe(false);
+		expect(existsSync(descriptorPath)).toBe(false);
+		expect(existsSync(recoveryJournalPath)).toBe(false);
+		expect(internals.sessionFileCovered(sessionFile)).toBe(false);
 		const listRes = await internals.handleList({ id: "c1" }, { id: "l1", type: "list" });
 		expect(listRes.data?.sessions ?? []).toEqual([]);
 	});

@@ -1762,6 +1762,7 @@ describe("daemon worker supervisor monitoring", () => {
 				consecutiveFailures: number;
 				lastError?: string;
 			};
+			summaries: Map<string, unknown>;
 			intentionalStop: boolean;
 			stopRevision: number;
 			recovery?: Promise<void>;
@@ -1784,6 +1785,7 @@ describe("daemon worker supervisor monitoring", () => {
 				rootActiveSessionId: "active-1",
 				consecutiveFailures: 0,
 			},
+			summaries: new Map([["active-1", { id: "active-1", activeSessionId: "active-1" }]]),
 			intentionalStop: false,
 			stopRevision: 0,
 		};

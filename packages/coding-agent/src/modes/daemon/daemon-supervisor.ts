@@ -1,6 +1,6 @@
 import type { ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { basename, dirname, join, resolve } from "node:path";
 import { Writable } from "node:stream";
@@ -1734,6 +1734,32 @@ export class DaemonSupervisor {
 		writeFileAtomicSync(worker.descriptorPath, `${JSON.stringify(persisted, null, 2)}\n`, { mode: 0o600 });
 	}
 
+	private removeStaleWorkerSocket(worker: { descriptor: DaemonWorkerDescriptor }): void {
+		const socketPath = worker.descriptor.socketPath;
+		if (
+			!socketPath ||
+			typeof worker.descriptor.pid !== "number" ||
+			process.platform === "win32" ||
+			isWindowsNamedPipePath(socketPath)
+		) {
+			return;
+		}
+		// Never unlink a socket if the worker process might still be alive or its identity is unverifiable.
+		const identity = this.processIdentity(worker.descriptor.pid, worker.descriptor.processStartId);
+		if (identity !== "gone" && identity !== "replaced") {
+			return;
+		}
+		try {
+			if (lstatSync(socketPath).isSocket()) {
+				unlinkSync(socketPath);
+			}
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+				this.log(`Failed to remove stale worker socket ${socketPath}: ${String(error)}`);
+			}
+		}
+	}
+
 	private deleteWorkerDescriptor(worker: { descriptorPath: string; descriptor: DaemonWorkerDescriptor }): void {
 		try {
 			rmSync(worker.descriptorPath, { force: true });
@@ -1741,6 +1767,7 @@ export class DaemonSupervisor {
 			if (worker.descriptor.orphanProcessJournalPath) {
 				rmSync(worker.descriptor.orphanProcessJournalPath, { force: true });
 			}
+			this.removeStaleWorkerSocket(worker);
 		} catch (error) {
 			this.log(`Failed to remove worker descriptor ${worker.descriptorPath}: ${String(error)}`);
 		}
@@ -3411,10 +3438,7 @@ export class DaemonSupervisor {
 			if (identity === "gone" || identity === "replaced") {
 				current.intentionalStop = true;
 				await this.recoverUncertainWorkerOperations(current);
-				this.invalidateWorkerSessionInputPauses(current, "Session worker stopped while input was paused");
-				this.workers.delete(current.descriptor.workerId);
-				this.flipWorkerRosterEntriesInactive(current);
-				this.deleteWorkerDescriptor(current);
+				this.retireDeadWorker(current);
 				this.log(`Reclaimed dead worker ${current.descriptor.workerId} during create for ${sessionPath}`);
 				return undefined;
 			}
@@ -3511,10 +3535,7 @@ export class DaemonSupervisor {
 			}
 			worker.intentionalStop = true;
 			await this.recoverUncertainWorkerOperations(worker);
-			this.invalidateWorkerSessionInputPauses(worker, "Session worker stopped while input was paused");
-			this.workers.delete(worker.descriptor.workerId);
-			this.flipWorkerRosterEntriesInactive(worker);
-			this.deleteWorkerDescriptor(worker);
+			this.retireDeadWorker(worker);
 			return true;
 		}
 		// Fail fast before waiting on anything: only a confirmed-dead process is
@@ -3960,11 +3981,18 @@ export class DaemonSupervisor {
 			return;
 		}
 		let observedProcessStartId: string | undefined;
+		let adoptionIdentity: "current" | "replaced" | "gone" | "unknown" | undefined;
 		try {
-			if (!isProcessAlive(worker.descriptor.pid)) {
+			adoptionIdentity = this.processIdentity(worker.descriptor.pid, worker.descriptor.processStartId);
+			if (adoptionIdentity === "gone") {
 				throw new Error("Session worker process is no longer running");
 			}
-			observedProcessStartId = getProcessStartId(worker.descriptor.pid);
+			if (adoptionIdentity === "replaced") {
+				throw new Error("Session worker process pid was replaced by another process");
+			}
+			if (worker.descriptor.processStartId === undefined) {
+				observedProcessStartId = getProcessStartId(worker.descriptor.pid);
+			}
 			await this.connectWorker(worker, WORKER_ADOPTION_PROBE_TIMEOUT_MS);
 			await this.subscribeWorker(worker, worker.descriptor.rootActiveSessionId);
 			await this.refreshWorkerSummaries(worker, true);
@@ -3994,7 +4022,10 @@ export class DaemonSupervisor {
 					this.log(`Could not restart pre-roster worker ${worker.descriptor.workerId}: ${String(restartError)}`);
 				}
 			}
-			const identityNow = this.processIdentity(worker.descriptor.pid, worker.descriptor.processStartId);
+			const identityNow =
+				adoptionIdentity === "gone" || adoptionIdentity === "replaced"
+					? adoptionIdentity
+					: this.processIdentity(worker.descriptor.pid, worker.descriptor.processStartId);
 			if (isDaemonWorkerProbeTimeout(error) && (identityNow === "current" || identityNow === "unknown")) {
 				worker.descriptor.lifecycle = "recovering";
 				worker.descriptor.lastError = error instanceof Error ? error.message : String(error);
@@ -4004,7 +4035,11 @@ export class DaemonSupervisor {
 				);
 				return;
 			}
-			await this.recoverWorker(worker);
+			if (identityNow === "gone" || identityNow === "replaced") {
+				await this.recoverWorker(worker, { immediate: true });
+			} else {
+				await this.recoverWorker(worker);
+			}
 		}
 	}
 
@@ -4429,23 +4464,54 @@ export class DaemonSupervisor {
 		}
 	}
 
-	private async recoverWorker(worker: ResidentWorker): Promise<void> {
+	private hasRetainedOrphanProcessJournal(worker: ResidentWorker): boolean {
+		const orphanPath = worker.descriptor.orphanProcessJournalPath;
+		if (!orphanPath || !existsSync(orphanPath)) {
+			return false;
+		}
+		try {
+			return readActiveOrphanProcesses(orphanPath, worker.descriptor.pid).some(
+				(orphan) => orphan.processStartId !== undefined,
+			);
+		} catch {
+			// Fail closed: keep descriptor and orphan journal if we cannot verify it is empty.
+			return true;
+		}
+	}
+
+	private retireDeadWorker(worker: ResidentWorker, options?: { notifyHeartbeats?: boolean }): void {
+		worker.intentionalStop = true;
+		this.invalidateWorkerSessionInputPauses?.(worker, "Session worker stopped while input was paused");
+		this.workers.delete(worker.descriptor.workerId);
+		this.flipWorkerRosterEntriesInactive(worker);
+		this.deleteWorkerDescriptor(worker);
+		if (options?.notifyHeartbeats) {
+			this.broadcastHeartbeatsChanged?.();
+		}
+	}
+
+	private async recoverWorker(worker: ResidentWorker, options?: { immediate?: boolean }): Promise<void> {
 		if (this.isWorkerRecoveryCancelled(worker)) {
 			return;
 		}
-		if (worker.descriptor.ownerClientId && !worker.launchEnv && !isProcessAlive(worker.descriptor.pid)) {
-			worker.descriptor.lifecycle = "failed";
-			worker.descriptor.lastError = "Waiting for the owning client to reconnect";
-			this.persistWorker(worker);
-			return;
+		if (worker.descriptor.ownerClientId && !worker.launchEnv) {
+			const ownerWorkerIdentity = this.processIdentity(worker.descriptor.pid, worker.descriptor.processStartId);
+			if (ownerWorkerIdentity === "gone" || ownerWorkerIdentity === "replaced") {
+				worker.descriptor.lifecycle = "failed";
+				worker.descriptor.lastError = "Waiting for the owning client to reconnect";
+				this.persistWorker(worker);
+				return;
+			}
 		}
 		if (worker.recovery) {
 			return worker.recovery;
 		}
 		worker.recovery = (async () => {
 			let keepProbingLiveWorker = false;
-			for (const retryDelay of WORKER_RETRY_DELAYS_MS) {
-				await delay(retryDelay);
+			for (let attempt = 0; attempt < WORKER_RETRY_DELAYS_MS.length; attempt += 1) {
+				if (!(attempt === 0 && options?.immediate === true)) {
+					await delay(WORKER_RETRY_DELAYS_MS[attempt]!);
+				}
 				keepProbingLiveWorker = false;
 				if (this.isWorkerRecoveryCancelled(worker)) {
 					return;
@@ -4499,14 +4565,27 @@ export class DaemonSupervisor {
 					const recoveryCommand = worker.descriptor.ownerClientId ? worker.transientCreateCommand : undefined;
 					if (!recoveryCommand || !worker.launchEnv) {
 						await this.recoverUncertainWorkerOperations(worker);
+						await this.assertRecoveryAllowed();
+						if (this.isWorkerRecoveryCancelled(worker)) {
+							return;
+						}
+						const hasLiveSummaries = (worker.summaries?.size ?? 0) > 0;
+						const canRetireDeadWorker =
+							(identityNow === "gone" || identityNow === "replaced") &&
+							worker.descriptor.ownerClientId === undefined &&
+							!hasLiveSummaries &&
+							!this.hasRetainedOrphanProcessJournal(worker);
+						if (canRetireDeadWorker) {
+							this.retireDeadWorker(worker, { notifyHeartbeats: this.startupComplete && !this.shuttingDown });
+							this.log(
+								`Cleaned up dead worker ${worker.descriptor.workerId} (pid ${worker.descriptor.pid}, identity=${identityNow})`,
+							);
+							return;
+						}
 						worker.descriptor.lifecycle = "failed";
 						worker.descriptor.lastError = "Waiting for a client with fresh runtime context";
 						this.persistWorker(worker);
-						if (worker.summaries.size === 0) {
-							// Persisted worker process was already dead when this supervisor started (e.g., clean
-							// shutdown, reboot, or app upgrade) and has no launchEnv to auto-relaunch. Passivate
-							// the temporary startup placeholder so dead workers do not linger as phantom active
-							// sessions; reopening the session via history/`create` reclaims the descriptor cleanly.
+						if (!hasLiveSummaries) {
 							this.flipWorkerRosterEntriesInactive(worker);
 						} else {
 							this.markWorkerRosterEntries(worker, "failed");
