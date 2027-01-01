@@ -3531,7 +3531,7 @@ fn should_apply_stats_gen(sid: &str, gen: Option<u64>) -> bool {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 fn reset_stats_generations_for_test() {
     STATS_REQ_GEN.with(|c| c.set(0));
     STATS_APPLIED_GEN.with(|m| m.borrow_mut().clear());
@@ -3599,10 +3599,7 @@ pub(crate) fn apply_session_stats_payload(
                 app.sessions[idx].status = AgentStatus::Idle;
             }
         }
-        let pending_guard = app
-            .model_change_pending_at
-            .map(|t| t.elapsed() < std::time::Duration::from_secs(12))
-            .unwrap_or(false);
+        let pending_guard = app.is_model_change_pending_for(Some(idx), Some(&effective_sid));
         if let Some(m) = crate::mock::extract_model_label(result.get("model")) {
             if !pending_guard {
                 app.sessions[idx].model = m.clone();
@@ -4382,8 +4379,13 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                         if ok {
                             request_sessions_refresh(app, true);
                             request_initial_state_refresh(app);
-                            let model_guard = app.model_change_pending_at.map(|t| t.elapsed() < std::time::Duration::from_secs(12)).unwrap_or(false);
-                            if let Some(m) = crate::mock::extract_model_label(result.get("model")) {
+                            let model_guard = app.is_model_change_pending_for(Some(app.focus_agent_idx), app.active_session_id.as_deref());
+                            let slash_model = crate::mock::extract_model_label(result.get("model")).or_else(|| {
+                                (cmd_method == "daemon.set_model")
+                                    .then(|| crate::mock::extract_model_label(Some(&result)))
+                                    .flatten()
+                            });
+                            if let Some(m) = slash_model {
                                 if !model_guard {
                                     app.model_name = m.clone();
                                     if let Some(s) = app.sessions.get_mut(app.focus_agent_idx) { s.model = m; }
@@ -4392,7 +4394,11 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                             let tl = crate::thinking_levels::parse_thinking_level_value(
                                 result.get("thinkingLevel").or_else(|| result.get("level")),
                             );
-                            let avail = crate::thinking_levels::extract_available_levels_from_payload(&result);
+                            let avail = crate::thinking_levels::extract_available_levels_from_payload(&result).or_else(|| {
+                                (cmd_method == "daemon.set_model")
+                                    .then(|| crate::thinking_levels::compute_supported_levels_from_model_json(&result))
+                                    .flatten()
+                            });
                             if tl.is_some() || avail.is_some() {
                                 app.apply_session_thinking_state(app.focus_agent_idx, tl, avail);
                             }
@@ -4950,17 +4956,50 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                                         }
                                     }
                                 }
+                                let replaced_state = data
+                                    .get("state")
+                                    .or_else(|| data.pointer("/snapshot/state"));
+                                let replaced_model = replaced_state
+                                    .and_then(|st| crate::mock::extract_model_label(st.get("model")))
+                                    .filter(|m| !m.is_empty());
+                                let replaced_tl = replaced_state.and_then(|st| {
+                                    crate::thinking_levels::parse_thinking_level_value(st.get("thinkingLevel"))
+                                });
+                                let replaced_avail = replaced_state
+                                    .and_then(crate::thinking_levels::extract_available_levels_from_payload);
+                                let slot_key = format!("slot:{}", si);
+                                app.clear_session_thinking_tracking(&[&rs, &canonical_rs, &slot_key]);
                                 if let Some(s) = app.sessions.get_mut(si) {
                                     s.blocks.clear();
                                     s.status = AgentStatus::Idle;
                                     s.ctx_percent = None;
                                     s.ctx_label = "--%".into();
                                     s.ctx_window = None;
+                                    s.thinking_level = None;
+                                    s.available_thinking_levels = None;
+                                    if let Some(ref m) = replaced_model {
+                                        s.model = m.clone();
+                                    }
+                                }
+                                if let Some(m) = replaced_model {
+                                    if si == app.focus_agent_idx {
+                                        app.model_name = m;
+                                    }
+                                }
+                                if replaced_tl.is_some() || replaced_avail.is_some() {
+                                    app.apply_session_thinking_state(si, replaced_tl, replaced_avail);
+                                } else if si == app.focus_agent_idx {
+                                    app.thinking_level = "--".into();
                                 }
                                 app.vars_by_session.remove(&rs);
                                 app.vars_by_session.remove(&canonical_rs);
                                 app.mark_vars_dirty(canonical_rs.clone());
+                            } else {
+                                let slot_key = format!("slot:{}", si);
+                                app.clear_session_thinking_tracking(&[&rs, &canonical_rs, &slot_key]);
                             }
+                        } else {
+                            app.clear_session_thinking_tracking(&[&rs, &canonical_rs]);
                         }
                         if is_replaced {
                             let mut inv: Vec<&str> = vec![rs.as_str(), canonical_rs.as_str()];
@@ -5234,13 +5273,13 @@ pub(crate) fn handle_model_or_thinking_rpc_response(
         let prev_thinking = prev_key
             .as_deref()
             .and_then(|k| app.model_switch_prev_thinking.remove(k));
+        let prev_model_and_avail = prev_key
+            .as_deref()
+            .and_then(|k| app.model_switch_prev_model_and_avail.remove(k));
         if ok {
             let confirmed_model = crate::mock::extract_model_label(result.get("model"));
+            let guard = app.is_model_change_pending_for(target_idx, resp_sid);
             if let Some(m) = confirmed_model.as_ref().filter(|m| !m.is_empty()) {
-                let guard = app
-                    .model_change_pending_at
-                    .map(|t| t.elapsed() < std::time::Duration::from_secs(12))
-                    .unwrap_or(false);
                 if guard {
                     if let Some(idx) = target_idx {
                         if let Some(s) = app.sessions.get_mut(idx) {
@@ -5254,7 +5293,7 @@ pub(crate) fn handle_model_or_thinking_rpc_response(
                     }
                 }
             }
-            app.model_change_pending_at = None;
+            app.clear_model_change_pending_for(prev_key.as_deref());
 
             let effective_tl = crate::thinking_levels::parse_thinking_level_value(result.get("thinkingLevel"));
             let avail = crate::thinking_levels::extract_available_levels_from_payload(result);
@@ -5270,9 +5309,16 @@ pub(crate) fn handle_model_or_thinking_rpc_response(
                 }
             }
         } else {
-            app.model_change_pending_at = None;
+            app.clear_model_change_pending_for(prev_key.as_deref());
             if let Some(idx) = target_idx {
-                if let Some(s) = app.sessions.get_mut(idx) {
+                if let Some((prev_model, prev_avail)) = prev_model_and_avail {
+                    if let Some(s) = app.sessions.get_mut(idx) {
+                        if !prev_model.is_empty() {
+                            s.model = prev_model;
+                        }
+                        s.available_thinking_levels = prev_avail;
+                    }
+                } else if let Some(s) = app.sessions.get_mut(idx) {
                     s.available_thinking_levels = None;
                 }
                 if let Some(prev) = prev_thinking {
@@ -5445,8 +5491,12 @@ pub(crate) fn apply_daemon_state_to_app(app: &mut PrimeAgentApp, state: &Value) 
             if let Ok(mut g) = ctrl.active_session_id.lock() { *g = Some(asid); }
         }
     }
+    let state_target_idx = state_sid
+        .as_deref()
+        .and_then(|sid| session_index_by_sid(app, sid))
+        .or_else(|| targets_focused.then_some(app.focus_agent_idx));
+    let model_pending_guard = app.is_model_change_pending_for(state_target_idx, state_sid.as_deref());
     if let Some(m) = crate::mock::extract_model_label(state.get("model")) {
-        let model_pending_guard = app.model_change_pending_at.map(|t| t.elapsed() < std::time::Duration::from_secs(12)).unwrap_or(false);
         if !model_pending_guard {
             if let Some(sid) = state_sid.as_deref().or(focused_sid.as_deref()) {
                 if let Some(idx) = session_index_by_sid(app, sid) {
@@ -5460,18 +5510,10 @@ pub(crate) fn apply_daemon_state_to_app(app: &mut PrimeAgentApp, state: &Value) 
             app.model_name = m;
         }
     }
-    let model_pending_guard = app
-        .model_change_pending_at
-        .map(|t| t.elapsed() < std::time::Duration::from_secs(12))
-        .unwrap_or(false);
     let tl = crate::thinking_levels::parse_thinking_level_value(state.get("thinkingLevel"));
     let avail = crate::thinking_levels::extract_available_levels_from_payload(state);
     if !model_pending_guard && (tl.is_some() || avail.is_some()) {
-        let target_idx = state_sid
-            .as_deref()
-            .and_then(|sid| session_index_by_sid(app, sid))
-            .or_else(|| targets_focused.then_some(app.focus_agent_idx));
-        if let Some(idx) = target_idx {
+        if let Some(idx) = state_target_idx {
             app.apply_session_thinking_state(idx, tl, avail);
         } else if targets_focused {
             if let Some(tl) = tl {
@@ -5606,6 +5648,7 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
                 }
             }
             app.vars_by_session.remove(sid);
+            app.clear_session_thinking_tracking(&[sid]);
             app.mark_vars_dirty(sid.clone());
         } else {
             let prev_opt = old_by_sid.get(sid).or_else(|| {
@@ -5631,7 +5674,7 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
                 }
                 // During model.set pending window, keep optimistic model/thinking state on this session if the
                 // list poll was already in flight before the switch and still returns old model.
-                if app.model_change_pending_at.map(|t| t.elapsed() < std::time::Duration::from_secs(12)).unwrap_or(false)
+                if app.is_model_change_pending_for(session_index_by_sid(app, sid), Some(sid))
                     && prev.model != s.model && prev.model != "..."
                 {
                     s.model = prev.model.clone();
@@ -5745,6 +5788,12 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
             if let Ok(mut cache) = ctrl.session_list_cache.lock() { cache.clear(); }
         }
         app.focus_agent_idx = 0;
+        app.thinking_level = "--".into();
+        app.thinking_level_prev_by_sid.clear();
+        app.model_switch_prev_thinking.clear();
+        app.model_switch_prev_model_and_avail.clear();
+        app.model_change_pending_by_sid.clear();
+        app.model_change_pending_at = None;
         app.context_window = None;
         app.context_card_data = Default::default();
         app.history_loaded_sids.clear();
@@ -5768,6 +5817,17 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
 
     // Track removed sids to drop stale vars, keep others.
     let valid_sids: std::collections::HashSet<String> = new_ids.values().cloned().collect();
+    let keep_tracking_key = |k: &String| {
+        valid_sids.contains(k)
+            || k.strip_prefix("slot:")
+                .and_then(|s| s.parse::<usize>().ok())
+                .map(|i| i < new_sessions.len())
+                .unwrap_or(false)
+    };
+    app.thinking_level_prev_by_sid.retain(|k, _| keep_tracking_key(k));
+    app.model_switch_prev_thinking.retain(|k, _| keep_tracking_key(k));
+    app.model_switch_prev_model_and_avail.retain(|k, _| keep_tracking_key(k));
+    app.model_change_pending_by_sid.retain(|k, _| keep_tracking_key(k));
     app.vars_by_session.retain(|sid, _| valid_sids.contains(sid));
     for (sid, vs) in new_vars_by_sid { app.vars_by_session.entry(sid).or_insert(vs); }
     for (&idx, sid) in &new_ids {
@@ -5834,7 +5894,8 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
     app.context_window = app.sessions.get(focus_idx).and_then(|s| s.ctx_window);
     app.context_card_data = crate::ui_orchestrator::build_context_card_data_for_app(app);
     app.record_focused_session_path_for_reconnect();
-    let model_pending_guard = app.model_change_pending_at.map(|t| t.elapsed() < std::time::Duration::from_secs(12)).unwrap_or(false);
+    let focused_sid = app.session_id_for_agent(focus_idx);
+    let model_pending_guard = app.is_model_change_pending_for(Some(focus_idx), focused_sid.as_deref());
     if !model_pending_guard {
         if let Some(s) = app.sessions.get(focus_idx) {
             if s.model != "..." && !s.model.is_empty() && app.model_name != s.model {

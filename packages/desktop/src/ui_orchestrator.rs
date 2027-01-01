@@ -690,7 +690,7 @@ pub(crate) fn sync_cached_context_usage_from_summary(sid: &str, item: &Value) {
     });
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 pub(crate) fn clear_context_stats_cache_for_test() {
     CONTEXT_STATS_CACHE.with(|c| c.borrow_mut().clear());
     CONTEXT_STATS_REQ_AT.with(|c| c.borrow_mut().clear());

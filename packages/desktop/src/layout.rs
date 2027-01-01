@@ -170,7 +170,17 @@ pub(crate) fn render_leaf(app: &PrimeAgentApp, id: &str, pane_type: &PaneType, d
         .capture_any_mouse_down(cx.listener(move |this, _ev: &gpui_kit::MouseDownEvent, _w, cx| {
             let mut changed = false;
             if focus_is_conv && focus_eff_idx < this.sessions.len() && this.focus_agent_idx != focus_eff_idx {
+                let prev_idx = this.focus_agent_idx;
                 this.focus_agent_idx = focus_eff_idx;
+                crate::state::MOUSE_COMPOSER_TARGET.with(|c| c.set(None));
+                this.composer_target_agent = None;
+                this.sync_focused_session_mirror_on_switch(prev_idx, focus_eff_idx);
+                if let Some(sid) = this.session_id_for_agent(focus_eff_idx) {
+                    this.active_session_id = Some(sid.clone());
+                    if this.sessions[focus_eff_idx].available_thinking_levels.is_none() && this.is_bridge_connected() {
+                        crate::bridge_state::request_state_refresh_for_sid(this, Some(&sid));
+                    }
+                }
                 changed = true;
             }
             if set_focused_leaf_state(&focus_leaf_id, this.focus_agent_idx) {

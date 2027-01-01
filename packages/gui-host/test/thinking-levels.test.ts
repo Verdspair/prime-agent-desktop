@@ -20,14 +20,61 @@ const MODEL_GEMINI25 = getModel("prime-inference", "google/gemini-2.5-pro");
 const MODEL_OPUS47 = getModel("prime-inference", "anthropic/claude-opus-4.7");
 const MODEL_GROK = getModel("prime-inference", "x-ai/grok-4.20-multi-agent");
 
-const ALL_MODELS: Model<Api>[] = [MODEL_GPT52, MODEL_FLASH, MODEL_GEMINI25, MODEL_OPUS47, MODEL_GROK];
+const MODEL_CUSTOM_REASONING: Model<Api> = {
+	...MODEL_FLASH,
+	provider: "custom-local",
+	id: "custom-reasoner",
+	name: "Custom Reasoner",
+	reasoning: true,
+	thinkingLevelMap: undefined,
+};
+const MODEL_CUSTOM_MAPPED: Model<Api> = {
+	...MODEL_FLASH,
+	provider: "custom-local",
+	id: "custom-mapped",
+	name: "Custom Mapped",
+	reasoning: true,
+	thinkingLevelMap: { off: null, minimal: null, low: "low", high: "high", max: "max" },
+};
+const MODEL_CUSTOM_NON_REASONING: Model<Api> = {
+	...MODEL_FLASH,
+	provider: "custom-local",
+	id: "custom-plain",
+	name: "Custom Plain",
+	reasoning: false,
+	thinkingLevelMap: undefined,
+};
+const MODEL_CUSTOM_ALL_NULL: Model<Api> = {
+	...MODEL_FLASH,
+	provider: "custom-local",
+	id: "custom-all-null",
+	name: "Custom All Null",
+	reasoning: true,
+	thinkingLevelMap: { off: null, minimal: null, low: null, medium: null, high: null, xhigh: null, max: null },
+};
+
+const ALL_MODELS: Model<Api>[] = [
+	MODEL_GPT52,
+	MODEL_FLASH,
+	MODEL_GEMINI25,
+	MODEL_OPUS47,
+	MODEL_GROK,
+	MODEL_CUSTOM_REASONING,
+	MODEL_CUSTOM_MAPPED,
+	MODEL_CUSTOM_NON_REASONING,
+	MODEL_CUSTOM_ALL_NULL,
+];
 
 function makeThinkingConn(
 	activeSessionId: string,
 	initialModel: Model<Api>,
 	initialThinking: ThinkingLevel,
+	options?: { deferEvents?: boolean; omitAvailableLevels?: boolean },
 ) {
 	const listeners = new Set<(ev: any) => void>();
+	const deferredEvents: any[] = [];
+	let deferring = options?.deferEvents ?? false;
+	let flushCount = 0;
 	let currentModel: Model<Api> = initialModel;
 	let currentThinking: ThinkingLevel = clampThinkingLevel(initialModel, initialThinking);
 	let disposed = false;
@@ -36,11 +83,21 @@ function makeThinkingConn(
 		get disposed() {
 			return disposed;
 		},
+		get flushCount() {
+			return flushCount;
+		},
 		get currentModel() {
 			return currentModel;
 		},
 		get currentThinking() {
 			return currentThinking;
+		},
+		emit(ev: any) {
+			if (deferring) {
+				deferredEvents.push(ev);
+				return;
+			}
+			for (const fn of listeners) fn(ev);
 		},
 		subscribe(fn: (ev: any) => void) {
 			listeners.add(fn);
@@ -55,7 +112,9 @@ function makeThinkingConn(
 				isCompacting: false,
 				model: currentModel,
 				thinkingLevel: currentThinking,
-				availableThinkingLevels: getSupportedThinkingLevels(currentModel),
+				...(options?.omitAvailableLevels
+					? {}
+					: { availableThinkingLevels: getSupportedThinkingLevels(currentModel) }),
 				steeringMode: "one-at-a-time",
 				followUpMode: "one-at-a-time",
 				autoCompactionEnabled: true,
@@ -64,7 +123,13 @@ function makeThinkingConn(
 		async getInitialSnapshot() {
 			return { state: await conn.getState(), messages: [] };
 		},
-		async flushBufferedSessionEvents() {},
+		async flushBufferedSessionEvents() {
+			flushCount += 1;
+			deferring = false;
+			for (const ev of deferredEvents.splice(0)) {
+				for (const fn of listeners) fn(ev);
+			}
+		},
 		async getModelCatalog() {
 			return { models: ALL_MODELS, configuredProviders: ["prime-inference", "google-vertex"] };
 		},
@@ -375,6 +440,105 @@ test("session.stats and settings.get propagate availableThinkingLevels", async (
 		const settings = (await fx.bridge.handleRequest("settings.get", {})) as any;
 		assert.equal(settings.daemon.thinkingLevel, "xhigh");
 		assert.deepEqual(settings.daemon.availableThinkingLevels, ["off", "low", "medium", "high", "xhigh"]);
+	} finally {
+		await fx.cleanup();
+	}
+});
+
+test("watched-only on-demand attach via thinking.set flushes deferred events and keeps streaming live", async () => {
+	const fx = await makeFixture();
+	try {
+		const deferredWatched = makeThinkingConn("act-watched", MODEL_OPUS47, "high", { deferEvents: true });
+		const b = fx.bridge as any;
+		const origAttach = b.deps.attach;
+		b.deps.attach = async (client: any, activeSessionId: string) => {
+			if (activeSessionId === "act-watched") return deferredWatched;
+			return origAttach(client, activeSessionId);
+		};
+
+		const pushed: Array<{ event: string; sessionId?: string; data: any }> = [];
+		const origPush = b.push.bind(b);
+		b.push = (event: string, data: any, sessionId?: string) => {
+			pushed.push({ event, sessionId, data });
+			return origPush(event, data, sessionId);
+		};
+
+		await fx.bridge.handleRequest("session.watch", { sessionId: "act-watched" });
+		const res = (await fx.bridge.handleRequest("thinking.set", {
+			sessionId: "act-watched",
+			level: "max",
+		})) as any;
+		assert.equal(res.thinkingLevel, "max");
+		assert.ok(
+			deferredWatched.flushCount >= 1,
+			"on-demand attach must flush deferred session events so replacing the watcher never deafens the pane",
+		);
+
+		deferredWatched.emit({
+			type: "session_event",
+			event: { type: "thinking_level_changed", level: "max" },
+		});
+		const delivered = pushed.filter(
+			(p) =>
+				p.event === "session.event" &&
+				p.sessionId === "act-watched" &&
+				p.data?.event?.type === "thinking_level_changed",
+		);
+		assert.equal(delivered.length, 1, "live events after watched-only attach must stream immediately");
+		assert.equal(b.primary.activeSessionId, "act-primary", "primary focus must not be disturbed");
+	} finally {
+		await fx.cleanup();
+	}
+});
+
+test("models.list and model.set compute supportedThinkingLevels for custom models.json models safely", async () => {
+	const fx = await makeFixture();
+	try {
+		const res = (await fx.bridge.handleRequest("models.list", {})) as {
+			models: Array<{ provider: string; id: string; supportedThinkingLevels?: string[] }>;
+		};
+		const byKey = new Map(res.models.map((m) => [`${m.provider}/${m.id}`, m]));
+
+		assert.deepEqual(byKey.get("custom-local/custom-reasoner")?.supportedThinkingLevels, [
+			"off",
+			"minimal",
+			"low",
+			"medium",
+			"high",
+		]);
+		assert.deepEqual(byKey.get("custom-local/custom-mapped")?.supportedThinkingLevels, [
+			"low",
+			"medium",
+			"high",
+			"max",
+		]);
+		assert.deepEqual(byKey.get("custom-local/custom-plain")?.supportedThinkingLevels, ["off"]);
+		assert.deepEqual(
+			byKey.get("custom-local/custom-all-null")?.supportedThinkingLevels,
+			["off"],
+			"pathological all-null custom thinkingLevelMap must fall back safely to ['off'] instead of []",
+		);
+
+		const switched = (await fx.bridge.handleRequest("model.set", {
+			model: "custom-local/custom-mapped",
+		})) as any;
+		assert.deepEqual(switched.model.supportedThinkingLevels, ["low", "medium", "high", "max"]);
+		assert.deepEqual(switched.availableThinkingLevels, ["low", "medium", "high", "max"]);
+	} finally {
+		await fx.cleanup();
+	}
+});
+
+test("session.stats derives availableThinkingLevels from state.model when older daemon omits the array", async () => {
+	const fx = await makeFixture();
+	try {
+		const legacyConn = makeThinkingConn("act-legacy", MODEL_GPT52, "medium", { omitAvailableLevels: true });
+		const b = fx.bridge as any;
+		b.registerSessionEntry(legacyConn, "act-legacy", b.client);
+
+		const stats = (await fx.bridge.handleRequest("session.stats", { sessionId: "act-legacy" })) as any;
+		assert.equal(stats.thinkingLevel, "medium");
+		assert.deepEqual(stats.availableThinkingLevels, ["off", "low", "medium", "high", "xhigh"]);
 	} finally {
 		await fx.cleanup();
 	}

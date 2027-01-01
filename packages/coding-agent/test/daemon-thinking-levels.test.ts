@@ -183,4 +183,39 @@ describe("daemon thinking-level capability propagation", () => {
 			changed: false,
 		});
 	});
+
+	it("handles custom models.json models (reasoning true/false and custom thinkingLevelMap)", () => {
+		const base = getModel("google-vertex", "gemini-1.5-flash");
+		const customReasoning: Model<Api> = {
+			...base,
+			provider: "custom-provider",
+			id: "custom-reasoner",
+			reasoning: true,
+			thinkingLevelMap: undefined,
+		};
+		const customNonReasoning: Model<Api> = {
+			...base,
+			provider: "custom-provider",
+			id: "custom-plain",
+			reasoning: false,
+			thinkingLevelMap: undefined,
+		};
+		const customMapped: Model<Api> = {
+			...base,
+			provider: "custom-provider",
+			id: "custom-mapped",
+			reasoning: true,
+			thinkingLevelMap: { off: null, minimal: null, xhigh: "xhigh" },
+		};
+
+		const s1 = summaryForActiveSession(makeThinkingState({ activeSessionId: "act-c1", model: customReasoning }));
+		expect(s1.availableThinkingLevels).toEqual(["off", "minimal", "low", "medium", "high"]);
+
+		const s2 = summaryForActiveSession(makeThinkingState({ activeSessionId: "act-c2", model: customNonReasoning }));
+		expect(s2.availableThinkingLevels).toEqual(["off"]);
+		expect(s2.thinkingLevel).toBe("off");
+
+		const s3 = summaryForActiveSession(makeThinkingState({ activeSessionId: "act-c3", model: customMapped }));
+		expect(s3.availableThinkingLevels).toEqual(["low", "medium", "high", "xhigh"]);
+	});
 });

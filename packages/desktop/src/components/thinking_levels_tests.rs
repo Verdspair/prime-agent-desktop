@@ -7,8 +7,8 @@ use gpui_kit::{px, size, App, Entity, Modifiers, TestAppContext, VisualTestConte
 use serde_json::{json, Value};
 
 use crate::bridge_state::{
-    apply_daemon_state_to_app, apply_sessions_list_result, handle_model_or_thinking_rpc_response,
-    pump_bridge_events, BridgeConnectionState, BridgeController,
+    apply_daemon_state_to_app, apply_session_stats_payload, apply_sessions_list_result,
+    handle_model_or_thinking_rpc_response, pump_bridge_events, BridgeConnectionState, BridgeController,
 };
 use crate::components::{composer, model_selector, settings_real};
 use crate::state::{PaneType, PrimeAgentApp, TileNode};
@@ -786,4 +786,206 @@ fn thinking_levels_legacy_daemon_fallback_and_slash_effort(cx: &mut TestAppConte
     let sent = daemon.wait_for_method("thinking.set", 1);
     assert_eq!(sent.len(), 1, "/effort medium routes through thinking.set");
     assert_eq!(sent[0]["params"]["level"], "medium");
+}
+
+#[gpui_kit::test]
+fn thinking_levels_session_replaced_multipane_isolation_and_model_rollback(cx: &mut TestAppContext) {
+    setup(cx);
+    seed_official_models_catalog();
+    let daemon = MiniIpcDaemon::start("tl-review-fixes");
+    let (app_ent, wcx) = mount_app(cx);
+
+    // Seed Pane A (opus-4.7 at max) and Pane B (unknown thinking_level: None, model "...").
+    app_ent.update(wcx, |app, cx| {
+        daemon.attach(app);
+        apply_sessions_list_result(
+            app,
+            &json!({
+                "activeSessionId": "act-a",
+                "sessions": [
+                    {
+                        "activeSessionId": "act-a",
+                        "sessionId": "ps-a",
+                        "sessionName": "Pane A",
+                        "cwd": "/tmp/a",
+                        "model": {
+                            "provider": "prime-inference",
+                            "id": "anthropic/claude-opus-4.7",
+                            "reasoning": true,
+                            "thinkingLevelMap": { "off": "off", "minimal": null, "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max" }
+                        },
+                        "thinkingLevel": "max",
+                        "availableThinkingLevels": ["off", "low", "medium", "high", "xhigh", "max"],
+                        "isStreaming": false
+                    },
+                    {
+                        "activeSessionId": "act-b",
+                        "sessionId": "ps-b",
+                        "sessionName": "Pane B",
+                        "cwd": "/tmp/b",
+                        "isStreaming": false
+                    }
+                ]
+            }),
+            cx,
+        );
+        app.preset_idx = 0;
+        app.bundle.trees[0] = TileNode::Split {
+            horizontal: true,
+            ratio: 0.5,
+            first: Box::new(TileNode::Leaf {
+                id: "pane-a".into(),
+                pane_type: PaneType::Conversation,
+                agent_idx: 0,
+            }),
+            second: Box::new(TileNode::Leaf {
+                id: "pane-b".into(),
+                pane_type: PaneType::Conversation,
+                agent_idx: 1,
+            }),
+        };
+        app.bindings.insert("pane-a".into(), 0);
+        app.bindings.insert("pane-b".into(), 1);
+        app.focus_agent_idx = 0;
+        crate::state::MOUSE_COMPOSER_TARGET.with(|c| c.set(Some(0)));
+        app.composer_target_agent = Some(0);
+        cx.notify();
+    });
+    redraw(wcx);
+
+    // 1) Unfocused Pane B (thinking_level: None, model "...") must NOT inherit Pane A's "max" or opus-4.7 catalog!
+    app_ent.read_with(wcx, |a, _| {
+        assert_eq!(a.thinking_level, "max");
+        assert_eq!(
+            a.resolved_thinking_level_for_agent(1),
+            "--",
+            "unfocused pane with unknown thinking_level must not inherit focused pane's level"
+        );
+        let (_, auth_b) = a.resolved_thinking_capabilities_for_agent(1);
+        assert!(!auth_b, "unfocused pane with unknown model must not inherit focused pane's model catalog");
+    });
+
+    // 2) Clicking Pane B's pane surface switches focus, clears stale MOUSE_COMPOSER_TARGET, and clears leaked thinking_level.
+    assert!(click_dbg(wcx, "pane-b"), "click Pane B conversation pane");
+    app_ent.read_with(wcx, |a, _| {
+        assert_eq!(a.focus_agent_idx, 1, "clicking pane-b focuses slot 1");
+        assert_eq!(a.active_target_agent_idx(), 1, "stale MOUSE_COMPOSER_TARGET cleared on pane click");
+        assert_eq!(a.thinking_level, "--", "switching to pane with unknown thinking_level must not leak Pane A's max");
+    });
+
+    // 3) Provider-qualified slash model switch on Pane A sends "prime-inference/openai/gpt-5.2",
+    //    keeps Pane B unblocked for concurrent session.stats, and rolls back model + thinking + capabilities on failure!
+    app_ent.update(wcx, |app, cx| {
+        app.focus_agent(0, cx);
+        app.select_model_with_provider("openai/gpt-5.2".into(), Some("prime-inference".into()), cx);
+        assert_eq!(app.sessions[0].model, "openai/gpt-5.2");
+        assert_eq!(app.sessions[0].thinking_level.as_deref(), Some("xhigh"));
+    });
+    let model_rpcs = daemon.wait_for_method("model.set", 1);
+    assert_eq!(
+        model_rpcs[0]["params"]["model"],
+        "prime-inference/openai/gpt-5.2",
+        "model.set RPC must carry explicit provider prefix for slash-containing model ids"
+    );
+
+    // While Pane A's model.set is still pending, session.stats for Pane B MUST still apply to Pane B!
+    app_ent.update(wcx, |app, cx| {
+        apply_session_stats_payload(
+            app,
+            "act-b",
+            &json!({
+                "model": { "provider": "prime-inference", "id": "google/gemini-2.5-pro", "reasoning": true },
+                "thinkingLevel": "high",
+                "availableThinkingLevels": ["high"]
+            }),
+            None,
+        );
+        cx.notify();
+    });
+    app_ent.read_with(wcx, |a, _| {
+        assert_eq!(a.sessions[1].model, "google/gemini-2.5-pro", "Pane B stats must not be blocked by Pane A model.set");
+        assert_eq!(a.sessions[1].thinking_level.as_deref(), Some("high"));
+        assert_eq!(a.sessions[1].available_thinking_levels.as_deref(), Some(&["high".to_string()][..]));
+    });
+
+    // Now fail Pane A's model.set -> must roll back model, thinking_level, AND available_thinking_levels to opus-4.7!
+    app_ent.update(wcx, |app, cx| {
+        handle_model_or_thinking_rpc_response(
+            app,
+            "model.set:act-a|prime-inference/openai/gpt-5.2",
+            false,
+            &json!({}),
+            Some("provider auth failed"),
+        );
+        cx.notify();
+    });
+    app_ent.read_with(wcx, |a, _| {
+        assert_eq!(a.sessions[0].model, "anthropic/claude-opus-4.7", "model rolled back on failure");
+        assert_eq!(a.model_name, "anthropic/claude-opus-4.7", "focused model_name rolled back on failure");
+        assert_eq!(a.sessions[0].thinking_level.as_deref(), Some("max"), "thinking_level rolled back on failure");
+        assert_eq!(
+            a.sessions[0].available_thinking_levels.as_deref(),
+            Some(&["off".to_string(), "low".into(), "medium".into(), "high".into(), "xhigh".into(), "max".into()][..]),
+            "available_thinking_levels rolled back on failure"
+        );
+    });
+
+    // 4) In-place session.replaced with new state immediately replaces model/thinking/capabilities (hiding composer pill for non-reasoning).
+    daemon.push_event(json!({
+        "event": "session.replaced",
+        "sessionId": "act-a",
+        "data": {
+            "activeSessionId": "act-a",
+            "state": {
+                "activeSessionId": "act-a",
+                "sessionId": "ps-a-v2",
+                "model": { "provider": "google-vertex", "id": "gemini-1.5-flash", "reasoning": false },
+                "thinkingLevel": "off",
+                "availableThinkingLevels": ["off"]
+            }
+        }
+    }));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        app_ent.update(wcx, |app, cx| {
+            pump_bridge_events(app, cx);
+        });
+        redraw(wcx);
+        if app_ent.read_with(wcx, |a, _| a.sessions[0].model == "google-vertex/gemini-1.5-flash") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for session.replaced state update");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    app_ent.read_with(wcx, |a, _| {
+        assert_eq!(a.sessions[0].thinking_level.as_deref(), Some("off"));
+        assert_eq!(a.sessions[0].available_thinking_levels.as_deref(), Some(&["off".to_string()][..]));
+        assert_eq!(a.thinking_level, "off");
+        assert_eq!(a.model_name, "google-vertex/gemini-1.5-flash");
+    });
+    assert!(wcx.debug_bounds("thinking-pane-a-max").is_none(), "old opus max button hidden after session.replaced");
+    assert!(wcx.debug_bounds("thinking-pane-a-off").is_none(), "non-reasoning pill hidden after session.replaced");
+
+    // 5) In-place session.replaced WITHOUT state clears stale capabilities instead of leaking previous session.
+    daemon.push_event(json!({
+        "event": "session.replaced",
+        "sessionId": "act-a",
+        "data": { "activeSessionId": "act-a" }
+    }));
+    let deadline2 = Instant::now() + Duration::from_secs(2);
+    loop {
+        app_ent.update(wcx, |app, cx| {
+            pump_bridge_events(app, cx);
+        });
+        if app_ent.read_with(wcx, |a, _| a.sessions[0].available_thinking_levels.is_none()) {
+            break;
+        }
+        assert!(Instant::now() < deadline2, "timed out waiting for stateless session.replaced reset");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    app_ent.read_with(wcx, |a, _| {
+        assert_eq!(a.sessions[0].thinking_level, None, "stateless session.replaced clears stale thinking_level");
+        assert_eq!(a.sessions[0].available_thinking_levels, None, "stateless session.replaced clears stale available_thinking_levels");
+        assert_eq!(a.thinking_level, "--", "stateless session.replaced resets focused thinking mirror");
+    });
 }

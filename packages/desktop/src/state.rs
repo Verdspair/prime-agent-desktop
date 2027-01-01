@@ -120,6 +120,8 @@ pub struct PrimeAgentApp {
     pub thinking_level: String,
     pub thinking_level_prev_by_sid: HashMap<String, String>,
     pub model_switch_prev_thinking: HashMap<String, String>,
+    pub model_switch_prev_model_and_avail: HashMap<String, (String, Option<Vec<String>>)>,
+    pub model_change_pending_by_sid: HashMap<String, std::time::Instant>,
     pub py_mode: bool,
     pub settings_open: bool,
     pub open_dropdown: Option<String>,
@@ -351,6 +353,8 @@ impl PrimeAgentApp {
             thinking_level: "--".into(),
             thinking_level_prev_by_sid: HashMap::new(),
             model_switch_prev_thinking: HashMap::new(),
+            model_switch_prev_model_and_avail: HashMap::new(),
+            model_change_pending_by_sid: HashMap::new(),
             py_mode: false,
             settings_open: std::env::var("PA_OPEN_SETTINGS").ok().as_deref() == Some("1"),
             open_dropdown: None,
@@ -618,14 +622,11 @@ impl PrimeAgentApp {
 
     pub fn focus_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         if idx >= self.sessions.len() { return; }
+        let prev_idx = self.focus_agent_idx;
         self.focus_agent_idx = idx;
         MOUSE_COMPOSER_TARGET.with(|c| c.set(None));
         self.composer_target_agent = None;
-        let s_model = self.sessions[idx].model.clone();
-        if s_model != "..." && !s_model.is_empty() {
-            self.model_name = s_model;
-        }
-        self.sync_focused_thinking_level();
+        self.sync_focused_session_mirror_on_switch(prev_idx, idx);
         // Ensure main conversation leaf binding follows focused session for pane header alignment.
         let main_leaf = first_conversation_leaf(&self.bundle.trees[self.preset_idx]);
         if let Some(leaf) = main_leaf {
@@ -821,14 +822,14 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         MOUSE_COMPOSER_TARGET.with(|c| c.set(Some(idx)));
         self.composer_target_agent = Some(idx);
         if idx < self.sessions.len() && self.focus_agent_idx != idx {
+            let prev_idx = self.focus_agent_idx;
             self.focus_agent_idx = idx;
-            let s_model = self.sessions[idx].model.clone();
-            if s_model != "..." && !s_model.is_empty() {
-                self.model_name = s_model;
-            }
-            self.sync_focused_thinking_level();
+            self.sync_focused_session_mirror_on_switch(prev_idx, idx);
             if let Some(sid) = self.session_id_for_agent(idx) {
-                self.active_session_id = Some(sid);
+                self.active_session_id = Some(sid.clone());
+                if self.sessions[idx].available_thinking_levels.is_none() && self.is_bridge_connected() {
+                    crate::bridge_state::request_state_refresh_for_sid(self, Some(&sid));
+                }
             }
             self.sync_focused_context_state(true);
         }
@@ -1457,6 +1458,26 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         }
     }
 
+    /// Sync `app.model_name` and `app.thinking_level` mirrors when focus moves from `prev_idx` to `new_idx`.
+    /// When switching to a different session whose `thinking_level` is not yet known (`None`), clears
+    /// `self.thinking_level` to `"--"` so the previous pane's level never leaks into the newly focused pane.
+    pub fn sync_focused_session_mirror_on_switch(&mut self, prev_idx: usize, new_idx: usize) {
+        if let Some(s) = self.sessions.get(new_idx) {
+            if s.model != "..." && !s.model.is_empty() {
+                self.model_name = s.model.clone();
+            }
+            if let Some(tl) = s
+                .thinking_level
+                .as_deref()
+                .and_then(crate::thinking_levels::normalize_thinking_level_str)
+            {
+                self.thinking_level = tl;
+            } else if prev_idx != new_idx {
+                self.thinking_level = "--".into();
+            }
+        }
+    }
+
     /// Centralized mutator for a session's thinking level and/or supported level list.
     /// Automatically mirrors into `self.thinking_level` whenever `idx` is the focused session.
     pub fn apply_session_thinking_state(
@@ -1481,13 +1502,23 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         }
     }
 
-    /// Resolved thinking level for a specific session slot (falling back to global `app.thinking_level`).
+    /// Resolved thinking level for a specific session slot.
+    /// Only falls back to global `app.thinking_level` for the focused slot (or when `sessions` is empty);
+    /// unfocused panes with unknown `thinking_level: None` return `"--"` so they never inherit another pane's level.
     pub fn resolved_thinking_level_for_agent(&self, idx: usize) -> String {
-        self.sessions
+        if let Some(tl) = self
+            .sessions
             .get(idx)
             .and_then(|s| s.thinking_level.as_deref())
             .and_then(crate::thinking_levels::normalize_thinking_level_str)
-            .unwrap_or_else(|| self.thinking_level.clone())
+        {
+            return tl;
+        }
+        if self.sessions.is_empty() || idx == self.focus_agent_idx {
+            self.thinking_level.clone()
+        } else {
+            "--".to_string()
+        }
     }
 
     /// Resolve supported thinking levels for `idx` via the priority chain; returns `(levels, is_authoritative)`.
@@ -1498,7 +1529,7 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
             let model_ref = session
                 .map(|s| s.model.as_str())
                 .filter(|m| !m.is_empty() && *m != "...")
-                .unwrap_or(self.model_name.as_str());
+                .or_else(|| (self.sessions.is_empty() || idx == self.focus_agent_idx).then_some(self.model_name.as_str()))?;
             crate::components::model_selector::supported_thinking_levels_for_model(model_ref)
         }).flatten();
         let current = self.resolved_thinking_level_for_agent(idx);
@@ -1516,29 +1547,103 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
             .unwrap_or_else(|| format!("slot:{}", idx))
     }
 
+    pub(crate) fn is_model_change_pending_for(&self, idx: Option<usize>, sid: Option<&str>) -> bool {
+        let window = std::time::Duration::from_secs(12);
+        if !self.model_change_pending_by_sid.is_empty() {
+            if let Some(s) = sid.filter(|s| !s.is_empty()) {
+                if self.model_change_pending_by_sid.get(s).map(|t| t.elapsed() < window).unwrap_or(false) {
+                    return true;
+                }
+            }
+            if let Some(i) = idx {
+                if let Some(s) = self.session_id_for_agent(i) {
+                    if self.model_change_pending_by_sid.get(&s).map(|t| t.elapsed() < window).unwrap_or(false) {
+                        return true;
+                    }
+                }
+                let slot_key = format!("slot:{}", i);
+                if self.model_change_pending_by_sid.get(&slot_key).map(|t| t.elapsed() < window).unwrap_or(false) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        self.model_change_pending_at
+            .map(|t| t.elapsed() < window)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn mark_model_change_pending(&mut self, key: String) {
+        let now = std::time::Instant::now();
+        self.model_change_pending_by_sid.insert(key, now);
+        self.model_change_pending_at = Some(now);
+    }
+
+    pub(crate) fn clear_model_change_pending_for(&mut self, key: Option<&str>) {
+        let window = std::time::Duration::from_secs(12);
+        if let Some(k) = key.filter(|s| !s.is_empty()) {
+            self.model_change_pending_by_sid.remove(k);
+        }
+        self.model_change_pending_by_sid.retain(|_, t| t.elapsed() < window);
+        self.model_change_pending_at = self.model_change_pending_by_sid.values().copied().max();
+    }
+
+    pub(crate) fn clear_session_thinking_tracking(&mut self, keys: &[&str]) {
+        for &k in keys {
+            if k.is_empty() {
+                continue;
+            }
+            self.thinking_level_prev_by_sid.remove(k);
+            self.model_switch_prev_thinking.remove(k);
+            self.model_switch_prev_model_and_avail.remove(k);
+            self.model_change_pending_by_sid.remove(k);
+        }
+        let window = std::time::Duration::from_secs(12);
+        self.model_change_pending_by_sid.retain(|_, t| t.elapsed() < window);
+        if self.model_change_pending_by_sid.is_empty() {
+            if self.model_change_pending_at.map(|t| t.elapsed() >= window).unwrap_or(false) {
+                self.model_change_pending_at = None;
+            }
+        } else {
+            self.model_change_pending_at = self.model_change_pending_by_sid.values().copied().max();
+        }
+    }
+
     pub fn select_model_with_provider(&mut self, model: String, provider: Option<String>, cx: &mut gpui_kit::Context<Self>) {
         let model = model.trim().to_string();
         if model.is_empty() { return; }
-        let Some(b) = self.bridge.as_ref().filter(|b| b.current_state().is_connected()) else { return; };
+        let Some(b) = self.bridge.clone().filter(|b| b.current_state().is_connected()) else { return; };
         let canonical = match provider.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
             Some(p) if !model.contains('/') => format!("{}/{}", p, model),
             _ => model.clone(),
         };
+        let full_lookup = provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && !canonical.starts_with(&format!("{}/", p)))
+            .map(|p| format!("{}/{}", p, canonical));
+        let rpc_model = full_lookup.as_deref().unwrap_or(&canonical);
+
         let at_idx = self.active_target_agent_idx();
         let target_sid = self.session_id_for_agent(at_idx);
+        let prev_key = self.thinking_tracking_key(at_idx, target_sid.as_deref());
         let prev_thinking = self.resolved_thinking_level_for_agent(at_idx);
         if let Some(prev) = crate::thinking_levels::normalize_thinking_level_str(&prev_thinking) {
-            let prev_key = self.thinking_tracking_key(at_idx, target_sid.as_deref());
-            self.model_switch_prev_thinking.insert(prev_key, prev);
+            self.model_switch_prev_thinking.entry(prev_key.clone()).or_insert(prev);
+        }
+        if let Some(s) = self.sessions.get(at_idx) {
+            self.model_switch_prev_model_and_avail
+                .entry(prev_key.clone())
+                .or_insert_with(|| (s.model.clone(), s.available_thinking_levels.clone()));
         }
 
-        self.model_change_pending_at = Some(std::time::Instant::now());
+        self.mark_model_change_pending(prev_key);
         if let Some(sid) = target_sid.as_ref().filter(|_| at_idx == self.focus_agent_idx) {
             self.active_session_id = Some(sid.clone());
         }
-        let mut params = serde_json::json!({ "model": canonical });
+        let mut params = serde_json::json!({ "model": rpc_model });
         if let Some(sid) = target_sid.as_ref() { params["sessionId"] = serde_json::json!(sid); }
-        let tag = crate::thinking_levels::format_scoped_rpc_tag("model.set:", target_sid.as_deref(), &canonical);
+        let tag = crate::thinking_levels::format_scoped_rpc_tag("model.set:", target_sid.as_deref(), rpc_model);
         b.send_rpc_tracked("model.set", params, Some(tag));
 
         if at_idx == self.focus_agent_idx || self.sessions.is_empty() {
@@ -1546,11 +1651,6 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         }
         if let Some(s) = self.sessions.get_mut(at_idx) { s.model = canonical.clone(); }
 
-        let full_lookup = provider
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty() && !canonical.starts_with(&format!("{}/", p)))
-            .map(|p| format!("{}/{}", p, canonical));
         let supported = full_lookup
             .as_deref()
             .and_then(crate::components::model_selector::supported_thinking_levels_for_model)
@@ -1609,8 +1709,17 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         }
     }
 
-    fn handle_effort_slash_command(&mut self, raw_arg: &str, invalid_syntax: bool, cx: &mut gpui_kit::Context<Self>) {
-        let target_idx = self.active_target_agent_idx();
+    fn handle_effort_slash_command(
+        &mut self,
+        raw_arg: &str,
+        invalid_syntax: bool,
+        origin_leaf: Option<&str>,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        let target_idx = origin_leaf
+            .and_then(|lid| self.bindings.get(lid).copied())
+            .filter(|&i| i < self.sessions.len())
+            .unwrap_or_else(|| self.active_target_agent_idx());
         let (available, authoritative) = self.resolved_thinking_capabilities_for_agent(target_idx);
         let current = self.resolved_thinking_level_for_agent(target_idx);
         match crate::thinking_levels::evaluate_effort_slash(raw_arg, invalid_syntax, &current, &available, authoritative) {
@@ -1699,13 +1808,12 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
 
     pub fn bind_leaf_agent(&mut self, leaf_id: &str, target_idx: usize, cx: &mut gpui_kit::Context<Self>) {
         if target_idx >= self.sessions.len() { return; }
+        let prev_idx = self.focus_agent_idx;
         self.bindings.insert(leaf_id.to_string(), target_idx);
         self.focus_agent_idx = target_idx;
         MOUSE_COMPOSER_TARGET.with(|c| c.set(None));
         self.composer_target_agent = None;
-        let m = self.sessions[target_idx].model.clone();
-        if m != "..." && !m.is_empty() { self.model_name = m; }
-        self.sync_focused_thinking_level();
+        self.sync_focused_session_mirror_on_switch(prev_idx, target_idx);
         if self.open_dropdown.as_deref() == Some("composer-model")
             || crate::components::model_selector::is_model_selector_open()
         {
@@ -2140,14 +2248,12 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
                     let target_agent = self
                         .bound_agent(&leaf_id, def_idx)
                         .min(self.sessions.len() - 1);
+                    let prev_idx = self.focus_agent_idx;
                     self.bindings.insert(leaf_id.clone(), target_agent);
                     self.focus_agent_idx = target_agent;
                     MOUSE_COMPOSER_TARGET.with(|c| c.set(Some(target_agent)));
                     self.composer_target_agent = Some(target_agent);
-                    let m = self.sessions[target_agent].model.clone();
-                    if m != "..." && !m.is_empty() {
-                        self.model_name = m;
-                    }
+                    self.sync_focused_session_mirror_on_switch(prev_idx, target_agent);
                     if let Some(sid) = self.session_id_for_agent(target_agent) {
                         self.active_session_id = Some(sid);
                     }
@@ -2234,14 +2340,11 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
                 let target = self.sessions.iter().position(|s| s.name.eq_ignore_ascii_case(args))
                     .or_else(|| args.parse::<usize>().ok().filter(|i| *i < self.sessions.len()));
                 if let Some(t) = target {
+                    let prev_idx = self.focus_agent_idx;
                     self.focus_agent_idx = t;
                     MOUSE_COMPOSER_TARGET.with(|c| c.set(None));
                     self.composer_target_agent = None;
-                    let s_model = self.sessions[t].model.clone();
-                    if s_model != "..." && !s_model.is_empty() {
-                        self.model_name = s_model;
-                    }
-                    self.sync_focused_thinking_level();
+                    self.sync_focused_session_mirror_on_switch(prev_idx, t);
                     self.active_session_id = self.session_id_for_agent(t).or_else(|| self.active_session_id.clone());
                     cx.notify();
                 } else {
@@ -2302,7 +2405,7 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
                         .get("level")
                         .and_then(|v| v.as_str())
                         .unwrap_or(args);
-                    self.handle_effort_slash_command(level_arg, false, cx);
+                    self.handle_effort_slash_command(level_arg, false, origin_leaf, cx);
                     return;
                 }
                 if let Some(rest) = method.strip_prefix("daemon.") {
@@ -2345,7 +2448,7 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
                         }
                         "effort" | "thinking" => {
                             let action_kind = params.get("action").and_then(|v| v.as_str()).unwrap_or("");
-                            self.handle_effort_slash_command(&gui_args, action_kind == "invalid_level", cx);
+                            self.handle_effort_slash_command(&gui_args, action_kind == "invalid_level", origin_leaf, cx);
                         }
                         "tree" => {
                             self.apply_preset(1, cx);

@@ -669,7 +669,7 @@ fn slash_catalog_items() -> Vec<SlashCommandItem> {
         ("compact", "Compact conversation context", ""),
         ("fork", "Branch the current session", ""),
         ("model", "Select model", "[search]"),
-        ("effort", "Select reasoning/thinking level", "[low|high|max]"),
+        ("effort", "Select reasoning/thinking level", "[level]"),
         ("thinking", "Select thinking level", "[level]"),
         ("goal", "Set or inspect thread goal", "[objective]"),
         ("refine", "Refine skills, memory, or harness", "[target]"),
@@ -940,14 +940,11 @@ pub fn render_composer(
             if !was_open_here {
                 if btn_agent_idx < this.sessions.len() {
                     this.bindings.insert(btn_leaf_id.clone(), btn_agent_idx);
+                    let prev_idx = this.focus_agent_idx;
                     this.focus_agent_idx = btn_agent_idx;
                     crate::state::MOUSE_COMPOSER_TARGET.with(|c| c.set(Some(btn_agent_idx)));
                     this.composer_target_agent = Some(btn_agent_idx);
-                    let m = this.sessions[btn_agent_idx].model.clone();
-                    if m != "..." && !m.is_empty() {
-                        this.model_name = m;
-                    }
-                    this.sync_focused_thinking_level();
+                    this.sync_focused_session_mirror_on_switch(prev_idx, btn_agent_idx);
                     if let Some(sid) = this.session_id_for_agent(btn_agent_idx) {
                         this.active_session_id = Some(sid);
                     }
@@ -1093,8 +1090,11 @@ pub fn render_composer(
                     .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        focus_composer_session_for_leaf(&think_leaf_id, think_agent_idx, this, cx);
-                        this.set_thinking_level_for_agent(think_agent_idx, level_str.clone(), cx);
+                        let target_agent = this
+                            .bound_agent(&think_leaf_id, think_agent_idx)
+                            .min(this.sessions.len().saturating_sub(1));
+                        focus_composer_session_for_leaf(&think_leaf_id, target_agent, this, cx);
+                        this.set_thinking_level_for_agent(target_agent, level_str.clone(), cx);
                     }))
                     .child(label);
                 pill = pill.child(btn);
