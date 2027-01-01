@@ -111,6 +111,7 @@ export interface RefineOptions {
 	rollbackId?: string;
 	global?: boolean;
 	retry?: ProviderRetryPolicy;
+	completeSimple?: typeof completeSimple;
 }
 
 export type AutoRefineReason = "turn_interval" | "compact";
@@ -1281,9 +1282,10 @@ export async function planRefinement(
 	const maxTokens =
 		reasoning === "off" ? Math.min(requestModel.maxTokens, REFINEMENT_MAX_OUTPUT_TOKENS) : requestModel.maxTokens;
 
+	const completeFn = options.completeSimple ?? completeSimple;
 	const response = await completeWithProviderRetry(
 		() =>
-			completeSimple(
+			completeFn(
 				requestModel,
 				{
 					systemPrompt: REFINEMENT_SYSTEM_PROMPT,
@@ -1340,6 +1342,7 @@ export async function reviewAutoRefine(
 	thinkingLevel?: ThinkingLevel,
 	retry?: ProviderRetryPolicy,
 	sessionId?: string,
+	completeSimpleFn: typeof completeSimple = completeSimple,
 ): Promise<AutoRefineReview> {
 	const conversationText = serializeConversation(convertToLlm(messages)).slice(-40_000);
 	const buildPrompt = (conversation: string): string =>
@@ -1372,7 +1375,7 @@ ${conversation}
 			: requestModel.maxTokens;
 	const response = await completeWithProviderRetry(
 		() =>
-			completeSimple(
+			completeSimpleFn(
 				requestModel,
 				{
 					systemPrompt: AUTO_REFINE_REVIEW_SYSTEM_PROMPT,

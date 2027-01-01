@@ -538,6 +538,7 @@ export async function generateSummary(
 	retry?: ProviderRetryPolicy,
 	sessionId?: string,
 	recentStateAnchor?: string,
+	completeSimpleFn: typeof completeSimple = completeSimple,
 ): Promise<SummarySlice> {
 	const maxTokens = historySummaryCompletionBudget(reserveTokens);
 
@@ -565,7 +566,7 @@ export async function generateSummary(
 
 	const response = await completeWithProviderRetry(
 		() =>
-			completeSimple(
+			completeSimpleFn(
 				model,
 				{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: summarizationMessages },
 				completionOptions,
@@ -811,6 +812,7 @@ export async function compact(
 	summaryCall: SummaryCallRunner = (call) => call(headers),
 	retry?: ProviderRetryPolicy,
 	sessionId?: string,
+	completeSimpleFn: typeof completeSimple = completeSimple,
 ): Promise<CompactionResult> {
 	const {
 		firstKeptEntryId,
@@ -844,6 +846,7 @@ export async function compact(
 							retry,
 							sessionId,
 							recentStateAnchor,
+							completeSimpleFn,
 						),
 					)
 				: Promise.resolve<SummarySlice>({ summary: "No prior history." }),
@@ -858,6 +861,7 @@ export async function compact(
 					thinkingLevel,
 					retry,
 					sessionId,
+					completeSimpleFn,
 				),
 			),
 		]);
@@ -878,6 +882,7 @@ export async function compact(
 				retry,
 				sessionId,
 				recentStateAnchor,
+				completeSimpleFn,
 			),
 		);
 		slices.push(result);
@@ -918,6 +923,7 @@ async function generateTurnPrefixSummary(
 	thinkingLevel?: ThinkingLevel,
 	retry?: ProviderRetryPolicy,
 	sessionId?: string,
+	completeSimpleFn: typeof completeSimple = completeSimple,
 ): Promise<SummarySlice> {
 	const maxTokens = turnPrefixSummaryCompletionBudget(reserveTokens);
 	const llmMessages = convertToLlm(messages);
@@ -933,7 +939,7 @@ async function generateTurnPrefixSummary(
 
 	const response = await completeWithProviderRetry(
 		() =>
-			completeSimple(
+			completeSimpleFn(
 				model,
 				{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: summarizationMessages },
 				model.reasoning && thinkingLevel && thinkingLevel !== "off"

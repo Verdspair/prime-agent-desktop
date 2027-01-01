@@ -221,6 +221,8 @@ export async function createAgentSessionServices(
 	for (const { name, config, extensionPath } of extensionsResult.runtime.pendingProviderRegistrations) {
 		try {
 			modelRegistry.registerProvider(name, config);
+			extensionsResult.runtime.registeredProviderNames ??= new Set();
+			extensionsResult.runtime.registeredProviderNames.add(name);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
 			diagnostics.push({
