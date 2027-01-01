@@ -1023,6 +1023,52 @@ pub fn dismiss_all_soft_error_notices() {
 /// Uses a standalone helper process so it works even when the main GUI event loop is wedged.
 static FATAL_RELAUNCH_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Build the UTF-8-with-BOM PowerShell 5.1 recovery dialog script used on Windows.
+/// Prepending a UTF-8 BOM ensures Windows PowerShell 5.1 decodes non-ASCII breadcrumbs
+/// (e.g. Chinese prompts) as UTF-8 instead of the system ANSI/GBK code page.
+#[cfg(any(windows, test))]
+fn build_windows_error_dialog_ps1(panic_summary: &str, exe: &Path, log_dir: &Path) -> Vec<u8> {
+    let dir = exe.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let vbs = format!("{dir}\\Prime Agent Desktop.vbs");
+    let esc_single = |s: &str| s.replace('\'', "''");
+    let body_preview: String = panic_summary
+        .lines()
+        .take(8)
+        .map(|line| {
+            let clean = line.trim_end_matches('\r');
+            // Inside a PowerShell verbatim here-string (@' ... '@), a line starting with `'@`
+            // terminates the literal early; prefixing a space keeps the message safe and intact.
+            if clean.starts_with("'@") {
+                format!(" {clean}")
+            } else {
+                clean.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ps_script = format!(
+        "$ErrorActionPreference='SilentlyContinue'\n\
+         Add-Type -AssemblyName System.Windows.Forms | Out-Null\n\
+         Add-Type -AssemblyName System.Drawing | Out-Null\n\
+         $msg = @'\nPrime Agent Desktop hit a panic error.\n\n{msg}\n\n[Yes] Attempt Recovery & Restart App\n[No] Open Crash Logs Folder\n[Cancel] Close (keep current window if still responsive)\n'@\n\
+         $res = [System.Windows.Forms.MessageBox]::Show($msg, 'Prime Agent Desktop - Error & Recovery', [System.Windows.Forms.MessageBoxButtons]::YesNoCancel, [System.Windows.Forms.MessageBoxIcon]::Error, [System.Windows.Forms.MessageBoxDefaultButton]::Button1)\n\
+         if ($res -eq 'Yes') {{\n\
+             if (Test-Path '{vbs}') {{ Start-Process wscript.exe -ArgumentList '\"{vbs}\"' }} else {{ Start-Process '{exe}' }}\n\
+         }} elseif ($res -eq 'No') {{\n\
+             Start-Process explorer.exe -ArgumentList '\"{logdir}\"'\n\
+         }}\n\
+         Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n",
+        msg = body_preview,
+        vbs = esc_single(&vbs),
+        exe = esc_single(&exe.to_string_lossy()),
+        logdir = esc_single(&log_dir.to_string_lossy()),
+    );
+    let mut bytes = Vec::with_capacity(3 + ps_script.len());
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(ps_script.as_bytes());
+    bytes
+}
+
 pub fn show_fatal_error_dialog_and_offer_recovery(panic_summary: &str) {
     if FATAL_RELAUNCH_IN_PROGRESS.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
@@ -1033,33 +1079,14 @@ pub fn show_fatal_error_dialog_and_offer_recovery(panic_summary: &str) {
             Ok(p) => p,
             Err(_) => return,
         };
-        let dir = exe.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        let vbs = format!("{}\\Prime Agent Desktop.vbs", dir);
-        let log_dir = crash_reports_dir().to_string_lossy().into_owned();
+        let log_dir = crash_reports_dir();
 
-        // Write a small dedicated PowerShell script that pops a WinForms MessageBox with explicit buttons
-        // (Yes = restart app attempt recovery, No = open logs folder, Cancel = close) in a separate process.
+        // Write a small dedicated PowerShell script with UTF-8 BOM (required by Windows PowerShell 5.1
+        // so non-ASCII breadcrumbs do not turn into ANSI/GBK mojibake) that pops a WinForms MessageBox
+        // with explicit buttons (Yes = restart app attempt recovery, No = open logs folder, Cancel = close).
         let ps_path = std::env::temp_dir().join(format!("pa-error-dialog-{}.ps1", now_ms()));
-        let esc = |s: &str| s.replace('\'', "''");
-        let body_preview: String = panic_summary.lines().take(8).collect::<Vec<_>>().join("\n");
-        let ps_script = format!(
-            "$ErrorActionPreference='SilentlyContinue'\n\
-             Add-Type -AssemblyName System.Windows.Forms | Out-Null\n\
-             Add-Type -AssemblyName System.Drawing | Out-Null\n\
-             $msg = @'\nPrime Agent Desktop hit a panic error.\n\n{msg}\n\n[Yes] Attempt Recovery & Restart App\n[No] Open Crash Logs Folder\n[Cancel] Close (keep current window if still responsive)\n'@\n\
-             $res = [System.Windows.Forms.MessageBox]::Show($msg, 'Prime Agent Desktop - Error & Recovery', [System.Windows.Forms.MessageBoxButtons]::YesNoCancel, [System.Windows.Forms.MessageBoxIcon]::Error, [System.Windows.Forms.MessageBoxDefaultButton]::Button1)\n\
-             if ($res -eq 'Yes') {{\n\
-                 if (Test-Path '{vbs}') {{ Start-Process wscript.exe -ArgumentList '\"{vbs}\"' }} else {{ Start-Process '{exe}' }}\n\
-             }} elseif ($res -eq 'No') {{\n\
-                 Start-Process explorer.exe -ArgumentList '\"{logdir}\"'\n\
-             }}\n\
-             Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n",
-            msg = esc(&body_preview),
-            vbs = esc(&vbs),
-            exe = esc(&exe.to_string_lossy()),
-            logdir = esc(&log_dir),
-        );
-        let _ = std::fs::write(&ps_path, ps_script.as_bytes());
+        let ps_bytes = build_windows_error_dialog_ps1(panic_summary, &exe, &log_dir);
+        let _ = std::fs::write(&ps_path, &ps_bytes);
         let mut cmd = std::process::Command::new("powershell.exe");
         cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", &ps_path.to_string_lossy()]);
         crate::platform::apply_no_window(&mut cmd);
@@ -1299,5 +1326,22 @@ mod tests {
         // Trailing prefix and multibyte chars after key/path must never panic.
         assert_eq!(redact_text("token="), "token=");
         assert_eq!(redact_text("C:\\Users\\中文路径"), "C:\\Users\\<user>");
+    }
+
+    #[test]
+    fn windows_error_dialog_ps1_includes_utf8_bom_and_neutralizes_herestring_breakout() {
+        let summary = "=== PANIC ===\nmessage: it's broken\n'@\n- [prompt] 中文提示词测试";
+        let bytes = build_windows_error_dialog_ps1(
+            summary,
+            Path::new(r"C:\Users\alice's\AppData\Local\Programs\Prime Agent Desktop\prime-agent-desktop.exe"),
+            Path::new(r"C:\Users\alice's\AppData\Local\Prime Agent Desktop\crash-reports"),
+        );
+        assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF], "UTF-8 BOM required for PowerShell 5.1");
+        let text = std::str::from_utf8(&bytes[3..]).expect("valid UTF-8");
+        assert!(text.contains("中文提示词测试"));
+        assert!(text.contains("message: it's broken"), "verbatim here-string must not double single quotes");
+        // Only the intentional closing `'@` line should start at column 0.
+        assert_eq!(text.lines().filter(|l| l.starts_with("'@")).count(), 1);
+        assert!(text.contains("alice''s"), "path single quotes must still be escaped");
     }
 }

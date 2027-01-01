@@ -226,6 +226,16 @@ static SHARED: OnceLock<Mutex<UpdaterShared>> = OnceLock::new();
 static CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static DOWNLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static PUMP_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// RAII guard so background updater worker panics never wedge in-flight flags permanently.
+struct AtomicFlagResetGuard(&'static AtomicBool);
+
+impl Drop for AtomicFlagResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 fn shared() -> &'static Mutex<UpdaterShared> {
     SHARED.get_or_init(|| {
         Mutex::new(UpdaterShared {
@@ -248,7 +258,13 @@ pub fn current_update_status() -> UpdateStatus {
 
 fn set_status(status: UpdateStatus) {
     let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
-    // Do not overwrite an update that is already staged and ready to install.
+    // Never let a background check clobber an active download or install.
+    if matches!(g.status, UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. })
+        && matches!(status, UpdateStatus::Checking | UpdateStatus::Available { .. } | UpdateStatus::Idle)
+    {
+        return;
+    }
+    // Do not overwrite an update that is already staged and ready to install with background check states.
     if matches!(g.status, UpdateStatus::DownloadedReady { .. })
         && !matches!(
             status,
@@ -258,6 +274,13 @@ fn set_status(status: UpdateStatus) {
         return;
     }
     g.status = status;
+}
+
+/// Surface a download/install failure unconditionally (even from `DownloadedReady` or `Installing`)
+/// so user-triggered update clicks never silently swallow errors and appear unresponsive.
+fn set_install_error(msg: String) {
+    let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+    g.status = UpdateStatus::Error(msg);
 }
 
 // ---------------------------------------------------------------------------
@@ -1880,8 +1903,10 @@ if exist "__VBS__" (
 ) else (
   start "" "__EXE__"
 )
-if exist "%SRC%" rmdir /s /q "%SRC%"
-if not "%STAGE_DIR%"=="" if exist "%STAGE_DIR%" rmdir /s /q "%STAGE_DIR%"
+if exist "\\?\%SRC%" rmdir /s /q "\\?\%SRC%" 2>nul
+if exist "%SRC%" rmdir /s /q "%SRC%" 2>nul
+if not "%STAGE_DIR%"=="" if exist "\\?\%STAGE_DIR%" rmdir /s /q "\\?\%STAGE_DIR%" 2>nul
+if not "%STAGE_DIR%"=="" if exist "%STAGE_DIR%" rmdir /s /q "%STAGE_DIR%" 2>nul
 if exist "%~dpn0.launch.vbs" del /f /q "%~dpn0.launch.vbs"
 (goto) 2>nul & del /f /q "%~f0"
 exit /b 0
@@ -2200,7 +2225,8 @@ pub fn apply_prepared_update_and_restart(cx: &mut App) {
     let target = match current_update_target() {
         Ok(t) => t,
         Err(e) => {
-            set_status(UpdateStatus::Error(e));
+            set_install_error(e);
+            cx.refresh_windows();
             return;
         }
     };
@@ -2210,14 +2236,16 @@ pub fn apply_prepared_update_and_restart(cx: &mut App) {
     };
 
     let Some(staged_dir) = prepared.filter(|d| is_valid_staged_bundle(d, target)) else {
-        set_status(UpdateStatus::Error("The staged update is no longer available on disk. Please download it again.".to_string()));
+        set_install_error("The staged update is no longer available on disk. Please download it again.".to_string());
+        cx.refresh_windows();
         return;
     };
 
     let install_dir = match install_dir_for_update() {
         Ok(d) => d,
         Err(e) => {
-            set_status(UpdateStatus::Error(e));
+            set_install_error(e);
+            cx.refresh_windows();
             return;
         }
     };
@@ -2230,27 +2258,22 @@ pub fn apply_prepared_update_and_restart(cx: &mut App) {
         script_ext
     ));
     if let Err(e) = fs::write(&script_path, script.as_bytes()).map_err(|e| format!("Could not write update script: {e}")) {
-        set_status(UpdateStatus::Error(e));
+        set_install_error(e);
+        cx.refresh_windows();
         return;
     }
 
     set_status(UpdateStatus::Installing { version: version.clone() });
 
-    // Stop and kill the gui-host node child spawned by this GUI instance first
-    // so files in the install bundle are never locked by an old node process during swap.
-    let main_weak = crate::MAIN_APP.with(|m| m.borrow().clone());
-    if let Some(weak) = main_weak {
-        let _ = weak.update(cx, |app, _| {
-            if let Some(b) = app.bridge.as_ref() {
-                b.kill_spawned_children_now();
-            }
-        });
-    }
+    // Stop all active bridge reconnect loops and terminate bridge-spawned gui-host children
+    // without touching MAIN_APP (calling MAIN_APP.update here would double-lease PrimeAgentApp
+    // if invoked from a view listener).
     crate::bridge_state::shutdown_bridge_children();
 
     if let Err(e) = launch_script_detached_hidden(&script_path) {
         let _ = fs::remove_file(&script_path);
-        set_status(UpdateStatus::Error(e));
+        set_install_error(e);
+        cx.refresh_windows();
         return;
     }
 
@@ -2363,31 +2386,42 @@ fn curl_effective_url(url: &str, max_time_secs: u64) -> Result<String, String> {
 
 fn apply_check_result(info: LatestReleaseInfo, auto_download: bool) -> Option<LatestReleaseInfo> {
     let cur = current_version_string().to_string();
+    let dl_in_flight = DOWNLOAD_IN_FLIGHT.load(Ordering::SeqCst);
     if is_newer_version(&cur, &info.version) {
         let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
         g.current_release = Some(info.clone());
-        // Keep already-downloaded staged build only if it is already >= the new candidate.
-        let keep_existing_staged = match &g.status {
-            UpdateStatus::Downloading { .. } => true,
-            UpdateStatus::DownloadedReady { version: ready_ver } => !is_newer_version(ready_ver, &info.version),
-            _ => false,
-        };
-        if !keep_existing_staged {
+        // Keep already-downloaded or actively downloading/installing build intact.
+        let keep_existing_staged = dl_in_flight
+            || match &g.status {
+                UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. } => true,
+                UpdateStatus::DownloadedReady { version: ready_ver } => !is_newer_version(ready_ver, &info.version),
+                _ => false,
+            };
+        if dl_in_flight && !matches!(g.status, UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }) {
+            // Reconcile status back to Downloading so the banner never gets stuck showing a
+            // dead "Download Now" button while a background download is already running.
+            g.status = UpdateStatus::Downloading {
+                version: info.version.clone(),
+            };
+        } else if !keep_existing_staged {
             g.status = UpdateStatus::Available {
                 version: info.version.clone(),
                 notes: info.notes.clone(),
             };
         }
-        let start_dl = auto_download
-            && !keep_existing_staged
-            && !DOWNLOAD_IN_FLIGHT.load(Ordering::SeqCst);
+        let start_dl = auto_download && !keep_existing_staged && !dl_in_flight;
         if start_dl {
             return Some(info);
         }
     } else {
         let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
-        // Only mark UpToDate if there is no staged update still pending.
-        if !matches!(g.status, UpdateStatus::DownloadedReady { .. }) {
+        // Only mark UpToDate if there is no active download/install or staged update still pending.
+        if !dl_in_flight
+            && !matches!(
+                g.status,
+                UpdateStatus::DownloadedReady { .. } | UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }
+            )
+        {
             g.status = UpdateStatus::UpToDate;
             g.current_release = None;
             g.prepared_dir = None;
@@ -2399,7 +2433,10 @@ fn apply_check_result(info: LatestReleaseInfo, auto_download: bool) -> Option<La
 /// Start a non-blocking update check. Pass `manual = true` from the button (bypasses
 /// daily throttle). Background checks run once per 24h (persisted in prefs).
 pub fn check_for_updates_now(manual: bool, _cx: &mut App) {
-    if CHECK_IN_FLIGHT.load(Ordering::SeqCst) {
+    if CHECK_IN_FLIGHT.load(Ordering::SeqCst)
+        || DOWNLOAD_IN_FLIGHT.load(Ordering::SeqCst)
+        || matches!(current_update_status(), UpdateStatus::Installing { .. })
+    {
         return;
     }
     let prefs = load_prefs();
@@ -2426,8 +2463,10 @@ pub fn check_for_updates_now(manual: bool, _cx: &mut App) {
     if let Err(e) = std::thread::Builder::new()
         .name("pa-updater-check".into())
         .spawn(move || {
-            let res = fetch_release_metadata();
-            CHECK_IN_FLIGHT.store(false, Ordering::SeqCst);
+            let res = {
+                let _check_guard = AtomicFlagResetGuard(&CHECK_IN_FLIGHT);
+                fetch_release_metadata()
+            };
             match res {
                 Ok(info) => {
                     let auto_dl = auto_download_updates_enabled();
@@ -2451,6 +2490,11 @@ fn run_download_worker(release: LatestReleaseInfo) {
     if DOWNLOAD_IN_FLIGHT.swap(true, Ordering::SeqCst) {
         return;
     }
+    run_download_worker_claimed(release);
+}
+
+fn run_download_worker_claimed(release: LatestReleaseInfo) {
+    let _dl_guard = AtomicFlagResetGuard(&DOWNLOAD_IN_FLIGHT);
     set_status(UpdateStatus::Downloading {
         version: release.version.clone(),
     });
@@ -2494,7 +2538,7 @@ fn run_download_worker(release: LatestReleaseInfo) {
         Ok(bundle_root)
     })();
 
-    DOWNLOAD_IN_FLIGHT.store(false, Ordering::SeqCst);
+    drop(_dl_guard);
     match res {
         Ok(bundle_root) => {
             let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
@@ -2502,25 +2546,61 @@ fn run_download_worker(release: LatestReleaseInfo) {
             g.status = UpdateStatus::DownloadedReady { version: ver };
         }
         Err(e) => {
-            set_status(UpdateStatus::Error(e));
+            set_install_error(e);
         }
     }
 }
 
-fn start_download_for_release(release: LatestReleaseInfo) {
-    if DOWNLOAD_IN_FLIGHT.load(Ordering::SeqCst) {
+fn reconcile_in_flight_download_status(fallback_version: Option<&str>) {
+    let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(
+        g.status,
+        UpdateStatus::Downloading { .. } | UpdateStatus::DownloadedReady { .. } | UpdateStatus::Installing { .. }
+    ) {
         return;
     }
-    let _ = std::thread::Builder::new()
+    let version = fallback_version
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| g.current_release.as_ref().map(|r| r.version.clone()))
+        .or_else(|| match &g.status {
+            UpdateStatus::Available { version, .. } => Some(version.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "latest".to_string());
+    g.status = UpdateStatus::Downloading { version };
+}
+
+fn start_download_for_release(release: LatestReleaseInfo) {
+    if DOWNLOAD_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        reconcile_in_flight_download_status(Some(&release.version));
+        return;
+    }
+    // Transition status synchronously before spawning the worker so clicks on
+    // "Download Now" / "Download update" update the UI immediately on the next frame.
+    {
+        let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+        g.current_release = Some(release.clone());
+        g.status = UpdateStatus::Downloading {
+            version: release.version.clone(),
+        };
+    }
+    if let Err(e) = std::thread::Builder::new()
         .name("pa-updater-download".into())
-        .spawn(move || run_download_worker(release));
+        .spawn(move || run_download_worker_claimed(release))
+    {
+        DOWNLOAD_IN_FLIGHT.store(false, Ordering::SeqCst);
+        set_install_error(format!("Could not start update download thread: {e}"));
+    }
 }
 
 /// Download and prepare an update for `version` in the background (non-blocking).
 /// It transitions to `DownloadedReady` and waits for the user's `Restart & Update`
 /// click so the GUI is never killed while the user is working.
-pub fn download_and_install_update(version: String, _cx: &mut gpui_kit::App) {
+pub fn download_and_install_update(version: String, cx: &mut gpui_kit::App) {
     if DOWNLOAD_IN_FLIGHT.load(Ordering::SeqCst) {
+        reconcile_in_flight_download_status(Some(&version));
+        cx.refresh_windows();
         return;
     }
     let cached = {
@@ -2529,12 +2609,14 @@ pub fn download_and_install_update(version: String, _cx: &mut gpui_kit::App) {
     };
     if let Some(release) = cached {
         start_download_for_release(release);
+        cx.refresh_windows();
         return;
     }
 
     // Metadata not cached yet (e.g. direct call); fetch in background first.
     set_status(UpdateStatus::Checking);
-    let _ = std::thread::Builder::new()
+    cx.refresh_windows();
+    if let Err(e) = std::thread::Builder::new()
         .name("pa-updater-fetch-then-dl".into())
         .spawn(move || {
             match fetch_release_metadata() {
@@ -2545,9 +2627,13 @@ pub fn download_and_install_update(version: String, _cx: &mut gpui_kit::App) {
                     }
                     run_download_worker(info);
                 }
-                Err(e) => set_status(UpdateStatus::Error(e)),
+                Err(e) => set_install_error(e),
             }
-        });
+        })
+    {
+        set_install_error(format!("Could not start update download thread: {e}"));
+        cx.refresh_windows();
+    }
 }
 
 /// Trigger the restart and external replacement of a `DownloadedReady` update.
@@ -2664,25 +2750,38 @@ pub fn dismiss_banner_for_version(version: &str) {
 
 /// Start or re-trigger background download of an available release (non-blocking).
 pub fn download_available_update_now(cx: &mut App) {
-    let release = {
+    let (status, release) = {
         let g = shared().lock().unwrap_or_else(|e| e.into_inner());
-        g.current_release.clone()
+        (g.status.clone(), g.current_release.clone())
     };
-    if let Some(rel) = release {
-        let already_ready = matches!(current_update_status(), UpdateStatus::DownloadedReady { .. });
-        if !already_ready {
-            start_download_for_release(rel);
-        }
+    if matches!(status, UpdateStatus::DownloadedReady { .. } | UpdateStatus::Installing { .. }) {
+        cx.refresh_windows();
+        return;
     }
-    cx.refresh_windows();
+    if DOWNLOAD_IN_FLIGHT.load(Ordering::SeqCst) {
+        reconcile_in_flight_download_status(release.as_ref().map(|r| r.version.as_str()));
+        cx.refresh_windows();
+        return;
+    }
+    if let Some(rel) = release {
+        start_download_for_release(rel);
+        cx.refresh_windows();
+    } else {
+        download_and_install_update(String::new(), cx);
+    }
 }
 
 /// Render a slim, non-modal banner below the title bar (learnharness style).
-pub fn render_update_banner(p: &ThemePalette, _cx: &mut Context<PrimeAgentApp>) -> Option<AnyElement> {
+pub fn render_update_banner(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -> Option<AnyElement> {
     let (status, _rel) = banner_snapshot()?;
+    let weak_app = cx.entity().downgrade();
     let (msg, btn_label, btn_kind): (String, Option<String>, u8) = match &status {
         UpdateStatus::Available { version, .. } => (
-            format!("Version {version} is available. It downloads in the background, or update now."),
+            if auto_download_updates_enabled() {
+                format!("Version {version} is available. It downloads in the background, or update now.")
+            } else {
+                format!("Version {version} is available to download.")
+            },
             Some("Download Now".to_string()),
             1,
         ),
@@ -2706,6 +2805,7 @@ pub fn render_update_banner(p: &ThemePalette, _cx: &mut Context<PrimeAgentApp>) 
 
     let mut row = div()
         .w_full()
+        .flex_shrink_0()
         .min_w_0()
         .px_4()
         .py_1p5()
@@ -2744,22 +2844,28 @@ pub fn render_update_banner(p: &ThemePalette, _cx: &mut Context<PrimeAgentApp>) 
             true,
             &p,
         );
+        let weak_btn = weak_app.clone();
         let btn = if is_ready {
-            btn.on_click(|_, _, cx| {
-                cx.defer(|app_cx| {
+            btn.on_click(move |_, _, cx| {
+                let weak_btn = weak_btn.clone();
+                cx.defer(move |app_cx| {
                     restart_and_update_now(app_cx);
+                    let _ = weak_btn.update(app_cx, |_, acx| acx.notify());
                 });
             })
         } else {
-            btn.on_click(|_, _, cx| {
-                cx.defer(|app_cx| {
+            btn.on_click(move |_, _, cx| {
+                let weak_btn = weak_btn.clone();
+                cx.defer(move |app_cx| {
                     download_available_update_now(app_cx);
+                    let _ = weak_btn.update(app_cx, |_, acx| acx.notify());
                 });
             })
         };
         actions = actions.child(btn);
     }
 
+    let weak_dismiss = weak_app.clone();
     let close_btn = div()
         .id("update-banner-dismiss")
         .px_2()
@@ -2782,7 +2888,9 @@ pub fn render_update_banner(p: &ThemePalette, _cx: &mut Context<PrimeAgentApp>) 
                     dismiss_banner_for_version(&v);
                 }
             }
-            cx.defer(|app_cx| {
+            let weak_dismiss = weak_dismiss.clone();
+            cx.defer(move |app_cx| {
+                let _ = weak_dismiss.update(app_cx, |_, acx| acx.notify());
                 app_cx.refresh_windows();
             });
         });
@@ -2838,8 +2946,10 @@ fn action_button(
         p.c(&p.text_primary)
     };
 
+    let id_dbg = id.to_string();
     let mut d = div()
         .id(SharedString::from(id.to_string()))
+        .debug_selector(move || id_dbg.clone())
         .flex_shrink_0()
         .px_3()
         .py_1p5()
@@ -2996,6 +3106,7 @@ pub fn render_about_section(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -
     .on_click(cx.listener(move |_this, _, _, cx| {
         if !busy {
             check_for_updates_now(true, cx);
+            cx.notify();
         }
     }));
 
@@ -3014,11 +3125,13 @@ pub fn render_about_section(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -
                 action_button("pa-about-download-update", &format!("Download update {v}"), "download", true, true, p)
                     .on_click(cx.listener(move |_this, _, _, cx| {
                         download_and_install_update(v.clone(), cx);
+                        cx.notify();
                     })),
             );
         }
         UpdateStatus::DownloadedReady { version } => {
             let v = version.clone();
+            let weak_restart = cx.entity().downgrade();
             buttons_row = buttons_row.child(
                 action_button(
                     "pa-about-restart-update",
@@ -3028,9 +3141,13 @@ pub fn render_about_section(p: &ThemePalette, cx: &mut Context<PrimeAgentApp>) -
                     true,
                     p,
                 )
-                .on_click(cx.listener(move |_this, _, _, cx| {
-                    restart_and_update_now(cx);
-                })),
+                .on_click(move |_, _, cx| {
+                    let weak_restart = weak_restart.clone();
+                    cx.defer(move |app_cx| {
+                        restart_and_update_now(app_cx);
+                        let _ = weak_restart.update(app_cx, |_, acx| acx.notify());
+                    });
+                }),
             );
         }
         _ => {}
@@ -4047,5 +4164,248 @@ drwxr-xr-x  0 staff  staff      0 Dec 30 12:00 ./Prime Agent Desktop.app/
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    static TEST_UPDATER_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+    struct TestUpdaterStateReset;
+    impl Drop for TestUpdaterStateReset {
+        fn drop(&mut self) {
+            CHECK_IN_FLIGHT.store(false, Ordering::SeqCst);
+            DOWNLOAD_IN_FLIGHT.store(false, Ordering::SeqCst);
+            let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+            g.status = UpdateStatus::Idle;
+            g.current_release = None;
+            g.prepared_dir = None;
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_update_script_includes_extended_path_staging_cleanup() {
+        let staged = Path::new(r"C:\Users\test\AppData\Local\Temp\pa-desktop-update\extracted-0.9.8-desktop-6\prime-agent-desktop-0.9.8-desktop-6-win-x64");
+        let install = Path::new(r"C:\Users\test\AppData\Local\Programs\Prime Agent Desktop");
+        let s = build_apply_update_script(12345, staged, install);
+        assert!(s.contains(r#"if exist "\\?\%SRC%" rmdir /s /q "\\?\%SRC%""#));
+        assert!(s.contains(r#"if not "%STAGE_DIR%"=="" if exist "\\?\%STAGE_DIR%" rmdir /s /q "\\?\%STAGE_DIR%""#));
+    }
+
+    #[test]
+    fn in_flight_download_is_never_clobbered_to_stuck_available() {
+        let _guard = TEST_UPDATER_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = TestUpdaterStateReset;
+
+        let rel = LatestReleaseInfo {
+            version: "99.9.9-desktop-9".to_string(),
+            tag: "99.9.9-desktop-9".to_string(),
+            url: "https://github.com/nkanf-dev/prime-agent-desktop/releases/download/99.9.9-desktop-9/prime-agent-desktop-99.9.9-desktop-9-win-x64.zip".to_string(),
+            sha256: None,
+            published_at: None,
+            notes: "test".to_string(),
+        };
+
+        DOWNLOAD_IN_FLIGHT.store(true, Ordering::SeqCst);
+        {
+            let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+            g.current_release = Some(rel.clone());
+            g.status = UpdateStatus::Downloading { version: rel.version.clone() };
+        }
+
+        // Background check transitions must never clobber an active download.
+        set_status(UpdateStatus::Checking);
+        assert_eq!(
+            current_update_status(),
+            UpdateStatus::Downloading { version: rel.version.clone() }
+        );
+
+        // Even if status somehow drifted to Available while DOWNLOAD_IN_FLIGHT is true,
+        // apply_check_result and start_download_for_release both reconcile it back to Downloading.
+        {
+            let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+            g.status = UpdateStatus::Available {
+                version: rel.version.clone(),
+                notes: String::new(),
+            };
+        }
+        assert!(apply_check_result(rel.clone(), true).is_none());
+        assert_eq!(
+            current_update_status(),
+            UpdateStatus::Downloading { version: rel.version.clone() }
+        );
+
+        {
+            let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+            g.status = UpdateStatus::Available {
+                version: rel.version.clone(),
+                notes: String::new(),
+            };
+        }
+        start_download_for_release(rel.clone());
+        assert_eq!(
+            current_update_status(),
+            UpdateStatus::Downloading { version: rel.version.clone() }
+        );
+    }
+
+    #[test]
+    fn set_install_error_surfaces_failure_from_downloaded_ready() {
+        let _guard = TEST_UPDATER_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = TestUpdaterStateReset;
+
+        {
+            let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+            g.status = UpdateStatus::DownloadedReady {
+                version: "99.9.9-desktop-9".to_string(),
+            };
+        }
+        // Background check errors stay suppressed while a staged update is ready.
+        set_status(UpdateStatus::Error("transient check error".to_string()));
+        assert!(matches!(current_update_status(), UpdateStatus::DownloadedReady { .. }));
+
+        // User-triggered install errors must surface unconditionally.
+        set_install_error("staged dir missing".to_string());
+        assert_eq!(
+            current_update_status(),
+            UpdateStatus::Error("staged dir missing".to_string())
+        );
+    }
+
+    #[cfg(feature = "test-support")]
+    mod gpui_updater_tests {
+        use super::*;
+        use gpui_kit::{px, size, Modifiers, MouseButton, TestAppContext};
+
+        fn setup_gpui(cx: &mut TestAppContext) {
+            cx.update(|cx: &mut gpui_kit::App| {
+                crate::load_fonts_for_test(cx);
+                crate::register_test_assets(cx);
+                gpui_kit::init(cx);
+                crate::bind_global_keys(cx);
+                let _ = crate::i18n::set_locale("en");
+            });
+        }
+
+        #[gpui_kit::test]
+        fn restart_and_update_inside_app_lease_and_about_button_click_never_double_leases(cx: &mut TestAppContext) {
+            let _guard = TEST_UPDATER_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _reset = TestUpdaterStateReset;
+            setup_gpui(cx);
+
+            let (app_ent, wcx) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+            crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_ent.downgrade()));
+            wcx.simulate_resize(size(px(1200.), px(800.)));
+
+            {
+                let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+                g.prepared_dir = Some(std::env::temp_dir().join("pa-nonexistent-staged-dir-999999"));
+                g.status = UpdateStatus::DownloadedReady {
+                    version: "99.9.9-desktop-9".to_string(),
+                };
+            }
+
+            // 1. Direct call inside an active `PrimeAgentApp` update lease (the exact condition
+            //    that previously panicked at gpui entity_map.rs:192).
+            app_ent.update(wcx, |_app, cx| {
+                restart_and_update_now(cx);
+            });
+            match current_update_status() {
+                UpdateStatus::Error(msg) => assert!(
+                    msg.contains("no longer available") || msg.contains("target"),
+                    "unexpected error message: {msg}"
+                ),
+                other => panic!("expected install error to surface cleanly, got {other:?}"),
+            }
+
+            // 2. Real GPUI click on the rendered Settings > About "Restart & Update" button.
+            {
+                let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+                g.prepared_dir = Some(std::env::temp_dir().join("pa-nonexistent-staged-dir-999999"));
+                g.status = UpdateStatus::DownloadedReady {
+                    version: "99.9.9-desktop-9".to_string(),
+                };
+            }
+            app_ent.update(wcx, |app, cx| {
+                app.settings_open = true;
+                app.settings.open_tab = 7;
+                cx.notify();
+            });
+            wcx.refresh().unwrap();
+            let btn_bounds = wcx
+                .debug_bounds("pa-about-restart-update")
+                .expect("Settings > About Restart & Update button must render");
+            let pt = btn_bounds.center();
+            wcx.simulate_mouse_down(pt, MouseButton::Left, Modifiers::none());
+            wcx.simulate_mouse_up(pt, MouseButton::Left, Modifiers::none());
+            wcx.refresh().unwrap();
+
+            match current_update_status() {
+                UpdateStatus::Error(msg) => assert!(
+                    msg.contains("no longer available") || msg.contains("target"),
+                    "unexpected error after clicking About button: {msg}"
+                ),
+                other => panic!("expected install error after clicking About Restart & Update, got {other:?}"),
+            }
+        }
+
+        #[gpui_kit::test]
+        fn banner_download_now_click_reconciles_in_flight_download_and_updates_ui(cx: &mut TestAppContext) {
+            let _guard = TEST_UPDATER_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let _reset = TestUpdaterStateReset;
+            setup_gpui(cx);
+
+            let (app_ent, wcx) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+            crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_ent.downgrade()));
+            wcx.simulate_resize(size(px(1200.), px(800.)));
+
+            let rel = LatestReleaseInfo {
+                version: "99.9.9-desktop-9".to_string(),
+                tag: "99.9.9-desktop-9".to_string(),
+                url: "https://github.com/nkanf-dev/prime-agent-desktop/releases/download/99.9.9-desktop-9/prime-agent-desktop-99.9.9-desktop-9-win-x64.zip".to_string(),
+                sha256: None,
+                published_at: None,
+                notes: "test".to_string(),
+            };
+
+            // Simulate the exact stuck state: Available banner rendered while DOWNLOAD_IN_FLIGHT=true.
+            DOWNLOAD_IN_FLIGHT.store(true, Ordering::SeqCst);
+            {
+                let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+                g.current_release = Some(rel.clone());
+                g.status = UpdateStatus::Available {
+                    version: rel.version.clone(),
+                    notes: String::new(),
+                };
+            }
+            app_ent.update(wcx, |_app, cx| cx.notify());
+            wcx.refresh().unwrap();
+
+            // Real GPUI click on the rendered top banner "Download Now" button!
+            let dl_bounds = wcx
+                .debug_bounds("update-banner-download")
+                .expect("top update banner Download Now button must render");
+            let pt = dl_bounds.center();
+            wcx.simulate_mouse_down(pt, MouseButton::Left, Modifiers::none());
+            wcx.simulate_mouse_up(pt, MouseButton::Left, Modifiers::none());
+            wcx.refresh().unwrap();
+
+            assert_eq!(
+                current_update_status(),
+                UpdateStatus::Downloading { version: rel.version.clone() }
+            );
+            assert!(
+                wcx.debug_bounds("update-banner-download").is_none(),
+                "Download Now button must disappear once status reconciles to Downloading"
+            );
+
+            // Also verify check_for_updates_now does not clobber Downloading back to Checking.
+            wcx.update(|_w, app_cx| {
+                check_for_updates_now(true, app_cx);
+            });
+            assert_eq!(
+                current_update_status(),
+                UpdateStatus::Downloading { version: rel.version.clone() }
+            );
+            assert!(!CHECK_IN_FLIGHT.load(Ordering::SeqCst));
+        }
     }
 }

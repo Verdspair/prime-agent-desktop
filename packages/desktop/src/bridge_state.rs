@@ -13,6 +13,9 @@ static GLOBAL_GUI_HOST_CHILD: Mutex<Option<Child>> = Mutex::new(None);
 /// Weak references to active `BridgeController::stop` flags so `shutdown_bridge_children`
 /// halts reconnect/respawn loops before terminating the tracked `gui-host` child.
 static ACTIVE_BRIDGE_STOPS: Mutex<Vec<Weak<AtomicBool>>> = Mutex::new(Vec::new());
+/// Weak references to active `BridgeController::spawned_children` pools so `shutdown_bridge_children`
+/// can terminate every bridge-owned child process directly without leasing `PrimeAgentApp`.
+static ACTIVE_BRIDGE_CHILDREN: Mutex<Vec<Weak<Mutex<Vec<Child>>>>> = Mutex::new(Vec::new());
 
 const SESSION_REFRESH_THROTTLE: Duration = Duration::from_secs(2);
 const SESSION_REFRESH_LEASE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -29,6 +32,22 @@ pub fn shutdown_bridge_children() {
                 false
             }
         });
+    }
+    let mut tracked_children: Vec<Child> = Vec::new();
+    if let Ok(mut pools) = ACTIVE_BRIDGE_CHILDREN.lock() {
+        pools.retain(|w| {
+            if let Some(pool) = w.upgrade() {
+                if let Ok(mut children) = pool.lock() {
+                    tracked_children.extend(children.drain(..));
+                }
+                true
+            } else {
+                false
+            }
+        });
+    }
+    for mut child in tracked_children {
+        crate::platform::terminate_child_gracefully(&mut child);
     }
     let child_opt = GLOBAL_GUI_HOST_CHILD
         .lock()
@@ -569,6 +588,10 @@ impl BridgeController {
         if let Ok(mut stops) = ACTIVE_BRIDGE_STOPS.lock() {
             stops.retain(|w| w.strong_count() > 0);
             stops.push(Arc::downgrade(&self.stop));
+        }
+        if let Ok(mut pools) = ACTIVE_BRIDGE_CHILDREN.lock() {
+            pools.retain(|w| w.strong_count() > 0);
+            pools.push(Arc::downgrade(&self.spawned_children));
         }
         self.set_state(BridgeConnectionState::Connecting);
         let ctrl = Arc::clone(self);
@@ -8691,6 +8714,37 @@ mod regression_unit_tests {
     fn shutdown_bridge_children_is_safe_and_idempotent() {
         shutdown_bridge_children();
         shutdown_bridge_children();
+    }
+
+    #[test]
+    fn shutdown_bridge_children_signals_stops_and_drains_registered_child_pools() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let pool: Arc<Mutex<Vec<Child>>> = Arc::new(Mutex::new(Vec::new()));
+
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("cmd.exe");
+            c.args(["/C", "exit", "0"]);
+            crate::platform::apply_no_window(&mut c);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = std::process::Command::new("true");
+
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = cmd.spawn().expect("spawn trivial child");
+        let _ = child.wait();
+        pool.lock().unwrap().push(child);
+
+        ACTIVE_BRIDGE_STOPS.lock().unwrap().push(Arc::downgrade(&stop));
+        ACTIVE_BRIDGE_CHILDREN.lock().unwrap().push(Arc::downgrade(&pool));
+
+        shutdown_bridge_children();
+
+        assert!(stop.load(Ordering::Relaxed), "shutdown must flip registered bridge stop flags");
+        assert!(pool.lock().unwrap().is_empty(), "shutdown must drain registered spawned_children pools");
     }
 
     #[test]
