@@ -61,6 +61,9 @@ export function buildBatchShimInvocation(
 	}
 	const env = { ...baseEnv };
 	const variables = values.map((value, index) => {
+		if (index > 0 && value === "") {
+			return '""';
+		}
 		const name = `PRIME_AGENT_BATCH_${token}_${index}`;
 		env[name] = value;
 		return `"%${name}%"`;

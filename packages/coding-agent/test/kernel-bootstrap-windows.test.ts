@@ -63,6 +63,14 @@ describe("buildBatchShimInvocation", () => {
 	it("rejects tokens that could alter the cmd.exe command string", () => {
 		expect(() => buildBatchShimInvocation("uv.cmd", [], {}, "bad%PATH%")).toThrow(/unsupported characters/);
 	});
+
+	it("emits empty string arguments directly instead of empty env vars", () => {
+		const invocation = buildBatchShimInvocation("uv.cmd", ["first", "", "third"], {}, "emptyarg");
+		expect(invocation.args[4]).toBe(
+			'""%PRIME_AGENT_BATCH_emptyarg_0%" "%PRIME_AGENT_BATCH_emptyarg_1%" "" "%PRIME_AGENT_BATCH_emptyarg_3%""',
+		);
+		expect(invocation.env.PRIME_AGENT_BATCH_emptyarg_2).toBeUndefined();
+	});
 });
 
 describe("batch shim round-trip (Windows only)", () => {
