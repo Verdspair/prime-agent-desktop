@@ -481,6 +481,25 @@ impl PrimeAgentApp {
         // `push_unique` only sets `changed` when it actually inserts a new non-empty string, so empty
         // alias values can NEVER cause an infinite loop.
         if let Some(ctrl) = self.bridge.as_ref() {
+            let slot_active = ctrl.active_session_id_for_slot(idx).or_else(|| ctrl.session_id_for(idx));
+            let mut known_active: std::collections::HashSet<String> = std::collections::HashSet::new();
+            if let Ok(map) = ctrl.session_ids.lock() {
+                for v in map.values() {
+                    let t = v.trim();
+                    if !t.is_empty() { known_active.insert(t.to_string()); }
+                }
+            }
+            if let Ok(cache) = ctrl.session_list_cache.lock() {
+                for k in cache.keys() {
+                    let t = k.trim();
+                    if !t.is_empty() { known_active.insert(t.to_string()); }
+                }
+            }
+            let blocks_other_active = |token: &str| -> bool {
+                !token.is_empty()
+                    && known_active.contains(token)
+                    && slot_active.as_deref().map(|sa| sa != token).unwrap_or(false)
+            };
             let mut changed = true;
             let mut rounds = 0usize;
             while changed && rounds < 32 {
@@ -488,10 +507,13 @@ impl PrimeAgentApp {
                 rounds += 1;
                 if let Ok(cache) = ctrl.session_list_cache.lock() {
                     for (key, item) in cache.iter() {
+                        let key_t = key.trim();
                         let asid = item.get("activeSessionId").and_then(serde_json::Value::as_str).unwrap_or("").trim();
+                        if blocks_other_active(key_t) || blocks_other_active(asid) {
+                            continue;
+                        }
                         let psid = item.get("sessionId").and_then(serde_json::Value::as_str).unwrap_or("").trim();
                         let file = item.get("sessionFile").and_then(serde_json::Value::as_str).unwrap_or("").trim();
-                        let key_t = key.trim();
                         let belongs = (!key_t.is_empty() && out.iter().any(|s| s == key_t))
                             || (!asid.is_empty() && out.iter().any(|s| s == asid))
                             || (!psid.is_empty() && out.iter().any(|s| s == psid))
@@ -499,7 +521,7 @@ impl PrimeAgentApp {
                             || self.session_id_to_index.get(key_t) == Some(&idx);
                         if belongs {
                             for token in [key_t, asid, psid, file] {
-                                if push_unique(&mut out, token) { changed = true; }
+                                if !blocks_other_active(token) && push_unique(&mut out, token) { changed = true; }
                             }
                         }
                     }
@@ -508,6 +530,9 @@ impl PrimeAgentApp {
                     for (k, v) in aliases.iter() {
                         let kt = k.trim();
                         let vt = v.as_str().trim();
+                        if blocks_other_active(kt) || blocks_other_active(vt) {
+                            continue;
+                        }
                         let linked = (!kt.is_empty() && out.iter().any(|s| s.as_str() == kt))
                             || (!vt.is_empty() && out.iter().any(|s| s.as_str() == vt));
                         if linked {
@@ -1760,6 +1785,10 @@ pub fn reply_to_agent(&mut self, idx: usize, cx: &mut gpui_kit::Context<Self>) {
         let mut params = serde_json::json!({});
         if let Some(sid) = self.session_id_for_agent(agent_idx) {
             params["sessionId"] = serde_json::json!(sid);
+            params["activeSessionId"] = serde_json::json!(sid);
+            if let Some(sf) = b.session_file_for_id(&sid).filter(|p| !p.trim().is_empty()) {
+                params["sessionPath"] = serde_json::json!(sf);
+            }
         }
         let cwd = self.sessions[agent_idx].cwd.clone();
         if !cwd.is_empty() { params["cwd"] = serde_json::json!(cwd); }

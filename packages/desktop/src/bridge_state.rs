@@ -80,6 +80,7 @@ impl BridgeConnectionState {
 
 pub struct PendingCell {
     pub session_idx: usize,
+    pub session_id: Option<String>,
     pub started: Instant,
     pub timeout: Duration,
     pub code: String,
@@ -289,12 +290,22 @@ impl BridgeController {
     }
 
     pub fn active_session_id_for_slot(&self, idx: usize) -> Option<String> {
-        // Snapshot keys and drop `session_list_cache` before calling `session_index_for_id` (no nested locks).
+        // Prefer the slot's direct registered activeSessionId first (no nested locks).
+        let slot_sid = self
+            .session_ids
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&idx).filter(|s| !s.is_empty()).cloned());
         let cached_keys: Vec<String> = self
             .session_list_cache
             .lock()
             .map(|cache| cache.keys().cloned().collect())
             .unwrap_or_default();
+        if let Some(ref s) = slot_sid {
+            if cached_keys.iter().any(|k| k == s) {
+                return Some(s.clone());
+            }
+        }
         if !cached_keys.is_empty() {
             let mut matches: Vec<String> = cached_keys
                 .into_iter()
@@ -305,12 +316,6 @@ impl BridgeController {
                 return Some(first);
             }
         }
-        // Snapshot slot id and drop `session_ids` before locking `session_alias_ids` to prevent AB-BA deadlocks.
-        let slot_sid = self
-            .session_ids
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&idx).filter(|s| !s.is_empty()).cloned());
         if let Some(s) = slot_sid {
             if let Ok(aliases) = self.session_alias_ids.lock() {
                 if let Some(asid) = aliases.get(s.as_str()).filter(|a| !a.is_empty()) {
@@ -320,6 +325,30 @@ impl BridgeController {
             return Some(s);
         }
         None
+    }
+
+    pub fn prune_stale_aliases_for_active(&self, active_sid: &str, keep_psid: Option<&str>) {
+        let trimmed = active_sid.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let keep = keep_psid.map(str::trim).filter(|s| !s.is_empty());
+        if let Ok(mut aliases) = self.session_alias_ids.lock() {
+            aliases.retain(|k, v| {
+                if k == trimmed {
+                    return false;
+                }
+                if v == trimmed {
+                    return keep.map(|kp| k.as_str() == kp).unwrap_or(false);
+                }
+                true
+            });
+            if let Some(kp) = keep {
+                if kp != trimmed {
+                    aliases.insert(kp.to_string(), trimmed.to_string());
+                }
+            }
+        }
     }
 
     pub fn persistent_session_id_for(&self, idx: usize) -> Option<String> {
@@ -420,8 +449,9 @@ impl BridgeController {
     pub fn submit_python(&self, idx: usize, code: &str, timeout_ms: u64) -> Option<String> {
         let client = self.get_client()?;
         if !self.current_state().is_connected() { return None; }
-        let params = match self.session_id_for(idx) {
-            Some(s) => json!({ "code": code, "sessionId": s, "timeoutMs": timeout_ms }),
+        let sid = self.active_session_id_for_slot(idx).or_else(|| self.session_id_for(idx));
+        let params = match sid.as_deref() {
+            Some(s) => json!({ "code": code, "sessionId": s, "activeSessionId": s, "timeoutMs": timeout_ms }),
             None => json!({ "code": code, "timeoutMs": timeout_ms }),
         };
         match client.send_request("python.exec", params) {
@@ -429,7 +459,7 @@ impl BridgeController {
                 // Exceeds gui-host's `timeoutMs + 5_000` RPC grace window so Desktop does not time out early.
                 let dur = Duration::from_millis(timeout_ms.saturating_add(10_000));
                 if let Ok(mut map) = self.pending_cells.lock() {
-                    map.insert(req_id.clone(), PendingCell { session_idx: idx, started: Instant::now(), timeout: dur, code: code.to_string() });
+                    map.insert(req_id.clone(), PendingCell { session_idx: idx, session_id: sid, started: Instant::now(), timeout: dur, code: code.to_string() });
                 }
                 Some(req_id)
             }
@@ -1215,6 +1245,15 @@ fn clear_stream_turn_start_idx(session_key: &str) {
 fn reset_stream_open_block(session_key: &str) {
     STREAM_OPEN_BLOCKS.with(|m| { m.borrow_mut().remove(session_key); });
     clear_stream_turn_start_idx(session_key);
+}
+
+fn clear_session_live_tracking(session_key: &str) {
+    if session_key.is_empty() { return; }
+    reset_stream_open_block(session_key);
+    LIVE_TOOL_CELL_MAP.with(|m| m.borrow_mut().retain(|(k, _), _| k != session_key));
+    LIVE_TOOL_CARD_MAP.with(|m| m.borrow_mut().retain(|(k, _), _| k != session_key));
+    USER_PYTHON_RUN_CELL.with(|m| m.borrow_mut().retain(|(k, _), _| k != session_key));
+    crate::protocol::clear_session_protocol_state(session_key);
 }
 
 /// Convert one raw AgentMessage from `session.history` / `session.getMessages` into display Blocks.
@@ -2964,24 +3003,91 @@ fn push_unique_str(out: &mut Vec<String>, s: &str) {
         out.push(t.to_string());
     }
 }
+fn known_active_session_ids(app: &PrimeAgentApp) -> std::collections::HashSet<String> {
+    let mut active = std::collections::HashSet::new();
+    if let Some(ctrl) = app.bridge.as_ref() {
+        if let Ok(map) = ctrl.session_ids.lock() {
+            for v in map.values() {
+                let t = v.trim();
+                if !t.is_empty() {
+                    active.insert(t.to_string());
+                }
+            }
+        }
+        if let Ok(cache) = ctrl.session_list_cache.lock() {
+            for k in cache.keys() {
+                let t = k.trim();
+                if !t.is_empty() {
+                    active.insert(t.to_string());
+                }
+            }
+        }
+    }
+    active
+}
+
 fn related_session_ids(app: &PrimeAgentApp, sid: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    if sid.trim().is_empty() { return out; }
-    push_unique_str(&mut out, sid);
+    let trimmed = sid.trim();
+    if trimmed.is_empty() { return out; }
+    push_unique_str(&mut out, trimmed);
+    let known_active = known_active_session_ids(app);
+    // Determine the single activeSessionId owner (if any) so alias expansion never bridges two distinct active sessions.
+    let mut owner_active: Option<String> = if known_active.contains(trimmed) {
+        Some(trimmed.to_string())
+    } else {
+        None
+    };
     if let Some(ctrl) = app.bridge.as_ref() {
+        if owner_active.is_none() {
+            if let Ok(aliases) = ctrl.session_alias_ids.lock() {
+                if let Some(target) = aliases.get(trimmed).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    if known_active.contains(target) {
+                        owner_active = Some(target.to_string());
+                    }
+                }
+            }
+        }
+        if owner_active.is_none() {
+            if let Ok(cache) = ctrl.session_list_cache.lock() {
+                for (asid, item) in cache.iter() {
+                    let matched = asid == trimmed
+                        || ["sessionId", "id", "sessionFile", "rlmChildId"]
+                            .into_iter()
+                            .filter_map(|k| item.get(k).and_then(Value::as_str))
+                            .any(|v| v == trimmed);
+                    if matched {
+                        owner_active = Some(asid.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        let blocks_other_active = |candidate: &str, owner: &Option<String>| -> bool {
+            if !known_active.contains(candidate) {
+                return false;
+            }
+            match owner.as_deref() {
+                Some(o) => candidate != o,
+                None => false,
+            }
+        };
         if let Ok(aliases) = ctrl.session_alias_ids.lock() {
             let mut frontier = out.clone();
             for _ in 0..4 {
                 let mut next = Vec::new();
                 for cur in frontier {
                     if let Some(t) = aliases.get(&cur) {
-                        if !out.iter().any(|x| x == t) {
+                        if !blocks_other_active(t, &owner_active) && !out.iter().any(|x| x == t) {
+                            if owner_active.is_none() && known_active.contains(t) {
+                                owner_active = Some(t.clone());
+                            }
                             push_unique_str(&mut out, t);
                             next.push(t.clone());
                         }
                     }
                     for (k, v) in aliases.iter() {
-                        if v == &cur && !out.iter().any(|x| x == k) {
+                        if v == &cur && !blocks_other_active(k, &owner_active) && !out.iter().any(|x| x == k) {
                             push_unique_str(&mut out, k);
                             next.push(k.clone());
                         }
@@ -2993,12 +3099,22 @@ fn related_session_ids(app: &PrimeAgentApp, sid: &str) -> Vec<String> {
         }
         if let Ok(cache) = ctrl.session_list_cache.lock() {
             for (asid, item) in cache.iter() {
+                if blocks_other_active(asid, &owner_active) {
+                    continue;
+                }
                 let mut ids = vec![asid.as_str()];
-                for k in ["sessionId", "id", "sessionFile"] {
+                for k in ["sessionId", "id", "sessionFile", "rlmChildId"] {
                     if let Some(s) = item.get(k).and_then(Value::as_str) { ids.push(s); }
                 }
                 if ids.iter().any(|id| out.iter().any(|x| x.as_str() == *id)) {
-                    for id in ids { push_unique_str(&mut out, id); }
+                    if owner_active.is_none() {
+                        owner_active = Some(asid.clone());
+                    }
+                    for id in ids {
+                        if !blocks_other_active(id, &owner_active) {
+                            push_unique_str(&mut out, id);
+                        }
+                    }
                 }
             }
         }
@@ -3045,21 +3161,40 @@ fn active_session_id_for_slot(app: &PrimeAgentApp, idx: usize) -> Option<String>
 /// Known id strings belonging to a specific slot index.
 fn slot_known_ids(app: &PrimeAgentApp, idx: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let known_active = known_active_session_ids(app);
+    let slot_active = active_session_id_for_slot(app, idx);
+    let blocks_other_active = |candidate: &str| -> bool {
+        if !known_active.contains(candidate) {
+            return false;
+        }
+        slot_active.as_deref().map(|sa| candidate != sa).unwrap_or(false)
+    };
     for (k, &i) in app.session_id_to_index.iter() {
-        if i == idx { push_unique_str(&mut out, k); }
+        if i == idx && !blocks_other_active(k) { push_unique_str(&mut out, k); }
     }
-    if let Some(s) = app.session_id_for_agent(idx) { push_unique_str(&mut out, &s); }
+    if let Some(s) = app.session_id_for_agent(idx) {
+        if !blocks_other_active(&s) { push_unique_str(&mut out, &s); }
+    }
     if let Some(ctrl) = app.bridge.as_ref() {
         if let Some(s) = ctrl.session_id_for(idx) { push_unique_str(&mut out, &s); }
-        if let Some(s) = ctrl.persistent_session_id_for(idx) { push_unique_str(&mut out, &s); }
+        if let Some(s) = ctrl.persistent_session_id_for(idx) {
+            if !blocks_other_active(&s) { push_unique_str(&mut out, &s); }
+        }
         if let Ok(cache) = ctrl.session_list_cache.lock() {
             for (asid, item) in cache.iter() {
+                if blocks_other_active(asid) {
+                    continue;
+                }
                 let psid = item.get("sessionId").and_then(Value::as_str);
                 if out.iter().any(|id| id.as_str() == asid.as_str()) || psid.map(|p| out.iter().any(|id| id.as_str() == p)).unwrap_or(false) {
                     push_unique_str(&mut out, asid);
-                    if let Some(p) = psid { push_unique_str(&mut out, p); }
-                    for k in ["id", "sessionFile"] {
-                        if let Some(s) = item.get(k).and_then(Value::as_str) { push_unique_str(&mut out, s); }
+                    if let Some(p) = psid {
+                        if !blocks_other_active(p) { push_unique_str(&mut out, p); }
+                    }
+                    for k in ["id", "sessionFile", "rlmChildId"] {
+                        if let Some(s) = item.get(k).and_then(Value::as_str) {
+                            if !blocks_other_active(s) { push_unique_str(&mut out, s); }
+                        }
                     }
                 }
             }
@@ -3067,6 +3202,9 @@ fn slot_known_ids(app: &PrimeAgentApp, idx: usize) -> Vec<String> {
         if let Ok(aliases) = ctrl.session_alias_ids.lock() {
             let snapshot = out.clone();
             for (k, v) in aliases.iter() {
+                if blocks_other_active(k) || blocks_other_active(v) {
+                    continue;
+                }
                 if snapshot.iter().any(|id| id == k || id == v) {
                     push_unique_str(&mut out, k);
                     push_unique_str(&mut out, v);
@@ -3089,13 +3227,53 @@ fn slot_matches_ids(app: &PrimeAgentApp, idx: usize, candidates: &[String]) -> b
     false
 }
 
+fn direct_slot_index_for_id(app: &PrimeAgentApp, sid: &str) -> Option<usize> {
+    let trimmed = sid.trim();
+    if trimmed.is_empty() { return None; }
+    if let Some(ctrl) = app.bridge.as_ref() {
+        if let Ok(map) = ctrl.session_ids.lock() {
+            if let Some((&idx, _)) = map.iter().find(|(&i, v)| i < app.sessions.len() && v.as_str() == trimmed) {
+                return Some(idx);
+            }
+        }
+    }
+    if let Some(&idx) = app.session_id_to_index.get(trimmed) {
+        if idx < app.sessions.len() {
+            return Some(idx);
+        }
+    }
+    if let Some(ctrl) = app.bridge.as_ref() {
+        if let Ok(pmap) = ctrl.persistent_session_ids.lock() {
+            if let Some((&idx, _)) = pmap.iter().find(|(&i, v)| i < app.sessions.len() && v.as_str() == trimmed) {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
 fn session_index_by_sid(app: &PrimeAgentApp, sid: &str) -> Option<usize> {
-    if sid.trim().is_empty() { return None; }
-    let aliases = related_session_ids(app, sid);
+    let trimmed = sid.trim();
+    if trimmed.is_empty() { return None; }
+    // 1. Direct exact slot match first so an activeSessionId/sessionId can never be hijacked by another slot's aliases.
+    if let Some(idx) = direct_slot_index_for_id(app, trimmed) {
+        return Some(idx);
+    }
+    // 2. Direct forward alias lookup (persistent sessionId / rlmChildId -> activeSessionId).
+    if let Some(ctrl) = app.bridge.as_ref() {
+        let alias_target = ctrl.session_alias_ids.lock().ok().and_then(|a| a.get(trimmed).cloned());
+        if let Some(target) = alias_target {
+            if let Some(idx) = direct_slot_index_for_id(app, &target) {
+                return Some(idx);
+            }
+        }
+    }
+    // 3. Guarded alias closure fallback.
+    let aliases = related_session_ids(app, trimmed);
     if let Some(i) = (0..app.sessions.len()).find(|&i| slot_matches_ids(app, i, &aliases)) {
         return Some(i);
     }
-    crate::components::subagent_runtime::resolve_slot_index_by_aliases(app, &[sid])
+    crate::components::subagent_runtime::resolve_slot_index_by_aliases(app, &[trimmed])
 }
 
 /// Resolve slot index from an event using ALL id fields (outer session_id, activeSessionId, sessionId,
@@ -3276,7 +3454,7 @@ pub(crate) fn apply_history_payload_to_slot(app: &mut PrimeAgentApp, idx: usize,
         // 1) Exact toolCallId-based resolution via LIVE_TOOL_CELL_MAP first (safe regardless of position).
         let empty_mapped: Vec<(usize, String)> = LIVE_TOOL_CELL_MAP.with(|m| {
             m.borrow().iter().filter_map(|(k, &ix)| {
-                if ix < app.sessions[idx].blocks.len() {
+                if k.0 == sk_str && ix < app.sessions[idx].blocks.len() {
                     if let Block::CodeCell { code, .. } = &app.sessions[idx].blocks[ix] {
                         if code.trim().is_empty() { return Some((ix, k.1.clone())); }
                     }
@@ -3817,25 +3995,30 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
 
     // Expire stale pending python cells so UI never gets stuck on running.
     let mut changed = false;
-    if let Some(ctrl) = app.bridge.as_ref() {
-        if let Ok(mut pending) = ctrl.pending_cells.lock() {
-            let expired: Vec<(String, usize, String)> = pending.iter()
+    let expired_cells: Vec<(usize, Option<String>, String)> = app.bridge.as_ref().map(|ctrl| {
+        ctrl.pending_cells.lock().map(|mut pending| {
+            let keys: Vec<String> = pending.iter()
                 .filter(|(_, p)| p.started.elapsed() > p.timeout)
-                .map(|(k, p)| (k.clone(), p.session_idx, p.code.clone()))
+                .map(|(k, _)| k.clone())
                 .collect();
-            for (k, idx, code) in expired {
-                pending.remove(&k);
-                if let Some(session) = app.sessions.get_mut(idx) {
-                    let ix_opt = session.blocks.iter().enumerate().rev().find_map(|(i, b)| {
-                        match b { Block::CodeCell { code: c, status, .. } if status == "running" && c == &code => Some(i), _ => None }
-                    }).or_else(|| find_pending_cell_index(&session.blocks, idx));
-                    if let Some(ix) = ix_opt {
-                        if let Block::CodeCell { status, stderr, .. } = &mut session.blocks[ix] {
-                            *status = "error".into();
-                            *stderr = "python.exec timed out".into();
-                            changed = true;
-                        }
-                    }
+            keys.into_iter()
+                .filter_map(|k| pending.remove(&k).map(|p| (p.session_idx, p.session_id, p.code)))
+                .collect()
+        }).unwrap_or_default()
+    }).unwrap_or_default();
+    for (fallback_idx, cell_sid, code) in expired_cells {
+        let idx = cell_sid.as_deref()
+            .and_then(|s| session_index_by_sid(app, s))
+            .unwrap_or(fallback_idx);
+        if let Some(session) = app.sessions.get_mut(idx) {
+            let ix_opt = session.blocks.iter().enumerate().rev().find_map(|(i, b)| {
+                match b { Block::CodeCell { code: c, status, .. } if status == "running" && c == &code => Some(i), _ => None }
+            }).or_else(|| find_pending_cell_index(&session.blocks, idx));
+            if let Some(ix) = ix_opt {
+                if let Block::CodeCell { status, stderr, .. } = &mut session.blocks[ix] {
+                    *status = "error".into();
+                    *stderr = "python.exec timed out".into();
+                    changed = true;
                 }
             }
         }
@@ -3943,14 +4126,17 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                     ctrl.pending_cells.lock().ok().and_then(|mut m| m.remove(&id))
                 });
                 if let Some(p) = pending_hit {
-                    if let Some(session) = app.sessions.get_mut(p.session_idx) {
+                    let target_slot_idx = p.session_id.as_deref()
+                        .and_then(|s| session_index_by_sid(app, s))
+                        .unwrap_or(p.session_idx);
+                    if let Some(session) = app.sessions.get_mut(target_slot_idx) {
                         let duration_s = p.started.elapsed().as_secs_f32();
                         let ix_opt = session.blocks.iter().enumerate().rev().find_map(|(i, b)| {
                             match b {
                                 Block::CodeCell { code, status, .. } if status == "running" && code == &p.code => Some(i),
                                 _ => None,
                             }
-                        }).or_else(|| find_pending_cell_index(&session.blocks, p.session_idx));
+                        }).or_else(|| find_pending_cell_index(&session.blocks, target_slot_idx));
                         let code_s = ix_opt.and_then(|ix| match &session.blocks[ix] { Block::CodeCell { code, .. } => Some(code.clone()), _ => None }).unwrap_or_else(|| p.code.clone());
                         let dur_ms = result.get("durationMs").and_then(Value::as_f64).map(|ms| ms as f32 / 1000.0).unwrap_or(duration_s);
                         let err_msg = result.get("error").and_then(Value::as_str).unwrap_or("").to_string();
@@ -3982,11 +4168,11 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                             push_image_values(&mut session.blocks, imgs, "Output image");
                         }
                         session.status = AgentStatus::Idle;
-                        if let Some(sid) = session_id_of_slot(app, p.session_idx) {
+                        if let Some(sid) = session_id_of_slot(app, target_slot_idx) {
                             crate::components::inspect::reset_inspect_backoff(&sid);
                             app.mark_vars_dirty(sid.clone());
                             if let Some(ctrl) = app.bridge.as_ref() {
-                                ctrl.send_inspect_list_tracked(p.session_idx, Some(sid));
+                                ctrl.send_inspect_list_tracked(target_slot_idx, Some(sid));
                             }
                         }
                         __ev_changed = true;
@@ -4450,17 +4636,41 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                         }
                         __ev_changed = true;
                     } else if tag.starts_with("session.fork:") {
-                        if ok {
-                            request_sessions_refresh(app, true);
-                            if let Some(res_sid) = result.get("activeSessionId").and_then(Value::as_str).map(|s| s.to_string())
-                                .or_else(|| result.get("state").and_then(|s| s.get("activeSessionId")).and_then(Value::as_str).map(|s| s.to_string())) {
+                        if ok && result.get("cancelled").and_then(Value::as_bool) != Some(true) {
+                            let res_sid = result.get("activeSessionId").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| s.to_string())
+                                .or_else(|| result.get("state").and_then(|s| s.get("activeSessionId")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| s.to_string()));
+                            let res_psid = result.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| s.to_string())
+                                .or_else(|| result.get("state").and_then(|s| s.get("sessionId")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(|s| s.to_string()));
+                            crate::components::sidebar::invalidate_saved_sessions_cache();
+                            crate::ui_orchestrator::invalidate_context_stats_cache();
+                            if let Some(res_sid) = res_sid {
+                                if let Some(ctrl) = app.bridge.as_ref() {
+                                    ctrl.prune_stale_aliases_for_active(&res_sid, res_psid.as_deref());
+                                    if let Ok(mut map) = ctrl.last_history_refresh.lock() {
+                                        map.remove(&res_sid);
+                                        if let Some(ref ps) = res_psid { map.remove(ps); }
+                                    }
+                                    if let Ok(mut g) = ctrl.active_session_id.lock() {
+                                        *g = Some(res_sid.clone());
+                                    }
+                                }
+                                clear_session_live_tracking(&res_sid);
+                                app.history_loaded_sids.remove(&res_sid);
+                                if let Some(ref ps) = res_psid {
+                                    app.history_loaded_sids.remove(ps);
+                                }
                                 app.pending_focus_sid = Some(res_sid.clone());
                                 app.active_session_id = Some(res_sid.clone());
                                 let now_ms = crate::ui_orchestrator::now_ms();
-                                app.gui_deferred_session_focus.push((res_sid, "focused".to_string(), now_ms + 8000));
+                                app.gui_deferred_session_focus.push((res_sid.clone(), "focused".to_string(), now_ms + 8000));
+                                request_history_for_sid(app, &res_sid);
+                                request_stats_for_sid(app, &res_sid);
                             }
-                        } else {
+                            request_sessions_refresh(app, true);
+                        } else if !ok {
+                            let err_msg = error.clone().unwrap_or_else(|| "Fork failed".into());
                             log_bridge(&format!("session.fork failed: {:?}", error));
+                            push_model_or_ws_toast(app, format!("Fork failed: {}", err_msg));
                         }
                         __ev_changed = true;
                     } else if tag.starts_with("agentgui.") {
@@ -4711,22 +4921,84 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                     // finished_turn already matched ev_type above via inner_ev extraction.
 
                 } else if event == "session.replaced" || event == "session.closed" {
+                    let is_replaced = event == "session.replaced";
                     let replaced_sid = event_session_id(session_id.as_deref(), &data)
                         .or_else(|| data.get("state").and_then(|s| s.get("activeSessionId")).and_then(Value::as_str).map(|s| s.to_string()))
                         .or_else(|| data.get("snapshot").and_then(|s| s.get("state")).and_then(|st| st.get("activeSessionId")).and_then(Value::as_str).map(|s| s.to_string()));
                     if let Some(rs) = replaced_sid {
                         let canonical_rs = canonical_session_id(app, &rs);
-                        reset_stream_open_block(&canonical_rs);
-                        reset_stream_open_block(&rs);
-                        crate::protocol::clear_session_protocol_state(&canonical_rs);
-                        crate::protocol::clear_session_protocol_state(&rs);
+                        let new_psid = data.pointer("/state/sessionId")
+                            .or_else(|| data.pointer("/snapshot/state/sessionId"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty());
+                        let slot_opt = session_index_by_sid(app, &rs).or_else(|| session_index_by_sid(app, &canonical_rs));
+                        clear_session_live_tracking(&canonical_rs);
+                        clear_session_live_tracking(&rs);
                         crate::components::inspect::clear_kernel_status_for(&rs);
                         crate::components::inspect::clear_kernel_status_for(&canonical_rs);
-                        if let Some(si) = session_index_by_sid(app, &rs).or_else(|| session_index_by_sid(app, &canonical_rs)) {
-                            clear_tool_code_cache_for_slot(app, si);
+                        app.history_loaded_sids.remove(&rs);
+                        app.history_loaded_sids.remove(&canonical_rs);
+                        if let Some(ps) = new_psid {
+                            app.history_loaded_sids.remove(ps);
                         }
-                        request_history_for_sid(app, &canonical_rs);
-                        request_sessions_refresh(app, false);
+                        if let Some(ctrl) = app.bridge.as_ref() {
+                            if is_replaced {
+                                ctrl.prune_stale_aliases_for_active(&canonical_rs, new_psid);
+                                if rs != canonical_rs {
+                                    ctrl.prune_stale_aliases_for_active(&rs, new_psid);
+                                }
+                            }
+                            if let Ok(mut map) = ctrl.last_history_refresh.lock() {
+                                map.remove(&rs);
+                                map.remove(&canonical_rs);
+                                if let Some(ps) = new_psid { map.remove(ps); }
+                            }
+                        }
+                        if let Some(si) = slot_opt {
+                            clear_tool_code_cache_for_slot(app, si);
+                            if is_replaced {
+                                if let Some(ctrl) = app.bridge.as_ref() {
+                                    if let Ok(mut pmap) = ctrl.persistent_session_ids.lock() {
+                                        if let Some(old_ps) = pmap.remove(&si) {
+                                            app.history_loaded_sids.remove(&old_ps);
+                                            app.session_id_to_index.remove(&old_ps);
+                                        }
+                                        if let Some(ps) = new_psid {
+                                            pmap.insert(si, ps.to_string());
+                                            app.session_id_to_index.insert(ps.to_string(), si);
+                                        }
+                                    }
+                                }
+                                if let Some(s) = app.sessions.get_mut(si) {
+                                    s.blocks.clear();
+                                    s.status = AgentStatus::Idle;
+                                    s.ctx_percent = None;
+                                    s.ctx_label = "--%".into();
+                                    s.ctx_window = None;
+                                }
+                                app.vars_by_session.remove(&rs);
+                                app.vars_by_session.remove(&canonical_rs);
+                                app.mark_vars_dirty(canonical_rs.clone());
+                            }
+                        }
+                        if is_replaced {
+                            let mut inv: Vec<&str> = vec![rs.as_str(), canonical_rs.as_str()];
+                            if let Some(ps) = new_psid {
+                                inv.push(ps);
+                            }
+                            crate::ui_orchestrator::invalidate_context_stats_cache_for_sids(&inv);
+                            if slot_opt == Some(app.focus_agent_idx) {
+                                app.context_window = None;
+                                app.context_card_data = crate::ui_orchestrator::build_context_card_data_for_app(app);
+                            }
+                            crate::components::sidebar::invalidate_saved_sessions_cache();
+                            request_history_for_sid(app, &canonical_rs);
+                            request_stats_for_sid(app, &canonical_rs);
+                            request_sessions_refresh(app, true);
+                        } else {
+                            request_history_for_sid(app, &canonical_rs);
+                            request_sessions_refresh(app, false);
+                        }
                         __ev_changed = true;
                     }
                 } else if event == "daemon.disconnected" {
@@ -5159,52 +5431,94 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
         .filter(|s| !s.is_empty()).collect();
 
     let mut old_by_sid: HashMap<String, AgentSessionData> = HashMap::new();
+    let mut old_psid_by_sid: HashMap<String, String> = HashMap::new();
     for (i, s) in app.sessions.iter().enumerate() {
         if let Some(sid) = app.session_id_for_agent(i) {
+            if let Some(psid) = app.bridge.as_ref().and_then(|c| c.persistent_session_id_for(i)) {
+                old_psid_by_sid.insert(sid.clone(), psid);
+            }
             old_by_sid.insert(sid, s.clone());
+        }
+    }
+    if let Some(ctrl) = app.bridge.as_ref() {
+        if let Ok(cache) = ctrl.session_list_cache.lock() {
+            for (asid, cached_item) in cache.iter() {
+                if let Some(psid) = cached_item.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    old_psid_by_sid.entry(asid.clone()).or_insert_with(|| psid.to_string());
+                }
+            }
         }
     }
     let new_vars_by_sid: HashMap<String, Vec<VarNode>> = HashMap::new();
     let mut new_sessions: Vec<AgentSessionData> = Vec::with_capacity(valid_items.len());
     let mut new_ids: HashMap<usize, String> = HashMap::new();
     let mut sid_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut replaced_sids: Vec<String> = Vec::new();
 
     for &(item, ref sid) in &valid_items {
         let slot_idx = new_sessions.len();
         let mut s = crate::mock::AgentSessionData::from_session_summary(item, &fallback_model);
-        let prev_opt = old_by_sid.get(sid).or_else(|| {
-            item.get("sessionId").and_then(Value::as_str).and_then(|psid| old_by_sid.get(psid))
-        });
+        let new_psid = item.get("sessionId").and_then(Value::as_str).filter(|p| !p.is_empty());
+        let replaced_in_place = matches!(
+            (old_psid_by_sid.get(sid), new_psid),
+            (Some(old_p), Some(new_p)) if old_p != new_p
+        );
         let (has_incoming_ctx, _, _) = crate::mock::parse_context_usage_from_value(item);
+        if replaced_in_place {
+            replaced_sids.push(sid.clone());
+            clear_session_live_tracking(sid);
+            let mut inv: Vec<&str> = vec![sid.as_str()];
+            app.history_loaded_sids.remove(sid);
+            if let Some(old_p) = old_psid_by_sid.get(sid) {
+                inv.push(old_p.as_str());
+                app.history_loaded_sids.remove(old_p);
+            }
+            if let Some(new_p) = new_psid {
+                inv.push(new_p);
+                app.history_loaded_sids.remove(new_p);
+            }
+            crate::ui_orchestrator::invalidate_context_stats_cache_for_sids(&inv);
+            if let Some(ctrl) = app.bridge.as_ref() {
+                if let Ok(mut map) = ctrl.last_history_refresh.lock() {
+                    map.remove(sid);
+                }
+            }
+            app.vars_by_session.remove(sid);
+            app.mark_vars_dirty(sid.clone());
+        } else {
+            let prev_opt = old_by_sid.get(sid).or_else(|| {
+                new_psid.and_then(|psid| old_by_sid.get(psid))
+            });
+            if let Some(prev) = prev_opt {
+                if !prev.blocks.is_empty() { s.blocks = prev.blocks.clone(); }
+                // Trust incoming contextUsage/contextPercent from sessions.list (including post-compaction null);
+                // only carry forward prev.ctx_percent when the summary omitted context usage entirely.
+                if !has_incoming_ctx && prev.ctx_percent.is_some() {
+                    s.ctx_percent = prev.ctx_percent;
+                    s.ctx_label = prev.ctx_label.clone();
+                }
+                if s.ctx_window.is_none() {
+                    s.ctx_window = prev.ctx_window;
+                }
+                if s.vars.is_empty() { s.vars = prev.vars.clone(); }
+                // During model.set pending window, keep optimistic model on this session if the
+                // list poll was already in flight before the switch and still returns old model.
+                if app.model_change_pending_at.map(|t| t.elapsed() < std::time::Duration::from_secs(12)).unwrap_or(false)
+                    && prev.model != s.model && prev.model != "..."
+                {
+                    s.model = prev.model.clone();
+                }
+            }
+            if let Some(vs) = app.vars_by_session.get(sid) { s.vars = vs.clone(); }
+        }
         if has_incoming_ctx {
             crate::ui_orchestrator::sync_cached_context_usage_from_summary(sid, item);
-            if let Some(psid) = item.get("sessionId").and_then(Value::as_str).filter(|p| !p.is_empty() && *p != sid.as_str()) {
+            if let Some(psid) = new_psid.filter(|p| *p != sid.as_str()) {
                 crate::ui_orchestrator::sync_cached_context_usage_from_summary(psid, item);
             }
         }
-        if let Some(prev) = prev_opt {
-            if !prev.blocks.is_empty() { s.blocks = prev.blocks.clone(); }
-            // Trust incoming contextUsage/contextPercent from sessions.list (including post-compaction null);
-            // only carry forward prev.ctx_percent when the summary omitted context usage entirely.
-            if !has_incoming_ctx && prev.ctx_percent.is_some() {
-                s.ctx_percent = prev.ctx_percent;
-                s.ctx_label = prev.ctx_label.clone();
-            }
-            if s.ctx_window.is_none() {
-                s.ctx_window = prev.ctx_window;
-            }
-            if s.vars.is_empty() { s.vars = prev.vars.clone(); }
-            // During model.set pending window, keep optimistic model on this session if the
-            // list poll was already in flight before the switch and still returns old model.
-            if app.model_change_pending_at.map(|t| t.elapsed() < std::time::Duration::from_secs(12)).unwrap_or(false)
-                && prev.model != s.model && prev.model != "..."
-            {
-                s.model = prev.model.clone();
-            }
-        }
-        if let Some(vs) = app.vars_by_session.get(sid) { s.vars = vs.clone(); }
         sid_to_idx.insert(sid.clone(), slot_idx);
-        if let Some(psid) = item.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if let Some(psid) = new_psid {
             sid_to_idx.entry(psid.to_string()).or_insert(slot_idx);
         }
         if let Some(path_s) = item.get("sessionFile").and_then(Value::as_str).filter(|s| !s.is_empty()) {
@@ -5215,7 +5529,21 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
     }
 
     // Resolve parent_idx by parentActiveSessionId / parentSessionId / parentSessionPath.
+    // Forked top-level sessions (runtimeKind == "top-level", rlmDepth == 0, no parentActiveSessionId/parentSessionId)
+    // stay peer roots rather than being collapsed into RLM subagents of their source session.
     for (slot_idx, &(item, _)) in valid_items.iter().enumerate() {
+        let has_explicit_parent_id = ["parentActiveSessionId", "parentSessionId"]
+            .into_iter()
+            .filter_map(|k| item.get(k).and_then(Value::as_str).map(str::trim))
+            .any(|s| !s.is_empty());
+        let is_top_level_fork = !has_explicit_parent_id
+            && item.get("runtimeKind").and_then(Value::as_str) == Some("top-level")
+            && item.get("rlmDepth").and_then(Value::as_u64) == Some(0);
+        if is_top_level_fork {
+            new_sessions[slot_idx].parent_idx = None;
+            new_sessions[slot_idx].role = AgentRole::Root;
+            continue;
+        }
         let parent_keys: Vec<&str> = ["parentActiveSessionId", "parentSessionId", "parentSessionPath"]
             .into_iter()
             .filter_map(|k| item.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
@@ -5319,32 +5647,43 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
     if let Some(ctrl) = app.bridge.as_ref() {
         if let Ok(mut map) = ctrl.session_ids.lock() { *map = new_ids.clone(); }
         if let Ok(mut pmap) = ctrl.persistent_session_ids.lock() {
-            for item in arr {
-                if let (Some(asid), Some(psid)) = (
-                    item.get("activeSessionId").and_then(Value::as_str),
-                    item.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty()),
-                ) {
-                    if let Some(&idx) = sid_to_idx.get(asid) {
-                        pmap.insert(idx, psid.to_string());
-                    }
+            pmap.clear();
+            for (slot_idx, &(item, _)) in valid_items.iter().enumerate() {
+                if let Some(psid) = item.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    pmap.insert(slot_idx, psid.to_string());
                 }
             }
         }
         if let Ok(mut cache) = ctrl.session_list_cache.lock() {
             cache.clear();
-            for item in arr {
-                if let Some(sid) = item.get("activeSessionId").and_then(Value::as_str) {
-                    cache.insert(sid.to_string(), item.clone());
-                }
+            for &(item, ref sid) in &valid_items {
+                cache.insert(sid.clone(), item.clone());
             }
         }
         if let Ok(mut aliases) = ctrl.session_alias_ids.lock() {
-            for item in arr {
-                if let (Some(asid), Some(psid)) = (
-                    item.get("activeSessionId").and_then(Value::as_str),
-                    item.get("sessionId").and_then(Value::as_str),
-                ) {
-                    aliases.insert(psid.to_string(), asid.to_string());
+            let active_sids: std::collections::HashSet<&str> = valid_items.iter().map(|(_, s)| s.as_str()).collect();
+            let mut claimed_keys: std::collections::HashSet<&str> = active_sids.clone();
+            for &(item, _) in &valid_items {
+                for key in ["sessionId", "rlmChildId"] {
+                    if let Some(v) = item.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        claimed_keys.insert(v);
+                    }
+                }
+            }
+            // Drop any stale alias pointing to/from an active session in this authoritative snapshot (e.g. pre-fork
+            // persistent sessionId), while keeping unrelated pre-registered aliases for sessions still opening.
+            aliases.retain(|k, v| {
+                !active_sids.contains(v.as_str())
+                    && !active_sids.contains(k.as_str())
+                    && !claimed_keys.contains(k.as_str())
+            });
+            for &(item, ref sid) in &valid_items {
+                for key in ["sessionId", "rlmChildId"] {
+                    if let Some(alias_id) = item.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        if alias_id != sid.as_str() {
+                            aliases.insert(alias_id.to_string(), sid.clone());
+                        }
+                    }
                 }
             }
         }
@@ -5440,11 +5779,16 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
     // Request history & stats & inspect for sessions that need it.
     let mut to_load: Vec<String> = Vec::new();
     if let Some(fsid) = new_ids.get(&focus_idx).cloned() { to_load.push(fsid); }
+    for rsid in &replaced_sids {
+        if !to_load.contains(rsid) {
+            to_load.push(rsid.clone());
+        }
+    }
     // Also prefetch other sessions with messageCount > 0 so switching agent is instant.
     for (i, &(item, ref sid)) in valid_items.iter().enumerate() {
         if i == focus_idx { continue; }
         let count = item.get("messageCount").and_then(Value::as_u64).unwrap_or(0);
-        if count > 0 && !app.history_loaded_sids.contains(sid) {
+        if count > 0 && !app.history_loaded_sids.contains(sid) && !to_load.contains(sid) {
             to_load.push(sid.clone());
         }
     }
@@ -5967,9 +6311,11 @@ fn apply_session_stream_event_inner(app: &mut PrimeAgentApp, data: &Value, sessi
     let target_idx = resolve_slot_index_for_event(app, data, session_id);
     if let (Some(idx), Some(ctrl)) = (target_idx, app.bridge.as_ref()) {
         if let Some(asid) = active_session_id_for_slot(app, idx) {
+            let active_sids = known_active_session_ids(app);
             if let Ok(mut aliases) = ctrl.session_alias_ids.lock() {
                 for c in &cands {
-                    if c != &asid {
+                    let belongs_to_other_slot = app.session_id_to_index.get(c.as_str()).is_some_and(|&i| i != idx);
+                    if c != &asid && !active_sids.contains(c.as_str()) && !belongs_to_other_slot {
                         aliases.entry(c.clone()).or_insert_with(|| asid.clone());
                     }
                 }
@@ -6138,7 +6484,7 @@ fn apply_session_stream_event_inner(app: &mut PrimeAgentApp, data: &Value, sessi
         return (true, Some(conv_key.to_string()), ev_type);
     }
 
-    if !updates.is_empty() {
+    if !updates.is_empty() && cands.is_empty() {
         let fallback_key = app.active_session_id.as_deref().map(|s| canonical_session_id(app, s)).unwrap_or_else(|| "__default__".to_string());
         let primary_idx = app.active_session_id.as_deref().and_then(|sid| session_index_by_sid(app, sid)).unwrap_or(0);
         if let Some(s) = app.sessions.get_mut(primary_idx) {
@@ -6321,9 +6667,19 @@ pub fn apply_session_stream_event(app: &mut PrimeAgentApp, data: &Value, session
 
 /// Register a persistent sessionId -> activeSessionId alias for stream routing tests.
 pub fn register_session_alias(app: &mut PrimeAgentApp, session_id: &str, active_session_id: &str) {
+    let sid = session_id.trim();
+    let asid = active_session_id.trim();
+    if sid.is_empty() || asid.is_empty() {
+        return;
+    }
     if let Some(ctrl) = app.bridge.as_ref() {
         if let Ok(mut m) = ctrl.session_alias_ids.lock() {
-            m.insert(session_id.to_string(), active_session_id.to_string());
+            m.insert(sid.to_string(), asid.to_string());
+        }
+    }
+    if let Some(&idx) = app.session_id_to_index.get(asid) {
+        if idx < app.sessions.len() && !known_active_session_ids(app).contains(sid) {
+            app.session_id_to_index.insert(sid.to_string(), idx);
         }
     }
 }
@@ -8481,6 +8837,596 @@ mod regression_unit_tests {
             }
             other => panic!("expected RpcMethod daemon.set_session_name, got {:?}", other),
         }
+    }
+
+    fn setup_gpui(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn forked_session_code_blocks_and_history_never_leak_into_old_session(cx: &mut gpui_kit::TestAppContext) {
+        setup_gpui(cx);
+        let ctrl = Arc::new(BridgeController::new());
+        let (entity, _vcx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        let ctrl_c = ctrl.clone();
+        entity.update(cx, |app, cx| {
+            app.bridge = Some(ctrl_c);
+            let initial_list = json!({
+                "activeSessionId": "act-old",
+                "sessions": [{
+                    "activeSessionId": "act-old",
+                    "sessionId": "psid-old",
+                    "sessionFile": "C:/sessions/old.jsonl",
+                    "name": "Old Session",
+                    "cwd": "C:/work",
+                    "runtimeKind": "top-level",
+                    "rlmDepth": 0,
+                    "messageCount": 2
+                }]
+            });
+            apply_sessions_list_result(app, &initial_list, cx);
+            apply_history_payload_to_slot(app, 0, &json!({
+                "activeSessionId": "act-old",
+                "messages": [
+                    { "role": "user", "content": [{ "type": "text", "text": "old question" }] },
+                    { "role": "assistant", "content": [{ "type": "text", "text": "old answer" }] }
+                ]
+            }));
+            app.sessions[0].set_context_percent(Some(20.0));
+            app.history_loaded_sids.insert("act-old".into());
+
+            // An event for an unlisted forked session arriving BEFORE sessions.list must NEVER dump
+            // its CodeCell into Slot 0 (the old session).
+            let early_fork_tool = json!({
+                "activeSessionId": "act-unlisted-fork",
+                "type": "session_event",
+                "event": {
+                    "type": "tool_execution_start",
+                    "toolCallId": "tc-unlisted-1",
+                    "toolName": "ipython",
+                    "args": { "code": "print('must-not-leak')" }
+                }
+            });
+            assert!(!apply_session_stream_event(app, &early_fork_tool, Some("act-unlisted-fork")));
+            assert!(
+                !app.sessions[0].blocks.iter().any(|b| matches!(b, Block::CodeCell { code, .. } if code.contains("must-not-leak"))),
+                "unlisted forked session code cell must never fall back into Slot 0"
+            );
+
+            // Now sessions.list reports BOTH the old session and the newly forked top-level session.
+            let forked_list = json!({
+                "activeSessionId": "act-fork",
+                "sessions": [
+                    {
+                        "activeSessionId": "act-old",
+                        "sessionId": "psid-old",
+                        "sessionFile": "C:/sessions/old.jsonl",
+                        "name": "Old Session",
+                        "cwd": "C:/work",
+                        "runtimeKind": "top-level",
+                        "rlmDepth": 0,
+                        "messageCount": 2
+                    },
+                    {
+                        "activeSessionId": "act-fork",
+                        "sessionId": "psid-fork",
+                        "sessionFile": "C:/sessions/fork.jsonl",
+                        "parentSessionPath": "C:/sessions/old.jsonl",
+                        "name": "Forked Session",
+                        "cwd": "C:/work",
+                        "runtimeKind": "top-level",
+                        "rlmDepth": 0,
+                        "messageCount": 2
+                    }
+                ]
+            });
+            app.pending_focus_sid = Some("act-fork".into());
+            apply_sessions_list_result(app, &forked_list, cx);
+
+            assert_eq!(app.sessions.len(), 2);
+            assert_eq!(app.sessions[1].role, AgentRole::Root, "forked top-level session must remain a peer root");
+            assert_eq!(app.sessions[1].parent_idx, None);
+            assert_eq!(app.focus_agent_idx, 1);
+
+            // Load forked session history and context percent.
+            apply_history_payload_to_slot(app, 1, &json!({
+                "activeSessionId": "act-fork",
+                "messages": [
+                    { "role": "user", "content": [{ "type": "text", "text": "old question" }] },
+                    { "role": "assistant", "content": [{ "type": "text", "text": "old answer" }] }
+                ]
+            }));
+            app.sessions[1].set_context_percent(Some(22.0));
+            assert_eq!(app.sessions[1].blocks.len(), 2);
+            assert_eq!(app.sessions[1].ctx_percent, Some(22));
+
+            // Stream ipython CodeCell + user_python CodeCell in the forked session (Slot 1).
+            let tool_start = json!({
+                "activeSessionId": "act-fork",
+                "type": "session_event",
+                "event": {
+                    "type": "tool_execution_start",
+                    "toolCallId": "tc-fork-1",
+                    "toolName": "ipython",
+                    "args": { "code": "ans = 40 + 2
+print(ans)" }
+                }
+            });
+            let tool_upd = json!({
+                "activeSessionId": "act-fork",
+                "type": "session_event",
+                "event": {
+                    "type": "tool_execution_update",
+                    "toolCallId": "tc-fork-1",
+                    "toolName": "ipython",
+                    "partialResult": { "details": { "stdout": "42
+" } }
+                }
+            });
+            let tool_end = json!({
+                "activeSessionId": "act-fork",
+                "type": "session_event",
+                "event": {
+                    "type": "tool_execution_end",
+                    "toolCallId": "tc-fork-1",
+                    "toolName": "ipython",
+                    "isError": false,
+                    "result": { "content": [{ "type": "text", "text": "42
+" }], "details": { "stdout": "42
+", "status": "ok", "durationMs": 12 } }
+                }
+            });
+            let py_start = json!({
+                "activeSessionId": "act-fork",
+                "type": "session_event",
+                "event": { "type": "user_python_start", "runId": "run-fork-1", "code": "print('direct-py')" }
+            });
+            let py_out = json!({
+                "activeSessionId": "act-fork",
+                "type": "session_event",
+                "event": { "type": "user_python_output", "runId": "run-fork-1", "name": "stdout", "chunk": "direct-py
+" }
+            });
+            let py_end = json!({
+                "activeSessionId": "act-fork",
+                "type": "session_event",
+                "event": { "type": "user_python_end", "runId": "run-fork-1", "result": { "stdout": "direct-py
+", "status": "ok" } }
+            });
+
+            assert!(apply_session_stream_event(app, &tool_start, Some("act-fork")));
+            assert!(apply_session_stream_event(app, &tool_upd, Some("act-fork")));
+            assert!(apply_session_stream_event(app, &tool_end, Some("act-fork")));
+            assert!(apply_session_stream_event(app, &py_start, Some("act-fork")));
+            assert!(apply_session_stream_event(app, &py_out, Some("act-fork")));
+            assert!(apply_session_stream_event(app, &py_end, Some("act-fork")));
+
+            let fork_cells: Vec<String> = app.sessions[1].blocks.iter().filter_map(|b| match b {
+                Block::CodeCell { code, .. } => Some(code.clone()),
+                _ => None,
+            }).collect();
+            let old_cells: Vec<String> = app.sessions[0].blocks.iter().filter_map(|b| match b {
+                Block::CodeCell { code, .. } => Some(code.clone()),
+                _ => None,
+            }).collect();
+
+            assert_eq!(fork_cells, vec!["ans = 40 + 2
+print(ans)".to_string(), "print('direct-py')".to_string()]);
+            assert!(old_cells.is_empty(), "old session must receive zero code blocks from forked session, got {old_cells:?}");
+
+            // Old session remains independently usable.
+            let old_tool = json!({
+                "activeSessionId": "act-old",
+                "type": "session_event",
+                "event": {
+                    "type": "tool_execution_start",
+                    "toolCallId": "tc-old-new",
+                    "toolName": "ipython",
+                    "args": { "code": "print('old-only')" }
+                }
+            });
+            assert!(apply_session_stream_event(app, &old_tool, Some("act-old")));
+            let old_cells_after: Vec<String> = app.sessions[0].blocks.iter().filter_map(|b| match b {
+                Block::CodeCell { code, .. } => Some(code.clone()),
+                _ => None,
+            }).collect();
+            assert_eq!(old_cells_after, vec!["print('old-only')".to_string()]);
+            assert_eq!(
+                app.sessions[1].blocks.iter().filter(|b| matches!(b, Block::CodeCell { .. })).count(),
+                2,
+                "old session code cell must never leak into forked session"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn inplace_fork_prunes_stale_aliases_and_isolates_reopened_old_session(cx: &mut gpui_kit::TestAppContext) {
+        setup_gpui(cx);
+        let ctrl = Arc::new(BridgeController::new());
+        let (entity, _vcx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        let ctrl_c = ctrl.clone();
+        entity.update(cx, |app, cx| {
+            app.bridge = Some(ctrl_c);
+
+            // Step 1: Old session active at Slot 0 under act-A / psid-old.
+            let before_fork = json!({
+                "activeSessionId": "act-A",
+                "sessions": [{
+                    "activeSessionId": "act-A",
+                    "sessionId": "psid-old",
+                    "sessionFile": "C:/sessions/old.jsonl",
+                    "name": "Original",
+                    "cwd": "C:/work",
+                    "runtimeKind": "top-level",
+                    "rlmDepth": 0
+                }]
+            });
+            apply_sessions_list_result(app, &before_fork, cx);
+            app.sessions[0].blocks.push(Block::UserText { text: "old-turn".into(), time: "10:00".into() });
+            app.sessions[0].set_context_percent(Some(45.0));
+            app.history_loaded_sids.insert("act-A".into());
+
+            // Step 2: In-place fork replaces act-A with psid-fork / fork.jsonl.
+            let after_inplace_fork = json!({
+                "activeSessionId": "act-A",
+                "sessions": [{
+                    "activeSessionId": "act-A",
+                    "sessionId": "psid-fork",
+                    "sessionFile": "C:/sessions/fork.jsonl",
+                    "parentSessionPath": "C:/sessions/old.jsonl",
+                    "name": "Forked",
+                    "cwd": "C:/work",
+                    "runtimeKind": "top-level",
+                    "rlmDepth": 0
+                }]
+            });
+            apply_sessions_list_result(app, &after_inplace_fork, cx);
+
+            // Old blocks & context must NOT be erroneously carried over across persistent sessionId change,
+            // history_loaded_sids must be cleared for reload, and stale alias psid-old -> act-A must be gone.
+            assert!(app.sessions[0].blocks.is_empty(), "in-place fork must not carry over old session blocks");
+            assert_eq!(app.sessions[0].ctx_percent, None);
+            assert!(!app.history_loaded_sids.contains("act-A"));
+            {
+                let aliases = ctrl.session_alias_ids.lock().unwrap();
+                assert!(!aliases.contains_key("psid-old"), "stale psid-old alias must be pruned after in-place fork");
+                assert_eq!(aliases.get("psid-fork").map(String::as_str), Some("act-A"));
+            }
+
+            // Step 3: User reopens the old session file as act-old-reopened (Slot 0), while forked act-A moves to Slot 1.
+            // Even if a stray cross-alias existed before sessions.list, apply_sessions_list_result must purge it.
+            ctrl.session_alias_ids.lock().unwrap().insert("act-old-reopened".into(), "act-A".into());
+            let both_open = json!({
+                "activeSessionId": "act-A",
+                "sessions": [
+                    {
+                        "activeSessionId": "act-old-reopened",
+                        "sessionId": "psid-old",
+                        "sessionFile": "C:/sessions/old.jsonl",
+                        "name": "Original",
+                        "cwd": "C:/work",
+                        "runtimeKind": "top-level",
+                        "rlmDepth": 0
+                    },
+                    {
+                        "activeSessionId": "act-A",
+                        "sessionId": "psid-fork",
+                        "sessionFile": "C:/sessions/fork.jsonl",
+                        "parentSessionPath": "C:/sessions/old.jsonl",
+                        "name": "Forked",
+                        "cwd": "C:/work",
+                        "runtimeKind": "top-level",
+                        "rlmDepth": 0
+                    }
+                ]
+            });
+            apply_sessions_list_result(app, &both_open, cx);
+
+            assert_eq!(session_index_by_sid(app, "act-old-reopened"), Some(0));
+            assert_eq!(session_index_by_sid(app, "psid-old"), Some(0));
+            assert_eq!(session_index_by_sid(app, "act-A"), Some(1));
+            assert_eq!(session_index_by_sid(app, "psid-fork"), Some(1));
+
+            // Code block in forked session (act-A / Slot 1) must land strictly on Slot 1, never Slot 0.
+            let fork_cell = json!({
+                "activeSessionId": "act-A",
+                "type": "session_event",
+                "event": {
+                    "type": "tool_execution_start",
+                    "toolCallId": "tc-after-reopen",
+                    "toolName": "ipython",
+                    "args": { "code": "print('slot1-only')" }
+                }
+            });
+            assert!(apply_session_stream_event(app, &fork_cell, Some("act-A")));
+            assert!(
+                app.sessions[1].blocks.iter().any(|b| matches!(b, Block::CodeCell { code, .. } if code == "print('slot1-only')")),
+                "forked session code block must render in Slot 1"
+            );
+            assert!(
+                app.sessions[0].blocks.is_empty(),
+                "reopened old session (Slot 0) must not receive forked session's code block"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pending_python_cell_resolves_by_session_id_after_slot_reorder(cx: &mut gpui_kit::TestAppContext) {
+        setup_gpui(cx);
+        let ctrl = Arc::new(BridgeController::new());
+        let (entity, _vcx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        let ctrl_c = ctrl.clone();
+        entity.update(cx, |app, cx| {
+            app.bridge = Some(ctrl_c);
+            let before_reorder = json!({
+                "activeSessionId": "act-fork",
+                "sessions": [{
+                    "activeSessionId": "act-fork",
+                    "sessionId": "psid-fork",
+                    "sessionFile": "C:/sessions/fork.jsonl",
+                    "name": "Fork",
+                    "cwd": "C:/work",
+                    "runtimeKind": "top-level",
+                    "rlmDepth": 0
+                }]
+            });
+            apply_sessions_list_result(app, &before_reorder, cx);
+            app.sessions[0].blocks.push(Block::CodeCell {
+                code: "print('reordered')".into(),
+                status: "running".into(),
+                duration: "...".into(),
+                stdout: String::new(),
+                result: String::new(),
+                stderr: String::new(),
+                internal_tools: Vec::new(),
+                persistent_vars: Vec::new(),
+            });
+            ctrl.pending_cells.lock().unwrap().insert(
+                "req-py-1".into(),
+                PendingCell {
+                    session_idx: 0,
+                    session_id: Some("act-fork".into()),
+                    started: Instant::now() - Duration::from_secs(120),
+                    timeout: Duration::from_secs(1),
+                    code: "print('reordered')".into(),
+                },
+            );
+
+            // Reorder: act-old takes Slot 0, act-fork moves to Slot 1.
+            let after_reorder = json!({
+                "activeSessionId": "act-fork",
+                "sessions": [
+                    {
+                        "activeSessionId": "act-old",
+                        "sessionId": "psid-old",
+                        "sessionFile": "C:/sessions/old.jsonl",
+                        "name": "Old",
+                        "cwd": "C:/work",
+                        "runtimeKind": "top-level",
+                        "rlmDepth": 0
+                    },
+                    {
+                        "activeSessionId": "act-fork",
+                        "sessionId": "psid-fork",
+                        "sessionFile": "C:/sessions/fork.jsonl",
+                        "name": "Fork",
+                        "cwd": "C:/work",
+                        "runtimeKind": "top-level",
+                        "rlmDepth": 0
+                    }
+                ]
+            });
+            apply_sessions_list_result(app, &after_reorder, cx);
+
+            // Pumping expires the pending cell -> must update Slot 1 (act-fork), never Slot 0 (act-old).
+            assert!(pump_bridge_events(app, cx));
+            assert!(app.sessions[0].blocks.is_empty(), "Slot 0 (old session) must remain untouched");
+            assert!(
+                app.sessions[1].blocks.iter().any(|b| matches!(b, Block::CodeCell { code, status, .. } if code == "print('reordered')" && status == "error")),
+                "Slot 1 (forked session) must receive the pending cell update after reorder"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pump_fork_response_history_stats_and_interleaved_deltas_and_code_cells_stay_isolated(cx: &mut gpui_kit::TestAppContext) {
+        setup_gpui(cx);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = Arc::new(BridgeClient::new_for_channel_test(rx));
+        let ctrl = Arc::new(BridgeController::new());
+        *ctrl.client.lock().unwrap() = Some(client);
+        ctrl.set_state(BridgeConnectionState::Connected);
+
+        let (entity, _vcx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        let ctrl_c = ctrl.clone();
+        entity.update(cx, |app, cx| {
+            app.bridge = Some(ctrl_c);
+            apply_sessions_list_result(
+                app,
+                &json!({
+                    "activeSessionId": "act-old",
+                    "sessions": [{
+                        "activeSessionId": "act-old",
+                        "sessionId": "psid-old",
+                        "sessionFile": "C:/sessions/old.jsonl",
+                        "name": "Old Session",
+                        "cwd": "C:/work",
+                        "runtimeKind": "top-level",
+                        "rlmDepth": 0
+                    }]
+                }),
+                cx,
+            );
+            apply_history_payload_to_slot(
+                app,
+                0,
+                &json!({
+                    "activeSessionId": "act-old",
+                    "messages": [{ "role": "user", "content": [{ "type": "text", "text": "initial prompt" }] }]
+                }),
+            );
+            app.sessions[0].set_context_percent(Some(15.0));
+
+            // 1. session.fork:0 response arrives with the new forked session's distinct activeSessionId/sessionId.
+            ctrl.pending_ops.lock().unwrap().insert("rpc-fork-1".into(), "session.fork:0".into());
+            tx.send(BridgeEvent::Response {
+                id: "rpc-fork-1".into(),
+                ok: true,
+                result: json!({
+                    "activeSessionId": "act-fork",
+                    "sessionId": "psid-fork",
+                    "sessionPath": "C:/sessions/fork.jsonl",
+                    "forkedFrom": "C:/sessions/old.jsonl"
+                }),
+                error: None,
+            }).unwrap();
+
+            // 2. sessions.list.refresh arrives containing both Old (Slot 0) and Forked (Slot 1).
+            ctrl.pending_ops.lock().unwrap().insert("rpc-list-1".into(), "sessions.list.refresh".into());
+            tx.send(BridgeEvent::Response {
+                id: "rpc-list-1".into(),
+                ok: true,
+                result: json!({
+                    "activeSessionId": "act-fork",
+                    "sessions": [
+                        {
+                            "activeSessionId": "act-old",
+                            "sessionId": "psid-old",
+                            "sessionFile": "C:/sessions/old.jsonl",
+                            "name": "Old Session",
+                            "cwd": "C:/work",
+                            "runtimeKind": "top-level",
+                            "rlmDepth": 0,
+                            "messageCount": 1
+                        },
+                        {
+                            "activeSessionId": "act-fork",
+                            "sessionId": "psid-fork",
+                            "sessionFile": "C:/sessions/fork.jsonl",
+                            "parentSessionPath": "C:/sessions/old.jsonl",
+                            "name": "Forked Session",
+                            "cwd": "C:/work",
+                            "runtimeKind": "top-level",
+                            "rlmDepth": 0,
+                            "messageCount": 2
+                        }
+                    ]
+                }),
+                error: None,
+            }).unwrap();
+
+            // 3. history:act-fork and stats:act-fork arrive through the real pump pipeline.
+            ctrl.pending_ops.lock().unwrap().insert("rpc-hist-1".into(), "history:act-fork".into());
+            tx.send(BridgeEvent::Response {
+                id: "rpc-hist-1".into(),
+                ok: true,
+                result: json!({
+                    "activeSessionId": "act-fork",
+                    "messages": [
+                        { "role": "user", "content": [{ "type": "text", "text": "initial prompt" }] },
+                        { "role": "assistant", "content": [{ "type": "text", "text": "copied context reply" }] }
+                    ]
+                }),
+                error: None,
+            }).unwrap();
+            ctrl.pending_ops.lock().unwrap().insert("rpc-stats-1".into(), "stats:act-fork".into());
+            tx.send(BridgeEvent::Response {
+                id: "rpc-stats-1".into(),
+                ok: true,
+                result: json!({
+                    "activeSessionId": "act-fork",
+                    "contextPercent": 28.0,
+                    "contextWindow": 128000,
+                    "isStreaming": false
+                }),
+                error: None,
+            }).unwrap();
+
+            // 4. Interleaved text delta (fast path) + ipython tool execution (full path) for act-fork.
+            tx.send(BridgeEvent::Notification {
+                event: "session.event".into(),
+                session_id: Some("act-fork".into()),
+                data: json!({
+                    "activeSessionId": "act-fork",
+                    "type": "session_event",
+                    "event": {
+                        "type": "message_start",
+                        "message": { "role": "assistant", "content": [] }
+                    }
+                }),
+            }).unwrap();
+            tx.send(BridgeEvent::Notification {
+                event: "session.event".into(),
+                session_id: Some("act-fork".into()),
+                data: json!({
+                    "activeSessionId": "act-fork",
+                    "type": "session_event",
+                    "event": {
+                        "type": "message_update",
+                        "assistantMessageEvent": { "type": "text_delta", "contentIndex": 0, "delta": "Running code in fork." }
+                    }
+                }),
+            }).unwrap();
+            tx.send(BridgeEvent::Notification {
+                event: "session.event".into(),
+                session_id: Some("act-fork".into()),
+                data: json!({
+                    "activeSessionId": "act-fork",
+                    "type": "session_event",
+                    "event": {
+                        "type": "tool_execution_start",
+                        "toolCallId": "tc-pump-fork-1",
+                        "toolName": "ipython",
+                        "args": { "code": "print('fork-pumped')" }
+                    }
+                }),
+            }).unwrap();
+            tx.send(BridgeEvent::Notification {
+                event: "session.event".into(),
+                session_id: Some("act-fork".into()),
+                data: json!({
+                    "activeSessionId": "act-fork",
+                    "type": "session_event",
+                    "event": {
+                        "type": "tool_execution_end",
+                        "toolCallId": "tc-pump-fork-1",
+                        "toolName": "ipython",
+                        "isError": false,
+                        "result": { "content": [{ "type": "text", "text": "fork-pumped
+" }], "details": { "stdout": "fork-pumped
+", "status": "ok", "durationMs": 5 } }
+                    }
+                }),
+            }).unwrap();
+
+            assert!(pump_bridge_events(app, cx));
+
+            assert_eq!(app.sessions.len(), 2);
+            assert_eq!(app.focus_agent_idx, 1);
+            assert_eq!(app.sessions[0].ctx_percent, Some(15));
+            assert_eq!(app.sessions[1].ctx_percent, Some(28), "forked session must display its own context percent");
+            assert!(
+                app.sessions[1].blocks.iter().any(|b| matches!(b, Block::AssistantText { text } if text.contains("copied context reply"))),
+                "forked session must display its copied history"
+            );
+            assert!(
+                app.sessions[1].blocks.iter().any(|b| matches!(b, Block::AssistantText { text } if text.contains("Running code in fork."))),
+                "forked session must display its streamed text"
+            );
+            assert!(
+                app.sessions[1].blocks.iter().any(|b| matches!(b, Block::CodeCell { code, stdout, status, .. } if code == "print('fork-pumped')" && stdout.contains("fork-pumped") && status == "ok")),
+                "forked session must render its own CodeCell"
+            );
+            assert!(
+                !app.sessions[0].blocks.iter().any(|b| matches!(b, Block::CodeCell { .. })),
+                "old session must NEVER receive forked session's CodeCell"
+            );
+            assert_eq!(app.sessions[0].blocks.len(), 1, "old session history must stay untouched");
+        });
     }
 }
 

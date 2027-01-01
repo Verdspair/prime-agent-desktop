@@ -1476,7 +1476,12 @@ fn pump_worker_events(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgentApp>) 
                 }
                 match (tag.as_str(), result) {
                 ("context_card_stats", Ok(val)) => {
-                    let sid = active_daemon_sid(app);
+                    let sid = val
+                        .get("activeSessionId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| active_daemon_sid(app));
                     if !sid.is_empty()
                         && crate::bridge_state::apply_session_stats_payload(app, &sid, &val, None)
                     {
@@ -1499,13 +1504,57 @@ fn pump_worker_events(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgentApp>) 
                             if let Some(sel) = val.get("selectedText").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                                 apply_composer_text_via_window(sel.to_string(), cx);
                             }
-                            app.history_loaded_sids.clear();
+                            let old_sid = active_daemon_sid(app);
+                            let res_sid = val
+                                .get("activeSessionId")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| val.pointer("/state/activeSessionId").and_then(Value::as_str).filter(|s| !s.is_empty()))
+                                .map(str::to_string);
+                            let res_psid = val
+                                .get("sessionId")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| val.pointer("/state/sessionId").and_then(Value::as_str).filter(|s| !s.is_empty()))
+                                .map(str::to_string);
+                            let target_sid = res_sid.clone().unwrap_or_else(|| old_sid.clone());
+                            invalidate_context_stats_cache();
+                            crate::components::sidebar::invalidate_saved_sessions_cache();
+                            if !old_sid.is_empty() {
+                                app.history_loaded_sids.remove(&old_sid);
+                            }
+                            if !target_sid.is_empty() {
+                                app.history_loaded_sids.remove(&target_sid);
+                            }
+                            if let Some(ref ps) = res_psid {
+                                app.history_loaded_sids.remove(ps);
+                            }
                             if let Some(b) = app.bridge.as_ref() {
-                                b.send_rpc_tracked("daemon.raw", json!({ "type": "get_connection_state" }), Some("state.refresh".into()));
+                                if !target_sid.is_empty() {
+                                    b.prune_stale_aliases_for_active(&target_sid, res_psid.as_deref());
+                                    if let Ok(mut map) = b.last_history_refresh.lock() {
+                                        map.remove(&old_sid);
+                                        map.remove(&target_sid);
+                                    }
+                                }
+                                let state_cmd = if !target_sid.is_empty() {
+                                    json!({ "type": "get_connection_state", "activeSessionId": target_sid })
+                                } else {
+                                    json!({ "type": "get_connection_state" })
+                                };
+                                b.send_rpc_tracked("daemon.raw", state_cmd, Some("state.refresh".into()));
                                 b.send_rpc_tracked("sessions.list", json!({}), Some("sessions.list.refresh".into()));
                             }
-                            let sid = active_daemon_sid(app);
-                            request_history_refresh(app, &sid);
+                            if let Some(nsid) = res_sid {
+                                if nsid != old_sid {
+                                    app.pending_focus_sid = Some(nsid.clone());
+                                    app.active_session_id = Some(nsid.clone());
+                                    let deadline = now_ms() + 8000;
+                                    app.gui_deferred_session_focus.push((nsid, "focused".to_string(), deadline));
+                                }
+                            }
+                            request_history_refresh(app, &target_sid);
+                            request_context_card_stats(app, true);
                             push_toast(app, "Session forked", "info");
                         }
                     }
@@ -1679,6 +1728,30 @@ fn clear_palette_input_via_window(cx: &mut Context<PrimeAgentApp>) {
 
 pub(crate) fn build_context_card_data_for_app(app: &PrimeAgentApp) -> ContextCardData {
     build_context_card_data(app)
+}
+
+pub(crate) fn invalidate_context_stats_cache() {
+    CONTEXT_STATS_CACHE.with(|c| c.borrow_mut().clear());
+    CONTEXT_STATS_REQ_AT.with(|c| c.borrow_mut().clear());
+}
+
+pub(crate) fn invalidate_context_stats_cache_for_sids(sids: &[&str]) {
+    CONTEXT_STATS_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        for &sid in sids {
+            if !sid.is_empty() {
+                map.remove(sid);
+            }
+        }
+    });
+    CONTEXT_STATS_REQ_AT.with(|c| {
+        let mut map = c.borrow_mut();
+        for &sid in sids {
+            if !sid.is_empty() {
+                map.remove(sid);
+            }
+        }
+    });
 }
 
 fn build_context_card_data(app: &PrimeAgentApp) -> ContextCardData {

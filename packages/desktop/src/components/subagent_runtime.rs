@@ -225,6 +225,18 @@ fn index_directly_mapped(app: &PrimeAgentApp, known: &[String]) -> Option<usize>
 /// Resolve a slot index in `app.sessions` from any combination of `activeSessionId`, `sessionId`,
 /// `sessionFile`/`sessionPath`, bridge slot mappings or cached summary ids.
 pub fn resolve_slot_index_by_aliases(app: &PrimeAgentApp, candidates: &[&str]) -> Option<usize> {
+    let direct: Vec<String> = candidates
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if direct.is_empty() {
+        return None;
+    }
+    if let Some(idx) = index_directly_mapped(app, &direct) {
+        return Some(idx);
+    }
     let known = session_aliases_for_keys(app, candidates);
     if known.is_empty() {
         return None;

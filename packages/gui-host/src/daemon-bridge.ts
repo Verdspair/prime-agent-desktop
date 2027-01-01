@@ -1241,11 +1241,38 @@ export class DaemonBridge {
 		state: AgentConnectionState,
 		options?: { expectedBusyVersion?: number },
 	): void {
+		const prevActiveSessionId = entry.activeSessionId;
+		const prevSessionId = entry.sessionId;
+		const prevKey = entry.key;
 		if (state.activeSessionId) entry.activeSessionId = state.activeSessionId;
 		if (state.sessionId) entry.sessionId = state.sessionId;
 		if (state.cwd) entry.cwd = state.cwd;
 		if (state.sessionFile) entry.sessionFile = state.sessionFile;
 		if (state.model) entry.model = state.model;
+		if (prevSessionId && entry.sessionId && prevSessionId !== entry.sessionId) {
+			if (this.sessionAliases.get(prevSessionId) === entry) {
+				this.sessionAliases.delete(prevSessionId);
+			}
+			if (
+				this.sessions.get(prevSessionId) === entry &&
+				prevSessionId !== entry.activeSessionId &&
+				prevSessionId !== entry.key
+			) {
+				this.sessions.delete(prevSessionId);
+			}
+		}
+		if (prevActiveSessionId && entry.activeSessionId && prevActiveSessionId !== entry.activeSessionId) {
+			if (this.sessions.get(prevActiveSessionId) === entry) {
+				this.sessions.delete(prevActiveSessionId);
+			}
+			if (this.sessionAliases.get(prevActiveSessionId) === entry) {
+				this.sessionAliases.delete(prevActiveSessionId);
+			}
+			entry.key = entry.activeSessionId;
+			if (prevKey !== entry.key && this.sessions.get(prevKey) === entry) {
+				this.sessions.delete(prevKey);
+			}
+		}
 		const busyVersionMatches =
 			options?.expectedBusyVersion === undefined || (entry.busyStateVersion ?? 0) === options.expectedBusyVersion;
 		if (typeof state.isStreaming === "boolean" && busyVersionMatches) {
@@ -1648,11 +1675,18 @@ export class DaemonBridge {
 			entry.activePythonCodePreview = undefined;
 			entry.activePythonStartedAt = undefined;
 			entry.lastKernelStatus = undefined;
-			// Keep both activeSessionId and persistent sessionId mappings in sync.
 			const st = event.type === "session_replaced" ? event.state : event.snapshot.state;
+			if (event.type === "session_replaced") {
+				this.sessionDedup.delete(sid);
+				if (st?.activeSessionId && st.activeSessionId !== sid) {
+					this.sessionDedup.delete(st.activeSessionId);
+				}
+			}
+			// Keep both activeSessionId and persistent sessionId mappings in sync and prune replaced aliases.
 			if (st) this.updateEntryMetadata(entry, st);
-			this.closeWatchersForSession(entry.activeSessionId ?? sid);
-			this.push("session.replaced", event, st?.activeSessionId ?? sid);
+			const nextSid = st?.activeSessionId ?? entry.activeSessionId ?? sid;
+			this.closeWatchersForSession(nextSid, entry.sessionId, entry.key);
+			this.push("session.replaced", { activeSessionId: nextSid, ...event }, nextSid);
 			return;
 		}
 		if (event.type === "extension_ui_request") {
@@ -2600,97 +2634,196 @@ export class DaemonBridge {
 		return { state, activeSessionId: state.activeSessionId ?? created.activeSessionId };
 	}
 
+	private async forkSessionFileAndOpen(options: {
+		sourceFile: string;
+		cwdParam?: string;
+		sessionDirParam?: string;
+		preferredLeafId?: string;
+		setPrimary?: unknown;
+	}): Promise<Record<string, unknown>> {
+		const resolvedSource = resolveRealPathWithFallback(options.sourceFile);
+		const targetSessionDir = options.sessionDirParam ?? dirname(resolvedSource);
+		const sourceSm = SessionManager.open(resolvedSource, targetSessionDir);
+		const sourceCwd = this.readSessionOriginalCwd(resolvedSource) ?? sourceSm.getCwd();
+		const targetCwd = options.cwdParam ?? sourceCwd;
+		const sameCwd = !options.cwdParam || canonicalPath(targetCwd) === canonicalPath(sourceCwd);
+
+		let forkedPath: string | undefined;
+		if (sameCwd) {
+			const candidateLeafId =
+				options.preferredLeafId && sourceSm.getEntry(options.preferredLeafId)
+					? options.preferredLeafId
+					: sourceSm.getLeafId();
+			if (candidateLeafId) {
+				const branched = sourceSm.createBranchedSession(candidateLeafId);
+				if (branched && existsSync(branched)) {
+					forkedPath = branched;
+				}
+			}
+		}
+		if (!forkedPath) {
+			const forked = SessionManager.forkFrom(resolvedSource, targetCwd, targetSessionDir);
+			forkedPath = forked.getSessionFile();
+		}
+		if (!forkedPath) {
+			throw new BridgeError("daemon_error", `Failed to create forked session file from ${options.sourceFile}`);
+		}
+		const openParams: Record<string, unknown> = { sessionPath: forkedPath, cwd: targetCwd };
+		if (options.setPrimary !== undefined) {
+			openParams.setPrimary = options.setPrimary;
+		}
+		const opened = await this.sessionOpen(openParams);
+		const openedRec = isRecord(opened) ? opened : { result: opened };
+		const openedState = isRecord(openedRec.state) ? openedRec.state : undefined;
+		return {
+			...openedRec,
+			...(typeof openedState?.sessionId === "string" ? { sessionId: openedState.sessionId } : {}),
+			forkedFrom: options.sourceFile,
+			sessionPath: forkedPath,
+		};
+	}
+
 	private async sessionFork(params: Record<string, unknown>): Promise<unknown> {
 		const sessionPathParam =
-			typeof params.sessionPath === "string" && params.sessionPath ? params.sessionPath : undefined;
-		const cwdParam = typeof params.cwd === "string" && params.cwd ? params.cwd : undefined;
-		const entryIdParam = typeof params.entryId === "string" && params.entryId ? params.entryId : undefined;
+			typeof params.sessionPath === "string" && params.sessionPath.trim() ? params.sessionPath.trim() : undefined;
+		const cwdParam = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : undefined;
+		const entryIdParam =
+			typeof params.entryId === "string" && params.entryId.trim() ? params.entryId.trim() : undefined;
+		const sessionDirParam =
+			typeof params.sessionDir === "string" && params.sessionDir.trim() ? params.sessionDir.trim() : undefined;
+		const sidParam = asString(params.activeSessionId)?.trim() || asString(params.sessionId)?.trim() || undefined;
 		await this.ensureDaemon(this.primaryCwd);
 		const client = await this.ensureClient();
 
-		const entry = this.requireEntry(sessionPathParam ? undefined : params.sessionId);
-		const state = await entry.connection.getState().catch(() => undefined);
-		const activeSessionId = entry.activeSessionId ?? state?.activeSessionId;
-		const sessionFile = sessionPathParam ?? entry.sessionFile ?? state?.sessionFile;
-
 		// Case A: explicit entryId -> fork live session at that entry via official AgentConnection.fork.
-		if (entryIdParam && activeSessionId) {
+		if (entryIdParam) {
+			let entry = sidParam ? this.findEntryByAnySessionId(sidParam) : this.primary;
+			if (!entry && sidParam) {
+				entry = await this.attachSessionById(sidParam, [sidParam]);
+			}
+			if (!entry) {
+				entry = this.requireEntry(params.sessionId);
+			}
+			const prevState = await entry.connection.getState().catch(() => undefined);
+			const prevSessionFile = entry.sessionFile ?? prevState?.sessionFile;
+			const activeSessionId = entry.activeSessionId ?? prevState?.activeSessionId;
 			const position = params.position === "before" ? "before" : "at";
-			return entry.connection.fork(entryIdParam, { position });
-		}
-
-		// Case B: sessionPath without entryId -> fork saved session file into a new session file, then open it.
-		if (
-			sessionPathParam &&
-			(!activeSessionId || canonicalPath(sessionPathParam) !== (sessionFile ? canonicalPath(sessionFile) : ""))
-		) {
-			const sessionDir = params.sessionDir ? String(params.sessionDir) : undefined;
-			const targetCwd = cwdParam ?? SessionManager.open(sessionPathParam).getCwd();
-			const forked = SessionManager.forkFrom(sessionPathParam, targetCwd, sessionDir);
-			const forkedPath = forked.getSessionFile();
-			const opened = await this.sessionOpen({ sessionPath: forkedPath });
+			const res = await entry.connection.fork(entryIdParam, { position });
+			if (res.cancelled) {
+				return res;
+			}
+			const newState = await entry.connection.getState().catch(() => undefined);
+			if (newState) {
+				this.updateEntryMetadata(entry, newState);
+			}
+			const finalActiveId = newState?.activeSessionId ?? entry.activeSessionId ?? activeSessionId;
+			if (finalActiveId) {
+				this.sessionDedup.delete(finalActiveId);
+			}
+			const finalSessionId = newState?.sessionId ?? entry.sessionId;
+			const finalSessionPath = newState?.sessionFile ?? entry.sessionFile;
 			return {
-				...(isRecord(opened) ? opened : { result: opened }),
-				forkedFrom: sessionPathParam,
-				sessionPath: forkedPath,
+				...res,
+				forkedAtEntryId: entryIdParam,
+				...(finalActiveId ? { activeSessionId: finalActiveId } : {}),
+				...(finalSessionId ? { sessionId: finalSessionId } : {}),
+				...(finalSessionPath ? { sessionPath: finalSessionPath } : {}),
+				...(prevSessionFile ? { forkedFrom: prevSessionFile } : {}),
+				...(newState ? { state: newState } : {}),
 			};
 		}
 
-		// Case C: fork current target session at its latest leaf/position (default when no entryId given).
-		// Prefer official navigate_tree to latest leaf when fork needs an entryId:
-		// Actually official fork(entryId) with position "at" branches session at entryId, then replaces runtime session file.
-		let targetEntryId: string | undefined;
-		if (sessionFile) {
+		// Resolve source session metadata without requiring primary attachment so saved or watched sessions fork cleanly.
+		let entry = sidParam ? this.findEntryByAnySessionId(sidParam) : !sessionPathParam ? this.primary : undefined;
+		const state = entry ? await entry.connection.getState().catch(() => undefined) : undefined;
+		let summary: SessionSummary | undefined;
+		if (!entry && (sidParam || sessionPathParam)) {
+			const active = await this.listActiveSummaries(client).catch(() => [] as SessionSummary[]);
+			const canonParam = sessionPathParam ? canonicalPath(sessionPathParam) : undefined;
+			summary = active.find(
+				(s) =>
+					(sidParam &&
+						(s.activeSessionId === sidParam ||
+							s.sessionId === sidParam ||
+							s.id === sidParam ||
+							s.rlmChildId === sidParam)) ||
+					(canonParam && s.sessionFile && canonicalPath(s.sessionFile) === canonParam),
+			);
+			if (summary?.activeSessionId) {
+				entry = this.findEntryByAnySessionId(summary.activeSessionId);
+			}
+		}
+		const sourceActiveId = entry?.activeSessionId ?? state?.activeSessionId ?? summary?.activeSessionId;
+		const sourceSessionFile = sessionPathParam ?? state?.sessionFile ?? entry?.sessionFile ?? summary?.sessionFile;
+		const sourceCwd = cwdParam ?? state?.cwd ?? entry?.cwd ?? summary?.cwd;
+
+		// Case B & C (persisted source file): branch into a brand-new JSONL file and open it as an independent
+		// active session so the original session keeps its own activeSessionId, kernel, and event stream untouched.
+		if (sourceSessionFile && existsSync(resolveRealPathWithFallback(sourceSessionFile))) {
+			let preferredLeafId: string | undefined;
+			if (sourceActiveId) {
+				try {
+					const treeRes = unwrapDaemonData(
+						await client.request({ type: "get_session_tree", activeSessionId: sourceActiveId }, 5_000),
+					);
+					if (isRecord(treeRes) && typeof treeRes.leafId === "string" && treeRes.leafId.trim()) {
+						preferredLeafId = treeRes.leafId.trim();
+					}
+				} catch {
+					// Fall back to the file's latest leaf when tree lookup is unavailable.
+				}
+			}
+			return this.forkSessionFileAndOpen({
+				sourceFile: sourceSessionFile,
+				cwdParam: sourceCwd,
+				sessionDirParam,
+				preferredLeafId,
+				setPrimary: params.setPrimary,
+			});
+		}
+
+		// Fallback for unpersisted/in-memory active sessions that have no file on disk yet.
+		if (entry && sourceActiveId) {
+			let targetEntryId: string | undefined;
 			try {
-				const sm = SessionManager.open(sessionFile);
-				const branch = sm.getBranch();
-				const last = branch[branch.length - 1];
-				if (last && typeof last.id === "string") targetEntryId = last.id;
+				const treeRes = unwrapDaemonData(
+					await client.request({ type: "get_session_tree", activeSessionId: sourceActiveId }, 5_000),
+				);
+				if (isRecord(treeRes) && typeof treeRes.leafId === "string" && treeRes.leafId.trim()) {
+					targetEntryId = treeRes.leafId.trim();
+				}
 			} catch {
 				/* ignore */
 			}
-		}
-		if (!targetEntryId && activeSessionId) {
-		}
-		if (targetEntryId && activeSessionId) {
-			try {
+			if (targetEntryId) {
 				const res = await entry.connection.fork(targetEntryId, { position: "at" });
 				const newState = await entry.connection.getState().catch(() => undefined);
+				if (newState) {
+					this.updateEntryMetadata(entry, newState);
+				}
+				const finalActiveId = newState?.activeSessionId ?? entry.activeSessionId ?? sourceActiveId;
+				this.sessionDedup.delete(finalActiveId);
 				return {
 					...res,
 					forkedAtEntryId: targetEntryId,
-					activeSessionId: newState?.activeSessionId ?? activeSessionId,
-					sessionPath: newState?.sessionFile ?? entry.sessionFile,
+					activeSessionId: finalActiveId,
+					...((newState?.sessionId ?? entry.sessionId)
+						? { sessionId: newState?.sessionId ?? entry.sessionId }
+						: {}),
+					...((newState?.sessionFile ?? entry.sessionFile)
+						? { sessionPath: newState?.sessionFile ?? entry.sessionFile }
+						: {}),
+					...(newState ? { state: newState } : {}),
 				};
-			} catch {
-				// Fall through to raw client command / SessionManager fallback.
 			}
-			try {
-				const rawResult = unwrapDaemonData(
-					await client.request({ type: "fork", activeSessionId, entryId: targetEntryId, position: "at" }, 60_000),
-				);
-				const newState = await entry.connection.getState().catch(() => undefined);
-				return {
-					...(isRecord(rawResult) ? rawResult : { result: rawResult }),
-					forkedAtEntryId: targetEntryId,
-					activeSessionId: newState?.activeSessionId ?? activeSessionId,
-					sessionPath: newState?.sessionFile ?? entry.sessionFile,
-				};
-			} catch {
-				/* fall through to file-level fork */
+			// Brand-new empty draft with no entries on disk yet: open an independent sibling session without
+			// retiring the original session entry.
+			const created = await this.sessionNew({ cwd: sourceCwd ?? this.primaryCwd, setPrimary: false });
+			if (params.setPrimary !== false && isRecord(created) && typeof created.activeSessionId === "string") {
+				const createdEntry = this.findEntryByAnySessionId(created.activeSessionId);
+				if (createdEntry) this.primary = createdEntry;
 			}
-		}
-		if (sessionFile) {
-			const sessionDir = params.sessionDir ? String(params.sessionDir) : undefined;
-			const targetCwd = cwdParam ?? SessionManager.open(sessionFile).getCwd();
-			const forked = SessionManager.forkFrom(sessionFile, targetCwd, sessionDir);
-			const forkedPath = forked.getSessionFile();
-			const opened = await this.sessionOpen({ sessionPath: forkedPath });
-			return {
-				...(isRecord(opened) ? opened : { result: opened }),
-				forkedFrom: sessionFile,
-				sessionPath: forkedPath,
-			};
+			return created;
 		}
 		throw new BridgeError(
 			"invalid_params",
@@ -3207,13 +3340,23 @@ export class DaemonBridge {
 			case "new":
 			case "clear":
 				return { handled: "rpc", command: "new", result: await entry.connection.newSession() };
-			case "fork":
+			case "fork": {
 				if (!argsStr && !params.entryId)
 					throw new BridgeError("invalid_params", "/fork requires an entry id or session path");
 				if (argsStr && argsStr.endsWith(".jsonl")) {
 					return { handled: "rpc", command: "fork", result: await this.sessionFork({ sessionPath: argsStr }) };
 				}
-				return { handled: "rpc", command: "fork", result: await entry.connection.fork(argsStr) };
+				const targetEntryId = argsStr || String(params.entryId);
+				return {
+					handled: "rpc",
+					command: "fork",
+					result: await this.sessionFork({
+						sessionId: entry.activeSessionId ?? params.sessionId,
+						entryId: targetEntryId,
+						position: params.position === "at" ? "at" : "before",
+					}),
+				};
+			}
 			case "resume": {
 				if (!argsStr)
 					return { handled: "rpc", command: "resume", result: await this.hub.handle("sessions.list", {}) };

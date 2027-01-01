@@ -511,7 +511,7 @@ impl BridgeClient {
     }
 
     #[cfg(test)]
-    fn new_for_channel_test(rx: mpsc::Receiver<BridgeEvent>) -> Self {
+    pub(crate) fn new_for_channel_test(rx: mpsc::Receiver<BridgeEvent>) -> Self {
         let (wtx, _wrx) = mpsc::channel();
         Self {
             write_tx: wtx,

@@ -860,6 +860,34 @@ describe("AgentSessionRuntime characterization", () => {
 		await expect(runtime.fork("missing-entry")).rejects.toThrow("Invalid entry ID for forking");
 	});
 
+	it("preserves branched entries when forking a persisted session at a pre-assistant leaf", async () => {
+		const { runtime } = await createRuntimeForTest(() => {});
+		await runtime.session.prompt("first turn");
+		const userMessages = runtime.session.getUserMessagesForForking();
+		expect(userMessages).toHaveLength(1);
+		const previousSessionId = runtime.session.sessionId;
+		const previousSessionFile = runtime.session.sessionFile;
+
+		// Forking at the first user message itself produces a branch without any assistant message yet,
+		// so createBranchedSession defers flushing the file to disk until the next assistant reply.
+		const result = await runtime.fork(userMessages[0]!.entryId, { position: "at" });
+		expect(result).toEqual({ cancelled: false, selectedText: undefined });
+		expect(runtime.session.sessionId).not.toBe(previousSessionId);
+		expect(runtime.session.sessionFile).not.toBe(previousSessionFile);
+		expect(
+			conversationMessages(runtime.session).map((message) =>
+				message.role === "user" && typeof message.content === "string"
+					? message.content
+					: message.role === "user"
+						? message.content
+								.filter((part): part is { type: "text"; text: string } => part.type === "text")
+								.map((part) => part.text)
+								.join("")
+						: message.role,
+			),
+		).toEqual(["first turn"]);
+	});
+
 	it("updates the runtime session cwd on cross-cwd session replacement", async () => {
 		const firstDir = join(tmpdir(), `pi-runtime-cwd-a-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		const secondDir = join(tmpdir(), `pi-runtime-cwd-b-${Date.now()}-${Math.random().toString(36).slice(2)}`);
