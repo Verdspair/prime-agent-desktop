@@ -198,6 +198,30 @@ export const COMMAND_SPECS: readonly CommandSpec[] = [
 		summary: "Export a saved session to HTML",
 	},
 	{
+		path: ["export"],
+		usage: "export <session> [output] [--format bundle|html|jsonl] [--include-kernel] [--no-subagents] [--json]",
+		summary: "Export a session to a portable bundle, HTML, or JSONL",
+		options: [
+			"--format <bundle|html|jsonl>  Output format (default: bundle)",
+			"--include-kernel              Include Python kernel state snapshots (dill)",
+			"--no-subagents                Exclude subagent transcripts and artifacts",
+			"--json                        Print JSON",
+		],
+	},
+	{
+		path: ["import"],
+		usage: "import <path> [--cwd <dir>] [--name <name>] [--id-policy remap|preserve] [--include-kernel] [--open] [--json]",
+		summary: "Import a session bundle (.prime-session) or JSONL transcript",
+		options: [
+			"--cwd <dir>                   Override the imported session working directory",
+			"--name <name>                 Override the imported session name",
+			"--id-policy <remap|preserve>  Session ID strategy (default: remap)",
+			"--include-kernel              Restore Python kernel state snapshots if present",
+			"--open                        Open the imported session interactively after import",
+			"--json                        Print JSON",
+		],
+	},
+	{
 		path: ["config"],
 		usage: "config",
 		summary: "Configure package resources",

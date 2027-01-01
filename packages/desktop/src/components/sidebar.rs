@@ -1060,6 +1060,24 @@ pub fn invalidate_saved_sessions_cache() {
     SAVED_CACHE_DIRTY.with(|d| d.set(true));
 }
 
+#[cfg(test)]
+pub(crate) fn mark_saved_sessions_cache_fresh_for_test() {
+    SAVED_SESSIONS_CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        g.last_fetch = Some(std::time::Instant::now());
+        g.fetching = false;
+        g.last_error = None;
+    });
+    SAVED_CACHE_DIRTY.with(|d| d.set(false));
+}
+
+#[cfg(test)]
+pub(crate) fn is_saved_sessions_cache_invalidated_for_test() -> bool {
+    let last_none = SAVED_SESSIONS_CACHE.with(|c| c.borrow().last_fetch.is_none());
+    let dirty = SAVED_CACHE_DIRTY.with(|d| d.get());
+    last_none && dirty
+}
+
 /// Remove a path from pending saved-open tracking (e.g. when `sidebar.session.open` fails).
 pub fn clear_pending_opened_session_path(path: &str) {
     let target = norm_path_key(path);
@@ -3556,6 +3574,8 @@ enum MenuAction {
     RenameSavedSession(String),
     DeleteSavedSession(String),
     ExportSession { path: String, format: &'static str },
+    ExportBundle { path: String, suggested_name: Option<String> },
+    ImportSession,
     OpenBeside(usize),
     HideAgent(usize),
     OpenWorkspacePicker,
@@ -3717,6 +3737,25 @@ fn menu_item_row(
                     }
                     cx.refresh_windows();
                 }
+                MenuAction::ExportBundle { path, suggested_name } => {
+                    if !path.trim().is_empty() {
+                        crate::components::session_manager_modal::push_session_mgmt_action(
+                            crate::components::session_manager_modal::SessionMgmtAction::ExportBundlePrompt {
+                                session_path: path.clone(),
+                                suggested_name: suggested_name.clone(),
+                            },
+                            cx,
+                        );
+                    }
+                    cx.refresh_windows();
+                }
+                MenuAction::ImportSession => {
+                    crate::components::session_manager_modal::push_session_mgmt_action(
+                        crate::components::session_manager_modal::SessionMgmtAction::ImportPrompt,
+                        cx,
+                    );
+                    cx.refresh_windows();
+                }
                 MenuAction::OpenBeside(idx) => {
                     this.open_agent_beside(*idx, cx);
                     cx.notify();
@@ -3810,6 +3849,7 @@ fn render_context_menu(
         items.push(mspec("open-beside", "panel-right-open", "Open in Split", false, MenuAction::OpenBeside(idx)));
         items.push(mspec("sm-details", "sliders", "Session Details & Manage", false, MenuAction::SessionDetailsAgent(idx)));
         items.push(mspec("rename", "pencil", "Rename", false, MenuAction::RenameAgent(idx)));
+        items.push(mspec("export-bundle", "layers", "Export Bundle...", !has_sf, MenuAction::ExportBundle { path: session_file.clone(), suggested_name: Some(s.name.clone()) }));
         items.push(mspec("export-html", "download", "Export HTML", !has_sf, MenuAction::ExportSession { path: session_file.clone(), format: "html" }));
         items.push(mspec("export-jsonl", "file", "Export JSONL", !has_sf, MenuAction::ExportSession { path: session_file.clone(), format: "jsonl" }));
         items.push(mspec("fork", "git-fork", "Fork session", false, MenuAction::ForkAgent(idx)));
@@ -3881,6 +3921,8 @@ fn render_context_menu(
         items.push(mspec("s-open-split", "panel-right-open", "Open in Split", false, MenuAction::OpenSavedInSplit(saved_path.to_string())));
         items.push(mspec("s-details", "sliders", "Session Details & Manage", false, MenuAction::SessionDetailsSaved(saved_path.to_string())));
         items.push(mspec("s-rename", "pencil", "Rename", false, MenuAction::RenameSavedSession(saved_path.to_string())));
+        let saved_name_opt = saved_item.as_ref().map(|it| it.name.clone()).filter(|n| !n.trim().is_empty());
+        items.push(mspec("s-export-bundle", "layers", "Export Bundle...", false, MenuAction::ExportBundle { path: saved_path.to_string(), suggested_name: saved_name_opt }));
         items.push(mspec("s-export-html", "download", "Export HTML", false, MenuAction::ExportSession { path: saved_path.to_string(), format: "html" }));
         items.push(mspec("s-export-jsonl", "file", "Export JSONL", false, MenuAction::ExportSession { path: saved_path.to_string(), format: "jsonl" }));
         items.push(mspec("s-copy-path", "copy", "Copy session path", false, MenuAction::CopyText(saved_path.to_string())));
@@ -3893,6 +3935,7 @@ fn render_context_menu(
         items.push(("w-new-dir".into(), MenuItemSpec { icon: "plus", label: "New workspace folder", shortcut: "", disabled: false, action: MenuAction::NewWorkspaceFolder }));
         items.push(("w-clone".into(), MenuItemSpec { icon: "git-fork", label: "Clone repository", shortcut: "", disabled: false, action: MenuAction::CloneWorkspaceRepo }));
         items.push(("w-new-sess".into(), MenuItemSpec { icon: "sibling", label: "New session in focused workspace", shortcut: "", disabled: false, action: MenuAction::NewSessionInProject(app.focus_agent_idx) }));
+        items.push(("w-import-session".into(), MenuItemSpec { icon: "download", label: "Import Session...", shortcut: "", disabled: false, action: MenuAction::ImportSession }));
         items.push(("w-search".into(), MenuItemSpec { icon: "search", label: "Search sessions (active and saved)", shortcut: "", disabled: false, action: MenuAction::FocusSidebarSearch }));
         if !app.hidden_rail_agents.is_empty() {
             items.push(("w-show-hidden".into(), MenuItemSpec { icon: "eye", label: "Show hidden sessions", shortcut: "", disabled: false, action: MenuAction::ShowHiddenAgents }));
@@ -4239,6 +4282,58 @@ pub fn render_sidebar(
         .child(list_widget)
         .child(Scrollbar::vertical(&scroll_handle).mode(ScrollbarMode::Hover));
 
+    let import_hover_bg = p.c(&p.bg_hover);
+    let import_muted = p.c(&p.text_muted);
+    let import_primary = p.c(&p.text_primary);
+    let sessions_header_bar = div()
+        .w_full()
+        .h(px(24.))
+        .px(px(10.))
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .text_size(px(10.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(import_muted)
+                .child("SESSIONS"),
+        )
+        .child(
+            div()
+                .id("sb-btn-import-session")
+                .debug_selector(|| "sb-btn-import-session".to_string())
+                .h(px(20.))
+                .px(px(6.))
+                .rounded(px(4.))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.))
+                .cursor_pointer()
+                .text_color(import_muted)
+                .hover(move |s| s.bg(import_hover_bg).text_color(import_primary))
+                .tooltip(tip_fn("Import Session (.prime-session / .jsonl)".to_string()))
+                .on_click(cx.listener(|this, _ev, _w, cx| {
+                    cx.stop_propagation();
+                    this.sidebar_menu = None;
+                    crate::components::session_manager_modal::push_session_mgmt_action(
+                        crate::components::session_manager_modal::SessionMgmtAction::ImportPrompt,
+                        cx,
+                    );
+                    cx.notify();
+                }))
+                .child(icon("download", 11., import_muted))
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Import"),
+                ),
+        );
+
     let mut list_column = div()
         .flex_1()
         .w_full()
@@ -4246,6 +4341,7 @@ pub fn render_sidebar(
         .overflow_hidden()
         .flex()
         .flex_col()
+        .child(sessions_header_bar)
         .child(list_scroll_area);
     let hidden_count = app.hidden_rail_agents.len() + HIDDEN_SAVED_PATHS.with(|h| h.borrow().len());
     if hidden_count > 0 {

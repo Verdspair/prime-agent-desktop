@@ -549,8 +549,9 @@ fn builtin_palette_items_uncached(app: &PrimeAgentApp, recent_workspaces: &[Stri
 
     let fmt_k = crate::platform::fmt_shortcut;
     let tr = crate::i18n::tr;
-    let actions: [(&str, &str, String); 17] = [
+    let actions: [(&str, &str, String); 18] = [
         ("new_session", tr("palette.action.new_session"), fmt_k("Ctrl+N")),
+        ("import_session", tr("palette.action.import_session"), "Session".to_string()),
         ("open_workspace", tr("palette.action.open_workspace"), "Workspace".to_string()),
         ("new_folder_workspace", tr("palette.action.new_folder_workspace"), "Workspace".to_string()),
         ("clone_repo", tr("palette.action.clone_repo"), "Workspace".to_string()),
@@ -1237,6 +1238,32 @@ mod tests {
         assert_eq!(r2.len(), 1);
         assert_eq!(r2[0].0, 1);
     }
+
+    #[test]
+    fn command_palette_includes_import_session_action() {
+        crate::i18n::set_locale("en");
+        let label = crate::i18n::tr("palette.action.import_session");
+        assert_eq!(label, "Import Session...");
+        let items = vec![
+            PaletteItem {
+                id: "action:import_session".into(),
+                label: label.into(),
+                hint: "Session".into(),
+                kind: PaletteItemKind::Action,
+                payload: "import_session".into(),
+            },
+            PaletteItem {
+                id: "action:new_session".into(),
+                label: crate::i18n::tr("palette.action.new_session").into(),
+                hint: "Ctrl+N".into(),
+                kind: PaletteItemKind::Action,
+                payload: "new_session".into(),
+            },
+        ];
+        let ranked = rank_items(&items, "import", Some(PaletteItemKind::Action.index()));
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(items[ranked[0].0].payload, "import_session");
+    }
 }
 
 pub fn clear_palette_kind_filter(cx: &mut gpui_kit::Context<crate::state::PrimeAgentApp>) {
@@ -1365,5 +1392,37 @@ mod palette_perf_tests {
         assert_eq!(choice.unwrap().payload, "payload-165");
 
         set_command_palette_open(false);
+    }
+
+    #[gpui_kit::test]
+    fn command_palette_import_session_builtin_and_dispatch(cx: &mut TestAppContext) {
+        cx.update(|app_cx: &mut gpui_kit::App| {
+            crate::load_fonts_for_test(app_cx);
+            crate::register_test_assets(app_cx);
+            gpui_kit::init(app_cx);
+            crate::bind_global_keys(app_cx);
+            crate::i18n::set_locale("en");
+            let _ = crate::components::session_manager_modal::drain_session_mgmt_actions();
+        });
+        let (app_entity, wcx) = cx.add_window_view(|w, c| PrimeAgentApp::new(w, c));
+        app_entity.update(wcx, |app, c| {
+            let items = builtin_palette_items(app, &[]);
+            let import_item = items
+                .iter()
+                .find(|it| it.id == "action:import_session")
+                .expect("builtin_palette_items must include action:import_session")
+                .clone();
+            assert_eq!(import_item.payload, "import_session");
+            assert_eq!(import_item.label, "Import Session...");
+            assert_eq!(import_item.kind, PaletteItemKind::Action);
+
+            PENDING_PALETTE_CHOICE.with(|p| *p.borrow_mut() = Some(import_item));
+            crate::ui_orchestrator::tick_ui_orchestrator(app, c);
+        });
+        let actions = crate::components::session_manager_modal::drain_session_mgmt_actions();
+        assert_eq!(
+            actions,
+            vec![crate::components::session_manager_modal::SessionMgmtAction::ImportPrompt]
+        );
     }
 }

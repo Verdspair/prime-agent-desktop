@@ -9,6 +9,8 @@ import {
 	DAEMON_COMMAND_TYPES,
 	DAEMON_DEFAULT_SERVER_CAPABILITIES,
 	DAEMON_PROTOCOL_INFO,
+	DAEMON_SCHEMA_ID,
+	DAEMON_SCHEMA_REVISION,
 	type DaemonCommand,
 	getDaemonCommandCompatibilities,
 	isDaemonCommandEnvelope,
@@ -32,6 +34,8 @@ describe("daemon protocol helpers", () => {
 		["get_model_catalog", { minProtocol: 7, capability: "model_catalog" }, true],
 		["mutate_queued_message", { minProtocol: 7, minSchemaRevision: 15, capability: "queue_message_mutation" }, true],
 		["abort_and_send_queued", { minProtocol: 7, minSchemaRevision: 29, capability: "abort_and_send_queued" }, true],
+		["export_session_bundle", { minProtocol: 7, minSchemaRevision: 33, capability: "session_bundle" }, true],
+		["import_session_bundle", { minProtocol: 7, minSchemaRevision: 33, capability: "session_bundle" }, true],
 		["get_rlm_max_depth_status", { minProtocol: 7, minSchemaRevision: 11 }, undefined],
 		["set_rlm_max_depth", { minProtocol: 7, minSchemaRevision: 11 }, undefined],
 		[
@@ -299,6 +303,22 @@ describe("daemon protocol helpers", () => {
 				{ minProtocol: 7, minSchemaRevision: 32, capability: "scoped_python_abort" },
 				{ minProtocol: 7, minSchemaRevision: 31, capability: "user_python_exec" },
 			]);
+		});
+	});
+
+	describe("session_bundle protocol compatibility", () => {
+		it("advertises session_bundle at Revision 33 and routes commands on the control plane", () => {
+			expect(DAEMON_SCHEMA_REVISION).toBe(33);
+			expect(DAEMON_SCHEMA_ID).toBe("protocol-7-schema-33-4c9e7b2a1d6f");
+			expect(DAEMON_DEFAULT_SERVER_CAPABILITIES).toContain("session_bundle");
+			expect(DAEMON_COMMAND_PLANE.export_session_bundle).toBe("control");
+			expect(DAEMON_COMMAND_PLANE.import_session_bundle).toBe("control");
+			expect(isSessionPlaneDaemonCommand("export_session_bundle")).toBe(false);
+			expect(isSessionPlaneDaemonCommand("import_session_bundle")).toBe(false);
+			expect(DAEMON_COMMAND_TYPES.has("export_session_bundle")).toBe(true);
+			expect(DAEMON_COMMAND_TYPES.has("import_session_bundle")).toBe(true);
+			expect(WORKER_DAEMON_COMMAND_TYPES.has("export_session_bundle")).toBe(true);
+			expect(WORKER_DAEMON_COMMAND_TYPES.has("import_session_bundle")).toBe(true);
 		});
 	});
 });

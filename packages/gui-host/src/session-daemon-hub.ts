@@ -1,10 +1,18 @@
 import { execFile } from "node:child_process";
 import { existsSync, promises as fsp } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureInteractiveDaemonRunning } from "../../coding-agent/src/cli/daemon-launch.js";
+import { getAgentDir } from "../../coding-agent/src/config.js";
 import { exportFromFile } from "../../coding-agent/src/core/export-html/index.js";
+import {
+	type ExportSessionBundleResult,
+	exportSessionBundle,
+	type ImportSessionBundleResult,
+	importSessionBundle,
+	SESSION_BUNDLE_EXTENSION,
+} from "../../coding-agent/src/core/session-bundle.js";
 import { loadEntriesFromFileAsync } from "../../coding-agent/src/core/session-manager.js";
 import { DaemonClient } from "../../coding-agent/src/modes/daemon/daemon-client.js";
 import { defaultDaemonSocketDir, defaultDaemonSocketPath } from "../../coding-agent/src/modes/daemon/daemon-socket.js";
@@ -216,6 +224,8 @@ export class HubRpcManager {
 				return this.sessionDeleteSaved(params);
 			case "session.export":
 				return this.sessionExport(params);
+			case "session.import":
+				return this.sessionImport(params);
 			case "session.stats_detail":
 				return this.sessionStatsDetail(params);
 			case "sessions.list":
@@ -930,26 +940,124 @@ export class HubRpcManager {
 		}
 	}
 
+	private expandUserPath(rawPath: string): string {
+		const trimmed = rawPath.trim();
+		if (trimmed === "~") return homedir();
+		if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+			return join(homedir(), trimmed.slice(2));
+		}
+		return trimmed;
+	}
+
+	private isUnsupportedSessionBundleError(message: string | undefined): boolean {
+		if (!message) return false;
+		return /unknown command|unsupported|does not support|session_bundle/i.test(message);
+	}
+
 	async sessionExport(params: Record<string, unknown>): Promise<Record<string, unknown>> {
-		const sessionPath = resolve(requireString(params.sessionPath, "sessionPath"));
-		const formatRaw = typeof params.format === "string" ? params.format.toLowerCase().trim() : "html";
-		const format = formatRaw === "jsonl" ? "jsonl" : "html";
+		const sessionPath = resolve(this.expandUserPath(requireString(params.sessionPath, "sessionPath")));
+		const rawOutputParam =
+			typeof params.outputPath === "string" && params.outputPath.trim()
+				? resolve(this.expandUserPath(params.outputPath))
+				: "";
+		const formatRaw = typeof params.format === "string" ? params.format.toLowerCase().trim() : "";
+		const format: "html" | "jsonl" | "bundle" =
+			formatRaw === "bundle" ||
+			formatRaw === "prime-session" ||
+			formatRaw === SESSION_BUNDLE_EXTENSION ||
+			(!formatRaw && rawOutputParam.toLowerCase().endsWith(SESSION_BUNDLE_EXTENSION))
+				? "bundle"
+				: formatRaw === "jsonl"
+					? "jsonl"
+					: "html";
 		if (!existsSync(sessionPath)) {
 			throw new BridgeError("session_not_found", `Session file does not exist: ${sessionPath}`);
 		}
-		let outputPath =
-			typeof params.outputPath === "string" && params.outputPath.trim() ? resolve(params.outputPath.trim()) : "";
+		let outputPath = rawOutputParam;
 		if (!outputPath) {
 			const base = basename(sessionPath).replace(/\.jsonl$/i, "");
+			const ext = format === "bundle" ? SESSION_BUNDLE_EXTENSION : `.${format}`;
 			outputPath = join(
 				process.env.TEMP || process.env.TMPDIR || tmpdir() || dirname(sessionPath),
-				`${base}-export-${Date.now()}.${format}`,
+				`${base}-export-${Date.now()}${ext}`,
 			);
 		}
 		await fsp.mkdir(dirname(outputPath), { recursive: true });
 
 		const daemonSocketParam =
 			typeof params.daemonSocket === "string" && params.daemonSocket.trim() ? params.daemonSocket.trim() : undefined;
+
+		if (format === "bundle") {
+			const includeKernelState = params.includeKernelState === true;
+			const includeSubagents = params.includeSubagents !== false;
+			let bundleResult: ExportSessionBundleResult | undefined;
+			try {
+				const { client, owned } = await this.clientForTargetSocket(daemonSocketParam);
+				try {
+					const supportsBundle = client.supportsServerCapability?.("session_bundle");
+					if (supportsBundle !== false) {
+						const res = await client.request(
+							{
+								type: "export_session_bundle",
+								sessionPath,
+								outputPath,
+								includeKernelState,
+								includeSubagents,
+							} as { type: string },
+							120_000,
+						);
+						if (res.success && isRecord(res.data) && typeof res.data.outputPath === "string") {
+							bundleResult = res.data as unknown as ExportSessionBundleResult;
+							outputPath = resolve(bundleResult.outputPath);
+						} else if (
+							!res.success &&
+							supportsBundle === true &&
+							!this.isUnsupportedSessionBundleError(res.error)
+						) {
+							throw new BridgeError("export_failed", res.error ?? "export_session_bundle failed");
+						}
+					}
+				} finally {
+					if (owned) client.close();
+				}
+			} catch (err) {
+				if (err instanceof BridgeError) throw err;
+				// Offline / legacy daemon fallback below.
+			}
+
+			if (!bundleResult) {
+				try {
+					bundleResult = await exportSessionBundle({
+						sessionPath,
+						outputPath,
+						includeKernelState,
+						includeSubagents,
+					});
+					outputPath = resolve(bundleResult.outputPath);
+				} catch (err) {
+					throw new BridgeError("export_failed", err instanceof Error ? err.message : String(err));
+				}
+			}
+
+			if (!existsSync(outputPath)) {
+				throw new BridgeError("export_failed", `Export reported success but file does not exist: ${outputPath}`);
+			}
+			const st = await fsp.stat(outputPath);
+			return {
+				ok: true,
+				outputPath,
+				format: "bundle",
+				size: st.size,
+				rootSessionId: bundleResult.rootSessionId,
+				...(bundleResult.sessionName ? { sessionName: bundleResult.sessionName } : {}),
+				fileCount: bundleResult.fileCount,
+				totalBytes: bundleResult.totalBytes,
+				subagentCount: bundleResult.subagentCount,
+				includesKernelState: bundleResult.includesKernelState,
+				warnings: Array.isArray(bundleResult.warnings) ? bundleResult.warnings : [],
+			};
+		}
+
 		let exportedViaDaemon = false;
 		try {
 			const { client, owned } = await this.clientForTargetSocket(daemonSocketParam);
@@ -1037,6 +1145,98 @@ export class HubRpcManager {
 		}
 		const st = await fsp.stat(outputPath);
 		return { ok: true, outputPath, format, size: st.size };
+	}
+
+	async sessionImport(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+		const inputPath = resolve(this.expandUserPath(requireString(params.inputPath, "inputPath")));
+		if (!existsSync(inputPath)) {
+			throw new BridgeError("file_not_found", `Import file does not exist: ${inputPath}`);
+		}
+		const cwdOverride =
+			typeof params.cwdOverride === "string" && params.cwdOverride.trim()
+				? resolve(this.expandUserPath(params.cwdOverride))
+				: undefined;
+		const nameOverride =
+			typeof params.nameOverride === "string" && params.nameOverride.trim() ? params.nameOverride.trim() : undefined;
+		const idPolicy: "remap" | "preserve" = params.idPolicy === "preserve" ? "preserve" : "remap";
+		const includeKernelState = params.includeKernelState === true;
+		const daemonSocketParam =
+			typeof params.daemonSocket === "string" && params.daemonSocket.trim() ? params.daemonSocket.trim() : undefined;
+		const prefs = await readDesktopPrefs().catch(() => ({}) as DesktopPrefs);
+		const targetSocket = daemonSocketParam || this.deps.getSocketPath();
+		const label = this.clientLabel(targetSocket, prefs);
+		const isolatedAgentDir = desktopAgentDirForSocket(targetSocket);
+		const isolatedSessionDir = desktopSessionDirForSocket(targetSocket);
+
+		let importResult: ImportSessionBundleResult | undefined;
+		try {
+			const { client, owned } = await this.clientForTargetSocket(daemonSocketParam);
+			try {
+				const supportsBundle = client.supportsServerCapability?.("session_bundle");
+				if (supportsBundle !== false) {
+					const res = await client.request(
+						{
+							type: "import_session_bundle",
+							inputPath,
+							...(isolatedSessionDir ? { sessionDir: isolatedSessionDir } : {}),
+							...(cwdOverride ? { cwdOverride } : {}),
+							...(nameOverride ? { nameOverride } : {}),
+							idPolicy,
+							includeKernelState,
+						} as { type: string },
+						120_000,
+					);
+					if (res.success && isRecord(res.data) && typeof res.data.sessionPath === "string") {
+						importResult = res.data as unknown as ImportSessionBundleResult;
+					} else if (!res.success && supportsBundle === true && !this.isUnsupportedSessionBundleError(res.error)) {
+						throw new BridgeError("import_failed", res.error ?? "import_session_bundle failed");
+					}
+				}
+			} finally {
+				if (owned) client.close();
+			}
+		} catch (err) {
+			if (err instanceof BridgeError) throw err;
+			// Offline / legacy daemon fallback below.
+		}
+
+		if (!importResult) {
+			try {
+				importResult = await importSessionBundle({
+					inputPath,
+					agentDir: isolatedAgentDir || getAgentDir(),
+					...(isolatedSessionDir ? { sessionDir: isolatedSessionDir } : {}),
+					...(cwdOverride ? { cwdOverride } : {}),
+					...(nameOverride ? { nameOverride } : {}),
+					idPolicy,
+					includeKernelState,
+				});
+			} catch (err) {
+				throw new BridgeError("import_failed", err instanceof Error ? err.message : String(err));
+			}
+		}
+
+		const sessionPath = resolve(importResult.sessionPath);
+		this.deps.push("sessions.changed", {
+			reason: "import",
+			sessionId: importResult.sessionId,
+			sessionPath,
+			daemonSocket: targetSocket,
+			daemonLabel: label,
+		});
+		this.deps.push("roster.update", { changed: [] });
+		return {
+			ok: true,
+			sessionId: importResult.sessionId,
+			sessionPath,
+			cwd: importResult.cwd,
+			...(importResult.sessionName ? { sessionName: importResult.sessionName } : {}),
+			subagentCount: importResult.subagentCount,
+			restoredKernelState: importResult.restoredKernelState,
+			warnings: Array.isArray(importResult.warnings) ? importResult.warnings : [],
+			daemonSocket: targetSocket,
+			daemonLabel: label,
+		};
 	}
 
 	async sessionStatsDetail(params: Record<string, unknown>): Promise<Record<string, unknown>> {

@@ -1091,6 +1091,13 @@ fn handle_command_palette_actions(app: &mut PrimeAgentApp, cx: &mut Context<Prim
                         let cwd = app.sessions.get(app.focus_agent_idx).map(|s| s.cwd.clone()).unwrap_or_default();
                         app.create_real_session(cwd, cx);
                     }
+                    "import_session" | "cmd-import-session" => {
+                        crate::components::session_manager_modal::push_session_mgmt_action(
+                            crate::components::session_manager_modal::SessionMgmtAction::ImportPrompt,
+                            cx,
+                        );
+                        cx.notify();
+                    }
                     "open_workspace" => workspace_picker::open_workspace_picker_on_tab(0, cx),
                     "new_folder_workspace" => workspace_picker::open_workspace_picker_on_tab(1, cx),
                     "clone_repo" => workspace_picker::open_workspace_picker_on_tab(2, cx),

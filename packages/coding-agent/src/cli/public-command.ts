@@ -26,6 +26,12 @@ import {
 	resolveIncidentWindow,
 	runIncident,
 } from "./incident.js";
+import {
+	parseExportCommandArgs,
+	parseImportCommandArgs,
+	runExportCommand,
+	runImportCommand,
+} from "./session-bundle-command.js";
 
 export interface PublicCommandResult {
 	handled: boolean;
@@ -162,6 +168,10 @@ async function runPublicCommand(args: string[]): Promise<PublicCommandResult> {
 			return rewriteNestedCommand("model", "list", "--list-models", args.slice(1));
 		case "session":
 			return rewriteNestedCommand("session", "export", "--export", args.slice(1));
+		case "export":
+			return runExport(args.slice(1));
+		case "import":
+			return runImport(args.slice(1));
 		case "config":
 			if (!requireArgumentCount(args.slice(1), 0, "config")) return HANDLED;
 			return continueWith(args);
@@ -282,6 +292,31 @@ async function runIncidentCommand(args: string[]): Promise<PublicCommandResult> 
 		return fail(error instanceof Error ? error.message : String(error), `Run "${APP_NAME} help incident" for usage.`);
 	}
 	await runIncident(options, window);
+	return HANDLED;
+}
+
+async function runExport(args: string[]): Promise<PublicCommandResult> {
+	let options: ReturnType<typeof parseExportCommandArgs>;
+	try {
+		options = parseExportCommandArgs(args);
+	} catch (error) {
+		return fail(error instanceof Error ? error.message : String(error), `Run "${APP_NAME} help export" for usage.`);
+	}
+	await runExportCommand(options);
+	return HANDLED;
+}
+
+async function runImport(args: string[]): Promise<PublicCommandResult> {
+	let options: ReturnType<typeof parseImportCommandArgs>;
+	try {
+		options = parseImportCommandArgs(args);
+	} catch (error) {
+		return fail(error instanceof Error ? error.message : String(error), `Run "${APP_NAME} help import" for usage.`);
+	}
+	const { openArgs } = await runImportCommand(options);
+	if (openArgs) {
+		return continueWith(openArgs);
+	}
 	return HANDLED;
 }
 

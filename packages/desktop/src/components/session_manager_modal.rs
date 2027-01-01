@@ -62,6 +62,10 @@ pub enum SessionMgmtAction {
     DeleteSaved { session_path: String },
     Rename { session_path: Option<String>, session_id: Option<String>, name: String },
     Export { session_path: String, format: String },
+    ExportBundlePrompt { session_path: String, suggested_name: Option<String> },
+    ExportToPath { session_path: String, format: String, output_path: Option<String> },
+    ImportPrompt,
+    Import { input_path: String, cwd_override: Option<String>, include_kernel_state: bool },
     RefreshStats { session_path: Option<String>, session_id: Option<String> },
 }
 
@@ -984,6 +988,12 @@ fn render_session_manager_impl(
             }
         }
 
+        let sp_export_bundle = target.session_path.clone().or_else(|| s.session_file.clone());
+        let bundle_suggested_name = s
+            .session_name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| (!target.name.trim().is_empty()).then(|| target.name.clone()));
         let sp_export_html = target.session_path.clone();
         let sp_export_jsonl = target.session_path.clone();
         let sp_refresh = target.session_path.clone();
@@ -1020,6 +1030,22 @@ fn render_session_manager_impl(
                             cx,
                         );
                         notify_ui(cx);
+                    },
+                ))
+                .child(modal_button(
+                    "sm-btn-export-bundle", "layers", "Export Bundle...", false,
+                    p.c(&p.bg_card), p.c(&p.text_secondary), p.c(&p.border_subtle),
+                    move |_ev, _w, cx| {
+                        if let Some(sp) = sp_export_bundle.clone().filter(|p| !p.trim().is_empty()) {
+                            enqueue_action(
+                                SessionMgmtAction::ExportBundlePrompt {
+                                    session_path: sp,
+                                    suggested_name: bundle_suggested_name.clone(),
+                                },
+                                cx,
+                            );
+                            close_session_manager(cx);
+                        }
                     },
                 ))
                 .child(modal_button(
@@ -1837,6 +1863,672 @@ mod tests {
         assert!(f32::from(b_ws.size.width) > 180.0, "Workspaces button spans full width");
         let _ = app_entity;
     }
+
+    #[gpui_kit::test]
+    fn session_manager_details_export_bundle_button_enqueues_prompt_and_closes(cx: &mut TestAppContext) {
+        setup_gpui(cx);
+        let wcx = make_host(cx);
+        let path = "C:\\sessions\\bundle-me.jsonl";
+        wcx.update(|_w, cx_app| {
+            open_session_manager(
+                sample_target_pub(path, "Cross Machine Work"),
+                SessionManagerOpenMode::Details,
+                cx_app,
+            );
+        });
+        redraw_host(wcx);
+        apply_session_stats_detail(
+            path,
+            true,
+            &json!({
+                "sessionFile": path,
+                "sessionName": "Cross Machine Work",
+                "messageCount": 7
+            }),
+            None,
+        );
+        redraw_host(wcx);
+
+        assert!(wcx.debug_bounds("sm-btn-export-bundle").is_some(), "Export Bundle button rendered");
+        assert!(wcx.debug_bounds("sm-btn-export-html").is_some(), "Export HTML button still rendered");
+        assert!(wcx.debug_bounds("sm-btn-export-jsonl").is_some(), "Export JSONL button still rendered");
+
+        click_debug(wcx, "sm-btn-export-bundle");
+        assert!(!is_session_manager_open(), "modal closes when Export Bundle... is clicked");
+        let acts = drain_session_mgmt_actions();
+        assert_eq!(
+            acts,
+            vec![SessionMgmtAction::ExportBundlePrompt {
+                session_path: path.to_string(),
+                suggested_name: Some("Cross Machine Work".to_string()),
+            }]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn sidebar_context_menus_and_header_export_bundle_and_import_triggers(cx: &mut TestAppContext) {
+        setup_gpui(cx);
+        let (app_entity, wcx) = make_app(cx);
+        let active_path = "C:\\sessions\\active-export.jsonl";
+        let saved_path = "C:\\sessions\\saved-export.jsonl";
+
+        wcx.update(|_w, cx_app| {
+            crate::components::sidebar::test_seed_saved_session_for_test(saved_path, "Saved Bundle Target");
+            close_session_manager(cx_app);
+        });
+        // 1. Active session context menu -> sb-mi-export-bundle (connected bridge so active sessionFile resolves & Save dialog opens)
+        let rec = MiniIpcRecorder::start("sm-sb-active-export");
+        app_entity.update(wcx, |app, _c| {
+            rec.attach(app);
+            if let Some(ctrl) = app.bridge.as_ref() {
+                ctrl.register_session_index(0, "sid-active-0");
+                if let Ok(mut cache) = ctrl.session_list_cache.lock() {
+                    cache.insert(
+                        "sid-active-0".to_string(),
+                        json!({
+                            "activeSessionId": "sid-active-0",
+                            "sessionFile": active_path
+                        }),
+                    );
+                }
+            }
+            app.sessions[0].name = "Active Session".to_string();
+            app.sidebar_menu = Some(("agent:0".to_string(), 120.0, 200.0));
+        });
+        let _ = drain_session_mgmt_actions();
+        redraw_host(wcx);
+
+        assert!(wcx.debug_bounds("sb-mi-export-bundle").is_some(), "active Export Bundle menu item rendered");
+        assert!(wcx.debug_bounds("sb-mi-export-html").is_some(), "active Export HTML menu item preserved");
+        assert!(wcx.debug_bounds("sb-mi-export-jsonl").is_some(), "active Export JSONL menu item preserved");
+        click_debug(wcx, "sb-mi-export-bundle");
+        assert!(app_entity.read_with(wcx, |a, _| a.sidebar_menu.is_none()), "active menu closes on click");
+        wcx.simulate_new_path_selection(|dir| Some(dir.join("active-bundle")));
+        wcx.run_until_parked();
+        let active_exports = rec.wait_for_method("session.export");
+        assert_eq!(active_exports.len(), 1, "active menu Export Bundle triggers Save dialog and session.export RPC");
+        assert_eq!(active_exports[0]["params"]["sessionPath"], json!(active_path));
+        assert_eq!(active_exports[0]["params"]["format"], json!("bundle"));
+
+        // Detach bridge for offline action-queue assertions on saved menu, workspace menu, and sidebar header button.
+        app_entity.update(wcx, |app, _c| {
+            app.bridge = None;
+            app.bridge_connected = false;
+        });
+        let _ = drain_session_mgmt_actions();
+
+        // 2. Saved session context menu -> sb-mi-s-export-bundle
+        app_entity.update(wcx, |app, _c| {
+            app.sidebar_menu = Some((format!("saved:{}", saved_path), 120.0, 200.0));
+        });
+        redraw_host(wcx);
+        assert!(wcx.debug_bounds("sb-mi-s-export-bundle").is_some(), "saved Export Bundle menu item rendered");
+        assert!(wcx.debug_bounds("sb-mi-s-export-html").is_some(), "saved Export HTML menu item preserved");
+        assert!(wcx.debug_bounds("sb-mi-s-export-jsonl").is_some(), "saved Export JSONL menu item preserved");
+        click_debug(wcx, "sb-mi-s-export-bundle");
+        assert!(app_entity.read_with(wcx, |a, _| a.sidebar_menu.is_none()), "saved menu closes on click");
+        assert_eq!(
+            drain_session_mgmt_actions(),
+            vec![SessionMgmtAction::ExportBundlePrompt {
+                session_path: saved_path.to_string(),
+                suggested_name: Some("Saved Bundle Target".to_string()),
+            }]
+        );
+
+        // 3. Workspace context menu -> sb-mi-w-import-session
+        app_entity.update(wcx, |app, _c| {
+            app.sidebar_menu = Some(("workspace".to_string(), 120.0, 200.0));
+        });
+        redraw_host(wcx);
+        assert!(wcx.debug_bounds("sb-mi-w-import-session").is_some(), "workspace Import Session menu item rendered");
+        click_debug(wcx, "sb-mi-w-import-session");
+        assert!(app_entity.read_with(wcx, |a, _| a.sidebar_menu.is_none()), "workspace menu closes on click");
+        assert_eq!(drain_session_mgmt_actions(), vec![SessionMgmtAction::ImportPrompt]);
+
+        // 4. Sidebar header import button -> sb-btn-import-session
+        redraw_host(wcx);
+        assert!(wcx.debug_bounds("sb-btn-import-session").is_some(), "sidebar header Import button rendered");
+        click_debug(wcx, "sb-btn-import-session");
+        assert_eq!(drain_session_mgmt_actions(), vec![SessionMgmtAction::ImportPrompt]);
+    }
+
+    struct MiniIpcRecorder {
+        received: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+        endpoint: String,
+    }
+
+    impl MiniIpcRecorder {
+        fn start(tag: &str) -> Self {
+            use std::sync::atomic::Ordering;
+            let mut server = crate::ipc::test_server::TestIpcServer::bind_nonblocking(tag);
+            let endpoint = server.endpoint().to_string();
+            let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let rec_t = received.clone();
+            let stop_t = stop.clone();
+            let join = std::thread::spawn(move || {
+                let mut conn_opt = None;
+                while !stop_t.load(Ordering::Acquire) {
+                    if conn_opt.is_none() {
+                        match server.try_accept() {
+                            Ok(Some(c)) => conn_opt = Some(c),
+                            Ok(None) => {
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if let Some(ref mut conn) = conn_opt {
+                        let msgs = conn.try_read_json_lines();
+                        if !msgs.is_empty() {
+                            rec_t.lock().unwrap().extend(msgs);
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            });
+            Self { received, stop, join: Some(join), endpoint }
+        }
+
+        fn attach(&self, app: &mut PrimeAgentApp) {
+            let mut r = crate::bridge_client::BridgeClient::connect(&self.endpoint);
+            for _ in 0..40 {
+                if r.is_ok() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                r = crate::bridge_client::BridgeClient::connect(&self.endpoint);
+            }
+            let client = r.expect("connect test BridgeClient");
+            let ctrl = std::sync::Arc::new(crate::bridge_state::BridgeController::new());
+            ctrl.set_state(crate::bridge_state::BridgeConnectionState::Connected);
+            if let Ok(mut slot) = ctrl.client.lock() {
+                *slot = Some(client);
+            }
+            app.bridge = Some(ctrl);
+            app.bridge_connected = true;
+        }
+
+        fn wait_for_method(&self, method: &str) -> Vec<Value> {
+            for _ in 0..100 {
+                let found: Vec<Value> = self
+                    .received
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|v| v.get("method").and_then(Value::as_str) == Some(method))
+                    .cloned()
+                    .collect();
+                if !found.is_empty() {
+                    return found;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Vec::new()
+        }
+    }
+
+    impl Drop for MiniIpcRecorder {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn session_import_and_bundle_export_rpc_result_handlers(cx: &mut TestAppContext) {
+        setup_gpui(cx);
+        let (app_entity, wcx) = make_app(cx);
+        let rec = MiniIpcRecorder::start("sm-rpc-res");
+        app_entity.update(wcx, |app, _c| {
+            rec.attach(app);
+            app.gui_toasts.clear();
+
+            // 1. session.export bundle success toast formatting
+            handle_session_mgmt_rpc_result(
+                app,
+                "session.export",
+                true,
+                &json!({
+                    "ok": true,
+                    "format": "bundle",
+                    "sessionPath": "C:/sessions/a.jsonl",
+                    "outputPath": "C:/exports/demo.prime-session",
+                    "subagentCount": 2,
+                    "fileCount": 5,
+                    "warnings": ["Skipped transient cache"]
+                }),
+                None,
+            );
+            let t_bundle = app.gui_toasts.last().expect("bundle export toast");
+            assert_eq!(t_bundle.level, "info");
+            assert!(t_bundle.message.contains("2 subagents"), "toast mentions subagent count: {}", t_bundle.message);
+            assert!(t_bundle.message.contains("5 files"), "toast mentions file count: {}", t_bundle.message);
+            assert!(t_bundle.message.contains("C:/exports/demo.prime-session"), "toast mentions outputPath: {}", t_bundle.message);
+            assert!(t_bundle.message.contains("Skipped transient cache"), "toast includes warning: {}", t_bundle.message);
+
+            // 2. session.export non-bundle backwards compat
+            handle_session_mgmt_rpc_result(
+                app,
+                "session.export",
+                true,
+                &json!({ "ok": true, "format": "html", "outputPath": "C:/exports/a.html" }),
+                None,
+            );
+            assert_eq!(app.gui_toasts.last().unwrap().message, "Exported session to C:/exports/a.html");
+
+            // 3. session.import failure toast
+            handle_session_mgmt_rpc_result(app, "session.import", false, &json!({}), Some("corrupt tar archive"));
+            let t_err = app.gui_toasts.last().expect("import error toast");
+            assert_eq!(t_err.level, "error");
+            assert!(t_err.message.contains("Session import failed: corrupt tar archive"), "got: {}", t_err.message);
+
+            // 4. session.import success: toast + saved cache invalidation + sessions refresh + session.open
+            crate::components::sidebar::mark_saved_sessions_cache_fresh_for_test();
+            assert!(!crate::components::sidebar::is_saved_sessions_cache_invalidated_for_test());
+            handle_session_mgmt_rpc_result(
+                app,
+                "session.import",
+                true,
+                &json!({
+                    "ok": true,
+                    "sessionId": "sid-imp-1",
+                    "sessionPath": "C:/sessions/imported-1.jsonl",
+                    "cwd": "C:/work/restored",
+                    "sessionName": "Transferred Chat",
+                    "subagentCount": 3,
+                    "restoredKernelState": false,
+                    "warnings": ["Original cwd mapped to fallback"]
+                }),
+                None,
+            );
+            assert!(
+                crate::components::sidebar::is_saved_sessions_cache_invalidated_for_test(),
+                "session.import must invalidate saved sessions cache"
+            );
+            let t_ok = app.gui_toasts.last().expect("import success toast");
+            assert_eq!(t_ok.level, "info");
+            assert!(t_ok.message.contains("Transferred Chat"), "toast includes sessionName: {}", t_ok.message);
+            assert!(t_ok.message.contains("3 subagents"), "toast includes subagent count: {}", t_ok.message);
+            assert!(t_ok.message.contains("Original cwd mapped to fallback"), "toast includes first warning: {}", t_ok.message);
+            assert_eq!(
+                optimistic_sidebar_selected_for_test().as_deref(),
+                Some("C:/sessions/imported-1.jsonl")
+            );
+        });
+
+        let opens = rec.wait_for_method("session.open");
+        assert!(!opens.is_empty(), "session.import success must dispatch session.open");
+        assert_eq!(opens[0]["params"]["sessionPath"], json!("C:/sessions/imported-1.jsonl"));
+        assert_eq!(opens[0]["params"]["cwd"], json!("C:/work/restored"));
+        assert_eq!(opens[0]["params"]["setPrimary"], json!(true));
+
+        let lists = rec.wait_for_method("sessions.list");
+        assert!(!lists.is_empty(), "session.import success must trigger sessions.list refresh");
+    }
+
+    #[gpui_kit::test]
+    fn session_import_and_export_bundle_disconnected_and_native_dialogs(cx: &mut TestAppContext) {
+        setup_gpui(cx);
+        let (app_entity, wcx) = make_app(cx);
+
+        // 1. Disconnected bridge -> immediate error toasts, no dialogs opened
+        app_entity.update(wcx, |app, c| {
+            app.bridge = Some(std::sync::Arc::new(crate::bridge_state::BridgeController::new()));
+            app.gui_toasts.clear();
+            enqueue_action(
+                SessionMgmtAction::ExportBundlePrompt {
+                    session_path: "C:/sessions/off.jsonl".into(),
+                    suggested_name: Some("Offline".into()),
+                },
+                c,
+            );
+            enqueue_action(SessionMgmtAction::ImportPrompt, c);
+            session_mgmt_pump_tick(app, c);
+            assert_eq!(app.gui_toasts.len(), 2);
+            assert_eq!(app.gui_toasts[0].level, "error");
+            assert!(app.gui_toasts[0].message.contains("Export failed"));
+            assert_eq!(app.gui_toasts[1].level, "error");
+            assert!(app.gui_toasts[1].message.contains("Import failed"));
+        });
+
+        // 2. Connected bridge -> ExportBundlePrompt opens Save dialog & dispatches session.export with .prime-session
+        let rec = MiniIpcRecorder::start("sm-dialogs");
+        let existing_cwd = std::env::temp_dir().to_string_lossy().to_string();
+        app_entity.update(wcx, |app, c| {
+            rec.attach(app);
+            app.sessions[0].cwd = existing_cwd.clone();
+            app.focus_agent_idx = 0;
+            enqueue_action(
+                SessionMgmtAction::ExportBundlePrompt {
+                    session_path: "C:/sessions/live.jsonl".into(),
+                    suggested_name: Some("My Session".into()),
+                },
+                c,
+            );
+            session_mgmt_pump_tick(app, c);
+        });
+        wcx.simulate_new_path_selection(|dir| Some(dir.join("chosen-export")));
+        wcx.run_until_parked();
+
+        let exports = rec.wait_for_method("session.export");
+        assert_eq!(exports.len(), 1, "Save dialog selection dispatches session.export");
+        assert_eq!(exports[0]["params"]["sessionPath"], json!("C:/sessions/live.jsonl"));
+        assert_eq!(exports[0]["params"]["format"], json!("bundle"));
+        assert_eq!(exports[0]["params"]["includeSubagents"], json!(true));
+        let out_p = exports[0]["params"]["outputPath"].as_str().unwrap_or("");
+        assert!(out_p.ends_with("chosen-export.prime-session"), "missing .prime-session suffix: {}", out_p);
+
+        // 3. Connected bridge -> ImportPrompt opens Open dialog & dispatches session.import with cwdOverride
+        app_entity.update(wcx, |app, c| {
+            enqueue_action(SessionMgmtAction::ImportPrompt, c);
+            session_mgmt_pump_tick(app, c);
+        });
+        wcx.simulate_path_prompt_response(|opts| {
+            assert!(opts.files && !opts.directories && !opts.multiple);
+            Some(vec![std::path::PathBuf::from("C:/downloads/incoming.prime-session")])
+        });
+        wcx.run_until_parked();
+
+        let imports = rec.wait_for_method("session.import");
+        assert_eq!(imports.len(), 1, "Open dialog selection dispatches session.import");
+        assert_eq!(imports[0]["params"]["inputPath"], json!("C:/downloads/incoming.prime-session"));
+        assert_eq!(imports[0]["params"]["includeKernelState"], json!(false));
+        assert_eq!(imports[0]["params"]["cwdOverride"], json!(existing_cwd));
+    }
+}
+
+#[cfg(test)]
+mod bundle_filename_tests {
+    use super::*;
+
+    #[test]
+    fn bundle_suggested_filename_and_extension_helpers() {
+        assert_eq!(
+            build_suggested_bundle_filename("C:\\sessions\\abc.jsonl", Some("Auth: Refactor / v2?")),
+            "Auth- Refactor - v2.prime-session"
+        );
+        assert_eq!(
+            build_suggested_bundle_filename("/tmp/2026-12-01_chat.jsonl", None),
+            "2026-12-01_chat.prime-session"
+        );
+        assert_eq!(
+            build_suggested_bundle_filename("", Some("///:::")),
+            "session.prime-session"
+        );
+        assert_eq!(
+            ensure_bundle_extension(std::path::Path::new("C:/out/my-chat")),
+            "C:/out/my-chat.prime-session"
+        );
+        assert_eq!(
+            ensure_bundle_extension(std::path::Path::new("C:/out/my-chat.prime-session")),
+            "C:/out/my-chat.prime-session"
+        );
+        assert_eq!(
+            ensure_bundle_extension(std::path::Path::new("C:/out/my-chat.tar.gz")),
+            "C:/out/my-chat.tar.gz"
+        );
+    }
+}
+
+fn sanitize_filename_segment(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    let mut prev_space = false;
+    for ch in raw.trim().chars() {
+        let forbidden = ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
+        if forbidden {
+            if !prev_dash && !out.is_empty() {
+                out.push('-');
+                prev_dash = true;
+                prev_space = false;
+            }
+        } else if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+                prev_dash = false;
+            }
+        } else {
+            out.push(ch);
+            prev_dash = ch == '-';
+            prev_space = false;
+        }
+    }
+    let cleaned = out.trim_matches(|c: char| c.is_whitespace() || c == '.' || c == '-');
+    cleaned.chars().take(80).collect()
+}
+
+fn path_stem_for_bundle(session_path: &str) -> String {
+    let fname = session_path
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or("")
+        .trim();
+    let lower = fname.to_ascii_lowercase();
+    let stripped = if lower.ends_with(".prime-session") {
+        &fname[..fname.len() - ".prime-session".len()]
+    } else if lower.ends_with(".tar.gz") {
+        &fname[..fname.len() - ".tar.gz".len()]
+    } else if lower.ends_with(".jsonl") {
+        &fname[..fname.len() - ".jsonl".len()]
+    } else {
+        fname
+    };
+    sanitize_filename_segment(stripped)
+}
+
+fn build_suggested_bundle_filename(session_path: &str, suggested_name: Option<&str>) -> String {
+    let base = suggested_name
+        .map(sanitize_filename_segment)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let stem = path_stem_for_bundle(session_path);
+            (!stem.is_empty()).then_some(stem)
+        })
+        .unwrap_or_else(|| "session".to_string());
+    let lower = base.to_ascii_lowercase();
+    if lower.ends_with(".prime-session") || lower.ends_with(".tar.gz") {
+        base
+    } else {
+        format!("{}.prime-session", base)
+    }
+}
+
+fn ensure_bundle_extension(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy().to_string();
+    let lower = raw.to_ascii_lowercase();
+    if lower.ends_with(".prime-session") || lower.ends_with(".tar.gz") {
+        raw
+    } else {
+        format!("{}.prime-session", raw)
+    }
+}
+
+fn default_export_dir(app: &PrimeAgentApp) -> std::path::PathBuf {
+    crate::platform::paths::desktop_dir()
+        .filter(|p| p.is_dir())
+        .or_else(|| crate::platform::paths::home_dir().filter(|p| p.is_dir()))
+        .or_else(|| {
+            app.sessions
+                .get(app.focus_agent_idx)
+                .map(|s| std::path::PathBuf::from(s.cwd.trim()))
+                .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+        })
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+fn resolve_import_cwd_override(app: &PrimeAgentApp) -> Option<String> {
+    let cwd = app.sessions.get(app.focus_agent_idx)?.cwd.trim();
+    if cwd.is_empty() {
+        return None;
+    }
+    let path = std::path::Path::new(cwd);
+    if path.is_dir() {
+        Some(cwd.to_string())
+    } else {
+        None
+    }
+}
+
+fn dispatch_session_export(
+    app: &mut PrimeAgentApp,
+    session_path: &str,
+    format: &str,
+    output_path: Option<&str>,
+) {
+    if let Some(b) = app.bridge.as_ref().filter(|b| b.current_state().is_connected()) {
+        let mut params = json!({
+            "sessionPath": session_path,
+            "format": format,
+        });
+        if format.eq_ignore_ascii_case("bundle") {
+            params["includeSubagents"] = json!(true);
+        }
+        if let Some(out) = output_path.map(str::trim).filter(|s| !s.is_empty()) {
+            params["outputPath"] = json!(out);
+        }
+        b.send_rpc_tracked(
+            "session.export",
+            params,
+            Some(format!("session.export:{}", session_path)),
+        );
+        let msg = if format.eq_ignore_ascii_case("bundle") {
+            "Exporting session bundle...".to_string()
+        } else {
+            format!("Exporting session to {}...", format.to_uppercase())
+        };
+        push_modal_toast(app, msg, "info");
+    } else {
+        push_modal_toast(app, "Export failed: daemon bridge disconnected".into(), "error");
+    }
+}
+
+fn dispatch_session_import(
+    app: &mut PrimeAgentApp,
+    input_path: &str,
+    cwd_override: Option<&str>,
+    include_kernel_state: bool,
+) {
+    if let Some(b) = app.bridge.as_ref().filter(|b| b.current_state().is_connected()) {
+        let mut params = json!({
+            "inputPath": input_path,
+            "includeKernelState": include_kernel_state,
+        });
+        if let Some(cwd) = cwd_override.map(str::trim).filter(|s| !s.is_empty()) {
+            params["cwdOverride"] = json!(cwd);
+        }
+        b.send_rpc_tracked(
+            "session.import",
+            params,
+            Some(format!("session.import:{}", input_path)),
+        );
+        push_modal_toast(app, "Importing session...".into(), "info");
+    } else {
+        push_modal_toast(app, "Import failed: daemon bridge disconnected".into(), "error");
+    }
+}
+
+fn prompt_export_bundle_save_dialog(
+    app: &mut PrimeAgentApp,
+    session_path: String,
+    suggested_name: Option<String>,
+    cx: &mut gpui_kit::Context<PrimeAgentApp>,
+) {
+    let default_dir = default_export_dir(app);
+    let suggested = build_suggested_bundle_filename(&session_path, suggested_name.as_deref());
+    let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+    cx.spawn(async move |this, async_cx| {
+        match rx.await {
+            Ok(Ok(Some(chosen))) => {
+                let output_path = ensure_bundle_extension(&chosen);
+                let _ = this.update(async_cx, |app_inner, c| {
+                    enqueue_action(
+                        SessionMgmtAction::ExportToPath {
+                            session_path,
+                            format: "bundle".into(),
+                            output_path: Some(output_path),
+                        },
+                        c,
+                    );
+                    session_mgmt_pump_tick(app_inner, c);
+                    c.notify();
+                });
+            }
+            Ok(Ok(None)) => {
+                // User cancelled Save dialog.
+            }
+            Ok(Err(_)) => {
+                // Native Save dialog unavailable (e.g. headless Linux without portal):
+                // fall back gracefully to backend default temp path.
+                let _ = this.update(async_cx, |app_inner, c| {
+                    enqueue_action(
+                        SessionMgmtAction::ExportToPath {
+                            session_path,
+                            format: "bundle".into(),
+                            output_path: None,
+                        },
+                        c,
+                    );
+                    session_mgmt_pump_tick(app_inner, c);
+                    c.notify();
+                });
+            }
+            Err(_) => {}
+        }
+    })
+    .detach();
+}
+
+fn prompt_import_session_open_dialog(
+    app: &mut PrimeAgentApp,
+    cx: &mut gpui_kit::Context<PrimeAgentApp>,
+) {
+    let cwd_override = resolve_import_cwd_override(app);
+    let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some("Import Session (.prime-session / .jsonl)".into()),
+    });
+    cx.spawn(async move |this, async_cx| {
+        match rx.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(first) = paths.into_iter().next() {
+                    let input_path = first.to_string_lossy().to_string();
+                    let _ = this.update(async_cx, |app_inner, c| {
+                        enqueue_action(
+                            SessionMgmtAction::Import {
+                                input_path,
+                                cwd_override,
+                                include_kernel_state: false,
+                            },
+                            c,
+                        );
+                        session_mgmt_pump_tick(app_inner, c);
+                        c.notify();
+                    });
+                }
+            }
+            Ok(Ok(None)) => {
+                // User cancelled file picker.
+            }
+            Ok(Err(err)) => {
+                let _ = this.update(async_cx, |app_inner, c| {
+                    push_modal_toast(app_inner, format!("Unable to open import file picker: {}", err), "error");
+                    c.notify();
+                });
+            }
+            Err(_) => {}
+        }
+    })
+    .detach();
 }
 
 /// Background pump for queued `SessionMgmtAction`s and stats requests. Call once per `app.rs` render frame.
@@ -1846,9 +2538,37 @@ pub fn session_mgmt_pump_tick(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Contex
     // Also keep LAST_PALETTE_BRIDGE fresh so standalone `render_session_manager_modal` uses current theme & bridge.
     LAST_PALETTE_BRIDGE.with(|r| *r.borrow_mut() = Some((app.theme().clone(), app.bridge.clone())));
 
-    let connected = app.bridge.as_ref().map(|b| b.current_state().is_connected()).unwrap_or(false);
+    let Some(bridge_ref) = app.bridge.as_ref() else {
+        // Standalone offline UI test without an attached bridge controller:
+        // keep queued actions and stats requests intact for tests to inspect.
+        return;
+    };
+    let connected = bridge_ref.current_state().is_connected();
     if !connected {
-        // Keep queued actions and stats requests intact so offline UI never silently drops them.
+        // Bridge is attached but currently disconnected: keep stats requests and queued
+        // rename/delete actions intact, while immediately surfacing error toasts for
+        // interactive bundle export & session import actions.
+        let queued = drain_session_mgmt_actions();
+        let mut keep = Vec::new();
+        for action in queued {
+            match action {
+                SessionMgmtAction::ExportBundlePrompt { .. }
+                | SessionMgmtAction::ExportToPath { .. } => {
+                    push_modal_toast(app, "Export failed: daemon bridge disconnected".into(), "error");
+                }
+                SessionMgmtAction::Export { ref format, .. } if format.eq_ignore_ascii_case("bundle") => {
+                    push_modal_toast(app, "Export failed: daemon bridge disconnected".into(), "error");
+                }
+                SessionMgmtAction::ImportPrompt
+                | SessionMgmtAction::Import { .. } => {
+                    push_modal_toast(app, "Import failed: daemon bridge disconnected".into(), "error");
+                }
+                other => keep.push(other),
+            }
+        }
+        if !keep.is_empty() {
+            MODAL_ACTIONS.with(|q| q.borrow_mut().extend(keep));
+        }
         return;
     }
     if let Some((sp, sid)) = take_pending_stats_detail_request() {
@@ -1920,16 +2640,23 @@ pub fn session_mgmt_pump_tick(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Contex
                 }
             }
             SessionMgmtAction::Export { session_path, format } => {
-                if let Some(b) = app.bridge.as_ref().filter(|b| b.current_state().is_connected()) {
-                    b.send_rpc_tracked(
-                        "session.export",
-                        json!({ "sessionPath": session_path, "format": format }),
-                        Some(format!("session.export:{}", session_path)),
-                    );
-                    push_modal_toast(app, format!("Exporting session to {}...", format.to_uppercase()), "info");
+                if format.eq_ignore_ascii_case("bundle") {
+                    prompt_export_bundle_save_dialog(app, session_path, None, cx);
                 } else {
-                    push_modal_toast(app, "Export failed: daemon bridge disconnected".into(), "error");
+                    dispatch_session_export(app, &session_path, &format, None);
                 }
+            }
+            SessionMgmtAction::ExportBundlePrompt { session_path, suggested_name } => {
+                prompt_export_bundle_save_dialog(app, session_path, suggested_name, cx);
+            }
+            SessionMgmtAction::ExportToPath { session_path, format, output_path } => {
+                dispatch_session_export(app, &session_path, &format, output_path.as_deref());
+            }
+            SessionMgmtAction::ImportPrompt => {
+                prompt_import_session_open_dialog(app, cx);
+            }
+            SessionMgmtAction::Import { input_path, cwd_override, include_kernel_state } => {
+                dispatch_session_import(app, &input_path, cwd_override.as_deref(), include_kernel_state);
             }
             SessionMgmtAction::RefreshStats { session_path, session_id } => {
                 if let Some(b) = app.bridge.as_ref().filter(|b| b.current_state().is_connected()) {
@@ -1938,7 +2665,6 @@ pub fn session_mgmt_pump_tick(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Contex
             }
         }
     }
-    let _ = cx;
 }
 
 fn send_stats_rpc(b: &std::sync::Arc<crate::bridge_state::BridgeController>, sp: Option<&str>, sid: Option<&str>) {
@@ -1965,8 +2691,8 @@ fn push_modal_toast(app: &mut PrimeAgentApp, message: String, level: &str) {
     }
 }
 
-/// Handle `session.export` / `session.delete_saved` tracked RPC responses from bridge_state pump.
-/// Shows a toast with the exported file path on success, or an error toast (and rolls back optimistic
+/// Handle `session.export` / `session.import` / `session.delete_saved` tracked RPC responses from bridge_state pump.
+/// Shows a toast with export/import summaries on success, or an error toast (and rolls back optimistic
 /// delete when possible) on failure.
 pub fn handle_session_mgmt_rpc_result(
     app: &mut PrimeAgentApp,
@@ -1978,12 +2704,112 @@ pub fn handle_session_mgmt_rpc_result(
     match method {
         "session.export" => {
             if ok {
+                let format = result.get("format").and_then(Value::as_str).unwrap_or("");
                 let out = result.get("outputPath").and_then(Value::as_str).unwrap_or("(unknown path)");
-                push_modal_toast(app, format!("Exported session to {}", out), "info");
+                let msg = if format.eq_ignore_ascii_case("bundle") {
+                    let subagents = result.get("subagentCount").and_then(Value::as_u64).unwrap_or(0);
+                    let files = result.get("fileCount").and_then(Value::as_u64).unwrap_or(0);
+                    let mut parts: Vec<String> = Vec::new();
+                    if subagents > 0 {
+                        parts.push(format!("{} subagent{}", subagents, if subagents == 1 { "" } else { "s" }));
+                    }
+                    if files > 0 {
+                        parts.push(format!("{} file{}", files, if files == 1 { "" } else { "s" }));
+                    }
+                    let first_warning = result
+                        .get("warnings")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.iter().find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty())));
+                    let mut text = if parts.is_empty() {
+                        format!("Exported session bundle to {}", out)
+                    } else {
+                        format!("Exported session bundle ({}) to {}", parts.join(", "), out)
+                    };
+                    if let Some(w) = first_warning {
+                        text.push_str(&format!(" — Warning: {}", w));
+                    }
+                    text
+                } else {
+                    format!("Exported session to {}", out)
+                };
+                push_modal_toast(app, msg, "info");
             } else {
                 push_modal_toast(
                     app,
                     format!("Session export failed: {}", error.unwrap_or("unknown error")),
+                    "error",
+                );
+            }
+        }
+        "session.import" => {
+            if ok {
+                crate::components::sidebar::invalidate_saved_sessions_cache();
+                crate::bridge_state::request_sessions_refresh(app, true);
+
+                let display_name = result
+                    .get("sessionName")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        result
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("session");
+                let subagents = result.get("subagentCount").and_then(Value::as_u64).unwrap_or(0);
+                let first_warning = result
+                    .get("warnings")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.iter().find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty())));
+                let mut msg = if subagents > 0 {
+                    format!(
+                        "Imported session \"{}\" (+{} subagent{})",
+                        display_name,
+                        subagents,
+                        if subagents == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!("Imported session \"{}\"", display_name)
+                };
+                if let Some(w) = first_warning {
+                    msg.push_str(&format!(" — Warning: {}", w));
+                }
+                push_modal_toast(app, msg, "info");
+
+                if let Some(sp) = result
+                    .get("sessionPath")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    set_optimistic_sidebar_selected(Some(sp.to_string()));
+                    if let Some(b) = app.bridge.as_ref().filter(|b| b.current_state().is_connected()) {
+                        let mut open_params = json!({
+                            "sessionPath": sp,
+                            "setPrimary": true,
+                        });
+                        if let Some(cwd) = result
+                            .get("cwd")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            open_params["cwd"] = json!(cwd);
+                        }
+                        b.send_rpc_tracked(
+                            "session.open",
+                            open_params,
+                            Some("sidebar.session.open".to_string()),
+                        );
+                    }
+                }
+            } else {
+                push_modal_toast(
+                    app,
+                    format!("Session import failed: {}", error.unwrap_or("unknown error")),
                     "error",
                 );
             }

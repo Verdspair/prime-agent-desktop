@@ -4221,6 +4221,9 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                     } else if tag.starts_with("session.export:") {
                         crate::components::session_manager_modal::handle_session_mgmt_rpc_result(app, "session.export", ok, &result, error.as_deref());
                         __ev_changed = true;
+                    } else if tag.starts_with("session.import:") {
+                        crate::components::session_manager_modal::handle_session_mgmt_rpc_result(app, "session.import", ok, &result, error.as_deref());
+                        __ev_changed = true;
                     } else if tag == "daemons.list" || tag == "daemons.connect" || tag.starts_with("daemons.connect:") {
                         crate::components::settings_real::on_settings_rpc_response(&tag, ok, &result, error.clone());
                         if ok && (tag == "daemons.connect" || tag.starts_with("daemons.connect:")) {
@@ -5192,7 +5195,7 @@ fn trigger_daemon_switch_resync(app: &mut PrimeAgentApp, payload: Option<&Value>
     request_sessions_refresh(app, true);
 }
 
-fn request_sessions_refresh(app: &mut PrimeAgentApp, force: bool) {
+pub(crate) fn request_sessions_refresh(app: &mut PrimeAgentApp, force: bool) {
     let Some(ctrl) = app.bridge.as_ref() else { return; };
     if !ctrl.current_state().is_connected() { return; }
     if app.session_refresh_in_flight {
@@ -9696,6 +9699,84 @@ print(ans)".to_string(), "print('direct-py')".to_string()]);
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[gpui_kit::test]
+    fn session_import_rpc_response_pumped_end_to_end(cx: &mut gpui_kit::TestAppContext) {
+        setup_gpui(cx);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = Arc::new(BridgeClient::new_for_channel_test(rx));
+        let ctrl = Arc::new(BridgeController::new());
+        *ctrl.client.lock().unwrap() = Some(client);
+        ctrl.set_state(BridgeConnectionState::Connected);
+
+        let (entity, _vcx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        let ctrl_c = ctrl.clone();
+        entity.update(cx, |app, cx| {
+            app.bridge = Some(ctrl_c);
+            app.gui_toasts.clear();
+            crate::components::sidebar::mark_saved_sessions_cache_fresh_for_test();
+            crate::components::session_manager_modal::set_optimistic_sidebar_selected(None);
+
+            // 1. Success response pumped for session.import:<inputPath>
+            ctrl.pending_ops
+                .lock()
+                .unwrap()
+                .insert("rpc-import-ok".into(), "session.import:C:/tmp/bundle.prime-session".into());
+            tx.send(BridgeEvent::Response {
+                id: "rpc-import-ok".into(),
+                ok: true,
+                result: json!({
+                    "ok": true,
+                    "sessionId": "sid-imported-99",
+                    "sessionPath": "C:/sessions/imported-99.jsonl",
+                    "cwd": "C:/work/imported-proj",
+                    "sessionName": "Imported Bundle Chat",
+                    "subagentCount": 1,
+                    "restoredKernelState": false,
+                    "warnings": ["Remapped parent cwd"]
+                }),
+                error: None,
+            })
+            .unwrap();
+
+            assert!(pump_bridge_events(app, cx), "session.import response must mark events changed");
+            assert!(
+                crate::components::sidebar::is_saved_sessions_cache_invalidated_for_test(),
+                "pumped session.import success must invalidate saved sessions cache"
+            );
+            assert_eq!(
+                crate::components::session_manager_modal::optimistic_sidebar_selected_for_test().as_deref(),
+                Some("C:/sessions/imported-99.jsonl")
+            );
+            let ok_toast = app.gui_toasts.last().expect("import success toast");
+            assert_eq!(ok_toast.level, "info");
+            assert!(ok_toast.message.contains("Imported Bundle Chat"), "got: {}", ok_toast.message);
+            assert!(ok_toast.message.contains("+1 subagent"), "got: {}", ok_toast.message);
+            assert!(ok_toast.message.contains("Remapped parent cwd"), "got: {}", ok_toast.message);
+
+            // 2. Error response pumped for session.import:<inputPath>
+            ctrl.pending_ops
+                .lock()
+                .unwrap()
+                .insert("rpc-import-err".into(), "session.import:C:/tmp/bad.prime-session".into());
+            tx.send(BridgeEvent::Response {
+                id: "rpc-import-err".into(),
+                ok: false,
+                result: json!({}),
+                error: Some("invalid manifest version".into()),
+            })
+            .unwrap();
+
+            assert!(pump_bridge_events(app, cx), "session.import error response must mark events changed");
+            let err_toast = app.gui_toasts.last().expect("import error toast");
+            assert_eq!(err_toast.level, "error");
+            assert!(
+                err_toast.message.contains("Session import failed: invalid manifest version"),
+                "got: {}",
+                err_toast.message
+            );
+        });
     }
 }
 

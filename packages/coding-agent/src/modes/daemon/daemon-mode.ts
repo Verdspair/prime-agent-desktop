@@ -10,7 +10,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { type Api, findEnvKeys, getLogger, type Model } from "@earendil-works/pi-ai";
 import { createCliSubprocessEnv, createCliSubprocessLaunchSpec } from "../../cli/subprocess-launch.js";
 import {
@@ -104,6 +104,7 @@ import {
 	type IdleEvictionMinutes,
 	type SessionPassivationSnapshot,
 } from "../../core/session-action-store.js";
+import { exportSessionBundle, importSessionBundle } from "../../core/session-bundle.js";
 import { deleteSessionArtifacts, deleteSessionFile } from "../../core/session-file-actions.js";
 import { acquireSessionLease, canonicalSessionPath, type SessionLease } from "../../core/session-lease.js";
 import {
@@ -4458,6 +4459,60 @@ export class AgentDaemon {
 					}
 				}
 				return success(command.id, "delete_saved_session", result);
+			}
+
+			case "export_session_bundle": {
+				const targetState =
+					this.findActiveSessionByFile(command.sessionPath) ??
+					(command.activeSessionId ? this.sessions.get(command.activeSessionId) : undefined);
+				const statesToFlush: ActiveSessionState[] = [];
+				if (targetState) {
+					statesToFlush.push(targetState);
+					if (command.includeSubagents !== false) {
+						const targetFile = targetState.runtime.session.sessionFile ?? command.sessionPath;
+						const artifactPrefix = `${canonicalSessionPath(getSessionArtifactPathForFile(targetFile, targetState.runtime.session.sessionId))}${sep}`;
+						for (const candidate of this.sessions.values()) {
+							if (candidate === targetState) continue;
+							const candidateFile = candidate.runtime.session.sessionFile;
+							if (!candidateFile) continue;
+							const canonicalCandidate = canonicalSessionPath(candidateFile);
+							const matches =
+								process.platform === "win32"
+									? canonicalCandidate.toLowerCase().startsWith(artifactPrefix.toLowerCase())
+									: canonicalCandidate.startsWith(artifactPrefix);
+							if (matches) {
+								statesToFlush.push(candidate);
+							}
+						}
+					}
+				}
+				for (const state of statesToFlush) {
+					state.runtime.session.sessionManager.flushNow();
+					if (command.includeKernelState === true) {
+						await state.runtime.session.snapshotKernelState();
+					}
+				}
+				const result = await exportSessionBundle({
+					sessionPath: targetState?.runtime.session.sessionFile ?? command.sessionPath,
+					outputPath: command.outputPath,
+					includeKernelState: command.includeKernelState,
+					includeSubagents: command.includeSubagents,
+				});
+				return success(command.id, "export_session_bundle", result);
+			}
+
+			case "import_session_bundle": {
+				const sessionDir = command.sessionDir ?? this.rlmLedgerSessionsDir();
+				const result = await importSessionBundle({
+					inputPath: command.inputPath,
+					agentDir: this.agentDir,
+					sessionDir,
+					cwdOverride: command.cwdOverride,
+					nameOverride: command.nameOverride,
+					idPolicy: command.idPolicy,
+					includeKernelState: command.includeKernelState,
+				});
+				return success(command.id, "import_session_bundle", result);
 			}
 
 			case "cancel_prompt_admission": {

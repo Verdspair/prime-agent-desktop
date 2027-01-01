@@ -126,6 +126,7 @@
       "compact_context": "Compact current session context",
       "cycle_thinking": "Cycle reasoning effort (thinking level)",
       "fork_session": "Fork session from a user message",
+      "import_session": "Import Session...",
       "new_folder_workspace": "New project folder and open...",
       "new_session": "New session in current workspace",
       "open_settings": "Open Settings",

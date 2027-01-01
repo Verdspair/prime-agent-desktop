@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync, readSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join as joinPath, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inflateSync } from "node:zlib";
@@ -8,8 +9,17 @@ import type { ImageContent } from "@earendil-works/pi-ai";
 import { ensureInteractiveDaemonRunning } from "../../coding-agent/src/cli/daemon-launch.js";
 import { getAgentDir } from "../../coding-agent/src/config.js";
 import { findExactModelReferenceMatch } from "../../coding-agent/src/core/model-resolver.js";
+import {
+	type ExportSessionBundleOptions,
+	type ExportSessionBundleResult,
+	type ImportSessionBundleOptions,
+	type ImportSessionBundleResult,
+	isSessionBundleFile,
+} from "../../coding-agent/src/core/session-bundle.js";
 import { SessionManager } from "../../coding-agent/src/core/session-manager.js";
 import {
+	parseExportSlashCommandOptions,
+	parseImportSlashCommandOptions,
 	parseRefineCommandOptions,
 	resolveBuiltinSlashCommandName,
 } from "../../coding-agent/src/core/slash-commands.js";
@@ -34,6 +44,7 @@ import { defaultDaemonSocketPath } from "../../coding-agent/src/modes/daemon/dae
 import {
 	daemonEnvForSocket,
 	desktopAgentDirForSocket,
+	desktopSessionDirForSocket,
 	prepareDesktopAgentHome,
 	resolveDesktopSessionDir as resolveIsolatedDesktopSessionDir,
 	resolveRealPathWithFallback,
@@ -152,6 +163,10 @@ export interface BridgeSessionConnection {
 	renameSavedSession(sessionPath: string, name: string): Promise<void>;
 	exportToHtml(outputPath?: string): Promise<string>;
 	exportToJsonl(outputPath?: string): Promise<string>;
+	exportSessionBundle?(
+		options?: Omit<ExportSessionBundleOptions, "sessionPath"> & { sessionPath?: string },
+	): Promise<ExportSessionBundleResult>;
+	importSessionBundle?(options: ImportSessionBundleOptions): Promise<ImportSessionBundleResult>;
 	reload(): Promise<void>;
 	importFromJsonl(inputPath: string, cwdOverride?: string): Promise<{ cancelled: boolean }>;
 	refine(options?: { instructions?: string; rollbackId?: string; global?: boolean }): Promise<unknown>;
@@ -723,6 +738,7 @@ export class DaemonBridge {
 			method === "daemons.connections" ||
 			method === "session.delete_saved" ||
 			method === "session.export" ||
+			method === "session.import" ||
 			method === "session.stats_detail" ||
 			method === "sessions.list" ||
 			method === "sessions.saved" ||
@@ -3453,21 +3469,122 @@ export class DaemonBridge {
 				await entry.connection.setSessionName(argsStr);
 				return { handled: "rpc", command: "name", result: { name: argsStr } };
 			case "export": {
-				if (argsStr.endsWith(".jsonl")) {
+				let parsed: ReturnType<typeof parseExportSlashCommandOptions>;
+				try {
+					parsed = parseExportSlashCommandOptions(argsStr);
+				} catch (err) {
+					throw new BridgeError("invalid_params", err instanceof Error ? err.message : String(err));
+				}
+				if (parsed.isBundle) {
+					const state = await entry.connection.getState();
+					const sessionPath = entry.sessionFile || state.sessionFile;
+					if (entry.connection.exportSessionBundle) {
+						const result = await entry.connection.exportSessionBundle({
+							...(sessionPath ? { sessionPath } : {}),
+							...(parsed.outputPath ? { outputPath: parsed.outputPath } : {}),
+							includeKernelState: parsed.includeKernelState,
+							includeSubagents: parsed.includeSubagents,
+						});
+						return {
+							handled: "rpc",
+							command: "export",
+							result: { ...result, path: result.outputPath, format: "bundle" },
+						};
+					}
+					if (!sessionPath) {
+						throw new BridgeError("export_failed", "Current session has no persisted session file to export");
+					}
+					const result = await this.hub.sessionExport({
+						sessionPath,
+						format: "bundle",
+						...(parsed.outputPath ? { outputPath: parsed.outputPath } : {}),
+						includeKernelState: parsed.includeKernelState,
+						includeSubagents: parsed.includeSubagents,
+					});
 					return {
 						handled: "rpc",
 						command: "export",
-						result: { path: await entry.connection.exportToJsonl(argsStr) },
+						result: { ...result, path: result.outputPath },
+					};
+				}
+				if (parsed.outputPath?.toLowerCase().endsWith(".jsonl")) {
+					return {
+						handled: "rpc",
+						command: "export",
+						result: { path: await entry.connection.exportToJsonl(parsed.outputPath) },
 					};
 				}
 				return {
 					handled: "rpc",
 					command: "export",
-					result: { path: await entry.connection.exportToHtml(argsStr || undefined) },
+					result: { path: await entry.connection.exportToHtml(parsed.outputPath) },
 				};
 			}
-			case "import":
-				return { handled: "rpc", command: "import", result: await entry.connection.importFromJsonl(argsStr) };
+			case "import": {
+				let parsed: ReturnType<typeof parseImportSlashCommandOptions>;
+				try {
+					parsed = parseImportSlashCommandOptions(argsStr);
+				} catch (err) {
+					throw new BridgeError("invalid_params", err instanceof Error ? err.message : String(err));
+				}
+				if (!parsed.inputPath) {
+					throw new BridgeError(
+						"invalid_params",
+						"Usage: /import <path> [--cwd <dir>] [--include-kernel] [--preserve-ids]",
+					);
+				}
+				const expandedInput =
+					parsed.inputPath === "~"
+						? homedir()
+						: parsed.inputPath.startsWith("~/") || parsed.inputPath.startsWith("~\\")
+							? joinPath(homedir(), parsed.inputPath.slice(2))
+							: parsed.inputPath;
+				const resolvedInput = resolvePath(expandedInput);
+				const isBundle = parsed.hasBundleFlags || (await isSessionBundleFile(resolvedInput));
+				if (isBundle) {
+					const isolatedSessionDir = desktopSessionDirForSocket(this.socketPath);
+					const viaConnection = Boolean(entry.connection.importSessionBundle);
+					const imported = entry.connection.importSessionBundle
+						? await entry.connection.importSessionBundle({
+								inputPath: resolvedInput,
+								...(isolatedSessionDir ? { sessionDir: isolatedSessionDir } : {}),
+								...(parsed.cwdOverride ? { cwdOverride: parsed.cwdOverride } : {}),
+								idPolicy: parsed.idPolicy,
+								includeKernelState: parsed.includeKernelState,
+							})
+						: await this.hub.sessionImport({
+								inputPath: resolvedInput,
+								...(parsed.cwdOverride ? { cwdOverride: parsed.cwdOverride } : {}),
+								idPolicy: parsed.idPolicy,
+								includeKernelState: parsed.includeKernelState,
+							});
+					const importedPath = typeof imported.sessionPath === "string" ? imported.sessionPath : "";
+					if (viaConnection && importedPath) {
+						this.push("sessions.changed", {
+							reason: "import",
+							sessionId: imported.sessionId,
+							sessionPath: importedPath,
+							daemonSocket: this.socketPath,
+						});
+						this.push("roster.update", { changed: [] });
+					}
+					const switched = importedPath
+						? await entry.connection.switchSession(importedPath, {
+								...(parsed.cwdOverride ? { cwdOverride: parsed.cwdOverride } : {}),
+							})
+						: { cancelled: false };
+					return {
+						handled: "rpc",
+						command: "import",
+						result: { ...imported, cancelled: switched.cancelled },
+					};
+				}
+				return {
+					handled: "rpc",
+					command: "import",
+					result: await entry.connection.importFromJsonl(parsed.inputPath, parsed.cwdOverride),
+				};
+			}
 			case "reload":
 				await entry.connection.reload();
 				return { handled: "rpc", command: "reload", result: { reloaded: true } };

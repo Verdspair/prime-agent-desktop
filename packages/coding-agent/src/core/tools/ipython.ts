@@ -19,7 +19,7 @@ import {
 	type KernelStatusSnapshot,
 	ReplKernelManager,
 } from "../kernel/index.js";
-import { manifestPathIn, type RestoreResult, snapshotPathIn } from "../kernel/state-snapshot.js";
+import { manifestPathIn, type RestoreResult, type SnapshotResult, snapshotPathIn } from "../kernel/state-snapshot.js";
 import type { PythonSkillRuntimeInfo } from "../skills.js";
 import { wrapToolDefinition } from "./tool-definition-wrapper.js";
 
@@ -436,6 +436,13 @@ export class IpythonKernelProvisioner {
 	async listNamespaceNames(signal?: AbortSignal): Promise<string[] | null> {
 		const m = this.startedManager ?? (await this.managerPromise?.catch(() => undefined));
 		return (await m?.listNamespaceNames(signal)) ?? null;
+	}
+
+	/** Flush the live kernel namespace to disk if a kernel is already running (never spawns one). */
+	async snapshotState(): Promise<SnapshotResult | null> {
+		const m = this.startedManager;
+		if (!m || !m.isRunning) return null;
+		return (await m.snapshotState()) ?? null;
 	}
 
 	/** Dispose the kernel owned by this provisioner, including one still starting up. */

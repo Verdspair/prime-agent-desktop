@@ -27,6 +27,12 @@ import type {
 	QueuedMessageMutationStatus,
 	SessionActionSnapshot,
 } from "../../core/session-action-store.js";
+import type {
+	ExportSessionBundleOptions,
+	ExportSessionBundleResult,
+	ImportSessionBundleOptions,
+	ImportSessionBundleResult,
+} from "../../core/session-bundle.js";
 import type { DeleteSessionFileResult } from "../../core/session-file-actions.js";
 import type { SessionStats } from "../../core/session-stats.js";
 import type { SessionUsageSummary } from "../../core/usage.js";
@@ -808,6 +814,10 @@ export interface AgentConnection {
 	importFromJsonl(inputPath: string, cwdOverride?: string): Promise<{ cancelled: boolean }>;
 	exportToHtml(outputPath?: string): Promise<string>;
 	exportToJsonl(outputPath?: string): Promise<string>;
+	exportSessionBundle(
+		options?: Omit<ExportSessionBundleOptions, "sessionPath"> & { sessionPath?: string },
+	): Promise<ExportSessionBundleResult>;
+	importSessionBundle(options: ImportSessionBundleOptions): Promise<ImportSessionBundleResult>;
 	setSessionName(name: string): Promise<void>;
 	getRlmMaxDepthStatus(): Promise<RlmMaxDepthStatus>;
 	setRlmMaxDepth(maxDepth: number, options?: { global?: boolean }): Promise<SetRlmMaxDepthResult>;

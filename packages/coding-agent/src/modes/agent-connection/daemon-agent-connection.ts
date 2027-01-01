@@ -20,6 +20,12 @@ import type {
 import type { AcpMcpServerConfig } from "../../core/mcp/acp-mcp-types.js";
 import type { CustomMessage } from "../../core/messages.js";
 import type { RefinementResult } from "../../core/refinement/index.js";
+import type {
+	ExportSessionBundleOptions,
+	ExportSessionBundleResult,
+	ImportSessionBundleOptions,
+	ImportSessionBundleResult,
+} from "../../core/session-bundle.js";
 import type { DeleteSessionFileResult } from "../../core/session-file-actions.js";
 import { SessionAlreadyActiveError } from "../../core/session-lease.js";
 import type { SessionStats } from "../../core/session-stats.js";
@@ -1829,6 +1835,47 @@ export class DaemonAgentConnection implements AgentConnection {
 		return data.path;
 	}
 
+	async exportSessionBundle(
+		options?: Omit<ExportSessionBundleOptions, "sessionPath"> & { sessionPath?: string },
+	): Promise<ExportSessionBundleResult> {
+		if (!this.client.supportsServerCapability("session_bundle")) {
+			throw new Error("the daemon does not support session_bundle; restart the daemon and try again");
+		}
+		const sessionPath = options?.sessionPath ?? this.attachedSessionFile ?? (await this.getState()).sessionFile;
+		if (!sessionPath) {
+			throw new Error("Cannot export session bundle: current session has no persisted session file");
+		}
+		return this.requestData<ExportSessionBundleResult>(
+			{
+				type: "export_session_bundle",
+				activeSessionId: this.activeSessionId,
+				sessionPath,
+				...(options?.outputPath !== undefined ? { outputPath: options.outputPath } : {}),
+				...(options?.includeKernelState !== undefined ? { includeKernelState: options.includeKernelState } : {}),
+				...(options?.includeSubagents !== undefined ? { includeSubagents: options.includeSubagents } : {}),
+			},
+			120_000,
+		);
+	}
+
+	async importSessionBundle(options: ImportSessionBundleOptions): Promise<ImportSessionBundleResult> {
+		if (!this.client.supportsServerCapability("session_bundle")) {
+			throw new Error("the daemon does not support session_bundle; restart the daemon and try again");
+		}
+		return this.requestData<ImportSessionBundleResult>(
+			{
+				type: "import_session_bundle",
+				inputPath: options.inputPath,
+				...(options.cwdOverride !== undefined ? { cwdOverride: options.cwdOverride } : {}),
+				...(options.sessionDir !== undefined ? { sessionDir: options.sessionDir } : {}),
+				...(options.nameOverride !== undefined ? { nameOverride: options.nameOverride } : {}),
+				...(options.idPolicy !== undefined ? { idPolicy: options.idPolicy } : {}),
+				...(options.includeKernelState !== undefined ? { includeKernelState: options.includeKernelState } : {}),
+			},
+			120_000,
+		);
+	}
+
 	async setSessionName(name: string): Promise<void> {
 		await this.requestOk({ type: "set_session_name", activeSessionId: this.activeSessionId, name });
 	}
@@ -3112,6 +3159,8 @@ function invalidatesCachedSnapshot(commandType: DaemonCommandBody["type"]): bool
 		case "abort_side_question":
 		case "export_html":
 		case "export_jsonl":
+		case "export_session_bundle":
+		case "import_session_bundle":
 			return false;
 		default:
 			return true;

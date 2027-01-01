@@ -18,6 +18,7 @@ import { getLogger } from "@earendil-works/pi-ai";
 import { createCliSubprocessEnv, createCliSubprocessLaunchSpec } from "../../cli/subprocess-launch.js";
 import {
 	appendRotatingLog,
+	getAgentDir,
 	getCronJobsPath,
 	getDaemonLogPath,
 	getDaemonUpdateRestartManifestPath,
@@ -58,6 +59,7 @@ import {
 	type IdleEvictionMinutes,
 	type WorkerEvictionSnapshot,
 } from "../../core/session-action-store.js";
+import { exportSessionBundle, importSessionBundle } from "../../core/session-bundle.js";
 import { canonicalSessionPath, getProcessStartId, SessionAlreadyActiveError } from "../../core/session-lease.js";
 import { getSessionArtifactPathForFile, readSessionInfo, type SessionInfo } from "../../core/session-manager.js";
 import { looksLikeSessionPath } from "../../core/session-resolver.js";
@@ -3035,6 +3037,46 @@ export class DaemonSupervisor {
 					return success(command.id, command.type, result);
 				}
 				break;
+			case "export_session_bundle": {
+				const owner = this.findWorkerBySessionFile(command.sessionPath);
+				if (owner) {
+					this.assertWorkerAccessibleToClient(client, owner, command.sessionPath);
+					if (owner.client && !this.isWorkerStopping(owner)) {
+						return await this.forwardToWorker(owner, {
+							...command,
+							sessionPath: this.resolveWorkerSessionPath(owner, command.sessionPath),
+							activeSessionId: undefined,
+						});
+					}
+					if (!(await this.reclaimStaleWorkerRegistration(owner))) {
+						throw new Error(
+							`Session worker is ${this.effectiveWorkerState(owner)}; retry the export once it is reachable`,
+						);
+					}
+				}
+				const result = await exportSessionBundle({
+					sessionPath: command.sessionPath,
+					outputPath: command.outputPath,
+					includeKernelState: command.includeKernelState,
+					includeSubagents: command.includeSubagents,
+				});
+				return success(command.id, command.type, result);
+			}
+			case "import_session_bundle": {
+				const agentDir = this.defaultSessionConfig.agentDir ?? getAgentDir();
+				const sessionDir = command.sessionDir ?? this.defaultSessionConfig.sessionDir ?? getSessionsDir(agentDir);
+				const result = await importSessionBundle({
+					inputPath: command.inputPath,
+					agentDir,
+					sessionDir,
+					cwdOverride: command.cwdOverride,
+					nameOverride: command.nameOverride,
+					idPolicy: command.idPolicy,
+					includeKernelState: command.includeKernelState,
+				});
+				this.invalidatePassiveScheduledJobs();
+				return success(command.id, command.type, result);
+			}
 		}
 
 		if (command.type === "send_message") {

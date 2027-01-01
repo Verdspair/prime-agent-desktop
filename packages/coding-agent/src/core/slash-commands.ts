@@ -58,6 +58,156 @@ export function parseRefineCommandOptions(args: string): RefineCommandOptions {
 	return { instructions: rest || undefined, global };
 }
 
+export interface ExportSlashCommandOptions {
+	outputPath?: string;
+	isBundle: boolean;
+	includeKernelState: boolean;
+	includeSubagents: boolean;
+}
+
+export interface ImportSlashCommandOptions {
+	inputPath?: string;
+	cwdOverride?: string;
+	includeKernelState: boolean;
+	idPolicy: "remap" | "preserve";
+	hasBundleFlags: boolean;
+}
+
+function tokenizeSlashArgs(args: string): string[] {
+	const tokens: string[] = [];
+	let current = "";
+	let inToken = false;
+	let quote: '"' | "'" | null = null;
+	for (let i = 0; i < args.length; i++) {
+		const ch = args[i]!;
+		if (quote) {
+			if (ch === quote) {
+				quote = null;
+			} else {
+				current += ch;
+			}
+			continue;
+		}
+		if (ch === '"' || ch === "'") {
+			quote = ch;
+			inToken = true;
+			continue;
+		}
+		if (/\s/.test(ch)) {
+			if (inToken) {
+				tokens.push(current);
+				current = "";
+				inToken = false;
+			}
+			continue;
+		}
+		current += ch;
+		inToken = true;
+	}
+	if (quote) {
+		throw new Error("Unterminated quote in command arguments");
+	}
+	if (inToken) {
+		tokens.push(current);
+	}
+	return tokens;
+}
+
+export function parseExportSlashCommandOptions(args: string): ExportSlashCommandOptions {
+	const tokens = tokenizeSlashArgs(args);
+	let outputPath: string | undefined;
+	let explicitBundle = false;
+	let includeKernelState = false;
+	let includeSubagents = true;
+
+	for (const token of tokens) {
+		if (token === "--bundle") {
+			explicitBundle = true;
+			continue;
+		}
+		if (token === "--include-kernel") {
+			includeKernelState = true;
+			continue;
+		}
+		if (token === "--no-subagents") {
+			includeSubagents = false;
+			continue;
+		}
+		if (token.startsWith("-")) {
+			throw new Error(`Unknown /export option: ${token}`);
+		}
+		if (outputPath !== undefined) {
+			throw new Error("Usage: /export [path|--bundle] [--include-kernel] [--no-subagents]");
+		}
+		outputPath = token;
+	}
+
+	const lower = outputPath?.toLowerCase() ?? "";
+	const isBundle =
+		explicitBundle || lower.endsWith(".prime-session") || lower.endsWith(".tar.gz") || lower.endsWith(".tgz");
+
+	return {
+		outputPath,
+		isBundle,
+		includeKernelState,
+		includeSubagents,
+	};
+}
+
+export function parseImportSlashCommandOptions(args: string): ImportSlashCommandOptions {
+	const tokens = tokenizeSlashArgs(args);
+	let inputPath: string | undefined;
+	let cwdOverride: string | undefined;
+	let includeKernelState = false;
+	let idPolicy: "remap" | "preserve" = "remap";
+	let hasBundleFlags = false;
+
+	for (let i = 0; i < tokens.length; i++) {
+		const token = tokens[i]!;
+		if (token === "--cwd") {
+			const next = tokens[++i];
+			if (!next) {
+				throw new Error("/import --cwd requires a directory path");
+			}
+			cwdOverride = next;
+			continue;
+		}
+		if (token.startsWith("--cwd=")) {
+			const value = token.slice("--cwd=".length);
+			if (!value) {
+				throw new Error("/import --cwd requires a directory path");
+			}
+			cwdOverride = value;
+			continue;
+		}
+		if (token === "--include-kernel") {
+			includeKernelState = true;
+			hasBundleFlags = true;
+			continue;
+		}
+		if (token === "--preserve-ids") {
+			idPolicy = "preserve";
+			hasBundleFlags = true;
+			continue;
+		}
+		if (token.startsWith("-")) {
+			throw new Error(`Unknown /import option: ${token}`);
+		}
+		if (inputPath !== undefined) {
+			throw new Error("Usage: /import <path> [--cwd <dir>] [--include-kernel] [--preserve-ids]");
+		}
+		inputPath = token;
+	}
+
+	return {
+		inputPath,
+		cwdOverride,
+		includeKernelState,
+		idPolicy,
+		hasBundleFlags,
+	};
+}
+
 export interface BuiltinSlashCommand {
 	name: string;
 	description: string;
@@ -93,14 +243,14 @@ const CANONICAL_BUILTIN_SLASH_COMMANDS: ReadonlyArray<BuiltinSlashCommand> = [
 	{ name: "scoped-models", description: "Enable/disable models for Alt+M cycling" },
 	{
 		name: "export",
-		description: "Export session (HTML default, or specify path: .html/.jsonl)",
-		argumentHint: "[path]",
+		description: "Export session (HTML default, or .prime-session/--bundle, .jsonl, .html)",
+		argumentHint: "[path|--bundle] [--include-kernel] [--no-subagents]",
 		takesArgument: true,
 	},
 	{
 		name: "import",
-		description: "Import and resume a session from a JSONL file",
-		argumentHint: "<path.jsonl>",
+		description: "Import and resume a session from a .prime-session bundle or JSONL file",
+		argumentHint: "<path> [--cwd <dir>] [--include-kernel] [--preserve-ids]",
 		takesArgument: true,
 	},
 	{ name: "share", description: "Share session as a secret GitHub gist" },

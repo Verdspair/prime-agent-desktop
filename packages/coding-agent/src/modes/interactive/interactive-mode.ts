@@ -60,6 +60,7 @@ import {
 import {
 	APP_NAME,
 	APP_TITLE,
+	expandTildePath,
 	getAgentDir,
 	getAgentTracesLogPath,
 	getDebugLogPath,
@@ -160,6 +161,7 @@ import { parseNewSessionCommand } from "../../core/new-session-command.js";
 import { PRIME_INFERENCE_PROVIDER_ID, resolvePrimeAgentTracesBaseUrl } from "../../core/prime-inference-auth.js";
 import { resolvePrimeInferencePostLoginModelAction } from "../../core/prime-inference-model-selection.js";
 import { parseCommandArgs } from "../../core/prompt-templates.js";
+import { isSessionBundleFile } from "../../core/session-bundle.js";
 import { formatMissingSessionCwdPrompt, MissingSessionCwdError } from "../../core/session-cwd.js";
 import { SessionImportFileNotFoundError } from "../../core/session-import-errors.js";
 import { resolveSessionPath, SessionSelectorError, SessionSelectorNotFoundError } from "../../core/session-resolver.js";
@@ -169,6 +171,8 @@ import {
 	BUILTIN_SLASH_COMMANDS,
 	builtinSlashCommandTakesArgument,
 	isBuiltinSlashCommandName,
+	parseExportSlashCommandOptions,
+	parseImportSlashCommandOptions,
 	parseSlashCommand,
 	resolveBuiltinSlashCommandName,
 } from "../../core/slash-commands.js";
@@ -11422,14 +11426,34 @@ export class InteractiveMode {
 	}
 
 	private async handleExportCommand(text: string): Promise<void> {
-		const outputPath = this.getPathCommandArgument(text, "/export");
+		const rawArgs = text === "/export" ? "" : text.startsWith("/export ") ? text.slice("/export ".length) : "";
+		let parsed: ReturnType<typeof parseExportSlashCommandOptions>;
+		try {
+			parsed = parseExportSlashCommandOptions(rawArgs);
+		} catch (error: unknown) {
+			this.showError(error instanceof Error ? error.message : "Invalid /export arguments");
+			return;
+		}
 
 		try {
-			if (outputPath?.endsWith(".jsonl")) {
-				const filePath = await this.agentConnection.exportToJsonl(outputPath);
+			if (parsed.isBundle) {
+				const result = await this.agentConnection.exportSessionBundle({
+					outputPath: parsed.outputPath,
+					includeKernelState: parsed.includeKernelState,
+					includeSubagents: parsed.includeSubagents,
+				});
+				const subagentNote = result.subagentCount > 0 ? `, ${result.subagentCount} subagent(s)` : "";
+				this.showStatus(
+					`Session bundle exported to: ${result.outputPath} (${result.fileCount} file(s)${subagentNote})`,
+				);
+				for (const warning of result.warnings) {
+					this.showWarning(warning);
+				}
+			} else if (parsed.outputPath?.endsWith(".jsonl")) {
+				const filePath = await this.agentConnection.exportToJsonl(parsed.outputPath);
 				this.showStatus(`Session exported to: ${filePath}`);
 			} else {
-				const filePath = await this.agentConnection.exportToHtml(outputPath);
+				const filePath = await this.agentConnection.exportToHtml(parsed.outputPath);
 				this.showStatus(`Session exported to: ${filePath}`);
 			}
 		} catch (error: unknown) {
@@ -11437,43 +11461,24 @@ export class InteractiveMode {
 		}
 	}
 
-	private getPathCommandArgument(text: string, command: "/export" | "/import"): string | undefined {
-		if (text === command) {
-			return undefined;
-		}
-		if (!text.startsWith(`${command} `)) {
-			return undefined;
-		}
-
-		const argsString = text.slice(command.length + 1).trimStart();
-		if (!argsString) {
-			return undefined;
-		}
-
-		const firstChar = argsString[0];
-		if (firstChar === '"' || firstChar === "'") {
-			const closingQuoteIndex = argsString.indexOf(firstChar, 1);
-			if (closingQuoteIndex < 0) {
-				return undefined;
-			}
-			return argsString.slice(1, closingQuoteIndex);
-		}
-
-		const firstWhitespaceIndex = argsString.search(/\s/);
-		if (firstWhitespaceIndex < 0) {
-			return argsString;
-		}
-		return argsString.slice(0, firstWhitespaceIndex);
-	}
-
 	private async handleImportCommand(text: string): Promise<void> {
-		const inputPath = this.getPathCommandArgument(text, "/import");
-		if (!inputPath) {
-			this.showError("Usage: /import <path.jsonl>");
+		const rawArgs = text === "/import" ? "" : text.startsWith("/import ") ? text.slice("/import ".length) : "";
+		let parsed: ReturnType<typeof parseImportSlashCommandOptions>;
+		try {
+			parsed = parseImportSlashCommandOptions(rawArgs);
+		} catch (error: unknown) {
+			this.showError(error instanceof Error ? error.message : "Invalid /import arguments");
+			return;
+		}
+		if (!parsed.inputPath) {
+			this.showError("Usage: /import <path> [--cwd <dir>] [--include-kernel] [--preserve-ids]");
 			return;
 		}
 
-		const confirmed = await this.showExtensionConfirm("Import session", `Replace current session with ${inputPath}?`);
+		const confirmed = await this.showExtensionConfirm(
+			"Import session",
+			`Replace current session with ${parsed.inputPath}?`,
+		);
 		if (!confirmed) {
 			this.showStatus("Import cancelled");
 			return;
@@ -11481,13 +11486,37 @@ export class InteractiveMode {
 
 		try {
 			this.stopWorkingLoader();
-			const result = await this.agentConnection.importFromJsonl(inputPath);
+			const resolvedInput = path.resolve(expandTildePath(parsed.inputPath));
+			const isBundle = parsed.hasBundleFlags || (await isSessionBundleFile(resolvedInput));
+			if (isBundle) {
+				const result = await this.agentConnection.importSessionBundle({
+					inputPath: resolvedInput,
+					cwdOverride: parsed.cwdOverride,
+					idPolicy: parsed.idPolicy,
+					includeKernelState: parsed.includeKernelState,
+				});
+				const switched = await this.agentConnection.switchSession(result.sessionPath);
+				if (!switched.cancelled) {
+					await this.renderCurrentSessionState();
+				}
+				const subagentNote = result.subagentCount > 0 ? `, ${result.subagentCount} subagent(s)` : "";
+				const switchNote = switched.cancelled ? " (switch cancelled)" : "";
+				this.showStatus(
+					`Imported session ${result.sessionId} (${result.sessionPath}, cwd: ${result.cwd}${subagentNote})${switchNote}`,
+				);
+				for (const warning of result.warnings) {
+					this.showWarning(warning);
+				}
+				return;
+			}
+
+			const result = await this.agentConnection.importFromJsonl(parsed.inputPath, parsed.cwdOverride);
 			if (result.cancelled) {
 				this.showStatus("Import cancelled");
 				return;
 			}
 			await this.renderCurrentSessionState();
-			this.showStatus(`Session imported from: ${inputPath}`);
+			this.showStatus(`Session imported from: ${parsed.inputPath}`);
 		} catch (error: unknown) {
 			if (error instanceof MissingSessionCwdError) {
 				const selectedCwd = await this.promptForMissingSessionCwd(error);
@@ -11495,13 +11524,13 @@ export class InteractiveMode {
 					this.showStatus("Import cancelled");
 					return;
 				}
-				const result = await this.agentConnection.importFromJsonl(inputPath, selectedCwd);
+				const result = await this.agentConnection.importFromJsonl(parsed.inputPath, selectedCwd);
 				if (result.cancelled) {
 					this.showStatus("Import cancelled");
 					return;
 				}
 				await this.renderCurrentSessionState();
-				this.showStatus(`Session imported from: ${inputPath}`);
+				this.showStatus(`Session imported from: ${parsed.inputPath}`);
 				return;
 			}
 			if (error instanceof SessionImportFileNotFoundError) {

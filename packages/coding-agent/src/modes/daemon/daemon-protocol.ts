@@ -72,8 +72,9 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // Revision 30 adds structured update_restarting failure info for opens fenced by an update restart.
 // Revision 31 adds direct user Python kernel execution.
 // Revision 32 adds execute_python timeoutMs and scoped abort_python by runId.
-export const DAEMON_SCHEMA_REVISION = 32;
-export const DAEMON_SCHEMA_ID = "protocol-7-schema-32-8f4a2d1c9e0b";
+// Revision 33 adds capability-gated cross-machine session bundle export and import commands.
+export const DAEMON_SCHEMA_REVISION = 33;
+export const DAEMON_SCHEMA_ID = "protocol-7-schema-33-4c9e7b2a1d6f";
 
 export type DaemonProtocolName = typeof DAEMON_PROTOCOL_NAME;
 export type DaemonProtocolVersion = number;
@@ -121,7 +122,8 @@ export type DaemonServerCapability =
 	| "direct_peer_transport"
 	| "abort_and_send_queued"
 	| "user_python_exec"
-	| "scoped_python_abort";
+	| "scoped_python_abort"
+	| "session_bundle";
 
 export type DaemonReplayStatus = "complete" | "partial" | "unavailable";
 
@@ -169,6 +171,7 @@ export const DAEMON_DEFAULT_SERVER_CAPABILITIES: readonly DaemonServerCapability
 	"abort_and_send_queued",
 	"user_python_exec",
 	"scoped_python_abort",
+	"session_bundle",
 ];
 
 /** Single-use short-lived credential for one direct TUI connection to one worker process incarnation. */
@@ -676,6 +679,25 @@ export type DaemonCommand =
 	| { id?: string; type: "set_rlm_max_depth"; activeSessionId: string; maxDepth: number; global?: boolean }
 	| { id?: string; type: "rename_saved_session"; activeSessionId?: string; sessionPath: string; name: string }
 	| { id?: string; type: "delete_saved_session"; activeSessionId?: string; sessionPath: string }
+	| {
+			id?: string;
+			type: "export_session_bundle";
+			activeSessionId?: string;
+			sessionPath: string;
+			outputPath?: string;
+			includeKernelState?: boolean;
+			includeSubagents?: boolean;
+	  }
+	| {
+			id?: string;
+			type: "import_session_bundle";
+			inputPath: string;
+			cwdOverride?: string;
+			sessionDir?: string;
+			nameOverride?: string;
+			idPolicy?: "remap" | "preserve";
+			includeKernelState?: boolean;
+	  }
 	| { id?: string; type: "get_session_context"; activeSessionId: string }
 	| { id?: string; type: "get_session_tree"; activeSessionId: string }
 	| { id?: string; type: "get_user_messages_for_forking"; activeSessionId: string }
@@ -755,6 +777,11 @@ const SCOPED_PYTHON_ABORT_COMMAND = {
 	minProtocol: 7,
 	minSchemaRevision: 32,
 	capability: "scoped_python_abort",
+} as const;
+const SESSION_BUNDLE_COMMAND = {
+	minProtocol: 7,
+	minSchemaRevision: 33,
+	capability: "session_bundle",
 } as const;
 const AGENT_PEER_LIST_COMMAND = { minProtocol: 7, minSchemaRevision: 23 } as const;
 const DIRECT_PEER_TRANSPORT_COMMAND = {
@@ -862,6 +889,8 @@ export const DAEMON_COMMAND_COMPATIBILITY = {
 	set_rlm_max_depth: RLM_MAX_DEPTH_COMMAND,
 	rename_saved_session: LEGACY_DAEMON_COMMAND,
 	delete_saved_session: LEGACY_DAEMON_COMMAND,
+	export_session_bundle: SESSION_BUNDLE_COMMAND,
+	import_session_bundle: SESSION_BUNDLE_COMMAND,
 	get_session_context: LEGACY_DAEMON_COMMAND,
 	get_session_tree: FLAT_SESSION_TREE_COMMAND,
 	get_user_messages_for_forking: LEGACY_DAEMON_COMMAND,
@@ -1002,6 +1031,8 @@ export const DAEMON_COMMAND_PLANE = {
 	set_rlm_max_depth: "session",
 	rename_saved_session: "control",
 	delete_saved_session: "control",
+	export_session_bundle: "control",
+	import_session_bundle: "control",
 	get_session_context: "session",
 	get_session_tree: "session",
 	get_user_messages_for_forking: "session",

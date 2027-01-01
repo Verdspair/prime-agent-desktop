@@ -14529,6 +14529,11 @@ export class AgentSession {
 		);
 	}
 
+	/** Flush a running kernel's namespace snapshot to disk without starting a new kernel. */
+	async snapshotKernelState(): Promise<void> {
+		await this._ipythonKernelProvisioner?.snapshotState();
+	}
+
 	/**
 	 * Run a user-initiated bash command (! / !! prefix), emitting bash_start,
 	 * bash_output, and bash_end session events so any attached client can render

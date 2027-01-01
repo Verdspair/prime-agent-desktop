@@ -191,6 +191,26 @@ export {
 	type SubagentRuntimeHost,
 } from "./core/sdk.js";
 export type { SessionActionSnapshot } from "./core/session-action-store.js";
+export {
+	createTarGzArchive,
+	type ExportSessionBundleOptions,
+	type ExportSessionBundleResult,
+	type ExtractedTarFile,
+	exportSessionBundle,
+	extractTarGzArchive,
+	type ImportSessionBundleOptions,
+	type ImportSessionBundleResult,
+	importSessionBundle,
+	isSessionBundleFile,
+	SESSION_BUNDLE_EXTENSION,
+	SESSION_BUNDLE_FORMAT_VERSION,
+	type SessionBundleFileEntry,
+	type SessionBundleManifest,
+	type SessionBundleSubagentEdge,
+	type TarExtractLimits,
+	type TarWriteEntry,
+	validateArchiveEntryPath,
+} from "./core/session-bundle.js";
 export { SessionImportFileNotFoundError } from "./core/session-import-errors.js";
 export {
 	type BranchSummaryEntry,

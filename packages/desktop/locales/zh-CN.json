@@ -126,6 +126,7 @@
       "compact_context": "压缩当前会话上下文",
       "cycle_thinking": "切换推理强度（思考等级）",
       "fork_session": "从用户消息处分叉会话",
+      "import_session": "导入会话...",
       "new_folder_workspace": "新建项目文件夹并打开...",
       "new_session": "在当前工作区新建会话",
       "open_settings": "打开设置",

@@ -19,6 +19,14 @@ import type { AcpMcpServerConfig } from "../../core/mcp/acp-mcp-types.js";
 import type { CustomMessage } from "../../core/messages.js";
 import { providerRetryPolicy } from "../../core/provider-retry.js";
 import type { RefinementResult } from "../../core/refinement/index.js";
+import {
+	type ExportSessionBundleOptions,
+	type ExportSessionBundleResult,
+	exportSessionBundle,
+	type ImportSessionBundleOptions,
+	type ImportSessionBundleResult,
+	importSessionBundle,
+} from "../../core/session-bundle.js";
 import { type DeleteSessionFileResult, deleteSessionFile } from "../../core/session-file-actions.js";
 import { SessionManager } from "../../core/session-manager.js";
 import type { SessionStats } from "../../core/session-stats.js";
@@ -592,6 +600,31 @@ export class InProcessAgentConnection implements AgentConnection {
 
 	async exportToJsonl(outputPath?: string): Promise<string> {
 		return this.session.exportToJsonl(outputPath);
+	}
+
+	async exportSessionBundle(
+		options?: Omit<ExportSessionBundleOptions, "sessionPath"> & { sessionPath?: string },
+	): Promise<ExportSessionBundleResult> {
+		const sessionPath = options?.sessionPath ?? this.session.sessionFile;
+		if (!sessionPath) {
+			throw new Error("Cannot export session bundle: current session has no persisted session file");
+		}
+		if (this.session.sessionFile && resolve(sessionPath) === resolve(this.session.sessionFile)) {
+			this.session.sessionManager.flushNow();
+			if (options?.includeKernelState === true) {
+				await this.session.snapshotKernelState();
+			}
+		}
+		return exportSessionBundle({
+			sessionPath,
+			outputPath: options?.outputPath,
+			includeKernelState: options?.includeKernelState,
+			includeSubagents: options?.includeSubagents,
+		});
+	}
+
+	async importSessionBundle(options: ImportSessionBundleOptions): Promise<ImportSessionBundleResult> {
+		return importSessionBundle(options);
 	}
 
 	async setSessionName(name: string): Promise<void> {
