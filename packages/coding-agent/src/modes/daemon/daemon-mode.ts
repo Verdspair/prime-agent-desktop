@@ -7959,7 +7959,11 @@ export class AgentDaemon {
 			graceTimer = setTimeout(() => {
 				graceTimer = undefined;
 				for (const client of [...this.clients]) {
-					client.socket.destroy();
+					try {
+						client.socket.destroy();
+					} catch {
+						// Best-effort teardown of stuck half-open client sockets.
+					}
 				}
 				finish();
 			}, SHUTDOWN_SERVER_CLOSE_GRACE_MS);
@@ -8006,18 +8010,27 @@ export class AgentDaemon {
 			this.write(client, { type: "daemon_closing", reason: closingReason });
 		}
 
-		this.summarizer.stop();
-		this.cronScheduler.stop();
-		for (const state of [...this.sessions.values()]) {
-			await this.closeSession(state, closingReason);
+		try {
+			this.summarizer.stop();
+			this.cronScheduler.stop();
+			for (const state of [...this.sessions.values()]) {
+				try {
+					await this.closeSession(state, closingReason);
+				} catch (error) {
+					this.log(
+						`failed closing session ${state.activeSessionId ?? "unknown"} during shutdown: ${String(error)}`,
+					);
+				}
+			}
+			for (const client of [...this.clients]) {
+				client.detachInput();
+				client.socket.end();
+			}
+			await this.closeServerWithGrace();
+		} finally {
+			this.cleanupSocketPath();
+			this.unregisterSignalHandlers();
 		}
-		for (const client of [...this.clients]) {
-			client.detachInput();
-			client.socket.end();
-		}
-		await this.closeServerWithGrace();
-		this.cleanupSocketPath();
-		this.unregisterSignalHandlers();
 		return process.exit(exitCode);
 	}
 }

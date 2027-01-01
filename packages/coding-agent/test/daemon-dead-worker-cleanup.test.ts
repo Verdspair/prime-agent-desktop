@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { probeDaemonVersion } from "../src/cli/daemon-launch.js";
 import * as orphanProcessModule from "../src/core/orphan-process-journal.js";
@@ -10,7 +10,12 @@ import * as sessionLease from "../src/core/session-lease.js";
 import { AgentDaemon } from "../src/modes/daemon/daemon-mode.js";
 import type { SessionSummary } from "../src/modes/daemon/daemon-session-list.js";
 import { isWindowsNamedPipePath } from "../src/modes/daemon/daemon-socket.js";
-import { DaemonSupervisor, WORKER_ADOPTION_PROBE_TIMEOUT_MS } from "../src/modes/daemon/daemon-supervisor.js";
+import {
+	DaemonSupervisor,
+	resolveSafeStalePosixWorkerSocketPath,
+	WORKER_ADOPTION_PROBE_TIMEOUT_MS,
+	workerSocketPath,
+} from "../src/modes/daemon/daemon-supervisor.js";
 import { DaemonWorkerProbeTimeoutError } from "../src/modes/daemon/daemon-worker-client.js";
 import { createDeferred } from "./suite/scheduling.js";
 
@@ -29,10 +34,19 @@ function makeSocketPath(root: string, name: string): string {
 		: join(root, `${name}.sock`);
 }
 
+function isolatePosixSocketDir(): void {
+	if (process.platform !== "win32") {
+		const shortTmp = mkdtempSync(join("/tmp", "pa9-"));
+		tempPaths.push(shortTmp);
+		vi.stubEnv("TMPDIR", shortTmp);
+	}
+}
+
 async function bindUnixSocketIfPosix(socketPath: string): Promise<boolean> {
 	if (isWindowsNamedPipePath(socketPath)) {
 		return false;
 	}
+	mkdirSync(dirname(socketPath), { recursive: true, mode: 0o700 });
 	const server = createServer();
 	await new Promise<void>((resolveListen, rejectListen) => {
 		server.once("error", rejectListen);
@@ -115,21 +129,22 @@ afterEach(async () => {
 
 describe("dead daemon-worker metadata and stale socket cleanup", () => {
 	it("retires dead-on-startup resident worker immediately (0ms) and removes descriptor, journals, stale POSIX socket, and sessionFileCovered", async () => {
+		isolatePosixSocketDir();
 		const root = createTempDir("prime-pr9-dead-startup-");
 		const descriptorDir = join(root, "workers");
 		mkdirSync(descriptorDir, { recursive: true });
 		const sessionFile = join(root, "dead-session.jsonl");
 		writeFileSync(sessionFile, "");
 		const supervisorSocketPath = makeSocketPath(root, "supervisor");
-		const workerSocketPath = makeSocketPath(root, "worker-dead");
-		const hadSocketFile = await bindUnixSocketIfPosix(workerSocketPath);
+		const deadWorkerSocketPath = workerSocketPath(supervisorSocketPath, "worker-dead");
+		const hadSocketFile = await bindUnixSocketIfPosix(deadWorkerSocketPath);
 
 		const { descriptorPath, recoveryJournalPath, orphanJournalPath } = writeDeadDescriptor({
 			descriptorDir,
 			workerId: "worker-dead",
 			pid: 999_999,
 			processStartId: "ps:old-dead",
-			socketPath: workerSocketPath,
+			socketPath: deadWorkerSocketPath,
 			supervisorSocketPath,
 			sessionFile,
 			sessionDir: root,
@@ -174,7 +189,7 @@ describe("dead daemon-worker metadata and stale socket cleanup", () => {
 		internals.loadWorkerDescriptors();
 		const worker = internals.workers.get("worker-dead")!;
 		expect(internals.sessionFileCovered(sessionFile)).toBe(true);
-		expect(existsSync(workerSocketPath)).toBe(hadSocketFile);
+		expect(existsSync(deadWorkerSocketPath)).toBe(hadSocketFile);
 
 		let settledAtZeroMs = false;
 		const adoptPromise = internals.adoptOrRecoverWorker(worker).then(() => {
@@ -188,7 +203,7 @@ describe("dead daemon-worker metadata and stale socket cleanup", () => {
 		expect(existsSync(descriptorPath)).toBe(false);
 		expect(existsSync(recoveryJournalPath)).toBe(false);
 		expect(existsSync(orphanJournalPath)).toBe(false);
-		expect(existsSync(workerSocketPath)).toBe(false);
+		expect(existsSync(deadWorkerSocketPath)).toBe(false);
 		expect(internals.sessionFileCovered(sessionFile)).toBe(false);
 		const listRes = await internals.handleList({ id: "c1" }, { id: "l1", type: "list" });
 		expect(listRes.data?.sessions ?? []).toEqual([]);
@@ -625,7 +640,7 @@ describe("dead daemon-worker metadata and stale socket cleanup", () => {
 		writeFileSync(sessionFile, "");
 		const supervisorSocketPath = makeSocketPath(root, "supervisor");
 		const workerSocketPath = makeSocketPath(root, "worker-orphan-err");
-		const { descriptorPath, orphanJournalPath } = writeDeadDescriptor({
+		const { descriptorPath } = writeDeadDescriptor({
 			descriptorDir,
 			workerId: "worker-orphan-err",
 			pid: 999_994,
@@ -635,9 +650,10 @@ describe("dead daemon-worker metadata and stale socket cleanup", () => {
 			sessionFile,
 			sessionDir: root,
 		});
-		writeFileSync(orphanJournalPath, "stub");
+		// Intentionally do not write a stub file so existsSync() would be false (like on EACCES on parent dir):
+		// hasRetainedOrphanProcessJournal must rely on readActiveOrphanProcesses() and fail closed on non-ENOENT errors.
 		vi.spyOn(orphanProcessModule, "readActiveOrphanProcesses").mockImplementation(() => {
-			throw new Error("EACCES: simulated read failure");
+			throw Object.assign(new Error("EACCES: simulated read failure"), { code: "EACCES" });
 		});
 
 		vi.useFakeTimers();
@@ -662,7 +678,6 @@ describe("dead daemon-worker metadata and stale socket cleanup", () => {
 		await adoptPromise;
 
 		expect(existsSync(descriptorPath)).toBe(true);
-		expect(existsSync(orphanJournalPath)).toBe(true);
 		expect(internals.workers.has("worker-orphan-err")).toBe(true);
 		expect(worker.descriptor.lifecycle).toBe("failed");
 	});
@@ -847,9 +862,17 @@ describe("dead daemon-worker metadata and stale socket cleanup", () => {
 		expect(internals.workers.has("worker-owned")).toBe(true);
 		expect(worker.descriptor.lifecycle).toBe("failed");
 		expect(worker.descriptor.lastError).toBe("Waiting for the owning client to reconnect");
+		const rosterEntry = (
+			supervisor as unknown as {
+				workerRosterEntries(w: unknown): Array<{ statusLabel?: string; summary: { workerState?: string } }>;
+			}
+		).workerRosterEntries(worker)[0];
+		expect(rosterEntry?.summary.workerState).toBe("failed");
+		expect(rosterEntry?.statusLabel).toBe("failed");
 	});
 
-	it("deleteWorkerDescriptor removes only confirmed-dead POSIX sockets and preserves Windows pipes, non-sockets, and live/unknown PIDs", async () => {
+	it("deleteWorkerDescriptor removes only confirmed-dead canonical POSIX sockets and preserves Windows pipes, non-sockets, outside/active sockets, invalid PIDs, and live/unknown PIDs", async () => {
+		isolatePosixSocketDir();
 		const root = createTempDir("prime-pr9-socket-safety-");
 		const descriptorDir = join(root, "workers");
 		mkdirSync(descriptorDir, { recursive: true });
@@ -862,22 +885,24 @@ describe("dead daemon-worker metadata and stale socket cleanup", () => {
 		const internals = supervisor as unknown as {
 			deleteWorkerDescriptor(worker: { descriptorPath: string; descriptor: Record<string, unknown> }): void;
 			processIdentity: ReturnType<typeof vi.fn>;
+			workers: Map<string, { descriptor: Record<string, unknown> }>;
 		};
 
-		// 1. Confirmed-dead ("gone" and "replaced") POSIX socket -> unlinked
+		// 1. Confirmed-dead ("gone" and "replaced") canonical POSIX worker socket -> unlinked
 		for (const identity of ["gone", "replaced"] as const) {
 			internals.processIdentity = vi.fn(() => identity);
-			const sockPath = makeSocketPath(root, `dead-${identity}`);
+			const workerId = `dead-${identity}`;
+			const sockPath = workerSocketPath(supervisorSocketPath, workerId);
 			const hadSocket = await bindUnixSocketIfPosix(sockPath);
-			const descriptorPath = join(descriptorDir, `dead-${identity}.json`);
-			const recoveryPath = join(descriptorDir, `dead-${identity}.recovery.jsonl`);
+			const descriptorPath = join(descriptorDir, `${workerId}.json`);
+			const recoveryPath = join(descriptorDir, `${workerId}.recovery.jsonl`);
 			writeFileSync(descriptorPath, "{}");
 			writeFileSync(recoveryPath, "");
 			expect(existsSync(sockPath)).toBe(hadSocket);
 			internals.deleteWorkerDescriptor({
 				descriptorPath,
 				descriptor: {
-					workerId: `dead-${identity}`,
+					workerId,
 					pid: 999_990,
 					processStartId: "ps:old",
 					socketPath: sockPath,
@@ -892,16 +917,17 @@ describe("dead daemon-worker metadata and stale socket cleanup", () => {
 		// 2. Live ("current") or unverifiable ("unknown") PID -> POSIX socket MUST NOT be unlinked
 		for (const identity of ["current", "unknown"] as const) {
 			internals.processIdentity = vi.fn(() => identity);
-			const sockPath = makeSocketPath(root, `live-${identity}`);
+			const workerId = `live-${identity}`;
+			const sockPath = workerSocketPath(supervisorSocketPath, workerId);
 			const hadSocket = await bindUnixSocketIfPosix(sockPath);
-			const descriptorPath = join(descriptorDir, `live-${identity}.json`);
-			const recoveryPath = join(descriptorDir, `live-${identity}.recovery.jsonl`);
+			const descriptorPath = join(descriptorDir, `${workerId}.json`);
+			const recoveryPath = join(descriptorDir, `${workerId}.recovery.jsonl`);
 			writeFileSync(descriptorPath, "{}");
 			writeFileSync(recoveryPath, "");
 			internals.deleteWorkerDescriptor({
 				descriptorPath,
 				descriptor: {
-					workerId: `live-${identity}`,
+					workerId,
 					pid: process.pid,
 					processStartId: "ps:live",
 					socketPath: sockPath,
@@ -911,51 +937,130 @@ describe("dead daemon-worker metadata and stale socket cleanup", () => {
 			expect(existsSync(sockPath)).toBe(hadSocket);
 		}
 
-		// 3. Regular file and directory at socketPath -> MUST NOT be unlinked even when PID is dead
+		// 3. Regular file, directory, symlink-to-socket, outside socket, and active sibling socket -> MUST NOT be unlinked
 		internals.processIdentity = vi.fn(() => "gone");
-		const regularFilePath = join(root, "not-a-socket.txt");
-		writeFileSync(regularFilePath, "keep-me");
-		const dirPath = join(root, "not-a-socket-dir");
-		mkdirSync(dirPath);
-		for (const nonSocketPath of [regularFilePath, dirPath]) {
-			const descriptorPath = join(descriptorDir, `nonsock-${randomUUID().slice(0, 6)}.json`);
-			const recoveryPath = join(descriptorDir, `nonsock-${randomUUID().slice(0, 6)}.recovery.jsonl`);
-			writeFileSync(descriptorPath, "{}");
-			writeFileSync(recoveryPath, "");
+		if (process.platform !== "win32") {
+			const fileWorkerId = "nonsock-file";
+			const fileAtCanonical = workerSocketPath(supervisorSocketPath, fileWorkerId);
+			mkdirSync(dirname(fileAtCanonical), { recursive: true, mode: 0o700 });
+			writeFileSync(fileAtCanonical, "keep-me");
 			internals.deleteWorkerDescriptor({
-				descriptorPath,
+				descriptorPath: join(descriptorDir, "nonsock-file.json"),
 				descriptor: {
-					workerId: "nonsock",
+					workerId: fileWorkerId,
 					pid: 999_991,
 					processStartId: "ps:old",
-					socketPath: nonSocketPath,
-					recoveryJournalPath: recoveryPath,
+					socketPath: fileAtCanonical,
+					recoveryJournalPath: join(descriptorDir, "nonsock-file.recovery.jsonl"),
 				},
 			});
-			expect(existsSync(nonSocketPath)).toBe(true);
+			expect(existsSync(fileAtCanonical)).toBe(true);
+
+			const dirWorkerId = "nonsock-dir";
+			const dirAtCanonical = workerSocketPath(supervisorSocketPath, dirWorkerId);
+			mkdirSync(dirAtCanonical, { recursive: true });
+			internals.deleteWorkerDescriptor({
+				descriptorPath: join(descriptorDir, "nonsock-dir.json"),
+				descriptor: {
+					workerId: dirWorkerId,
+					pid: 999_991,
+					processStartId: "ps:old",
+					socketPath: dirAtCanonical,
+					recoveryJournalPath: join(descriptorDir, "nonsock-dir.recovery.jsonl"),
+				},
+			});
+			expect(existsSync(dirAtCanonical)).toBe(true);
+
+			// Outside POSIX socket and symlink-to-socket MUST NOT be unlinked
+			const outsideSocket = makeSocketPath(root, "outside");
+			expect(await bindUnixSocketIfPosix(outsideSocket)).toBe(true);
+			internals.deleteWorkerDescriptor({
+				descriptorPath: join(descriptorDir, "outside.json"),
+				descriptor: {
+					workerId: "outside",
+					pid: 999_991,
+					processStartId: "ps:old",
+					socketPath: outsideSocket,
+					recoveryJournalPath: join(descriptorDir, "outside.recovery.jsonl"),
+				},
+			});
+			expect(existsSync(outsideSocket)).toBe(true);
+
+			const symWorkerId = "sym-worker";
+			const symAtCanonical = workerSocketPath(supervisorSocketPath, symWorkerId);
+			symlinkSync(outsideSocket, symAtCanonical);
+			internals.deleteWorkerDescriptor({
+				descriptorPath: join(descriptorDir, "sym-worker.json"),
+				descriptor: {
+					workerId: symWorkerId,
+					pid: 999_991,
+					processStartId: "ps:old",
+					socketPath: symAtCanonical,
+					recoveryJournalPath: join(descriptorDir, "sym-worker.recovery.jsonl"),
+				},
+			});
+			expect(existsSync(symAtCanonical)).toBe(true);
+			expect(existsSync(outsideSocket)).toBe(true);
+
+			// Active sibling worker socket MUST NOT be unlinked
+			const sharedSock = workerSocketPath(supervisorSocketPath, "shared-dead");
+			expect(await bindUnixSocketIfPosix(sharedSock)).toBe(true);
+			internals.workers.set("active-sibling", {
+				descriptor: { workerId: "active-sibling", socketPath: sharedSock },
+			});
+			internals.deleteWorkerDescriptor({
+				descriptorPath: join(descriptorDir, "shared-dead.json"),
+				descriptor: {
+					workerId: "shared-dead",
+					pid: 999_991,
+					processStartId: "ps:old",
+					socketPath: sharedSock,
+					recoveryJournalPath: join(descriptorDir, "shared-dead.recovery.jsonl"),
+				},
+			});
+			expect(existsSync(sharedSock)).toBe(true);
+			internals.workers.delete("active-sibling");
 		}
 
-		// 4. Windows named pipe path -> short-circuits before processIdentity or lstatSync
-		const pipeSocketPath = "\\\\.\\pipe\\prime-agent-test-pipe";
-		expect(isWindowsNamedPipePath(pipeSocketPath)).toBe(true);
-		const pipeIdentitySpy = vi.fn(() => "gone");
-		internals.processIdentity = pipeIdentitySpy;
-		const pipeDescriptorPath = join(descriptorDir, "win-pipe.json");
-		const pipeRecoveryPath = join(descriptorDir, "win-pipe.recovery.jsonl");
-		writeFileSync(pipeDescriptorPath, "{}");
-		writeFileSync(pipeRecoveryPath, "");
-		internals.deleteWorkerDescriptor({
-			descriptorPath: pipeDescriptorPath,
-			descriptor: {
-				workerId: "win-pipe",
-				pid: 999_992,
-				processStartId: "win:old",
-				socketPath: pipeSocketPath,
-				recoveryJournalPath: pipeRecoveryPath,
-			},
-		});
-		expect(pipeIdentitySpy).not.toHaveBeenCalled();
-		expect(existsSync(pipeDescriptorPath)).toBe(false);
+		// 4. Windows named pipe paths and invalid PIDs -> short-circuit before processIdentity or lstatSync
+		for (const pipeSocketPath of ["\\\\.\\pipe\\prime-agent-test-pipe", "\\\\?\\pipe\\prime-agent-test-pipe-2"]) {
+			expect(isWindowsNamedPipePath(pipeSocketPath)).toBe(true);
+			const pipeIdentitySpy = vi.fn(() => "gone");
+			internals.processIdentity = pipeIdentitySpy;
+			const pipeDescriptorPath = join(descriptorDir, `win-pipe-${randomUUID().slice(0, 6)}.json`);
+			const pipeRecoveryPath = join(descriptorDir, `win-pipe-${randomUUID().slice(0, 6)}.recovery.jsonl`);
+			writeFileSync(pipeDescriptorPath, "{}");
+			writeFileSync(pipeRecoveryPath, "");
+			internals.deleteWorkerDescriptor({
+				descriptorPath: pipeDescriptorPath,
+				descriptor: {
+					workerId: "win-pipe",
+					pid: 999_992,
+					processStartId: "win:old",
+					socketPath: pipeSocketPath,
+					recoveryJournalPath: pipeRecoveryPath,
+				},
+			});
+			expect(pipeIdentitySpy).not.toHaveBeenCalled();
+			expect(existsSync(pipeDescriptorPath)).toBe(false);
+		}
+		for (const badPid of [0, -1, Number.NaN]) {
+			const badPidIdentitySpy = vi.fn(() => "gone");
+			internals.processIdentity = badPidIdentitySpy;
+			const descPath = join(descriptorDir, `bad-pid-${randomUUID().slice(0, 6)}.json`);
+			writeFileSync(descPath, "{}");
+			internals.deleteWorkerDescriptor({
+				descriptorPath: descPath,
+				descriptor: {
+					workerId: "bad-pid",
+					pid: badPid,
+					socketPath: workerSocketPath(supervisorSocketPath, "bad-pid"),
+					recoveryJournalPath: join(descriptorDir, "bad-pid.recovery.jsonl"),
+				},
+			});
+			expect(badPidIdentitySpy).not.toHaveBeenCalled();
+			expect(existsSync(descPath)).toBe(false);
+		}
 	});
 
 	it("AgentDaemon shutdown keeps exit/SIGTERM cleanup active during closeSession, cleans socket on re-entrant SIGTERM, and bounds half-open clients", async () => {
@@ -1081,5 +1186,272 @@ describe("dead daemon-worker metadata and stale socket cleanup", () => {
 			expect(process.listenerCount("exit")).toBe(baseExitCount);
 			expect(process.listenerCount("SIGTERM")).toBe(baseSigtermCount);
 		}
+
+		// Part C: Throwing closeSession does not skip remaining sessions, server close, socket cleanup, or process.exit
+		{
+			const { internals } = makeDaemon();
+			const baseExitCount = process.listenerCount("exit");
+			const baseSigtermCount = process.listenerCount("SIGTERM");
+			internals.registerSignalHandlers();
+			internals.sessions.set("s1", { activeSessionId: "s1" });
+			internals.sessions.set("s2", { activeSessionId: "s2" });
+			const closedIds: string[] = [];
+			internals.closeSession = vi.fn(async (state: { activeSessionId?: string }) => {
+				closedIds.push(state.activeSessionId ?? "unknown");
+				if (state.activeSessionId === "s1") {
+					throw new Error("simulated closeSession failure");
+				}
+			});
+			internals.server = {
+				close: vi.fn((cb?: () => void) => cb?.()),
+			};
+			const cleanupSpy = vi.spyOn(internals, "cleanupSocketPath");
+			const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => {
+				throw new Error("MOCK_PROCESS_EXIT");
+			}) as never);
+
+			await expect(internals.shutdown(143)).rejects.toThrow("MOCK_PROCESS_EXIT");
+			expect(closedIds).toEqual(["s1", "s2"]);
+			expect(internals.server.close).toHaveBeenCalledOnce();
+			expect(cleanupSpy).toHaveBeenCalledTimes(1);
+			expect(exitSpy).toHaveBeenCalledWith(143);
+			expect(process.listenerCount("exit")).toBe(baseExitCount);
+			expect(process.listenerCount("SIGTERM")).toBe(baseSigtermCount);
+		}
+	});
+
+	it("resolveSafeStalePosixWorkerSocketPath enforces worker socket directory, canonical filename, active/supervisor guards, and traversal safety", () => {
+		const root = createTempDir("prime-pr9-sock-validate-");
+		const workerSocketDir = join(root, "sock-dir");
+		const outsideDir = join(root, "outside-dir");
+		mkdirSync(workerSocketDir, { recursive: true });
+		mkdirSync(outsideDir, { recursive: true });
+		const supervisorSocketPath = join(root, "supervisor.sock");
+		const workerId = "dead-worker-123456";
+		// Compute canonical worker basename via workerSocketPath on POSIX or hashing the same supervisor path.
+		const expectedBaseName = (() => {
+			const fromHelper = workerSocketPath(supervisorSocketPath, workerId);
+			if (!isWindowsNamedPipePath(fromHelper)) {
+				return basename(fromHelper);
+			}
+			// Win32 pipe name is \\.\pipe\prime-agent-worker-<key>-<id12>
+			const suffix = fromHelper.slice("\\\\.\\pipe\\prime-agent-".length);
+			return `${suffix}.sock`;
+		})();
+		const canonicalPath = join(workerSocketDir, expectedBaseName);
+		const expectedCanonical = join(realpathSync(workerSocketDir), expectedBaseName);
+
+		// Valid canonical path inside workerSocketDir on POSIX -> accepted
+		expect(
+			resolveSafeStalePosixWorkerSocketPath({
+				socketPath: canonicalPath,
+				workerId,
+				supervisorSocketPath,
+				workerSocketDir,
+				platform: "linux",
+			}),
+		).toBe(expectedCanonical);
+
+		// win32 platform always returns undefined
+		expect(
+			resolveSafeStalePosixWorkerSocketPath({
+				socketPath: canonicalPath,
+				workerId,
+				supervisorSocketPath,
+				workerSocketDir,
+				platform: "win32",
+			}),
+		).toBeUndefined();
+
+		// Windows named pipes rejected even when platform is POSIX
+		for (const pipePath of ["\\\\.\\pipe\\prime-agent-worker-abc", "\\\\?\\pipe\\prime-agent-worker-abc"]) {
+			expect(
+				resolveSafeStalePosixWorkerSocketPath({
+					socketPath: pipePath,
+					workerId,
+					supervisorSocketPath,
+					workerSocketDir,
+					platform: "linux",
+				}),
+			).toBeUndefined();
+		}
+
+		// Rejects supervisor own socket, active sibling socket, outside dir, wrong basename, relative path, .. traversal, trailing slash, crafted workerId
+		expect(
+			resolveSafeStalePosixWorkerSocketPath({
+				socketPath: canonicalPath,
+				workerId,
+				supervisorSocketPath: canonicalPath,
+				workerSocketDir,
+				platform: "linux",
+			}),
+		).toBeUndefined();
+		expect(
+			resolveSafeStalePosixWorkerSocketPath({
+				socketPath: canonicalPath,
+				workerId,
+				supervisorSocketPath,
+				workerSocketDir,
+				activeWorkerSocketPaths: [canonicalPath],
+				platform: "linux",
+			}),
+		).toBeUndefined();
+		expect(
+			resolveSafeStalePosixWorkerSocketPath({
+				socketPath: join(outsideDir, expectedBaseName),
+				workerId,
+				supervisorSocketPath,
+				workerSocketDir,
+				platform: "linux",
+			}),
+		).toBeUndefined();
+		expect(
+			resolveSafeStalePosixWorkerSocketPath({
+				socketPath: join(workerSocketDir, "unrelated.sock"),
+				workerId,
+				supervisorSocketPath,
+				workerSocketDir,
+				platform: "linux",
+			}),
+		).toBeUndefined();
+		expect(
+			resolveSafeStalePosixWorkerSocketPath({
+				socketPath: expectedBaseName,
+				workerId,
+				supervisorSocketPath,
+				workerSocketDir,
+				platform: "linux",
+			}),
+		).toBeUndefined();
+		expect(
+			resolveSafeStalePosixWorkerSocketPath({
+				socketPath: `${workerSocketDir}/../sock-dir/${expectedBaseName}`,
+				workerId,
+				supervisorSocketPath,
+				workerSocketDir,
+				platform: "linux",
+			}),
+		).toBeUndefined();
+		expect(
+			resolveSafeStalePosixWorkerSocketPath({
+				socketPath: `${canonicalPath}/`,
+				workerId,
+				supervisorSocketPath,
+				workerSocketDir,
+				platform: "linux",
+			}),
+		).toBeUndefined();
+		expect(
+			resolveSafeStalePosixWorkerSocketPath({
+				socketPath: canonicalPath,
+				workerId: "../escape",
+				supervisorSocketPath,
+				workerSocketDir,
+				platform: "linux",
+			}),
+		).toBeUndefined();
+
+		// Rejects symlinked worker socket dir or symlinked parent dir (when symlinks are permitted)
+		const symlinkedDir = join(root, "symlink-sock-dir");
+		let createdDirSymlink = false;
+		try {
+			symlinkSync(outsideDir, symlinkedDir, process.platform === "win32" ? "junction" : "dir");
+			createdDirSymlink = true;
+		} catch {
+			createdDirSymlink = false;
+		}
+		if (createdDirSymlink) {
+			expect(
+				resolveSafeStalePosixWorkerSocketPath({
+					socketPath: join(symlinkedDir, expectedBaseName),
+					workerId,
+					supervisorSocketPath,
+					workerSocketDir: symlinkedDir,
+					platform: "linux",
+				}),
+			).toBeUndefined();
+		}
+	});
+
+	it("retireDeadWorker clears ownerCleanupTimer, closes lingering client/pendingClient, disposes transcript caches, and ignores concurrent double-retirement", async () => {
+		vi.useFakeTimers();
+		const root = createTempDir("prime-pr9-retire-cleanup-");
+		const descriptorDir = join(root, "workers");
+		mkdirSync(descriptorDir, { recursive: true });
+		const sessionFile = join(root, "retire-cleanup.jsonl");
+		writeFileSync(sessionFile, "");
+		const supervisorSocketPath = makeSocketPath(root, "supervisor");
+		const { descriptorPath } = writeDeadDescriptor({
+			descriptorDir,
+			workerId: "worker-cleanup",
+			pid: 999_989,
+			processStartId: "ps:dead-cleanup",
+			socketPath: workerSocketPath(supervisorSocketPath, "worker-cleanup"),
+			supervisorSocketPath,
+			sessionFile,
+			sessionDir: root,
+			ownerClientId: "owner-cleanup-1",
+		});
+		const supervisor = new DaemonSupervisor(supervisorSocketPath, {
+			descriptorDir,
+			defaultSessionConfig: { cwd: root, agentDir: root, sessionDir: root },
+		});
+		const internals = supervisor as unknown as {
+			loadWorkerDescriptors(): void;
+			scheduleOwnedWorkerCleanup(worker: unknown): void;
+			stopWorker: ReturnType<typeof vi.fn>;
+			retireDeadWorker(worker: unknown, options?: { notifyHeartbeats?: boolean }): void;
+			deleteWorkerDescriptor(worker: unknown): void;
+			processIdentity: ReturnType<typeof vi.fn>;
+			workers: Map<
+				string,
+				{
+					ownerCleanupTimer?: ReturnType<typeof setTimeout>;
+					client?: { close: ReturnType<typeof vi.fn> };
+					pendingClient?: { close: ReturnType<typeof vi.fn> };
+					transcriptCaches: Map<
+						string,
+						{ complete: boolean; markFailed: ReturnType<typeof vi.fn>; dispose: ReturnType<typeof vi.fn> }
+					>;
+					snapshotCache: Map<string, unknown>;
+					snapshotLoads: Map<string, unknown>;
+				}
+			>;
+		};
+		internals.processIdentity = vi.fn(() => "gone");
+		const stopSpy = vi.spyOn(internals, "stopWorker").mockResolvedValue(undefined);
+		const deleteSpy = vi.spyOn(internals, "deleteWorkerDescriptor");
+		internals.loadWorkerDescriptors();
+		const worker = internals.workers.get("worker-cleanup")!;
+		internals.scheduleOwnedWorkerCleanup(worker);
+		expect(worker.ownerCleanupTimer).toBeDefined();
+		const clientClose = vi.fn();
+		const pendingClose = vi.fn();
+		worker.client = { close: clientClose };
+		worker.pendingClient = { close: pendingClose };
+		const transcript = { complete: false, markFailed: vi.fn(), dispose: vi.fn() };
+		worker.transcriptCaches.set("active-worker-cleanup", transcript);
+		worker.snapshotCache.set("active-worker-cleanup", { cached: true });
+		worker.snapshotLoads.set("active-worker-cleanup:full", Promise.resolve());
+
+		internals.retireDeadWorker(worker);
+		// Second call must be a no-op once worker has left this.workers.
+		internals.retireDeadWorker(worker);
+
+		expect(worker.ownerCleanupTimer).toBeUndefined();
+		await vi.advanceTimersByTimeAsync(120_000);
+		expect(vi.getTimerCount()).toBe(0);
+		expect(stopSpy).not.toHaveBeenCalled();
+		expect(clientClose).toHaveBeenCalledOnce();
+		expect(pendingClose).toHaveBeenCalledOnce();
+		expect(worker.client).toBeUndefined();
+		expect(worker.pendingClient).toBeUndefined();
+		expect(transcript.markFailed).toHaveBeenCalledOnce();
+		expect(transcript.dispose).toHaveBeenCalledOnce();
+		expect(worker.transcriptCaches.size).toBe(0);
+		expect(worker.snapshotCache.size).toBe(0);
+		expect(worker.snapshotLoads.size).toBe(0);
+		expect(deleteSpy).toHaveBeenCalledOnce();
+		expect(existsSync(descriptorPath)).toBe(false);
 	});
 });
