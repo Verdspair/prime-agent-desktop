@@ -16,6 +16,7 @@ import type { QueuedMessageLane, QueuedMessageMutation } from "../../core/sessio
 import type { SessionCwdIssue } from "../../core/session-cwd.js";
 import type { DeleteSessionFileResult } from "../../core/session-file-actions.js";
 import type { SessionUsageSummary } from "../../core/usage.js";
+import { addTimeoutGrace, DEFAULT_TIMEOUT_GRACE_MS, MAX_TIMEOUT_MS, normalizeTimeoutMs } from "../../utils/sleep.js";
 import type {
 	AgentConnectionAgentStatus,
 	AgentConnectionQueueMode,
@@ -32,6 +33,8 @@ import type {
 } from "../agent-connection/types.js";
 import type { AgentRosterEntry } from "./agent-roster.js";
 import type { SessionSummary } from "./daemon-session-list.js";
+
+export { addTimeoutGrace, DEFAULT_TIMEOUT_GRACE_MS, MAX_TIMEOUT_MS, normalizeTimeoutMs };
 
 /**
  * Local daemon JSONL protocol.
@@ -68,8 +71,9 @@ export const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION = 7;
 // Revision 29 adds the capability-gated abort_and_send_queued command.
 // Revision 30 adds structured update_restarting failure info for opens fenced by an update restart.
 // Revision 31 adds direct user Python kernel execution.
-export const DAEMON_SCHEMA_REVISION = 31;
-export const DAEMON_SCHEMA_ID = "protocol-7-schema-31-b9d3c91e7a04";
+// Revision 32 adds execute_python timeoutMs and scoped abort_python by runId.
+export const DAEMON_SCHEMA_REVISION = 32;
+export const DAEMON_SCHEMA_ID = "protocol-7-schema-32-8f4a2d1c9e0b";
 
 export type DaemonProtocolName = typeof DAEMON_PROTOCOL_NAME;
 export type DaemonProtocolVersion = number;
@@ -116,7 +120,8 @@ export type DaemonServerCapability =
 	| "acp_mcp_servers"
 	| "direct_peer_transport"
 	| "abort_and_send_queued"
-	| "user_python_exec";
+	| "user_python_exec"
+	| "scoped_python_abort";
 
 export type DaemonReplayStatus = "complete" | "partial" | "unavailable";
 
@@ -163,6 +168,7 @@ export const DAEMON_DEFAULT_SERVER_CAPABILITIES: readonly DaemonServerCapability
 	"acp_mcp_servers",
 	"abort_and_send_queued",
 	"user_python_exec",
+	"scoped_python_abort",
 ];
 
 /** Single-use short-lived credential for one direct TUI connection to one worker process incarnation. */
@@ -644,8 +650,9 @@ export type DaemonCommand =
 			silent?: boolean;
 			runId?: string;
 			failIfBusy?: boolean;
+			timeoutMs?: number;
 	  }
-	| { id?: string; type: "abort_python"; activeSessionId: string }
+	| { id?: string; type: "abort_python"; activeSessionId: string; runId?: string }
 	| { id?: string; type: "get_kernel_status"; activeSessionId: string }
 	| { id?: string; type: "reload"; activeSessionId: string }
 	| { id?: string; type: "new_session"; activeSessionId: string; parentSession?: string }
@@ -743,6 +750,11 @@ const SESSION_INPUT_PAUSE_COMMAND = {
 	minProtocol: 7,
 	minSchemaRevision: 19,
 	capability: "session_input_pause",
+} as const;
+const SCOPED_PYTHON_ABORT_COMMAND = {
+	minProtocol: 7,
+	minSchemaRevision: 32,
+	capability: "scoped_python_abort",
 } as const;
 const AGENT_PEER_LIST_COMMAND = { minProtocol: 7, minSchemaRevision: 23 } as const;
 const DIRECT_PEER_TRANSPORT_COMMAND = {
@@ -1025,6 +1037,9 @@ export function getDaemonCommandCompatibilities(command: DaemonCommand): readonl
 	}
 	if (command.type === "cancel_prompt_admission" && command.cancelOwned === true) {
 		requirements.push(OWNED_PROMPT_CANCELLATION_COMMAND);
+	}
+	if (command.type === "abort_python" && command.runId !== undefined) {
+		requirements.push(SCOPED_PYTHON_ABORT_COMMAND);
 	}
 	return [...requirements, DAEMON_COMMAND_COMPATIBILITY[command.type]];
 }
@@ -1376,6 +1391,7 @@ export const UPDATE_RESTART_DRAIN_COMMANDS: ReadonlySet<DaemonCommand["type"]> =
 	"extension_ui_response",
 	"abort",
 	"abort_bash",
+	"abort_python",
 	"abort_branch_summary",
 	"abort_compaction",
 	"abort_retry",

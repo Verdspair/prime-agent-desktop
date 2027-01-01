@@ -84,6 +84,7 @@ import {
 	UPDATE_RESTART_PREPARING_MESSAGE,
 } from "./daemon-errors.js";
 import {
+	addTimeoutGrace,
 	collectDaemonClientEnv,
 	createDaemonEventMeta,
 	DAEMON_COMMAND_COMPATIBILITY,
@@ -108,6 +109,7 @@ import {
 	isDaemonCommandEnvelope,
 	isDaemonMutatingCommand,
 	isSessionSummary,
+	normalizeTimeoutMs,
 	salvageDaemonCommandId,
 	success,
 	UPDATE_RESTART_DRAIN_COMMANDS,
@@ -239,10 +241,17 @@ const FAST_WORKER_CONTROL_COMMANDS: ReadonlySet<DaemonCommand["type"]> = new Set
  * while keeping long-running prompt, wait_for_idle, and non-silent execute_python cells unbounded.
  */
 export function workerRequestTimeoutMs(
-	command: Pick<DaemonCommand, "type"> & { silent?: boolean; failIfBusy?: boolean },
+	command: Pick<DaemonCommand, "type"> & { silent?: boolean; failIfBusy?: boolean; timeoutMs?: number },
 ): number {
-	if (command.type === "execute_python" && command.silent === true && command.failIfBusy === true) {
-		return WORKER_CONTROL_REQUEST_TIMEOUT_MS;
+	if (command.type === "execute_python") {
+		const timeoutMs = normalizeTimeoutMs(command.timeoutMs);
+		if (timeoutMs !== undefined) {
+			return addTimeoutGrace(timeoutMs);
+		}
+		if (command.silent === true && command.failIfBusy === true) {
+			return WORKER_CONTROL_REQUEST_TIMEOUT_MS;
+		}
+		return WORKER_REQUEST_TIMEOUT_MS;
 	}
 	if (FAST_WORKER_CONTROL_COMMANDS.has(command.type)) {
 		return WORKER_CONTROL_REQUEST_TIMEOUT_MS;

@@ -3041,9 +3041,9 @@ fn parse_inspect_page_stdout(stdout: &str) -> Option<(usize, Vec<VarNode>)> {
     Some((total, out))
 }
 
-/// Exceeds gui-host's 30s `inspect.list` runCode timeout so Desktop never releases
-/// `INSPECT_FETCH_IN_FLIGHT` while gui-host is still executing the inspect call.
-const INSPECT_FETCH_TIMEOUT_SECS: u64 = 35;
+/// Exceeds gui-host's 30s `inspect.list` timeout + 5s daemon RPC grace window (35s)
+/// so Desktop never releases `INSPECT_FETCH_IN_FLIGHT` while gui-host is still waiting.
+const INSPECT_FETCH_TIMEOUT_SECS: u64 = 40;
 
 /// Merge all fetched pages in page order, deduplicating variable names (namespace churn between pages
 /// can otherwise surface the same name twice or shift positions and duplicate/skip entries).
@@ -3066,8 +3066,8 @@ fn fetch_namespace_blocking(client: std::sync::Arc<crate::bridge_client::BridgeC
         return Err("empty session id".into());
     }
     // Single on-change RPC to `inspect.list` (uses attachment transport on the bridge side).
-    // Timeout (35s) is strictly greater than gui-host's 30s timeout so Desktop never releases
-    // `INSPECT_FETCH_IN_FLIGHT` while gui-host is still running.
+    // Timeout (40s) is strictly greater than gui-host's 35s RPC budget (30s + 5s grace) so Desktop
+    // never releases `INSPECT_FETCH_IN_FLIGHT` while gui-host is still waiting.
     let params = serde_json::json!({ "sessionId": sid });
     let res = client.call_blocking(
         "inspect.list",
@@ -3579,7 +3579,7 @@ fn drain_inspect_results(app: &mut PrimeAgentApp) -> bool {
 }
 
 /// Track when each in-flight session fetch started so a panicked/abandoned worker thread can never wedge
-/// that session in-flight forever. Single `inspect.list` call has a 35s timeout plus overhead.
+/// that session in-flight forever. Single `inspect.list` call has a 40s timeout plus overhead.
 const INSPECT_IN_FLIGHT_STALE_SECS: u64 = INSPECT_FETCH_TIMEOUT_SECS + 30;
 static INSPECT_IN_FLIGHT_SINCE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> = std::sync::OnceLock::new();
 
