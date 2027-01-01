@@ -1409,7 +1409,7 @@ pub fn render_composer(
 
     // ---- Pending Queue / Steer prompts panel (above input row) ----
     let queue_sid_hint = crate::components::queue_panel::sid_for_slot(props.agent_idx);
-    let queue_panel_el = crate::components::queue_panel::render_queue_panel(props.agent_idx, queue_sid_hint, p, cx);
+    let queue_panel_el = crate::components::queue_panel::render_queue_panel_for_leaf(&props.leaf_id, props.agent_idx, queue_sid_hint, p, cx);
 
     // ---- Slash completion menu (float above the composer card) ----
     let outer_agent_idx = props.agent_idx;

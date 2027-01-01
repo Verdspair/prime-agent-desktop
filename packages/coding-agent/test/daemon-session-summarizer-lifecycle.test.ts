@@ -1,8 +1,10 @@
 import * as ai from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { AuthStorage } from "../src/core/auth-storage.js";
+import { ModelRegistry } from "../src/core/model-registry.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
 import type { ActiveSessionState } from "../src/modes/daemon/active-session-state.js";
-import { DaemonSessionSummarizer } from "../src/modes/daemon/daemon-session-summarizer.js";
+import { DaemonSessionSummarizer, generateAgentStatus } from "../src/modes/daemon/daemon-session-summarizer.js";
 
 // The debounce the summarizer waits for after a turn settles (kept in sync with
 // SETTLE_DEBOUNCE_MS in the module).
@@ -88,6 +90,7 @@ describe("DaemonSessionSummarizer lifecycle", () => {
 			find: () => model,
 			hasConfiguredAuth: () => true,
 			getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test-key" }),
+			completeSimple: (...args: Parameters<typeof ai.completeSimple>) => ai.completeSimple(...args),
 		});
 		const summarizer = new DaemonSessionSummarizer(() => [state]);
 
@@ -263,5 +266,46 @@ describe("DaemonSessionSummarizer lifecycle", () => {
 			},
 		]);
 		expect(onStatusChanged).toHaveBeenCalled();
+	});
+
+	test("generateAgentStatus routes through the session ModelRegistry scoped streamSimple", async () => {
+		const scopedApi = `daemon-summary-scoped-${Date.now()}` as ai.Api;
+		const authStorage = AuthStorage.inMemory();
+		authStorage.setRuntimeApiKey("prime-inference", "scoped-key");
+		const registry = ModelRegistry.inMemory(authStorage);
+		registry.registerProvider("prime-inference", {
+			baseUrl: "https://scoped-summary.test/v1",
+			apiKey: "scoped-key",
+			api: scopedApi,
+			streamSimple: () => {
+				const stream = ai.createAssistantMessageEventStream();
+				stream.push({
+					type: "done",
+					reason: "stop",
+					message: ai.fauxAssistantMessage("<recap>Checked scoped summary</recap>\n<status>COMPLETED</status>"),
+				});
+				stream.end();
+				return stream;
+			},
+			models: [
+				{
+					id: "qwen/qwen3-30b-a3b-instruct-2507",
+					name: "Scoped Summary Model",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 32_768,
+					maxTokens: 4096,
+				},
+			],
+		});
+
+		expect(ai.getApiProvider(scopedApi)).toBeUndefined();
+		const result = await generateAgentStatus({
+			registry,
+			messages: [{ role: "user", content: [{ type: "text", text: "done" }], timestamp: 0 }],
+			isWorking: false,
+		});
+		expect(result).toEqual({ summary: "Checked scoped summary", taskState: "completed" });
 	});
 });

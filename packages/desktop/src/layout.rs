@@ -79,7 +79,7 @@ pub fn debug_scroll_metrics(leaf_id: &str) -> (f32, f32, bool) {
 use std::collections::HashSet;
 use gpui_kit::ScrollHandle;
 
-use gpui_kit::component::scroll::ScrollableElement;
+use crate::components::scroll_scope::{scroll_id, scroll_id_2, ScopedScrollableElement};
 use gpui_kit::{prelude::*, div, px, Context, AnyElement, IntoElement, SharedString, FontWeight};
 use crate::state::{PrimeAgentApp, TileNode, PaneType};
 use crate::components::cards;
@@ -721,7 +721,7 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
             }
             Block::DiffCard { file, adds, dels, lines } => {
                 let props = crate::components::types::DiffProps { file: file.clone(), adds: *adds, dels: *dels, lines: lines.clone() };
-                __els.push(gpui_kit::IntoElement::into_any_element(cards::diff_card(&p, &props).into_any_element()));
+                __els.push(gpui_kit::IntoElement::into_any_element(cards::diff_card_with_key(&p, &key, &props).into_any_element()));
             }
             Block::Refinement { summary, scope, edits, time } => {
                 __els.push(
@@ -739,7 +739,12 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
         });
         match guarded {
             crate::diagnostics::HealOutcome::Ok(items) => {
-                let wrap = div().w_full().flex().flex_col().children(items);
+                let wrap = div()
+                    .id(scroll_id_2("chat-block", agent_idx, &key))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .children(items);
                 col = col.child(wrap);
             }
             crate::diagnostics::HealOutcome::TransientRetry { .. } => {
@@ -1173,10 +1178,9 @@ pub fn render_trace_panel(app: &PrimeAgentApp, agent_idx: usize, cx: &mut Contex
     }
 
     div()
-        .id(SharedString::from(format!("trace-scroll-{}", agent_idx)))
         .w_full()
         .h_full()
-        .overflow_y_scrollbar()
+        .overflow_y_scrollbar_id(scroll_id("trace-scroll", agent_idx))
         .child(col)
         .into_any_element()
 }
@@ -1410,10 +1414,9 @@ pub fn render_graph_panel(app: &PrimeAgentApp, agent_idx: usize, cx: &mut Contex
     }
 
     div()
-        .id(SharedString::from(format!("graph-scroll-{}", agent_idx)))
         .w_full()
         .h_full()
-        .overflow_y_scrollbar()
+        .overflow_y_scrollbar_id(scroll_id("graph-scroll", agent_idx))
         .child(col)
         .into_any_element()
 }
