@@ -3673,7 +3673,7 @@ fn is_realtime_stream_event(ev: &BridgeEvent) -> bool {
                     | "turn_start" | "turn_end"
                     | "tool_execution_start" | "tool_execution_end"
                     | "user_python_start" | "user_python_output" | "user_python_end"
-                    | "session_action_update"
+                    | "session_action_update" | "session_info_changed"
             )
         }
     }
@@ -4216,6 +4216,8 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                                 if let Some(s) = app.sessions.get_mut(app.focus_agent_idx) {
                                     s.blocks.push(Block::AssistantText { text: format!("Exported: {}", p) });
                                 }
+                            } else if cmd_method == "daemon.set_session_name" {
+                                crate::components::sidebar::invalidate_saved_sessions_cache();
                             } else if cmd_method == "daemon.new_session" || cmd_method == "daemon.fork" || cmd_method == "daemon.import_jsonl" {
                                 app.history_loaded_sids.clear();
                             }
@@ -4480,7 +4482,10 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                             app.request_inspect_refresh_for(target_idx, cx);
                         }
                         __ev_changed = true;
-                    } else if tag.starts_with("session.rename:") || tag.starts_with("model.set:") || tag.starts_with("thinking.set:") || tag.starts_with("inspect.assign:") || tag.starts_with("inspect.delete:") {
+                    } else if tag.starts_with("session.rename:") {
+                        handle_session_rename_rpc_response(app, ok, &result, error.as_deref());
+                        __ev_changed = true;
+                    } else if tag.starts_with("model.set:") || tag.starts_with("thinking.set:") || tag.starts_with("inspect.assign:") || tag.starts_with("inspect.delete:") {
                         request_sessions_refresh(app, true);
                         if crate::components::settings_real::is_settings_rpc_tag(&tag) {
                         crate::components::settings_real::on_settings_rpc_response(&tag, ok, &result, error.clone());
@@ -4589,6 +4594,11 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                     let target_idx = activity_idx.or_else(|| canonical_sid.as_deref().and_then(|s| session_index_by_sid(app, s)));
 
                     if canonical_sid.is_some() || target_idx.is_some() || any_applied {
+                        __ev_changed = true;
+                    }
+                    if ev_type == "session_info_changed"
+                        && apply_session_info_changed(app, target_idx, canonical_sid.as_deref(), &raw_inner)
+                    {
                         __ev_changed = true;
                     }
                     if finished_turn {
@@ -4979,6 +4989,60 @@ fn handle_sidebar_session_open_failure(app: &mut PrimeAgentApp, msg: String) {
     }
 }
 
+fn handle_session_rename_rpc_response(
+    app: &mut PrimeAgentApp,
+    ok: bool,
+    result: &Value,
+    error: Option<&str>,
+) {
+    if !ok {
+        let err_msg = error
+            .map(str::to_string)
+            .or_else(|| result.get("error").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| "Unknown rename error".to_string());
+        push_model_or_ws_toast(app, format!("Rename failed: {}", err_msg));
+    }
+    request_sessions_refresh(app, true);
+    crate::components::sidebar::invalidate_saved_sessions_cache();
+}
+
+fn apply_session_info_changed(
+    app: &mut PrimeAgentApp,
+    target_idx: Option<usize>,
+    canonical_sid: Option<&str>,
+    raw_inner: &Value,
+) -> bool {
+    let Some(name) = raw_inner
+        .get("name")
+        .or_else(|| raw_inner.get("sessionName"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let resolved_idx = target_idx.or_else(|| canonical_sid.and_then(|sid| session_index_by_sid(app, sid)));
+    if let Some(idx) = resolved_idx {
+        if let Some(s) = app.sessions.get_mut(idx) {
+            s.name = name.to_string();
+        }
+    }
+    let sf_opt = raw_inner
+        .get("sessionFile")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| canonical_sid.and_then(|sid| app.bridge.as_ref().and_then(|b| b.session_file_for_id(sid))))
+        .or_else(|| {
+            resolved_idx
+                .and_then(|idx| app.session_id_for_agent(idx))
+                .and_then(|sid| app.bridge.as_ref().and_then(|b| b.session_file_for_id(&sid)))
+        });
+    if let Some(sf) = sf_opt {
+        crate::components::sidebar::update_saved_session_name_optimistic(&sf, name);
+    }
+    true
+}
+
 fn apply_daemon_state_to_app(app: &mut PrimeAgentApp, state: &Value) {
     let state = if state.get("data").and_then(Value::as_object).is_some() && state.get("model").is_none() {
         state.get("data").unwrap_or(state)
@@ -5019,6 +5083,24 @@ fn apply_daemon_state_to_app(app: &mut PrimeAgentApp, state: &Value) {
     if let Some(tl) = state.get("thinkingLevel").and_then(Value::as_str) {
         if targets_focused {
             app.thinking_level = tl.to_string();
+        }
+    }
+    if let Some(sname) = state
+        .get("sessionName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(sid) = state_sid.as_deref().or(focused_sid.as_deref()) {
+            if let Some(idx) = session_index_by_sid(app, sid) {
+                if let Some(s) = app.sessions.get_mut(idx) {
+                    s.name = sname.to_string();
+                }
+            }
+        } else if targets_focused {
+            if let Some(s) = app.sessions.get_mut(app.focus_agent_idx) {
+                s.name = sname.to_string();
+            }
         }
     }
     if let Some(cwd) = state.get("cwd").and_then(Value::as_str) {
@@ -6487,6 +6569,39 @@ mod stream_dedup_tests {
             assert_eq!(app.context_window, Some(200_000));
             assert!((app.context_card_data.context_percent.unwrap_or(-1.0) - 20.0).abs() < 0.05);
             assert_eq!(app.context_card_data.total_cost_usd, None, "act-A billing cost must not leak into act-B");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn session_rename_live_event_state_apply_and_error_toast(cx: &mut TestAppContext) {
+        let (entity, _ctrl) = make_app_with_two_sessions(cx);
+        entity.update(cx, |app, _cx| {
+            // 1. apply_daemon_state_to_app updates targeted session name.
+            apply_daemon_state_to_app(
+                app,
+                &json!({ "activeSessionId": "act-B", "sessionName": "Renamed From State" }),
+            );
+            assert_eq!(app.sessions[1].name, "Renamed From State");
+            assert_eq!(app.sessions[0].name, "sessA");
+
+            // 2. session_info_changed updates sidebar session name live.
+            assert!(apply_session_info_changed(
+                app,
+                Some(1),
+                Some("act-B"),
+                &json!({ "type": "session_info_changed", "name": "Live Event Name" }),
+            ));
+            assert_eq!(app.sessions[1].name, "Live Event Name");
+
+            // 3. Failed session.rename RPC surfaces toast instead of silently swallowing errors.
+            let toasts_before = app.gui_toasts.len();
+            handle_session_rename_rpc_response(app, false, &json!({}), Some("Session not found"));
+            assert!(app.gui_toasts.len() > toasts_before);
+            assert!(app
+                .gui_toasts
+                .last()
+                .map(|t| t.message.contains("Session not found"))
+                .unwrap_or(false));
         });
     }
 
@@ -8352,6 +8467,20 @@ mod regression_unit_tests {
         let preview = compact_kernel_code_preview(Some(&long_utf8)).unwrap();
         assert!(preview.chars().count() <= 160);
         assert!(preview.ends_with("..."));
+    }
+
+    #[test]
+    fn rename_slash_alias_resolves_to_canonical_name_command() {
+        assert_eq!(crate::protocol::resolve_builtin_slash_name("rename"), Some("name"));
+        assert_eq!(crate::protocol::resolve_builtin_slash_name("/rename"), Some("name"));
+        let action = crate::protocol::map_slash_command("/rename My New Title", "My New Title");
+        match action {
+            crate::protocol::SlashAction::RpcMethod { method, params } => {
+                assert_eq!(method, "daemon.set_session_name");
+                assert_eq!(params.get("name").and_then(Value::as_str), Some("My New Title"));
+            }
+            other => panic!("expected RpcMethod daemon.set_session_name, got {:?}", other),
+        }
     }
 }
 

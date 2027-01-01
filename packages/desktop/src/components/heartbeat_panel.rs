@@ -25,7 +25,7 @@
 use std::cell::{Cell, RefCell};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement;
+use crate::components::scroll_scope::ScopedScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Sizable;
 use gpui_kit::{
@@ -727,10 +727,9 @@ pub fn render_heartbeat_panel(
         );
     } else {
         let mut list = div()
-            .id("hb-items-scroll")
             .w_full()
             .max_h(px(360.))
-            .overflow_y_scrollbar()
+            .overflow_y_scrollbar_id(SharedString::from("hb-items-scroll"))
             .flex()
             .flex_col()
             .gap(px(5.))

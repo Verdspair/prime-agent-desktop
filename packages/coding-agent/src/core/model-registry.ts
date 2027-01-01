@@ -7,8 +7,12 @@ import { createHash, createHmac } from "node:crypto";
 import {
 	type AnthropicMessagesCompat,
 	type Api,
+	type ApiStreamFunction,
+	type ApiStreamSimpleFunction,
+	type AssistantMessage,
 	type AssistantMessageEventStream,
 	type Context,
+	getApiProvider,
 	getModels,
 	getProviders,
 	type KnownProvider,
@@ -17,8 +21,8 @@ import {
 	type OpenAICompletionsCompat,
 	type OpenAIResponsesCompat,
 	parsePrimeInferenceModelCatalog,
-	registerApiProvider,
-	resetApiProviders,
+	completeSimple as piCompleteSimple,
+	streamSimple as piStreamSimple,
 	type SimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import { registerBuiltinMcpOAuthProviders } from "@earendil-works/pi-ai/mcp";
@@ -444,6 +448,34 @@ function isOfflineModeEnabled(): boolean {
 	return isCatalogOffline();
 }
 
+export interface ScopedApiProvider {
+	api: Api;
+	stream: ApiStreamFunction;
+	streamSimple: ApiStreamSimpleFunction;
+}
+
+function createScopedApiProvider(
+	api: Api,
+	streamSimple: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => AssistantMessageEventStream,
+): ScopedApiProvider {
+	const assertApi = (model: Model<Api>) => {
+		if (model.api !== api) {
+			throw new Error(`Mismatched api: ${model.api} expected ${api}`);
+		}
+	};
+	return {
+		api,
+		stream: (model, context, options) => {
+			assertApi(model);
+			return streamSimple(model, context, options as SimpleStreamOptions);
+		},
+		streamSimple: (model, context, options) => {
+			assertApi(model);
+			return streamSimple(model, context, options);
+		},
+	};
+}
+
 /**
  * Model registry - loads and manages models, resolves API keys via AuthStorage.
  */
@@ -456,6 +488,7 @@ export class ModelRegistry {
 	private lastProviderAuthSourceTokens: Map<string, AuthSourceToken> = new Map();
 	private modelRequestHeaders: Map<string, Record<string, string>> = new Map();
 	private registeredProviders: Map<string, ProviderConfigInput> = new Map();
+	private customApiProviders = new Map<Api, ScopedApiProvider>();
 	private authorizedPrivatePrimeInferenceModelIds = new Set<string>();
 	private authorizedPrivatePrimeInferenceModels: Model<"openai-completions">[] = [];
 	private authorizedPrivatePrimeInferenceTeamId: string | undefined;
@@ -531,7 +564,6 @@ export class ModelRegistry {
 			this.authorizedPrivatePrimeInferenceModels = [];
 			this.authorizedPrivatePrimeInferenceTeamId = undefined;
 		}
-		resetApiProviders();
 		resetOAuthProviders();
 		// reset drops everything but model-provider built-ins; re-add MCP integrations
 		// (built-in catalog + this session's user-declared servers via the hook).
@@ -551,7 +583,17 @@ export class ModelRegistry {
 		this.reapplyRegisteredProviders();
 	}
 
+	private rebuildCustomApiProviders(): void {
+		this.customApiProviders.clear();
+		for (const config of this.registeredProviders.values()) {
+			if (config.streamSimple && config.api) {
+				this.customApiProviders.set(config.api, createScopedApiProvider(config.api, config.streamSimple));
+			}
+		}
+	}
+
 	private reapplyRegisteredProviders(): void {
+		this.rebuildCustomApiProviders();
 		for (const [providerName, config] of this.registeredProviders.entries()) {
 			this.applyProviderConfig(providerName, config);
 		}
@@ -1749,6 +1791,28 @@ export class ModelRegistry {
 		return cred?.type === "oauth";
 	}
 
+	getApiProvider(api: Api): ScopedApiProvider | undefined {
+		return this.customApiProviders.get(api) ?? getApiProvider(api);
+	}
+
+	streamSimple<TApi extends Api>(
+		model: Model<TApi>,
+		context: Context,
+		options?: SimpleStreamOptions,
+	): AssistantMessageEventStream {
+		const custom = this.customApiProviders.get(model.api);
+		return custom ? custom.streamSimple(model, context, options) : piStreamSimple(model, context, options);
+	}
+
+	async completeSimple<TApi extends Api>(
+		model: Model<TApi>,
+		context: Context,
+		options?: SimpleStreamOptions,
+	): Promise<AssistantMessage> {
+		const custom = this.customApiProviders.get(model.api);
+		return custom ? custom.streamSimple(model, context, options).result() : piCompleteSimple(model, context, options);
+	}
+
 	/**
 	 * Register a provider dynamically (from extensions).
 	 *
@@ -1760,6 +1824,7 @@ export class ModelRegistry {
 		this.validateProviderConfig(providerName, config);
 		this.applyProviderConfig(providerName, config);
 		this.upsertRegisteredProvider(providerName, config);
+		this.rebuildCustomApiProviders();
 	}
 
 	/**
@@ -1767,7 +1832,7 @@ export class ModelRegistry {
 	 *
 	 * Removes the provider from the registry and reloads models from disk so that
 	 * built-in models overridden by this provider are restored to their original state.
-	 * Also resets dynamic OAuth and API stream registrations before reapplying
+	 * Also resets dynamic OAuth and scoped API stream registrations before reapplying
 	 * remaining dynamic providers.
 	 * Has no effect if the provider was never registered.
 	 */
@@ -1781,19 +1846,25 @@ export class ModelRegistry {
 	 * Upsert a provider config into registeredProviders.
 	 * If the provider is already registered, defined values in the incoming config
 	 * override existing ones; undefined values are preserved from the stored config.
-	 * If the provider is not registered, the incoming config is stored as-is.
+	 * Re-inserts on api/streamSimple updates so chronological last-writer-wins order
+	 * holds both immediately and across refresh().
 	 */
 	private upsertRegisteredProvider(providerName: string, config: ProviderConfigInput): void {
 		const existing = this.registeredProviders.get(providerName);
 		if (!existing) {
-			this.registeredProviders.set(providerName, config);
+			this.registeredProviders.set(providerName, { ...config });
 			return;
 		}
+		const merged: ProviderConfigInput = { ...existing };
 		for (const k of Object.keys(config) as (keyof ProviderConfigInput)[]) {
 			if (config[k] !== undefined) {
-				(existing as Record<string, unknown>)[k] = config[k];
+				(merged as Record<string, unknown>)[k] = config[k];
 			}
 		}
+		if (config.streamSimple !== undefined || (config.api !== undefined && config.api !== existing.api)) {
+			this.registeredProviders.delete(providerName);
+		}
+		this.registeredProviders.set(providerName, merged);
 	}
 
 	private validateProviderConfig(providerName: string, config: ProviderConfigInput): void {
@@ -1827,18 +1898,6 @@ export class ModelRegistry {
 				id: providerName,
 			};
 			registerOAuthProvider(oauthProvider);
-		}
-
-		if (config.streamSimple) {
-			const streamSimple = config.streamSimple;
-			registerApiProvider(
-				{
-					api: config.api!,
-					stream: (model, context, options) => streamSimple(model, context, options as SimpleStreamOptions),
-					streamSimple,
-				},
-				`provider:${providerName}`,
-			);
 		}
 
 		this.storeProviderRequestConfig(providerName, config);

@@ -28,8 +28,8 @@ fn set_focused_leaf_state(leaf_id: &str, focus_agent_idx: usize) -> bool {
     })
 }
 
-fn resolve_focused_leaf_id(app: &PrimeAgentApp) -> Option<String> {
-    let tree = &app.bundle.trees[app.preset_idx];
+pub(crate) fn resolve_focused_leaf_id(app: &PrimeAgentApp) -> Option<String> {
+    let tree = app.bundle.trees.get(app.preset_idx)?;
     let live_ids = crate::tile_ops::all_leaf_ids(tree);
     if let Some(ref open_id) = app.open_dropdown {
         if live_ids.iter().any(|id| id == open_id) {
@@ -79,7 +79,7 @@ pub fn debug_scroll_metrics(leaf_id: &str) -> (f32, f32, bool) {
 use std::collections::HashSet;
 use gpui_kit::ScrollHandle;
 
-use gpui_kit::component::scroll::ScrollableElement;
+use crate::components::scroll_scope::{scroll_id, scroll_id_2, ScopedScrollableElement};
 use gpui_kit::{prelude::*, div, px, Context, AnyElement, IntoElement, SharedString, FontWeight};
 use crate::state::{PrimeAgentApp, TileNode, PaneType};
 use crate::components::cards;
@@ -229,12 +229,7 @@ pub(crate) fn render_leaf(app: &PrimeAgentApp, id: &str, pane_type: &PaneType, d
             placeholder: "Message agent...  /  type / for commands".into(),
         };
         crate::components::composer::set_rendering_composer_target(id, effective_agent_idx);
-        // Decouple dropdown open state from background-polled app.open_dropdown to avoid polling flicker.
-        let model_open = crate::components::composer::is_model_dropdown_open_for(id);
-        crate::components::composer::sync_composer_render_cache(
-            &app.available_models,
-            model_open,
-        );
+        crate::components::composer::sync_composer_render_cache(&app.available_models);
         pane = pane
             .child(
                 div().flex_1().w_full().min_w_0().min_h_0().flex().flex_col().overflow_hidden()
@@ -726,7 +721,7 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
             }
             Block::DiffCard { file, adds, dels, lines } => {
                 let props = crate::components::types::DiffProps { file: file.clone(), adds: *adds, dels: *dels, lines: lines.clone() };
-                __els.push(gpui_kit::IntoElement::into_any_element(cards::diff_card(&p, &props).into_any_element()));
+                __els.push(gpui_kit::IntoElement::into_any_element(cards::diff_card_with_key(&p, &key, &props).into_any_element()));
             }
             Block::Refinement { summary, scope, edits, time } => {
                 __els.push(
@@ -744,7 +739,12 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
         });
         match guarded {
             crate::diagnostics::HealOutcome::Ok(items) => {
-                let wrap = div().w_full().flex().flex_col().children(items);
+                let wrap = div()
+                    .id(scroll_id_2("chat-block", agent_idx, &key))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .children(items);
                 col = col.child(wrap);
             }
             crate::diagnostics::HealOutcome::TransientRetry { .. } => {
@@ -1178,10 +1178,9 @@ pub fn render_trace_panel(app: &PrimeAgentApp, agent_idx: usize, cx: &mut Contex
     }
 
     div()
-        .id(SharedString::from(format!("trace-scroll-{}", agent_idx)))
         .w_full()
         .h_full()
-        .overflow_y_scrollbar()
+        .overflow_y_scrollbar_id(scroll_id("trace-scroll", agent_idx))
         .child(col)
         .into_any_element()
 }
@@ -1415,10 +1414,9 @@ pub fn render_graph_panel(app: &PrimeAgentApp, agent_idx: usize, cx: &mut Contex
     }
 
     div()
-        .id(SharedString::from(format!("graph-scroll-{}", agent_idx)))
         .w_full()
         .h_full()
-        .overflow_y_scrollbar()
+        .overflow_y_scrollbar_id(scroll_id("graph-scroll", agent_idx))
         .child(col)
         .into_any_element()
 }
@@ -1618,6 +1616,7 @@ impl PrimeAgentApp {
         SCROLL_PILL_STATE.with(|m| {
             m.borrow_mut().retain(|k, _| live.contains(k));
         });
+        crate::components::model_selector::retain_trigger_bounds_for_leaves(&live);
     }
 
     pub fn close_focus_pane_real(&mut self, cx: &mut Context<Self>) {
@@ -1670,9 +1669,12 @@ impl PrimeAgentApp {
         cx.notify();
         return;
     }
-    if self.open_dropdown.is_some() {
+    if self.open_dropdown.is_some()
+        || crate::components::model_selector::is_model_selector_open()
+        || crate::components::composer::MODEL_DROPDOWN_OPEN.with(|o| o.get())
+    {
         self.open_dropdown = None;
-        crate::components::composer::clear_model_dropdown_state();
+        crate::components::composer::close_model_dropdown_state();
         cx.notify();
         return;
     }

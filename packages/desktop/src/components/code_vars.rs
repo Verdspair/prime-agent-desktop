@@ -1,7 +1,7 @@
 //! Interactive variable tokens inside Python code cells: hover shows live value tooltip,
 //! click opens an inline Value Peek card (type, value preview / image / dict summary, Inspect jump).
 //! Also used for clickable persistent variable pills in the cell toolbar.
-use gpui_kit::component::scroll::ScrollableElement;
+use crate::components::scroll_scope::{scroll_id_2, ScopedScrollableElement};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -400,7 +400,7 @@ pub fn render_variable_peek_from_data(
         }
     }
     card = card.child(
-        div().w_full().max_h(px(200.)).overflow_y_scrollbar()
+        div().w_full().max_h(px(200.)).overflow_y_scrollbar_id(scroll_id_2("var-peek-scroll", &peek.card_key, &peek.var_name))
             .rounded(px(4.)).bg(p.c(&p.bg_base)).p_2()
             .text_size(px(11.)).font_family("Maple Mono NF CN").line_height(px(16.)).text_color(p.c(&p.text_secondary))
             .child(full_text)
