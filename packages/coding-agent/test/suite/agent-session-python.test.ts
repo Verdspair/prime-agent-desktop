@@ -104,7 +104,17 @@ describe("AgentSession.runUserPython", () => {
 				}
 				return new Promise((resolve) => {
 					opts.signal?.addEventListener("abort", () =>
-						resolve({ stdout: "", stderr: "", status: "aborted" as const, durationMs: 1 }),
+						resolve(
+							code === "timed-kb" || code === "cell-kb"
+								? {
+										stdout: "",
+										stderr: "",
+										status: "aborted" as const,
+										error: { ename: "KeyboardInterrupt", evalue: "", traceback: ["KeyboardInterrupt\n"] },
+										durationMs: 1,
+									}
+								: { stdout: "", stderr: "", status: "aborted" as const, durationMs: 1 },
+						),
 					);
 				});
 			});
@@ -127,6 +137,27 @@ describe("AgentSession.runUserPython", () => {
 			expect(signals.get("timed")?.aborted).toBe(true);
 			expect(timedResult.status).toBe("aborted");
 			expect(timedResult.error?.ename).toBe("TimeoutError");
+
+			// Timeout overrides a kernel-injected KeyboardInterrupt with TimeoutError, while explicit abort preserves it.
+			started.set("timed-kb", deferred<void>());
+			const timedKbRun = harness.session.runUserPython("timed-kb", {
+				silent: true,
+				runId: "r-time-kb",
+				timeoutMs: 100,
+			});
+			await started.get("timed-kb")!.promise;
+			await vi.advanceTimersByTimeAsync(100);
+			const timedKbResult = await timedKbRun;
+			expect(timedKbResult.status).toBe("aborted");
+			expect(timedKbResult.error?.ename).toBe("TimeoutError");
+
+			started.set("cell-kb", deferred<void>());
+			const kbRun = harness.session.runUserPython("cell-kb", { silent: true, runId: "r-kb" });
+			await started.get("cell-kb")!.promise;
+			harness.session.abortUserPython("r-kb");
+			const kbResult = await kbRun;
+			expect(kbResult.status).toBe("aborted");
+			expect(kbResult.error?.ename).toBe("KeyboardInterrupt");
 
 			// Invalid timeoutMs values are ignored and fast runs clean up timers without aborting.
 			for (const bad of [0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {

@@ -14433,7 +14433,7 @@ export class AgentSession {
 				stderr: r.stderr,
 				result: r.result,
 				status: timedOut ? "aborted" : r.status,
-				error: r.error ?? buildTimeoutError(),
+				error: buildTimeoutError() ?? r.error,
 				attachments: r.attachments,
 				backgroundOutput: r.backgroundOutput,
 				durationMs: r.durationMs,

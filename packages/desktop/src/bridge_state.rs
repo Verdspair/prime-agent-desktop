@@ -426,7 +426,8 @@ impl BridgeController {
         };
         match client.send_request("python.exec", params) {
             Ok(req_id) => {
-                let dur = Duration::from_millis(timeout_ms.saturating_add(5_000));
+                // Exceeds gui-host's `timeoutMs + 5_000` RPC grace window so Desktop does not time out early.
+                let dur = Duration::from_millis(timeout_ms.saturating_add(10_000));
                 if let Ok(mut map) = self.pending_cells.lock() {
                     map.insert(req_id.clone(), PendingCell { session_idx: idx, started: Instant::now(), timeout: dur, code: code.to_string() });
                 }

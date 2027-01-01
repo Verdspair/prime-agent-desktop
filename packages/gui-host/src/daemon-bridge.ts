@@ -3305,7 +3305,10 @@ export class DaemonBridge {
 		return kernel;
 	}
 
-	private normalizeDaemonExecuteResult(data: unknown, durationMs: number): Omit<RawCodeRun, "kernelSource"> {
+	private normalizeDaemonExecuteResult(
+		data: unknown,
+		durationMs: number,
+	): { run: Omit<RawCodeRun, "kernelSource">; abortedTimeout: boolean } {
 		let rec: Record<string, unknown> = isRecord(data) ? data : {};
 		// Allow daemon to wrap ExecuteResult under result or execution key.
 		if (isRecord(rec.result) && ("stdout" in rec.result || "status" in rec.result)) {
@@ -3350,14 +3353,21 @@ export class DaemonBridge {
 				}
 			}
 		}
+		const abortedTimeout =
+			rec.status === "aborted" &&
+			((isRecord(rec.error) && rec.error.ename === "TimeoutError") ||
+				(error !== undefined && DaemonBridge.isTimeoutError(undefined, error)));
 		return {
-			stdout,
-			stderr,
-			...(resultRepr !== undefined ? { resultRepr } : {}),
-			...(inspectPayloads.length > 0 ? { inspectPayloads } : {}),
-			...(images.length > 0 ? { images } : {}),
-			durationMs: typeof rec.durationMs === "number" ? rec.durationMs : durationMs,
-			...(error !== undefined ? { error } : {}),
+			run: {
+				stdout,
+				stderr,
+				...(resultRepr !== undefined ? { resultRepr } : {}),
+				...(inspectPayloads.length > 0 ? { inspectPayloads } : {}),
+				...(images.length > 0 ? { images } : {}),
+				durationMs: typeof rec.durationMs === "number" ? rec.durationMs : durationMs,
+				...(error !== undefined ? { error } : {}),
+			},
+			abortedTimeout,
 		};
 	}
 
@@ -3442,7 +3452,7 @@ export class DaemonBridge {
 						? addTimeoutGrace(validTimeoutMs)
 						: validTimeoutMs
 					: undefined;
-			let daemonReplied = false;
+			let daemonTimedOutCleanly = false;
 			try {
 				const execCmd: Record<string, unknown> & { type: string } = {
 					type: "execute_python",
@@ -3454,14 +3464,17 @@ export class DaemonBridge {
 					...(failIfBusy ? { failIfBusy: true } : {}),
 				};
 				const response = await client.request(execCmd, rpcTimeoutMs);
-				daemonReplied = true;
 				if (response.success) {
 					entry.daemonPythonSupported = true;
-					const norm = this.normalizeDaemonExecuteResult(response.data, Date.now() - startedAt);
+					const { run: norm, abortedTimeout } = this.normalizeDaemonExecuteResult(
+						response.data,
+						Date.now() - startedAt,
+					);
 					if (failIfBusy && norm.error && DaemonBridge.isKernelBusyMessage(norm.error)) {
 						throw new BridgeError("kernel_busy", norm.error);
 					}
-					if (norm.error && DaemonBridge.isTimeoutError(undefined, norm.error)) {
+					if (abortedTimeout && norm.error) {
+						daemonTimedOutCleanly = true;
 						throw new BridgeError("timeout", norm.error);
 					}
 					return {
@@ -3484,10 +3497,10 @@ export class DaemonBridge {
 				}
 				const msg = error instanceof Error ? error.message : String(error);
 				if (DaemonBridge.isTimeoutError(error, msg)) {
-					if (!daemonReplied && supportsScopedAbort) {
+					if (!daemonTimedOutCleanly && supportsScopedAbort) {
 						void client.request({ type: "abort_python", activeSessionId, runId }, 5_000).catch(() => undefined);
 					}
-					throw error instanceof BridgeError ? error : new BridgeError("timeout", msg);
+					throw error instanceof BridgeError && error.code === "timeout" ? error : new BridgeError("timeout", msg);
 				}
 				// Only fall back on unknown-command rejections (or capability errors), not execution bugs.
 				if (
