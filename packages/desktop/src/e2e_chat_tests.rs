@@ -113,7 +113,7 @@ fn chat_code_cross_line_select_and_ctrl_c_copy(cx: &mut TestAppContext) {
     ];
     let (app_entity, cx) = open_focused_conversation_fixture(cx, blocks);
     // Card key for block index 1 in leaf "focus-conv":
-    let card_key = "focus-conv:1".to_string();
+    let card_key = "s0:focus-conv:1".to_string();
     app_entity.update(cx, |a, _c| {
         a.expanded_blocks.insert(card_key.clone());
     });
@@ -244,9 +244,9 @@ fn chat_markdown_body_select_and_copy(cx: &mut TestAppContext) {
     ];
     let (app_entity, cx) = open_focused_conversation_fixture(cx, blocks);
 
-    let para1_key = "md-body-msg-focus-conv:0-0";
+    let para1_key = "md-body-msg-s0:focus-conv:0-0";
     let pb1 = cx.debug_bounds(para1_key).expect("markdown paragraph 1 debug bounds should exist");
-    let pb2 = cx.debug_bounds("md-body-msg-focus-conv:0-1").expect("markdown paragraph 2 debug bounds should exist");
+    let pb2 = cx.debug_bounds("md-body-msg-s0:focus-conv:0-1").expect("markdown paragraph 2 debug bounds should exist");
     assert!(pb1.size.height >= px(20.0), "paragraph bounds: {:?}", pb1);
 
     // Drag within paragraph 1 first
@@ -324,7 +324,7 @@ fn bottom_button_visibility_and_click_e2e(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("jump-bottom-focus-conv").is_none(), "Bottom button should be hidden when at bottom");
 
     // Record initial position of last message block or scroll marker using a debug selector on col child? Use pane top of a known markdown body:
-    let first_para_before = cx.debug_bounds("md-body-msg-focus-conv:0-0").map(|b| b.origin.y);
+    let first_para_before = cx.debug_bounds("md-body-msg-s0:focus-conv:0-0").map(|b| b.origin.y);
 
     // Scroll UP with mouse wheel multiple times.
     for _ in 0..4 {
@@ -387,15 +387,15 @@ fn selection_isolated_between_blocks_and_thinking_e2e(cx: &mut TestAppContext) {
     // Expand both thinking blocks by setting expanded_blocks (or default verbosity open): find keys leaf_id = "focus-conv"
     app_entity.update(cx, |a, _c| {
         a.verbosity = crate::components::verbosity::Verbosity::All;
-        a.expanded_blocks.insert("focus-conv:1".to_string());
-        a.expanded_blocks.insert("focus-conv:4".to_string());
-        for k in ["focus-conv:0"] { a.expanded_blocks.insert(k.to_string()); }
+        a.expanded_blocks.insert("s0:focus-conv:1".to_string());
+        a.expanded_blocks.insert("s0:focus-conv:4".to_string());
+        for k in ["s0:focus-conv:0"] { a.expanded_blocks.insert(k.to_string()); }
     });
     for _ in 0..3 { redraw_all(&app_entity, cx); }
 
-    // Locate first line of code1 (block 0, card_key = "focus-conv:0", line row 1)
-    let line1_b = cx.debug_bounds("code-line-sel-focus-conv:0-1").expect("code1 line1 bounds");
-    let line2_b = cx.debug_bounds("code-line-sel-focus-conv:0-2").expect("code1 line2 bounds");
+    // Locate first line of code1 (block 0, card_key = "s0:focus-conv:0", line row 1)
+    let line1_b = cx.debug_bounds("code-line-sel-s0:focus-conv:0-1").expect("code1 line1 bounds");
+    let line2_b = cx.debug_bounds("code-line-sel-s0:focus-conv:0-2").expect("code1 line2 bounds");
     let p_start = point(line1_b.origin.x + px(4.0), line1_b.origin.y + line1_b.size.height / 2.0);
     let p_end = point(line2_b.origin.x + line2_b.size.width - px(20.0), line2_b.origin.y + line2_b.size.height / 2.0);
 
@@ -418,7 +418,7 @@ fn selection_isolated_between_blocks_and_thinking_e2e(cx: &mut TestAppContext) {
 
     // CRITICAL ASSERTION: Other blocks must have ZERO selection highlight and their selected_text_for_leaf / block must NOT leak!
     // Verify `selection_range_for_block` is None for non-selected blocks OR verify other group segments have no highlight via selection_text_for_block.
-    let other_keys = ["focus-conv:2", "focus-conv:3", "thinking-md-focus-conv:1", "thinking-md-focus-conv:4"];
+    let other_keys = ["s0:focus-conv:2", "s0:focus-conv:3", "thinking-md-s0:focus-conv:1", "thinking-md-s0:focus-conv:4"];
     for ok in other_keys {
         let r = crate::components::chat_interaction::selection_range_for_block(ok);
         assert!(r.is_none(), "unselected block {} must NOT report selection range, got {:?}", ok, r);

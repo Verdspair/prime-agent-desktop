@@ -24,8 +24,8 @@ use crate::components::scroll_scope::{scroll_id, scroll_id_2, ScopedScrollableEl
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Sizable;
 use gpui_kit::{
-    div, img, point, px, relative, AnyElement, ClipboardItem, Context, Entity, FontStyle, FontWeight,
-    Hsla, HighlightStyle, MouseButton, ObjectFit, ScrollHandle, SharedString,     UnderlineStyle,
+    div, img, point, px, relative, AnyElement, App, ClipboardItem, Context, Entity, FontStyle, FontWeight,
+    Hsla, HighlightStyle, MouseButton, ObjectFit, ScrollHandle, SharedString, UnderlineStyle, WeakEntity, Window,
 };
 use gpui_kit::prelude::*;
 
@@ -496,28 +496,56 @@ fn read_filter_mode() -> u8 {
     TRACE_FILTER_MODE.with(|m| *m.borrow())
 }
 
-fn ensure_filter_input(cx: &mut Context<PrimeAgentApp>) {
-    let existing = TRACE_FILTER_INPUT.with(|s| s.borrow().is_some());
-    if existing {
-        return;
+/// Drop cached window-bound trace filter input (e.g. on macOS Dock reopen).
+pub fn clear_window_input_caches() {
+    TRACE_FILTER_INPUT.with(|s| *s.borrow_mut() = None);
+}
+
+fn ensure_filter_input_in_window(
+    window: &mut Window,
+    view: WeakEntity<PrimeAgentApp>,
+    cx: &mut App,
+) -> Entity<InputState> {
+    if let Some(ent) = TRACE_FILTER_INPUT.with(|s| s.borrow().clone()) {
+        return ent;
     }
-    for h in cx.windows() {
-        let res = h.update(cx, |_v, window, app_cx| {
-            app_cx.new(|cx| InputState::new(window, cx).placeholder("Filter trace..."))
-        });
-        if let Ok(ent) = res {
-            cx.subscribe(&ent, |this, emitter, event: &InputEvent, cx| {
-                if let InputEvent::Change = event {
-                    let val = emitter.read(cx).value().to_string();
-                    TRACE_FILTER_QUERY.with(|q| *q.borrow_mut() = val);
-                    let _ = this;
-                    cx.notify();
-                }
-            })
-            .detach();
-            TRACE_FILTER_INPUT.with(|s| *s.borrow_mut() = Some(ent));
-            break;
+    let ent = cx.new(|c| InputState::new(window, c).placeholder("Filter trace..."));
+    cx.subscribe(&ent, move |emitter, event: &InputEvent, cx| {
+        if let InputEvent::Change = event {
+            let val = emitter.read(cx).value().to_string();
+            TRACE_FILTER_QUERY.with(|q| *q.borrow_mut() = val);
+            let _ = view.update(cx, |_this, c| c.notify());
         }
+    })
+    .detach();
+    TRACE_FILTER_INPUT.with(|s| *s.borrow_mut() = Some(ent.clone()));
+    ent
+}
+
+/// RenderOnce host that creates and renders the Trace filter `InputState` with the real
+/// `&mut Window` during element render (never `cx.windows()` inside `render()`).
+#[derive(gpui_kit::IntoElement)]
+struct TraceFilterInputHost {
+    input_bg: Hsla,
+    border_subtle: Hsla,
+    icon_color: Hsla,
+    view: WeakEntity<PrimeAgentApp>,
+}
+
+impl gpui_kit::RenderOnce for TraceFilterInputHost {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let ent = ensure_filter_input_in_window(window, self.view, cx);
+        Input::new(&ent)
+            .xsmall()
+            .w_full()
+            .h(px(23.))
+            .appearance(true)
+            .bordered(true)
+            .cleanable(true)
+            .bg(self.input_bg)
+            .border_color(self.border_subtle)
+            .text_size(px(11.))
+            .prefix(icon("search", 11., self.icon_color))
     }
 }
 
@@ -1523,7 +1551,6 @@ pub fn render_trace_panel(
     p: &crate::theme::ThemePalette,
     cx: &mut gpui_kit::Context<crate::state::PrimeAgentApp>,
 ) -> gpui_kit::AnyElement {
-    ensure_filter_input(cx);
     let p = p.clone();
 
     // Borrow block slice from &app (never cx.read_entity on PrimeAgentApp here, never deep-clone per frame).
@@ -1551,7 +1578,7 @@ pub fn render_trace_panel(
     });
 
     // ---------------- Toolbar (always visible, even when session has 0 trace events) ----------------
-    let filter_input_el = TRACE_FILTER_INPUT.with(|s| s.borrow().clone());
+    let filter_view = cx.entity().downgrade();
     let mode_icon = match mode {
         1 => "code",
         2 => "shield",
@@ -1644,20 +1671,12 @@ pub fn render_trace_panel(
                 .flex_1()
                 .min_w_0()
                 .px(px(2.))
-                .children(filter_input_el.as_ref().map(|ent| {
-                    Input::new(ent)
-                        .xsmall()
-                        .w_full()
-                        .h(px(23.))
-                        .appearance(true)
-                        .bordered(true)
-                        .cleanable(true)
-                        .bg(p.c(&p.bg_input))
-                        .border_color(p.c(&p.border_subtle))
-                        .text_size(px(11.))
-                        .prefix(icon("search", 11., p.c(&p.text_muted)))
-                        .into_any_element()
-                })),
+                .child(TraceFilterInputHost {
+                    input_bg: p.c(&p.bg_input),
+                    border_subtle: p.c(&p.border_subtle),
+                    icon_color: p.c(&p.text_muted),
+                    view: filter_view,
+                }),
         )
         .child(mode_btn)
         .child(toolbar_icon_btn(

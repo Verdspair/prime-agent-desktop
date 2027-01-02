@@ -19,7 +19,7 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-fn set_focused_leaf_state(leaf_id: &str, focus_agent_idx: usize) -> bool {
+pub(crate) fn set_focused_leaf_state(leaf_id: &str, focus_agent_idx: usize) -> bool {
     FOCUSED_LEAF_STATE.with(|f| {
         let mut guard = f.borrow_mut();
         let changed = guard.as_ref().map(|(id, idx)| id != leaf_id || *idx != focus_agent_idx).unwrap_or(true);
@@ -142,7 +142,7 @@ pub(crate) fn render_leaf(app: &PrimeAgentApp, id: &str, pane_type: &PaneType, d
         .and_then(|target| app.sessions.iter().position(|s| std::ptr::eq(s, target)))
         .unwrap_or(agent_idx);
     // Exactly one pane (conversation OR tool pane) receives the active focus highlight at a time.
-    let main_conv_leaf = first_conversation_leaf_of(&app.bundle.trees[app.preset_idx]);
+    let main_conv_leaf = app.bundle.trees.get(app.preset_idx).and_then(first_conversation_leaf_of);
     let active_focused_leaf = resolve_focused_leaf_id(app);
     let is_focused = active_focused_leaf.as_deref() == Some(id);
 
@@ -340,6 +340,88 @@ fn render_budget_for_leaf(leaf_id: &str) -> usize {
     HISTORY_RENDER_BUDGET.with(|m| m.borrow().get(leaf_id).copied().unwrap_or(DEFAULT_HISTORY_RENDER_BLOCKS))
 }
 
+/// Build a session-scoped block UI state key so switching sessions in the same pane
+/// never bleeds expand/collapse/rich-value state across sessions.
+pub(crate) fn block_ui_state_key(session_key: &str, leaf_id: &str, b_idx: usize) -> String {
+    format!("{}:{}:{}", session_key, leaf_id, b_idx)
+}
+
+/// Returns `true` if `blocks[idx]` is a user-attached `Block::ImageCard { caption: "Attached image", .. }`
+/// that belongs to an immediately preceding `Block::UserText` (possibly separated by other attached images)
+/// and therefore renders inside that `UserText` bubble rather than as a standalone image row.
+pub(crate) fn is_user_attached_image_block(blocks: &[Block], idx: usize) -> bool {
+    let Some(Block::ImageCard { caption, .. }) = blocks.get(idx) else {
+        return false;
+    };
+    if caption != "Attached image" {
+        return false;
+    }
+    let mut cur = idx;
+    while cur > 0 {
+        cur -= 1;
+        match &blocks[cur] {
+            Block::ImageCard { caption: c, .. } if c == "Attached image" => continue,
+            Block::UserText { .. } => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn spawn_dedup_key(child_name: &str, child_agent_idx: usize) -> String {
+    if !child_name.trim().is_empty() {
+        format!("name:{}", child_name.trim())
+    } else {
+        format!("idx:{}", child_agent_idx)
+    }
+}
+
+/// Compute initial height estimate for block `idx`, returning `0.0` for hidden/deduplicated/consumed blocks
+/// so `HeightModel` does not inflate scroll offsets with phantom height.
+pub(crate) fn estimate_block_height(
+    blocks: &[Block],
+    idx: usize,
+    show_thinking: bool,
+    seen_spawns: &mut std::collections::HashSet<String>,
+) -> f32 {
+    let Some(b) = blocks.get(idx) else { return 0.0; };
+    match b {
+        Block::Thinking { text } => {
+            if !show_thinking {
+                0.0
+            } else {
+                chat_virtualizer::default_estimate_for_kind(false, true, false, text.len())
+            }
+        }
+        Block::AssistantText { text } => {
+            if text.starts_with("[thinking] ") && !show_thinking {
+                0.0
+            } else {
+                chat_virtualizer::default_estimate_for_kind(false, false, false, text.len())
+            }
+        }
+        Block::Spawn { child_name, child_agent_idx, .. } => {
+            if !seen_spawns.insert(spawn_dedup_key(child_name, *child_agent_idx)) {
+                0.0
+            } else {
+                chat_virtualizer::default_estimate_for_kind(false, false, false, 120)
+            }
+        }
+        Block::ImageCard { .. } => {
+            if is_user_attached_image_block(blocks, idx) {
+                0.0
+            } else {
+                // Standalone ImageCards are deferred into `pending_imgs` and flushed on the next
+                // non-ImageCard block or at the end of the loop; their own slot wrapper is empty (0px).
+                0.0
+            }
+        }
+        Block::CodeCell { .. } => chat_virtualizer::default_estimate_for_kind(true, false, false, 0),
+        Block::UserText { text, .. } => chat_virtualizer::default_estimate_for_kind(false, false, true, text.len()),
+        _ => chat_virtualizer::default_estimate_for_kind(false, false, false, 120),
+    }
+}
+
 pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, agent_idx: usize, cx: &mut Context<PrimeAgentApp>) -> impl IntoElement {
     if let Some(sid) = app.session_id_for_agent(agent_idx) {
         if let Some(ctrl) = app.bridge.as_ref() {
@@ -370,6 +452,13 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
         return render_conversation_empty_state(app).into_any_element();
     };
 
+    const COL_GAP_PX: f32 = 14.0;
+    let session_key = app
+        .session_id_for_agent(agent_idx)
+        .filter(|id| !id.is_empty())
+        .map(|id| id.replace(':', "_"))
+        .unwrap_or_else(|| format!("s{}", agent_idx));
+
     let mut col = div().w_full().px_4().py_3p5().flex().flex_col().gap_3p5();
     let mut pending_imgs: Vec<gpui_kit::AnyElement> = Vec::new();
 
@@ -391,21 +480,25 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
     } else { None };
 
     chat_virtualizer::with_leaf_state(leaf_id, |st| {
-        match st.model.as_mut() {
-            Some(m) => m.ensure_len(total_blocks),
-            None => st.model = Some(chat_virtualizer::HeightModel::new(total_blocks, chat_virtualizer::DEFAULT_BLOCK_HEIGHT)),
-        }
+        st.sync_session(
+            &session_key,
+            verbosity.show_thinking(),
+            total_blocks,
+            chat_virtualizer::DEFAULT_BLOCK_HEIGHT,
+            COL_GAP_PX,
+        );
         if let Some(m) = st.model.as_mut() {
+            let mut seen_est_spawns: std::collections::HashSet<String> = std::collections::HashSet::new();
             for (i, b) in s.blocks.iter().enumerate() {
-                if m.is_measured(i) { continue; }
-                let (is_code, is_th, is_user, tlen) = match b {
-                    Block::CodeCell { .. } => (true, false, false, 0usize),
-                    Block::Thinking { text } => (false, true, false, text.len()),
-                    Block::AssistantText { text } => (false, false, false, text.len()),
-                    Block::UserText { text, .. } => (false, false, true, text.len()),
-                    _ => (false, false, false, 120usize),
-                };
-                m.set_estimate(i, chat_virtualizer::default_estimate_for_kind(is_code, is_th, is_user, tlen));
+                if m.is_measured(i) {
+                    // Still track spawn dedup keys across measured blocks so later unmeasured duplicates estimate 0px.
+                    if let Block::Spawn { child_name, child_agent_idx, .. } = b {
+                        seen_est_spawns.insert(spawn_dedup_key(child_name, *child_agent_idx));
+                    }
+                    continue;
+                }
+                let est = estimate_block_height(&s.blocks, i, verbosity.show_thinking(), &mut seen_est_spawns);
+                m.set_estimate(i, est);
             }
         }
     });
@@ -518,26 +611,28 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
     }
 
     // Note on spacers and flex `gap_3p5` (14px):
-    // `col` has `gap(px(14.))`. Between `N` direct children there are `N - 1` gaps of 14px.
-    // In our HeightModel `offset_of(i)` sums block heights WITHOUT adding inter-block gaps.
-    // When spacers are present:
-    //   [top_spacer, block_first..block_last, bottom_spacer]
-    // actual content height above `block_first` = top_spacer + 14 (gap between spacer and first block).
-    // We therefore subtract one gap (14px) from the top spacer so `top_spacer + 14 == offset_of(win_first)`.
-    // When `win_first == 0`, no top spacer is inserted so `block_0` sits at content origin exactly.
-    const COL_GAP_PX: f32 = 14.0;
-    // Load-earlier compatibility entry + top spacer: shown together whenever `win_first > 0` so
-    // `col`'s child ordinal mapping is a pure affine function of `b_idx`:
-    //   ord(b_idx) = (b_idx - win_first) + 2  when win_first > 0, else (b_idx - win_first).
+    // `HeightModel` stores `(heights[i] + COL_GAP_PX)` per slot, so `offset_of(win_first)` equals
+    // the exact y-origin of `block_{win_first}` including all inter-block gaps above it.
+    // Hosting the "Load earlier history" pill inside the single top-spacer container keeps
+    // `top_spacer_actual + COL_GAP_PX == offset_of(win_first)` (zero button-height drift) and
+    // preserves the affine child ordinal mapping:
+    //   ord(b_idx) = (b_idx - win_first) + 1  when win_first > 0, else (b_idx - win_first).
     if win_first > 0 {
         let hidden_count = win_first;
         let lid_more = leaf_id.to_string();
+        let h = (top_spacer_h - COL_GAP_PX).max(28.0);
         col = col.child(
             div()
                 .w_full()
+                .h(px(h))
+                .min_h(px(0.))
+                .flex_shrink_0()
                 .flex()
+                .flex_col()
                 .items_center()
-                .justify_center()
+                .justify_end()
+                .pb_1()
+                .id(SharedString::from(format!("chat-virt-top-spacer-{}", leaf_id)))
                 .child(
                     div()
                         .id(SharedString::from(format!("history-load-earlier-{}", leaf_id)))
@@ -560,17 +655,27 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
                             });
                             let h = conv_scroll_handle_for(&lid_more);
                             let cur_y = f32::from(h.offset().y);
-                            h.set_offset(gpui_kit::point(px(0.), px(cur_y + 45_000.0)));
+                            let max_y = f32::from(h.max_offset().y).max(0.0);
+                            let new_y = chat_virtualizer::with_leaf_state(&lid_more, |st| {
+                                if let Some(m) = st.model.as_ref() {
+                                    chat_virtualizer::compute_load_earlier_offset(
+                                        m,
+                                        st.last_frame_window.first,
+                                        cur_y,
+                                        max_y,
+                                        st.viewport_h,
+                                    )
+                                } else {
+                                    let step = (st.viewport_h * 1.5).max(600.0);
+                                    (cur_y + step).clamp(-max_y, 0.0)
+                                }
+                            });
+                            h.set_offset(gpui_kit::point(px(0.), px(new_y)));
                             pls::set_scroll_follow_bottom(&lid_more, false);
                             pls::set_scroll_up_intent(&lid_more, true);
                             cx.notify();
                         })),
                 ),
-        );
-        let h = (top_spacer_h - COL_GAP_PX).max(1.0);
-        col = col.child(
-            div().w_full().h(px(h)).min_h(px(0.)).flex_shrink_0()
-                .id(SharedString::from(format!("chat-virt-top-spacer-{}", leaf_id)))
         );
     }
     #[cfg(feature = "test-support")]
@@ -590,8 +695,9 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
             continue;
         }
         let b: &crate::mock::Block = b_ref;
-        let key = format!("{}:{}", leaf_id, b_idx);
-        let heal_key = format!("block-render-{}:{}", leaf_id, b_idx);
+        let key = block_ui_state_key(&session_key, leaf_id, b_idx);
+        let btn_key = format!("{}:{}", leaf_id, b_idx);
+        let heal_key = format!("block-render-{}", key);
         let guarded = crate::diagnostics::run_guarded(&heal_key, "block-render", || {
             RENDERED_BLOCK_COUNTER.with(|c| c.set(c.get() + 1));
             let mut __els: Vec<gpui_kit::AnyElement> = Vec::new();
@@ -607,8 +713,8 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
             }
             Block::UserText { text, .. } => {
                 let u_btns = div().flex().flex_row().gap_1().items_center()
-                    .child(crate::components::chat_interaction::reply_block_button(&key, text, None, &p, cx))
-                    .child(crate::components::chat_interaction::copy_block_button(&key, text, &p, cx));
+                    .child(crate::components::chat_interaction::reply_block_button_scoped(&btn_key, &key, text, None, &p, cx))
+                    .child(crate::components::chat_interaction::copy_block_button_scoped(&btn_key, &key, text, &p, cx));
                 // Gather immediately-following user-attached image cards to render under this bubble (right-aligned)
                 let mut attached_thumbs: Vec<gpui_kit::AnyElement> = Vec::new();
                 let mut peek = b_idx + 1;
@@ -650,11 +756,12 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
                 if is_thinking && !verbosity.show_thinking() {
                     return __els;
                 }
+                let msg_key = format!("msg-{}", key);
                 let a_btns = div().flex().flex_row().gap_1().items_center()
-                    .child(crate::components::chat_interaction::reply_block_button(&key, text, None, &p, cx))
-                    .child(crate::components::chat_interaction::copy_block_button(&key, text, &p, cx));
+                    .child(crate::components::chat_interaction::reply_block_button_scoped(&btn_key, &msg_key, text, None, &p, cx))
+                    .child(crate::components::chat_interaction::copy_block_button_scoped(&btn_key, &key, text, &p, cx));
                 let leaf_ctx = leaf_id.to_string();
-                let key_ctx = key.clone();
+                let key_ctx = msg_key.clone();
                 let text_ctx = crate::components::markdown::chat_history_cache::shared_block_text(text);
                 __els.push(gpui_kit::IntoElement::into_any_element(
                     div().w_full().pl_3p5().flex().flex_col().gap(px(2.))
@@ -665,7 +772,7 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
                                     crate::components::chat_interaction::open_context_menu_for_block(&leaf_ctx, &key_ctx, text_ctx.as_ref(), f32::from(ev.position.x), f32::from(ev.position.y), agent_idx, None);
                                     cx.notify();
                                 }))
-                                .child(crate::components::markdown::render_markdown_with_id(&format!("msg-{}", key), text, None, &p, cx))
+                                .child(crate::components::markdown::render_markdown_with_id(&msg_key, text, None, &p, cx))
                         )
                 ));
             }
@@ -730,6 +837,9 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
                 __els.push(gpui_kit::IntoElement::into_any_element(cards::code_cell_card_ref(&p, &fields, cx).into_any_element()));
             }
             Block::ImageCard { path, caption, dimensions } => {
+                if consumed_attached_imgs.contains(&b_idx) || is_user_attached_image_block(&s.blocks, b_idx) {
+                    return __els;
+                }
                 pending_imgs.push(crate::components::image_view::image_preview_card(&p, &key, path.as_str(), caption.as_str(), dimensions.as_str(), false, cx).into_any_element());
             }
             Block::DiffCard { file, adds, dels, lines } => {
@@ -773,8 +883,23 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
             }
         }
     }
+    // Flush any trailing Block::ImageCard batch that had no subsequent non-ImageCard block.
+    if !pending_imgs.is_empty() {
+        let imgs = std::mem::take(&mut pending_imgs);
+        col = col.child(
+            div()
+                .id(scroll_id_2("chat-trailing-imgs", agent_idx, leaf_id))
+                .debug_selector(|| "chat-trailing-imgs".to_string())
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap_2p5()
+                .children(imgs),
+        );
+    }
     if bottom_spacer_h > 0.5 || win_last < total_blocks {
-        let h = (bottom_spacer_h - if bottom_spacer_h > 0.5 { COL_GAP_PX } else { 0.0 }).max(1.0);
+        let h = bottom_spacer_h.max(1.0);
         col = col.child(
             div().w_full().h(px(h)).min_h(px(0.)).flex_shrink_0()
                 .id(SharedString::from(format!("chat-virt-bottom-spacer-{}", leaf_id)))
@@ -818,23 +943,34 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
     let has_prefix_children = win_first > 0;
     let col_with_search = col.on_children_prepainted(move |children_bounds, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let prefix_ord = if has_prefix_children { 2usize } else { 0usize };
+            let prefix_ord = if has_prefix_children { 1usize } else { 0usize };
             let mut heights_dirty = false;
-            let mut prev_top_sum = 0.0_f32;
+            let mut delta_above_anchor = 0.0_f32;
+            let mut model_total_after = 0.0_f32;
+            let mut viewport_h_after = 800.0_f32;
             chat_virtualizer::with_leaf_state(&search_leaf, |st| {
                 let Some(m) = st.model.as_mut() else { return; };
-                prev_top_sum = m.offset_of(prepaint_win_first);
+                let cur_scroll_y = (-f32::from(conv_scroll_handle_for(&search_leaf).offset().y)).max(0.0);
                 let mut sig = 1u64;
-                for b_idx in prepaint_win_first..prepaint_win_last {
-                    let ord = (b_idx - prepaint_win_first) + prefix_ord;
-                    if let Some(cb) = children_bounds.get(ord).copied() {
+                let measurements: Vec<(usize, f32, u64)> = (prepaint_win_first..prepaint_win_last)
+                    .filter_map(|b_idx| {
+                        let ord = (b_idx - prepaint_win_first) + prefix_ord;
+                        let cb = children_bounds.get(ord).copied()?;
                         let h = f32::from(cb.size.height);
                         sig = sig.wrapping_mul(1_000_003);
-                        if m.record_measured(b_idx, h, sig) {
-                            heights_dirty = true;
-                        }
-                    }
-                }
+                        Some((b_idx, h, sig))
+                    })
+                    .collect();
+                let (dirty, delta_above) = m.measure_window_and_anchor_delta(
+                    prepaint_win_first,
+                    prepaint_win_last,
+                    cur_scroll_y,
+                    measurements,
+                );
+                heights_dirty = dirty;
+                delta_above_anchor = delta_above;
+                model_total_after = m.total_height();
+                viewport_h_after = st.viewport_h;
                 if has_active_search {
                     let vb = conv_scroll_handle_for(&search_leaf).bounds();
                     if vb.size.height <= px(0.) {
@@ -906,16 +1042,14 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
                 }
             });
             if heights_dirty {
-                // Keep the anchor block (the first rendered block) visually stationary when
-                // heights of unmeasured blocks above it get corrected by prepaint measurements.
-                let delta_top = chat_virtualizer::with_leaf_state(&search_leaf, |st| {
-                    st.model.as_ref().map(|m| m.offset_of(prepaint_win_first) - prev_top_sum).unwrap_or(0.0)
-                });
-                if !has_active_search && !pls::scroll_follow_bottom(&search_leaf) && prepaint_win_first > 0 && delta_top.abs() > 1.0 {
+                // Keep the reading anchor block (first visible block at scroll_y) visually stationary
+                // when unmeasured overscan blocks above it change height during prepaint measurement.
+                if !has_active_search && !pls::scroll_follow_bottom(&search_leaf) && delta_above_anchor.abs() > 1.0 {
                     let h = conv_scroll_handle_for(&search_leaf);
                     let cur_y = f32::from(h.offset().y);
-                    let max_y = f32::from(h.max_offset().y).max(0.0);
-                    let new_y = (cur_y - delta_top).clamp(-max_y, 0.0);
+                    let max_y = f32::from(h.max_offset().y)
+                        .max((model_total_after - viewport_h_after).max(0.0));
+                    let new_y = (cur_y - delta_above_anchor).clamp(-max_y, 0.0);
                     h.set_offset(gpui_kit::point(px(0.), px(new_y)));
                     // Disable tail follow so next frame computes window from corrected offset.
                     pls::set_scroll_up_intent(&search_leaf, true);
@@ -1581,7 +1715,9 @@ impl PrimeAgentApp {
     }
 
     pub fn focused_leaf_id_real(&self) -> String {
-        let tree = &self.bundle.trees[self.preset_idx];
+        let Some(tree) = self.bundle.trees.get(self.preset_idx).or_else(|| self.bundle.trees.first()) else {
+            return "pane-main".to_string();
+        };
         let mut convs: Vec<(String, usize)> = Vec::new();
         collect_conversation_leaves(tree, &mut convs);
         // Match a conversation leaf bound to the currently focused agent.
@@ -1600,10 +1736,12 @@ impl PrimeAgentApp {
             // Prefer opening another real session beside the focused one when one exists.
             let other_idx = self.sessions.iter().position(|s| !std::ptr::eq(s, &self.sessions[focus_idx])).unwrap_or(focus_idx);
             let next_leaf_id = format!("split-{}-{}", if horizontal { "r" } else { "d" }, next_split_serial());
-            if split_leaf_with_node(&mut self.bundle.trees[self.preset_idx], &target, next_leaf_id.clone(), other_idx, horizontal) {
-                self.bindings.insert(next_leaf_id, other_idx);
-                self.zoomed_leaf = None;
-                cx.notify();
+            if let Some(tree) = self.bundle.trees.get_mut(self.preset_idx) {
+                if split_leaf_with_node(tree, &target, next_leaf_id.clone(), other_idx, horizontal) {
+                    self.bindings.insert(next_leaf_id, other_idx);
+                    self.zoomed_leaf = None;
+                    cx.notify();
+                }
             }
         }
     }
@@ -1629,12 +1767,13 @@ impl PrimeAgentApp {
         SCROLL_PILL_STATE.with(|m| {
             m.borrow_mut().retain(|k, _| live.contains(k));
         });
+        chat_virtualizer::retain_live_leaves(&live);
         crate::components::model_selector::retain_trigger_bounds_for_leaves(&live);
     }
 
     pub fn close_focus_pane_real(&mut self, cx: &mut Context<Self>) {
         let target = self.focused_leaf_id_real();
-        let tree = &self.bundle.trees[self.preset_idx];
+        let Some(tree) = self.bundle.trees.get(self.preset_idx) else { return; };
         if count_leaves(tree) > 1 {
             self.close_leaf(&target, cx);
             self.prune_orphaned_pane_local_state();
@@ -1644,8 +1783,8 @@ impl PrimeAgentApp {
     pub fn restore_preset_layout_real(&mut self, cx: &mut Context<Self>) {
         // Restore the current preset's initial clean tree so closed/split panes are recoverable.
         let fresh = crate::state::load_preset_bundle(crate::bundled_assets_vec());
-        if let Some(t) = fresh.trees.get(self.preset_idx) {
-            self.bundle.trees[self.preset_idx] = t.clone();
+        if let (Some(t), Some(slot)) = (fresh.trees.get(self.preset_idx), self.bundle.trees.get_mut(self.preset_idx)) {
+            *slot = t.clone();
         }
         self.zoomed_leaf = None;
         self.prune_orphaned_pane_local_state();
@@ -1724,7 +1863,7 @@ pub fn preset_tree_is_modified(app: &PrimeAgentApp) -> bool {
     let init = INITIAL_PRESET_TREES.get_or_init(|| {
         crate::state::load_preset_bundle(crate::bundled_assets_vec()).trees
     });
-    init.get(app.preset_idx).map(|orig| format!("{:?}", orig) != format!("{:?}", app.bundle.trees[app.preset_idx])).unwrap_or(false)
+    init.get(app.preset_idx).zip(app.bundle.trees.get(app.preset_idx)).map(|(orig, cur)| format!("{:?}", orig) != format!("{:?}", cur)).unwrap_or(false)
 }
 
 
@@ -1852,6 +1991,66 @@ fn alpha_color_bg(p: &crate::theme::ThemePalette, a: f32) -> gpui_kit::Hsla {
     let mut c = p.c(&p.warning);
     c.a = a;
     c
+}
+
+#[cfg(test)]
+mod layout_stability_unit_tests {
+    use super::*;
+
+    #[test]
+    fn user_attached_image_detection_and_trailing_standalone_image() {
+        let blocks = vec![
+            Block::UserText { text: "see attached".into(), time: "".into() },
+            Block::ImageCard { path: "/tmp/a.png".into(), caption: "Attached image".into(), dimensions: "10x10".into() },
+            Block::ImageCard { path: "/tmp/b.png".into(), caption: "Attached image".into(), dimensions: "10x10".into() },
+            Block::AssistantText { text: "done".into() },
+            Block::ImageCard { path: "/tmp/plot.png".into(), caption: "Plot".into(), dimensions: "640x480".into() },
+        ];
+        assert!(!is_user_attached_image_block(&blocks, 0));
+        assert!(is_user_attached_image_block(&blocks, 1));
+        assert!(is_user_attached_image_block(&blocks, 2));
+        assert!(!is_user_attached_image_block(&blocks, 4), "trailing standalone ImageCard must NOT be skipped as user-attached");
+    }
+
+    #[test]
+    fn block_ui_state_key_includes_session_scope_and_extracts_leaf_id() {
+        let k1 = block_ui_state_key("sess-alpha", "leaf-right", 3);
+        let k2 = block_ui_state_key("sess-beta", "leaf-right", 3);
+        assert_ne!(k1, k2);
+        assert_eq!(
+            crate::components::chat_interaction::extract_leaf_id_from_block_key(&k1),
+            "leaf-right"
+        );
+        assert_eq!(
+            crate::components::chat_interaction::extract_leaf_id_from_block_key(&format!("msg-{}", k1)),
+            "leaf-right"
+        );
+    }
+
+    #[test]
+    fn estimate_block_height_zeros_hidden_thinking_and_duplicate_spawns() {
+        let blocks = vec![
+            Block::Thinking { text: "secret thoughts".into() },
+            Block::AssistantText { text: "[thinking] inline".into() },
+            Block::Spawn {
+                child_name: "worker-1".into(),
+                child_agent_idx: 1,
+                task: "run".into(),
+                model: "default".into(),
+            },
+            Block::Spawn {
+                child_name: "worker-1".into(),
+                child_agent_idx: 1,
+                task: "run".into(),
+                model: "default".into(),
+            },
+        ];
+        let mut seen = std::collections::HashSet::new();
+        assert_eq!(estimate_block_height(&blocks, 0, false, &mut seen), 0.0);
+        assert_eq!(estimate_block_height(&blocks, 1, false, &mut seen), 0.0);
+        assert!(estimate_block_height(&blocks, 2, false, &mut seen) > 0.0);
+        assert_eq!(estimate_block_height(&blocks, 3, false, &mut seen), 0.0);
+    }
 }
 
 #[cfg(all(test, feature = "test-support"))]

@@ -226,25 +226,31 @@ pub fn open_chat_search(leaf_id: &str, cx: &mut Context<PrimeAgentApp>) {
             b.per_leaf.entry(leaf_id.to_string()).or_default().pending_scroll = true;
         }
     });
-    // Ensure the InputState exists using any available window (called outside render); the bar's
-    // RenderOnce host also guarantees creation during render with a real `&mut Window`.
-    if let Some(ent) = ensure_cs_input(cx) {
-        for h in cx.windows() {
-            let e2 = ent.clone();
-            let q_c = q.clone();
-            if h.update(cx, |_v, window, app_cx| {
-                e2.update(app_cx, |s, cx_in| {
-                    if s.value().to_string() != q_c {
-                        s.set_value(q_c.clone(), window, cx_in);
-                    }
-                    s.focus(window, cx_in);
-                    s.select_all(window, cx_in);
-                });
+    // Defer window mutation so `h.update` runs after any active render/dispatch returns
+    // the `Window` back into `cx.windows` (GPUI 0.3.0 takes the active window during dispatch).
+    let q_deferred = q.clone();
+    let leaf_deferred = leaf_id.to_string();
+    cx.defer(move |app_cx: &mut App| {
+        if CS_UI.with(|u| u.borrow().open_for_leaf.as_deref() != Some(leaf_deferred.as_str())) {
+            return;
+        }
+        for h in app_cx.windows() {
+            let q_c = q_deferred.clone();
+            if h.update(app_cx, |_v, window, inner_cx| {
+                if let Some(ent) = ensure_cs_input_in_app(window, inner_cx) {
+                    ent.update(inner_cx, |s, cx_in| {
+                        if s.value().to_string() != q_c {
+                            s.set_value(q_c.clone(), window, cx_in);
+                        }
+                        s.focus(window, cx_in);
+                        s.select_all(window, cx_in);
+                    });
+                }
             }).is_ok() {
                 break;
             }
         }
-    }
+    });
     crate::components::code_vars::set_global_search_query(&q);
     cx.notify();
     cx.refresh_windows();
@@ -270,16 +276,31 @@ pub fn close_chat_search_in_window(window: &mut Window, cx: &mut App) {
     window.refresh();
 }
 
+/// Drop cached window-bound chat search input (e.g. on macOS Dock reopen).
+pub fn clear_window_input_caches() {
+    CS_UI.with(|u| {
+        u.borrow_mut().input = None;
+    });
+}
+
 pub fn close_chat_search(cx: &mut Context<PrimeAgentApp>) {
     CS_UI.with(|u| {
         u.borrow_mut().open_for_leaf = None;
         u.borrow_mut().per_leaf.clear();
     });
     if let Some(ent) = CS_UI.with(|u| u.borrow().input.clone()) {
-        for h in cx.windows() {
-            let e2 = ent.clone();
-            if h.update(cx, |_v, window, app_cx| { e2.update(app_cx, |s, cx_in| s.set_value("", window, cx_in)); }).is_ok() { break; }
-        }
+        cx.defer(move |app_cx: &mut App| {
+            for h in app_cx.windows() {
+                let e2 = ent.clone();
+                if h.update(app_cx, |_v, window, inner_cx| {
+                    e2.update(inner_cx, |s, cx_in| s.set_value("", window, cx_in));
+                })
+                .is_ok()
+                {
+                    break;
+                }
+            }
+        });
     }
     crate::components::code_vars::set_global_search_query("");
     cx.notify();
@@ -357,37 +378,7 @@ pub fn find_text_match_ranges_with_needle(text: &str, raw_query: &str, needle: &
     ranges
 }
 
-fn ensure_cs_input(cx: &mut Context<PrimeAgentApp>) -> Option<Entity<InputState>> {
-    if let Some(e) = CS_UI.with(|u| u.borrow().input.clone()) { return Some(e); }
-    let mut created = None;
-    for h in cx.windows() {
-        let res = h.update(cx, |_v, window, app_cx| app_cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::tr("search.placeholder"))));
-        if let Ok(ent) = res { created = Some(ent); break; }
-    }
-    if let Some(ref ent) = created {
-        cx.subscribe(&ent, |_this, emitter, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
-                let q = emitter.read(cx).value().to_string();
-                CS_UI.with(|u| {
-                    let mut b = u.borrow_mut();
-                    if let Some(lid) = b.open_for_leaf.clone() {
-                        b.per_leaf.insert(lid, LeafSearchState {
-                            query: q.clone(),
-                            selected_match: 0,
-                            matches: Vec::new(),
-                            pending_scroll: true,
-                        });
-                    }
-                });
-                crate::components::code_vars::set_global_search_query(&q);
-                cx.notify();
-                cx.refresh_windows();
-            }
-        }).detach();
-        CS_UI.with(|u| u.borrow_mut().input = Some(ent.clone()));
-    }
-    created
-}
+
 
 /// RenderOnce wrapper that creates/owns the chat search `InputState` with the real `&mut Window`
 /// from `render` (never `cx.windows()`, which is empty during render/dispatch).
@@ -554,22 +545,35 @@ pub fn search_highlights_for_text(
 }
 
 fn segment_belongs_to_block_key(block_key: &str, sel_key: &str, group_key: &str) -> bool {
+    let matches_key = |base: &str| -> bool {
+        base == sel_key || base.ends_with(&format!(":{}", sel_key))
+    };
     for cand in [block_key, group_key] {
-        if cand == sel_key {
+        if matches_key(cand) {
             return true;
         }
-        // Markdown segment block keys are `"msg-{key}"` or `"thinking-md-{key}"`, sometimes with `-seg-...` prefix suffixes.
-        let msg_k = format!("msg-{}", sel_key);
-        if cand == msg_k || cand.starts_with(&format!("{}-", msg_k)) {
-            return true;
+        // Strip markdown / thinking prefixes (`"msg-{key}"`, `"thinking-md-{key}"`) and optional `"-seg-..."`.
+        for prefix in ["msg-", "thinking-md-"] {
+            if let Some(rest) = cand.strip_prefix(prefix) {
+                let stem = rest.split("-seg-").next().unwrap_or(rest);
+                if matches_key(stem) {
+                    return true;
+                }
+            }
         }
-        let tb_k = format!("thinking-md-{}", sel_key);
-        if cand == tb_k || cand.starts_with(&format!("{}-", tb_k)) {
-            return true;
-        }
+        // Code cell output / line suffixes (`"{key}:stdout"`, `"{key}:result"`, `"{key}:stdout:0"`, `"{key}:0"`).
         for suffix in [":stdout", ":result"] {
-            let sk = format!("{}{}", sel_key, suffix);
-            if cand == sk || cand.starts_with(&format!("{}:", sk)) {
+            if let Some(pos) = cand.find(suffix) {
+                let head = &cand[..pos];
+                let tail = &cand[pos + suffix.len()..];
+                if (tail.is_empty() || tail.starts_with(':')) && matches_key(head) {
+                    return true;
+                }
+            }
+        }
+        // Per-line code segment suffix `"{key}:{line_idx}"`.
+        if let Some((head, tail)) = cand.rsplit_once(':') {
+            if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) && matches_key(head) {
                 return true;
             }
         }

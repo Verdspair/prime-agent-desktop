@@ -269,16 +269,24 @@ pub fn sync_textarea_placeholder_any_window(
     if entity.read(cx).presentation().placeholder() == &expected {
         return;
     }
-    for handle in cx.windows() {
-        if handle
-            .update(cx, |_, window, _cx| {
-                entity.update(_cx, |state, state_cx| {
-                    state.set_placeholder(expected.clone(), window, state_cx);
-                });
-            })
-            .is_ok()
-        {
-            break;
+    // Defer so `handle.update` runs in `flush_effects()` after any active `render()` / dispatch
+    // returns its `Window` back into `cx.windows` (GPUI 0.3.0 removes the active window during render).
+    let target = entity.clone();
+    cx.defer(move |app_cx| {
+        if target.read(app_cx).presentation().placeholder() == &expected {
+            return;
         }
-    }
+        for handle in app_cx.windows() {
+            if handle
+                .update(app_cx, |_, window, wcx| {
+                    target.update(wcx, |state, state_cx| {
+                        state.set_placeholder(expected.clone(), window, state_cx);
+                    });
+                })
+                .is_ok()
+            {
+                break;
+            }
+        }
+    });
 }

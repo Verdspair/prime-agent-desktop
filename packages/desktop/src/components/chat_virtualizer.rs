@@ -27,19 +27,27 @@ pub fn default_estimate_for_kind(is_code_cell: bool, is_thinking: bool, is_user:
 pub struct HeightModel {
     len: usize,
     default_h: f32,
+    gap_px: f32,
     heights: Vec<f32>,
     measured: Vec<bool>,
     sigs: Vec<u64>,
-    tree: Vec<f64>, // 1-indexed Fenwick tree
+    tree: Vec<f64>, // 1-indexed Fenwick tree of `(heights[i] + gap_px)`
 }
 
 impl HeightModel {
+    #[allow(dead_code)]
     pub fn new(len: usize, default_h: f32) -> Self {
+        Self::new_with_gap(len, default_h, 0.0)
+    }
+
+    pub fn new_with_gap(len: usize, default_h: f32, gap_px: f32) -> Self {
         let default_h = sanitize_height(default_h);
+        let gap_px = if gap_px.is_finite() && gap_px >= 0.0 { gap_px } else { 0.0 };
         let heights = vec![default_h; len];
         let mut m = Self {
             len,
             default_h,
+            gap_px,
             heights,
             measured: vec![false; len],
             sigs: vec![0; len],
@@ -54,12 +62,18 @@ impl HeightModel {
         self.len
     }
 
+    #[allow(dead_code)]
+    pub fn gap_px(&self) -> f32 {
+        self.gap_px
+    }
+
     fn rebuild_tree(&mut self) {
         self.tree.clear();
         self.tree.resize(self.len + 1, 0.0);
+        let gap = self.gap_px as f64;
         for i in 0..self.len {
             let one_based = i + 1;
-            self.tree[one_based] += self.heights[i] as f64;
+            self.tree[one_based] += self.heights[i] as f64 + gap;
             let parent = one_based + (one_based & one_based.wrapping_neg());
             if parent <= self.len {
                 self.tree[parent] += self.tree[one_based];
@@ -84,12 +98,13 @@ impl HeightModel {
         self.rebuild_tree();
     }
 
-    /// Update estimate for an unmeasured block (e.g. viewport width or content changed).
+    /// Update estimate for an unmeasured block (e.g. viewport width or hidden/zero-height block).
+    /// Allows `0.0` for hidden/collapsed/deferred blocks so they do not inflate scroll height.
     pub fn set_estimate(&mut self, idx: usize, est: f32) -> bool {
         if idx >= self.len || self.measured[idx] {
             return false;
         }
-        let est = sanitize_height(est);
+        let est = sanitize_estimate(est);
         if (self.heights[idx] - est).abs() < 0.5 {
             return false;
         }
@@ -99,11 +114,12 @@ impl HeightModel {
     }
 
     /// Record a measured height from prepaint. Returns true if layout height changed.
+    /// Allows `0.0` for hidden/empty block wrappers (e.g. hidden thinking, consumed attached image).
     pub fn record_measured(&mut self, idx: usize, h: f32, content_sig: u64) -> bool {
-        if idx >= self.len || !h.is_finite() || h < 1.0 {
+        if idx >= self.len || !h.is_finite() || h < 0.0 {
             return false;
         }
-        let h = h.max(MIN_BLOCK_HEIGHT);
+        let h = if h < 0.5 { 0.0 } else { h.max(MIN_BLOCK_HEIGHT) };
         let prev = self.heights[idx];
         let first_measure = !self.measured[idx];
         let diff = (prev - h).abs();
@@ -116,6 +132,36 @@ impl HeightModel {
             return true;
         }
         false
+    }
+
+    /// Measure a rendered window `[win_first, win_last)` and compute the exact vertical shift
+    /// (`delta_above_anchor`) experienced by the first block visible at `scroll_y`.
+    /// Because `anchor_idx` lies inside `[win_first, win_last)`, newly measured overscan blocks
+    /// in `[win_first, anchor_idx)` above the user's viewport produce a non-zero `delta_above_anchor`
+    /// so scroll compensation keeps the reading anchor visually stationary.
+    pub fn measure_window_and_anchor_delta(
+        &mut self,
+        win_first: usize,
+        win_last: usize,
+        scroll_y: f32,
+        measurements: impl IntoIterator<Item = (usize, f32, u64)>,
+    ) -> (bool, f32) {
+        if self.len == 0 || win_first >= win_last {
+            return (false, 0.0);
+        }
+        let clamped_last = win_last.min(self.len);
+        let anchor_idx = self
+            .index_at_offset(scroll_y.max(0.0))
+            .clamp(win_first.min(self.len - 1), clamped_last.saturating_sub(1));
+        let prev_anchor_offset = self.offset_of(anchor_idx);
+        let mut dirty = false;
+        for (b_idx, h, sig) in measurements {
+            if self.record_measured(b_idx, h, sig) {
+                dirty = true;
+            }
+        }
+        let delta_above = self.offset_of(anchor_idx) - prev_anchor_offset;
+        (dirty, delta_above)
     }
 
     pub fn is_measured(&self, idx: usize) -> bool {
@@ -160,7 +206,11 @@ impl HeightModel {
     }
 
     pub fn total_height(&self) -> f32 {
-        self.prefix_sum(self.len)
+        if self.len == 0 {
+            0.0
+        } else {
+            (self.prefix_sum(self.len) - self.gap_px).max(0.0)
+        }
     }
 
     /// Find the block index containing vertical offset `y` from content top.
@@ -253,6 +303,41 @@ fn sanitize_height(h: f32) -> f32 {
     }
 }
 
+fn sanitize_estimate(h: f32) -> f32 {
+    if !h.is_finite() || h < 0.0 {
+        DEFAULT_BLOCK_HEIGHT
+    } else if h < 0.5 {
+        0.0
+    } else {
+        h.max(MIN_BLOCK_HEIGHT)
+    }
+}
+
+/// Compute a clamped negative scroll offset (`<= 0.0`) when the user clicks "Load earlier history".
+/// Steps up smoothly by at least one page (1.5x viewport) or ~25 earlier blocks instead of jumping
+/// by an arbitrary hardcoded pixel delta.
+pub fn compute_load_earlier_offset(
+    model: &HeightModel,
+    last_window_first: usize,
+    cur_offset_y: f32,
+    max_offset_y: f32,
+    viewport_h: f32,
+) -> f32 {
+    let cur_scroll_y = (-cur_offset_y).max(0.0);
+    let vh = if viewport_h.is_finite() && viewport_h > 32.0 { viewport_h } else { 800.0 };
+    let page_step = (vh * 1.5).max(600.0);
+    let target_by_page = (cur_scroll_y - page_step).max(0.0);
+    let target_block = last_window_first.saturating_sub(25);
+    let target_by_blocks = model.offset_of(target_block);
+    let target_scroll_y = target_by_page.min(target_by_blocks).max(0.0);
+    let max_y = max_offset_y.max(0.0);
+    if max_y > 0.0 {
+        (-target_scroll_y).clamp(-max_y, 0.0)
+    } else {
+        -target_scroll_y
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct VisibleWindow {
     pub first: usize,
@@ -271,10 +356,41 @@ impl VisibleWindow {
 /// Per-leaf virtualizer state persisted across frames on the UI thread.
 #[derive(Default)]
 pub struct LeafVirtualState {
+    /// Active session identity bound to `model` so switching sessions resets stale heights.
+    pub session_key: String,
+    /// Last `show_thinking` visibility flag so toggling verbosity invalidates cached thinking heights.
+    pub show_thinking: bool,
     pub model: Option<HeightModel>,
     pub viewport_h: f32,
     /// Last computed model offset of block `first` (used for anchor stability).
     pub last_frame_window: VisibleWindow,
+}
+
+impl LeafVirtualState {
+    /// Ensure `self.model` matches `(session_key, show_thinking)` and has `total_blocks` entries.
+    /// Resets the HeightModel whenever the session or thinking-visibility changes so stale
+    /// measured heights from Session A never corrupt Session B.
+    pub fn sync_session(
+        &mut self,
+        session_key: &str,
+        show_thinking: bool,
+        total_blocks: usize,
+        default_h: f32,
+        gap_px: f32,
+    ) -> bool {
+        let switched = self.session_key != session_key
+            || self.show_thinking != show_thinking
+            || self.model.is_none();
+        if switched {
+            self.session_key = session_key.to_string();
+            self.show_thinking = show_thinking;
+            self.model = Some(HeightModel::new_with_gap(total_blocks, default_h, gap_px));
+            self.last_frame_window = VisibleWindow::default();
+        } else if let Some(m) = self.model.as_mut() {
+            m.ensure_len(total_blocks);
+        }
+        switched
+    }
 }
 
 thread_local! {
@@ -296,6 +412,13 @@ pub fn with_leaf_state<R>(leaf_id: &str, f: impl FnOnce(&mut LeafVirtualState) -
 pub fn clear_leaf_state(leaf_id: &str) {
     LEAF_VIRT.with(|m| {
         m.borrow_mut().remove(leaf_id);
+    });
+}
+
+/// Prune closed split panes from `LEAF_VIRT` so virtualizer height models cannot leak unboundedly.
+pub fn retain_live_leaves(live: &std::collections::HashSet<String>) {
+    LEAF_VIRT.with(|m| {
+        m.borrow_mut().retain(|k, _| live.contains(k));
     });
 }
 
@@ -364,5 +487,84 @@ mod tests {
         m.ensure_len(11);
         assert_eq!(m.len(), 11);
         assert!((m.total_height() - (10.0 * 120.0 + 400.0)).abs() < 0.1);
+    }
+
+    #[test]
+    fn height_model_accounts_for_gap_and_zero_height_blocks() {
+        let mut m = HeightModel::new_with_gap(5, 100.0, 14.0);
+        // 5 blocks of 100px with 4 inter-block gaps of 14px = 556px
+        assert!((m.total_height() - 556.0).abs() < 0.01);
+        assert!((m.offset_of(2) - 228.0).abs() < 0.01);
+
+        let w = m.range_window(2, 4);
+        assert!((w.top_spacer - 228.0).abs() < 0.01);
+        // Remaining 1 block after index 4 is 100px (gap before spacer comes from flex gap)
+        assert!((w.bottom_spacer - 100.0).abs() < 0.01);
+
+        // Zero-height hidden block estimate removes block height (only slot gap remains)
+        assert!(m.set_estimate(1, 0.0));
+        assert_eq!(m.height_of(1), 0.0);
+        assert!((m.total_height() - 456.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn leaf_virtual_state_resets_model_on_session_or_verbosity_switch() {
+        let mut st = LeafVirtualState::default();
+        assert!(st.sync_session("sess-a", true, 10, 100.0, 14.0));
+        st.model.as_mut().unwrap().record_measured(0, 420.0, 1);
+        assert!(st.model.as_ref().unwrap().is_measured(0));
+
+        // Same session + verbosity keeps measured heights
+        assert!(!st.sync_session("sess-a", true, 12, 100.0, 14.0));
+        assert!(st.model.as_ref().unwrap().is_measured(0));
+        assert_eq!(st.model.as_ref().unwrap().len(), 12);
+
+        // Switching session resets stale measured heights from sess-a
+        assert!(st.sync_session("sess-b", true, 5, 100.0, 14.0));
+        assert!(!st.model.as_ref().unwrap().is_measured(0));
+        assert_eq!(st.model.as_ref().unwrap().len(), 5);
+
+        // Toggling show_thinking invalidates cached heights
+        st.model.as_mut().unwrap().record_measured(0, 300.0, 2);
+        assert!(st.sync_session("sess-b", false, 5, 100.0, 14.0));
+        assert!(!st.model.as_ref().unwrap().is_measured(0));
+    }
+
+    #[test]
+    fn measure_window_computes_nonzero_anchor_delta_and_load_earlier_is_clamped() {
+        let mut m = HeightModel::new_with_gap(100, 100.0, 14.0);
+        // Suppose user is viewing around block 30 (scroll_y = offset_of(30)), while overscan renders [20, 45).
+        let scroll_y = m.offset_of(30);
+        let measurements: Vec<(usize, f32, u64)> = (20..45)
+            .map(|i| (i, if i < 30 { 220.0 } else { 100.0 }, i as u64 + 1))
+            .collect();
+        let (dirty, delta_above) = m.measure_window_and_anchor_delta(20, 45, scroll_y, measurements);
+        assert!(dirty);
+        // 10 blocks in [20, 30) grew by +120px each => +1200px shift above reading anchor!
+        assert!((delta_above - 1200.0).abs() < 0.5, "expected +1200 delta_above, got {delta_above}");
+
+        // compute_load_earlier_offset stays cleanly clamped in [-max_offset_y, 0.0]
+        let max_y = (m.total_height() - 800.0).max(0.0);
+        let new_off = compute_load_earlier_offset(&m, 40, -5000.0, max_y, 800.0);
+        assert!(new_off <= 0.0 && new_off >= -max_y);
+        assert!(new_off > -5000.0, "loading earlier must move scroll upward toward 0");
+        let near_top = compute_load_earlier_offset(&m, 5, -200.0, max_y, 800.0);
+        assert_eq!(near_top, 0.0, "loading earlier near top clamps cleanly at 0.0");
+    }
+
+    #[test]
+    fn retain_live_leaves_prunes_closed_split_panes() {
+        with_leaf_state("virt-prune-keep", |st| {
+            st.sync_session("s1", true, 4, 100.0, 14.0);
+        });
+        with_leaf_state("virt-prune-drop", |st| {
+            st.sync_session("s2", true, 4, 100.0, 14.0);
+        });
+        let live: std::collections::HashSet<String> = ["virt-prune-keep".to_string()].into_iter().collect();
+        retain_live_leaves(&live);
+        let kept_present = LEAF_VIRT.with(|m| m.borrow().contains_key("virt-prune-keep"));
+        let dropped_present = LEAF_VIRT.with(|m| m.borrow().contains_key("virt-prune-drop"));
+        assert!(kept_present);
+        assert!(!dropped_present);
     }
 }

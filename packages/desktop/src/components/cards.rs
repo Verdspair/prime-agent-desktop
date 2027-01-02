@@ -86,10 +86,11 @@ pub fn user_card_selectable(
 ) -> gpui_kit::AnyElement {
     use crate::components::chat_interaction::SelectableText;
     let sel_bg = p.c(&p.accent).alpha(0.38);
+    let leaf_id = crate::components::chat_interaction::extract_leaf_id_from_block_key(block_key);
     let seg = SelectableText::new(
         if text.is_empty() { " " } else { text },
         block_key,
-        block_key,
+        leaf_id,
         agent_idx,
         None,
         sel_bg,
@@ -119,10 +120,11 @@ pub fn user_card_selectable(
                 .text_color(p.c(&p.text_primary))
                 .cursor_text()
                 .on_mouse_down(gpui_kit::MouseButton::Right, {
+                    let leaf_ctx = leaf_id.to_string();
                     let key_ctx = block_key.to_string();
                     let text_ctx = text.to_string();
                     move |ev: &gpui_kit::MouseDownEvent, _w, cx| {
-                        crate::components::chat_interaction::open_context_menu_for_block(&key_ctx, &key_ctx, &text_ctx, f32::from(ev.position.x), f32::from(ev.position.y), agent_idx, None);
+                        crate::components::chat_interaction::open_context_menu_for_block(&leaf_ctx, &key_ctx, &text_ctx, f32::from(ev.position.x), f32::from(ev.position.y), agent_idx, None);
                         cx.stop_propagation();
                     }
                 })
@@ -2903,7 +2905,7 @@ mod inline_output_tests {
                         }
                     }
                     let lid = first_conv(&a.bundle.trees[a.preset_idx]);
-                    let real_card_key = format!("{}:0", lid);
+                    let real_card_key = crate::layout::block_ui_state_key("s0", &lid, 0);
                     let bkey = real_card_key.clone();
                     *rcks.borrow_mut() = real_card_key.clone();
                     s.blocks = vec![Block::CodeCell {
@@ -3026,7 +3028,7 @@ mod inline_output_tests {
                 }
                 first_conv(&a.bundle.trees[a.preset_idx])
             }));
-            let ck = format!("{}:0", leaf_id);
+            let ck = crate::layout::block_ui_state_key("s0", &leaf_id, 0);
             *ck_slot_c.borrow_mut() = ck.clone();
 
             let bar_sel: &'static str = Box::leak(format!("code-bar-debug-{}", ck).into_boxed_str());
@@ -3109,7 +3111,7 @@ mod inline_output_tests {
         }
 
         fn card_key_for_leaf(lid: &str, idx: usize) -> String {
-            format!("{}:{}", lid, idx)
+            crate::layout::block_ui_state_key("s0", lid, idx)
         }
     }
 

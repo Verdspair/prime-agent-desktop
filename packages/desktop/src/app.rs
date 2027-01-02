@@ -79,7 +79,17 @@ impl Render for PrimeAgentApp {
         crate::components::titlebar::MAX_STATE.with(|m| m.set(self.is_maximized));
         let p = self.theme().clone();
         crate::components::rich_value::view::set_active_render_palette(&p);
-        let tree = self.bundle.trees[self.preset_idx].clone();
+        let tree = self
+            .bundle
+            .trees
+            .get(self.preset_idx)
+            .or_else(|| self.bundle.trees.first())
+            .cloned()
+            .unwrap_or_else(|| crate::state::TileNode::Leaf {
+                id: "pane-main".into(),
+                pane_type: crate::state::PaneType::Conversation,
+                agent_idx: 0,
+            });
         crate::state::prewarm_conversation_leaf_inputs(self, &tree, _window, cx);
         crate::ui_orchestrator::ensure_palette_input_in_window(_window, cx);
         self.sync_composer_draft_for_focus(_window, cx);

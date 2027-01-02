@@ -137,20 +137,20 @@ pub fn toggle_command_palette(cx: &mut Context<PrimeAgentApp>) {
     cx.notify();
 }
 
-/// Focus the palette input entity on the next frame without borrowing it during render.
+/// Focus the palette input entity after the current render/dispatch completes.
 pub fn focus_command_palette_input(input: &Entity<InputState>, cx: &mut Context<PrimeAgentApp>) {
     let target = input.clone();
     let view = cx.entity().downgrade();
-    if let Some(h) = cx.windows().into_iter().next() {
-        let _ = h.update(cx, |_v, window, cx_app| {
-            window.defer(cx_app, move |window, app| {
+    cx.defer(move |app_cx: &mut gpui_kit::App| {
+        if let Some(h) = app_cx.active_window().or_else(|| app_cx.windows().into_iter().next()) {
+            let _ = h.update(app_cx, |_v, window, app| {
                 if command_palette_is_open() {
                     target.update(app, |st, c| st.focus(window, c));
                 }
-                view.update(app, |_this, c| c.notify()).ok();
+                let _ = view.update(app, |_this, c| c.notify());
             });
-        });
-    }
+        }
+    });
 }
 
 /// Take the item selected by click or Enter. Returns `None` once consumed.
@@ -197,18 +197,37 @@ pub fn fuzzy_score_token(query: &str, text: &str) -> Option<(f64, Vec<usize>)> {
         return Some((-1000.0, (0..query.chars().count()).collect()));
     }
 
-    // 2. Direct substring match gets top priority (VS Code behavior: contiguous > scattered).
+    // Build lowercased text while preserving an exact char-index map back to `text`.
+    // Characters such as Turkish `İ` (U+0130: 2->3 bytes, 1->2 chars), Kelvin `K` (3->1 bytes),
+    // and `Ⱦ` (2->3 bytes) change UTF-8 byte length or char count under `.to_lowercase()`, so
+    // slicing `text` with byte offsets from `t_low` or indexing `t_orig_chars` with `t_low`
+    // char indices can panic.
     let q_low = query.to_lowercase();
-    let t_low = text.to_lowercase();
+    let t_orig_chars: Vec<char> = text.chars().collect();
+    let mut t_low = String::with_capacity(text.len());
+    let mut t_chars: Vec<char> = Vec::with_capacity(t_orig_chars.len());
+    let mut low_char_to_orig: Vec<usize> = Vec::with_capacity(t_orig_chars.len());
+    for (orig_idx, ch) in t_orig_chars.iter().copied().enumerate() {
+        for lc in ch.to_lowercase() {
+            t_low.push(lc);
+            t_chars.push(lc);
+            low_char_to_orig.push(orig_idx);
+        }
+    }
+
+    // 2. Direct substring match gets top priority (VS Code behavior: contiguous > scattered).
     if let Some(pos) = t_low.find(&q_low) {
-        // Byte offset to char index
-        let char_start = text[..pos].chars().count();
-        let qlen = q_low.chars().count();
-        let positions: Vec<usize> = (char_start..char_start + qlen).collect();
+        let low_start = t_low[..pos].chars().count();
+        let low_len = q_low.chars().count();
+        let low_end = (low_start + low_len).min(low_char_to_orig.len());
+        let mut positions: Vec<usize> = low_char_to_orig[low_start..low_end].to_vec();
+        positions.sort_unstable();
+        positions.dedup();
+        let char_start = positions.first().copied().unwrap_or(0);
         let boundary_bonus = if char_start == 0 {
             -80.0
         } else {
-            let prev_char = text[..pos].chars().last().unwrap_or(' ');
+            let prev_char = t_orig_chars.get(char_start - 1).copied().unwrap_or(' ');
             if is_word_sep(prev_char) || prev_char == '/' || prev_char == '\\' {
                 -60.0
             } else {
@@ -222,8 +241,6 @@ pub fn fuzzy_score_token(query: &str, text: &str) -> Option<(f64, Vec<usize>)> {
     // 3. Subsequence alignment with DP-lite greedy best boundary + consecutive bonus.
     // Use character vectors for Unicode-safe matching (Chinese/CJK labels work too).
     let q_chars: Vec<char> = q_low.chars().collect();
-    let t_chars: Vec<char> = t_low.chars().collect();
-    let t_orig_chars: Vec<char> = text.chars().collect();
     if q_chars.len() > t_chars.len() || q_chars.is_empty() {
         return None;
     }
@@ -237,14 +254,15 @@ pub fn fuzzy_score_token(query: &str, text: &str) -> Option<(f64, Vec<usize>)> {
     let mut cur = vec![INF; nt];
     let mut back: Vec<Vec<usize>> = vec![vec![usize::MAX; nt]; nq];
 
-    // Precompute boundary bonus per text char
+    // Precompute boundary bonus per lowercased text char using original char mapping.
     let mut bonus = vec![0.0f64; nt];
     for j in 0..nt {
-        let b = if j == 0 {
+        let orig_j = low_char_to_orig[j];
+        let b = if orig_j == 0 {
             -18.0
         } else {
-            let prev_c = t_orig_chars[j - 1];
-            let curr_c = t_orig_chars[j];
+            let prev_c = t_orig_chars[orig_j - 1];
+            let curr_c = t_orig_chars[orig_j];
             if is_word_sep(prev_c) {
                 -14.0
             } else if prev_c.is_lowercase() && curr_c.is_uppercase() {
@@ -320,7 +338,9 @@ pub fn fuzzy_score_token(query: &str, text: &str) -> Option<(f64, Vec<usize>)> {
     let mut positions = Vec::with_capacity(nq);
     let mut cur_idx = best_last;
     for qi in (0..nq).rev() {
-        positions.push(cur_idx);
+        if let Some(&orig_idx) = low_char_to_orig.get(cur_idx) {
+            positions.push(orig_idx);
+        }
         if qi > 0 {
             let from = back[qi][cur_idx];
             if from == usize::MAX {
@@ -330,6 +350,7 @@ pub fn fuzzy_score_token(query: &str, text: &str) -> Option<(f64, Vec<usize>)> {
         }
     }
     positions.reverse();
+    positions.dedup();
 
     // Length tie-breaker: shorter field names win (exact concept from pi-gui).
     Some((best_final + (nt as f64 * 0.35), positions))
@@ -1263,6 +1284,30 @@ mod tests {
         let ranked = rank_items(&items, "import", Some(PaletteItemKind::Action.index()));
         assert_eq!(ranked.len(), 1);
         assert_eq!(items[ranked[0].0].payload, "import_session");
+    }
+
+    #[test]
+    fn fuzzy_score_token_handles_unicode_case_length_changes_without_panic() {
+        // Turkish İ (U+0130: 1->2 chars, 2->3 bytes), Kelvin K (3->1 bytes), Ⱦ (2->3 bytes)
+        for (query, text) in [
+            ("istanbul", "İstanbul Session"),
+            ("i\u{307}st", "İstanbul Session"),
+            ("sess", "İstanbul Session"),
+            ("kelvin", "Kelvin Scale"),
+            ("scale", "Kelvin Scale"),
+            ("ⱦest", "Ⱦest Command"),
+            ("est", "Ⱦest Command"),
+            ("cmd", "İstanbul K Ⱦ Command"),
+        ] {
+            let res = fuzzy_score_token(query, text);
+            assert!(res.is_some(), "expected match for query={query:?} in text={text:?}");
+            let (_score, positions) = res.unwrap();
+            let char_len = text.chars().count();
+            assert!(!positions.is_empty());
+            for pos in positions {
+                assert!(pos < char_len, "char index {pos} out of bounds for {text:?} (len={char_len})");
+            }
+        }
     }
 }
 

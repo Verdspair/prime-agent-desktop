@@ -2,6 +2,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::OnceLock;
+
+static CACHED_APPLE_LANGUAGES: OnceLock<Option<String>> = OnceLock::new();
+static CACHED_APPLE_LOCALE: OnceLock<Option<String>> = OnceLock::new();
 
 pub fn apply_no_window(_cmd: &mut Command) {}
 
@@ -92,10 +96,9 @@ where
     None
 }
 
-pub fn system_locale() -> Option<String> {
-    resolve_macos_locale_with(
-        |k| std::env::var(k).ok(),
-        || {
+fn cached_apple_languages() -> Option<String> {
+    CACHED_APPLE_LANGUAGES
+        .get_or_init(|| {
             let out = Command::new("defaults")
                 .args(["read", "-g", "AppleLanguages"])
                 .output()
@@ -105,8 +108,13 @@ pub fn system_locale() -> Option<String> {
             }
             let stdout = String::from_utf8_lossy(&out.stdout);
             super::parse_apple_languages(&stdout)
-        },
-        || {
+        })
+        .clone()
+}
+
+fn cached_apple_locale() -> Option<String> {
+    CACHED_APPLE_LOCALE
+        .get_or_init(|| {
             let out = Command::new("defaults")
                 .args(["read", "-g", "AppleLocale"])
                 .output()
@@ -121,7 +129,15 @@ pub fn system_locale() -> Option<String> {
             } else {
                 Some(trimmed.to_string())
             }
-        },
+        })
+        .clone()
+}
+
+pub fn system_locale() -> Option<String> {
+    resolve_macos_locale_with(
+        |k| std::env::var(k).ok(),
+        cached_apple_languages,
+        cached_apple_locale,
     )
 }
 

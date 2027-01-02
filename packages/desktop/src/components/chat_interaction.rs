@@ -1803,68 +1803,134 @@ pub fn end_cursor_position(text: &str) -> gpui_kit::base::input::Position {
 
 
 
-pub fn apply_selection_reply(
-
-    app: &mut PrimeAgentApp,
-
-    window: &mut Window,
-
-    selected: Option<String>,
-
-    fallback_text: &str,
-
-    peer_agent_idx: Option<usize>,
-
-    cx: &mut Context<PrimeAgentApp>,
-
-) {
-
-    let (source, is_sel) = match selected {
-
-        Some(s) if !s.trim().is_empty() => (s, true),
-
-        _ => (fallback_text.to_string(), false),
-
-    };
-
-    let quote = format_quote_block(&source, is_sel);
-
-    if let Some(idx) = peer_agent_idx {
-
-        if idx < app.sessions.len() {
-
-            app.reply_to_agent(idx, cx);
-
+/// Extract the conversation `leaf_id` from a block key such as:
+/// - `"{session_key}:{leaf_id}:{b_idx}"` -> `"{leaf_id}"`
+/// - `"msg-{session_key}:{leaf_id}:{b_idx}"` -> `"{leaf_id}"`
+/// - `"thinking-md-{session_key}:{leaf_id}:{b_idx}"` -> `"{leaf_id}"`
+/// - `"{leaf_id}:{b_idx}"` -> `"{leaf_id}"`
+pub(crate) fn extract_leaf_id_from_block_key(block_key: &str) -> &str {
+    let trimmed = block_key
+        .strip_prefix("msg-")
+        .or_else(|| block_key.strip_prefix("thinking-md-"))
+        .unwrap_or(block_key);
+    let stem = trimmed.split("-seg-").next().unwrap_or(trimmed);
+    if let Some((prefix, tail)) = stem.rsplit_once(':') {
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+            if let Some((_, leaf)) = prefix.rsplit_once(':') {
+                if !leaf.is_empty() {
+                    return leaf;
+                }
+            }
+            if !prefix.is_empty() {
+                return prefix;
+            }
         }
+    }
+    stem
+}
 
+fn find_conversation_leaf_for_agent(app: &PrimeAgentApp, target_idx: usize) -> Option<String> {
+    fn collect(n: &crate::state::TileNode, out: &mut Vec<(String, usize)>) {
+        match n {
+            crate::state::TileNode::Leaf { id, pane_type: crate::state::PaneType::Conversation, agent_idx } => {
+                out.push((id.clone(), *agent_idx));
+            }
+            crate::state::TileNode::Split { first, second, .. } => {
+                collect(first, out);
+                collect(second, out);
+            }
+            _ => {}
+        }
+    }
+    let tree = app.bundle.trees.get(app.preset_idx)?;
+    let mut leaves = Vec::new();
+    collect(tree, &mut leaves);
+    leaves
+        .into_iter()
+        .find(|(id, def_idx)| app.bound_agent(id, *def_idx) == target_idx)
+        .map(|(id, _)| id)
+}
+
+fn is_live_conversation_leaf(app: &PrimeAgentApp, leaf_id: &str) -> bool {
+    if leaf_id.is_empty() {
+        return false;
+    }
+    fn has_leaf(n: &crate::state::TileNode, target: &str) -> bool {
+        match n {
+            crate::state::TileNode::Leaf { id, pane_type: crate::state::PaneType::Conversation, .. } => id == target,
+            crate::state::TileNode::Split { first, second, .. } => has_leaf(first, target) || has_leaf(second, target),
+            _ => false,
+        }
+    }
+    app.bundle
+        .trees
+        .get(app.preset_idx)
+        .map(|t| has_leaf(t, leaf_id))
+        .unwrap_or(false)
+}
+
+#[allow(dead_code)]
+pub fn apply_selection_reply(
+    app: &mut PrimeAgentApp,
+    window: &mut Window,
+    selected: Option<String>,
+    fallback_text: &str,
+    peer_agent_idx: Option<usize>,
+    cx: &mut Context<PrimeAgentApp>,
+) {
+    apply_selection_reply_for_leaf(app, window, None, selected, fallback_text, peer_agent_idx, cx);
+}
+
+pub fn apply_selection_reply_for_leaf(
+    app: &mut PrimeAgentApp,
+    window: &mut Window,
+    origin_leaf_id: Option<&str>,
+    selected: Option<String>,
+    fallback_text: &str,
+    peer_agent_idx: Option<usize>,
+    cx: &mut Context<PrimeAgentApp>,
+) {
+    let (source, is_sel) = match selected {
+        Some(s) if !s.trim().is_empty() => (s, true),
+        _ => (fallback_text.to_string(), false),
+    };
+    let quote = format_quote_block(&source, is_sel);
+    if let Some(idx) = peer_agent_idx {
+        if idx < app.sessions.len() {
+            app.reply_to_agent(idx, cx);
+        }
     }
 
-    let cur = app.composer.input.read(cx).value().to_string();
+    // When replying to a peer/subagent card (`peer_agent_idx = Some(idx)`), route to a pane bound
+    // to that peer agent first; otherwise route into the originating split pane's composer.
+    let target_leaf = peer_agent_idx
+        .and_then(|idx| find_conversation_leaf_for_agent(app, idx))
+        .or_else(|| {
+            origin_leaf_id
+                .map(extract_leaf_id_from_block_key)
+                .filter(|lid| is_live_conversation_leaf(app, lid))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| app.active_conversation_leaf_id());
 
+    let target_input = app.ensure_composer_input_for_leaf(&target_leaf, window, cx);
+    let cur = target_input.read(cx).value().to_string();
     let new_text = if cur.trim().is_empty() {
-
         quote.clone()
-
     } else {
-
         format!("{}{}", quote, cur.trim_start_matches('\n'))
-
     };
-
     let pos = end_cursor_position(&new_text);
-
-    app.composer.input.update(cx, |st, sc| {
-
-        st.set_value(new_text, window, sc);
-
+    target_input.update(cx, |st, sc| {
+        st.set_value(new_text.clone(), window, sc);
         st.set_cursor_position(pos, window, sc);
-
         st.focus(window, sc);
-
     });
-
+    if !target_leaf.is_empty() {
+        crate::layout::set_focused_leaf_state(&target_leaf, app.focus_agent_idx);
+        app.composer_drafts.insert(target_leaf, new_text);
+    }
     cx.notify();
-
 }
 
 
@@ -1939,15 +2005,26 @@ fn thin_action_btn(
 
 
 
+#[allow(dead_code)]
 pub fn copy_block_button(
     block_key: &str,
     text_to_copy: &str,
     p: &ThemePalette,
     cx: &mut Context<PrimeAgentApp>,
 ) -> Stateful<gpui_kit::Div> {
+    copy_block_button_scoped(block_key, block_key, text_to_copy, p, cx)
+}
+
+pub fn copy_block_button_scoped(
+    btn_key_id: &str,
+    state_key: &str,
+    text_to_copy: &str,
+    p: &ThemePalette,
+    cx: &mut Context<PrimeAgentApp>,
+) -> Stateful<gpui_kit::Div> {
     let recently_copied = COPIED_AT.with(|m| {
         m.borrow()
-            .get(block_key)
+            .get(state_key)
             .map(|t| t.elapsed() < Duration::from_millis(1500))
             .unwrap_or(false)
     });
@@ -1959,9 +2036,9 @@ pub fn copy_block_button(
     };
     let hover_bg = p.c(&p.bg_hover);
     let tip = if recently_copied { "Copied" } else { "Copy text" };
-    let copy_id = format!("copy-{}", block_key);
+    let copy_id = format!("copy-{}", btn_key_id);
     let dbg_id = copy_id.clone();
-    let btn_key = block_key.to_string();
+    let btn_key = state_key.to_string();
     let text_owned = text_to_copy.to_string();
     let mut btn = div()
         .debug_selector(move || format!("btn-{}", dbg_id))
@@ -2013,50 +2090,51 @@ pub fn copy_block_button(
     btn
 }
 
+#[allow(dead_code)]
 pub fn reply_block_button(
-
     block_key: &str,
-
     text_to_quote: &str,
-
     peer_agent_idx: Option<usize>,
-
     p: &ThemePalette,
-
     cx: &mut Context<PrimeAgentApp>,
-
 ) -> Stateful<gpui_kit::Div> {
+    reply_block_button_scoped(block_key, block_key, text_to_quote, peer_agent_idx, p, cx)
+}
 
+pub fn reply_block_button_scoped(
+    btn_key_id: &str,
+    selection_key: &str,
+    text_to_quote: &str,
+    peer_agent_idx: Option<usize>,
+    p: &ThemePalette,
+    cx: &mut Context<PrimeAgentApp>,
+) -> Stateful<gpui_kit::Div> {
     let tip = "Reply / quote in composer";
-
     let text_owned = text_to_quote.to_string();
-
-    let block_key_owned = block_key.to_string();
-
+    let sel_key_owned = selection_key.to_string();
+    let btn_key_owned = btn_key_id.to_string();
     thin_action_btn(
-
-        format!("reply-{}", block_key),
-
+        format!("reply-{}", btn_key_id),
         "corner-down-left",
-
         p.c(&p.text_muted).opacity(0.8),
-
         p.c(&p.bg_hover),
-
         tip,
-
         cx,
-
         move |this, w, cx| {
-
-            let selection = selected_text_for_block(&block_key_owned);
-
-            apply_selection_reply(this, w, selection, &text_owned, peer_agent_idx, cx);
-
+            let selection = selected_text_for_block(&sel_key_owned)
+                .or_else(|| selected_text_for_block(&btn_key_owned));
+            let origin_leaf = extract_leaf_id_from_block_key(&sel_key_owned).to_string();
+            apply_selection_reply_for_leaf(
+                this,
+                w,
+                Some(origin_leaf.as_str()),
+                selection,
+                &text_owned,
+                peer_agent_idx,
+                cx,
+            );
         },
-
     )
-
 }
 
 
@@ -2327,29 +2405,30 @@ pub fn render_chat_context_menu(
         ));
 
         let sel_reply = Some(sel_text_quote);
-
         let fallback = menu.text.clone();
-
         let peer = menu.peer_agent_idx;
-
+        let reply_leaf = if !menu.leaf_id.is_empty() {
+            extract_leaf_id_from_block_key(&menu.leaf_id).to_string()
+        } else {
+            extract_leaf_id_from_block_key(&menu.block_key).to_string()
+        };
         panel = panel.child(menu_action_row(
-
             format!("cm-reply-sel-{}", menu.block_key),
-
             "corner-down-left",
-
             "Reply / quote selection",
-
             p,
-
             cx,
-
             move |this, w, cx| {
-
-                apply_selection_reply(this, w, sel_reply.clone(), &fallback, peer, cx);
-
+                apply_selection_reply_for_leaf(
+                    this,
+                    w,
+                    Some(reply_leaf.as_str()),
+                    sel_reply.clone(),
+                    &fallback,
+                    peer,
+                    cx,
+                );
             },
-
         ));
 
     } else {
@@ -2377,27 +2456,29 @@ pub fn render_chat_context_menu(
         ));
 
         let fallback = menu.text.clone();
-
         let peer = menu.peer_agent_idx;
-
+        let reply_leaf = if !menu.leaf_id.is_empty() {
+            extract_leaf_id_from_block_key(&menu.leaf_id).to_string()
+        } else {
+            extract_leaf_id_from_block_key(&menu.block_key).to_string()
+        };
         panel = panel.child(menu_action_row(
-
             format!("cm-reply-{}", menu.block_key),
-
             "corner-down-left",
-
             "Reply / quote in composer",
-
             p,
-
             cx,
-
             move |this, w, cx| {
-
-                apply_selection_reply(this, w, None, &fallback, peer, cx);
-
+                apply_selection_reply_for_leaf(
+                    this,
+                    w,
+                    Some(reply_leaf.as_str()),
+                    None,
+                    &fallback,
+                    peer,
+                    cx,
+                );
             },
-
         ));
 
     }
@@ -3009,7 +3090,7 @@ mod selectable_block_tests {
                         }
                     }
                 }
-                let bkey = format!("{}:0", first_conv(&a.bundle.trees[0]));
+                let bkey = crate::layout::block_ui_state_key("s0", &first_conv(&a.bundle.trees[0]), 0);
                 s.blocks = vec![crate::mock::Block::CodeCell {
                     code: "print('hi')".to_string(),
                     status: "error".to_string(),
@@ -3050,7 +3131,7 @@ mod selectable_block_tests {
                         }
                     }
                 }
-                format!("{}:0:stderr", first_conv(&a.bundle.trees[0]))
+                format!("{}:stderr", crate::layout::block_ui_state_key("s0", &first_conv(&a.bundle.trees[0]), 0))
             });
             bk
         };

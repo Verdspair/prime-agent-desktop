@@ -29,8 +29,8 @@ use gpui_kit::component::input::{
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Sizable;
 use gpui_kit::{
-    div, img, prelude::*, px, AnyElement, Context, Entity, FontWeight, HighlightStyle, Hsla,
-    MouseButton, ObjectFit, SharedString, StyledText,
+    div, img, prelude::*, px, AnyElement, App, Context, Entity, FontWeight, HighlightStyle, Hsla,
+    MouseButton, ObjectFit, SharedString, StyledText, Window,
 };
 use serde_json::{json, Value};
 
@@ -86,6 +86,12 @@ pub fn cancel_extension_ui_request(req_id: &str) {
 pub fn clear_extension_inputs(req_id: &str) {
     EXT_INPUTS.with(|m| m.borrow_mut().remove(req_id));
     EXT_EDITORS.with(|m| m.borrow_mut().remove(req_id));
+}
+
+/// Drop cached window-bound input/editor entities (e.g. on macOS Dock reopen).
+pub fn clear_window_input_caches() {
+    EXT_INPUTS.with(|m| m.borrow_mut().clear());
+    EXT_EDITORS.with(|m| m.borrow_mut().clear());
 }
 
 /// Convert an `ExtensionUiReply` into the exact wire JSON expected by
@@ -807,76 +813,193 @@ fn render_dynamic_node_depth(
 // Extension UI dialog cards (`select` | `confirm` | `input` | `editor`)
 // ---------------------------------------------------------------------------
 
-fn ensure_ext_input(
+fn ensure_ext_input_in_window(
     req_id: &str,
     initial: &str,
     placeholder: &str,
-    req_id_for_enter: &str,
-    cx: &mut Context<PrimeAgentApp>,
-) -> Option<Entity<InputState>> {
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<InputState> {
     if let Some(e) = EXT_INPUTS.with(|m| m.borrow().get(req_id).cloned()) {
-        return Some(e);
+        return e;
     }
-    for h in cx.windows() {
-        let init = initial.to_string();
-        let ph = placeholder.to_string();
-        let created = h.update(cx, |_v, window, app_cx| {
-            app_cx.new(|cx| {
-                let mut s = InputState::new(window, cx).placeholder(ph);
-                if !init.is_empty() {
-                    s.set_value(init, window, cx);
-                }
-                s
-            })
-        });
-        if let Ok(ent) = created {
-            let rid = req_id_for_enter.to_string();
-            cx.subscribe(&ent, move |_this, emitter, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    let val = emitter.read(cx).value().to_string();
-                    clear_extension_inputs(&rid);
-                    push_reply(ExtensionUiReply {
-                        request_id: rid.clone(),
-                        value: Some(val),
-                        confirmed: None,
-                        cancelled: None,
-                    });
-                    cx.refresh_windows();
-                }
-            })
-            .detach();
-            EXT_INPUTS.with(|m| m.borrow_mut().insert(req_id.to_string(), ent.clone()));
-            return Some(ent);
+    let init = initial.to_string();
+    let ph = placeholder.to_string();
+    let ent = cx.new(|c| {
+        let mut s = InputState::new(window, c).placeholder(ph);
+        if !init.is_empty() {
+            s.set_value(init, window, c);
         }
-    }
-    None
+        s
+    });
+    let rid = req_id.to_string();
+    cx.subscribe(&ent, move |emitter, event: &InputEvent, cx| {
+        if matches!(event, InputEvent::PressEnter { .. }) {
+            let val = emitter.read(cx).value().to_string();
+            submit_extension_value(&rid, val, cx);
+        }
+    })
+    .detach();
+    EXT_INPUTS.with(|m| m.borrow_mut().insert(req_id.to_string(), ent.clone()));
+    ent
 }
 
-fn ensure_ext_editor(
+fn ensure_ext_editor_in_window(
     req_id: &str,
     prefill: &str,
-    cx: &mut Context<PrimeAgentApp>,
-) -> Option<Entity<TextareaState>> {
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<TextareaState> {
     if let Some(e) = EXT_EDITORS.with(|m| m.borrow().get(req_id).cloned()) {
-        return Some(e);
+        return e;
     }
-    for h in cx.windows() {
-        let init = prefill.to_string();
-        let created = h.update(cx, |_v, window, app_cx| {
-            app_cx.new(|cx| {
-                let mut s = TextareaState::new(window, cx);
-                if !init.is_empty() {
-                    s.set_value(init, window, cx);
-                }
-                s
-            })
-        });
-        if let Ok(ent) = created {
-            EXT_EDITORS.with(|m| m.borrow_mut().insert(req_id.to_string(), ent.clone()));
-            return Some(ent);
+    let init = prefill.to_string();
+    let ent = cx.new(|c| {
+        let mut s = TextareaState::new(window, c);
+        if !init.is_empty() {
+            s.set_value(init, window, c);
         }
+        s
+    });
+    EXT_EDITORS.with(|m| m.borrow_mut().insert(req_id.to_string(), ent.clone()));
+    ent
+}
+
+fn submit_extension_value(req_id: &str, val: String, cx: &mut App) {
+    clear_extension_inputs(req_id);
+    push_reply(ExtensionUiReply {
+        request_id: req_id.to_string(),
+        value: Some(val),
+        confirmed: None,
+        cancelled: None,
+    });
+    cx.refresh_windows();
+}
+
+fn render_extension_submit_row(
+    btn_id: String,
+    req_id: String,
+    accent: Hsla,
+    accent_hover: Hsla,
+    bg_base: Hsla,
+    read_value: impl Fn(&App) -> String + 'static,
+) -> gpui_kit::Div {
+    let submit_btn = div()
+        .id(SharedString::from(btn_id))
+        .h(px(28.))
+        .px(px(12.))
+        .rounded(px(5.))
+        .bg(accent)
+        .hover(move |s| s.bg(accent_hover))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(bg_base)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            let val = read_value(cx);
+            submit_extension_value(&req_id, val, cx);
+        })
+        .child("Submit");
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .justify_end()
+        .child(submit_btn)
+}
+
+/// RenderOnce host that creates and renders the extension `input` dialog field with
+/// the real `&mut Window` during element render (never `cx.windows()` inside `render()`).
+#[derive(gpui_kit::IntoElement)]
+struct ExtInputDialogHost {
+    req_id: String,
+    placeholder: String,
+    input_bg: Hsla,
+    border_subtle: Hsla,
+    accent: Hsla,
+    accent_hover: Hsla,
+    bg_base: Hsla,
+}
+
+impl gpui_kit::RenderOnce for ExtInputDialogHost {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let ent = ensure_ext_input_in_window(&self.req_id, "", &self.placeholder, window, cx);
+        let input_el = Input::new(&ent)
+            .small()
+            .w_full()
+            .h(px(30.))
+            .appearance(true)
+            .bordered(true)
+            .cleanable(true)
+            .bg(self.input_bg)
+            .border_color(self.border_subtle)
+            .text_size(px(12.));
+        let submit_ent = ent.clone();
+        let submit_row = render_extension_submit_row(
+            format!("ext-input-submit-{}", self.req_id),
+            self.req_id,
+            self.accent,
+            self.accent_hover,
+            self.bg_base,
+            move |cx| submit_ent.read(cx).value().to_string(),
+        );
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(input_el)
+            .child(submit_row)
     }
-    None
+}
+
+/// RenderOnce host that creates and renders the extension `editor` dialog textarea with
+/// the real `&mut Window` during element render.
+#[derive(gpui_kit::IntoElement)]
+struct ExtEditorDialogHost {
+    req_id: String,
+    prefill: String,
+    input_bg: Hsla,
+    border_subtle: Hsla,
+    accent: Hsla,
+    accent_hover: Hsla,
+    bg_base: Hsla,
+}
+
+impl gpui_kit::RenderOnce for ExtEditorDialogHost {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let ent = ensure_ext_editor_in_window(&self.req_id, &self.prefill, window, cx);
+        let editor_el = Textarea::new(&ent)
+            .small()
+            .w_full()
+            .min_h(px(96.))
+            .appearance(true)
+            .bordered(true)
+            .bg(self.input_bg)
+            .border_color(self.border_subtle)
+            .text_size(px(12.));
+        let submit_ent = ent.clone();
+        let submit_row = render_extension_submit_row(
+            format!("ext-editor-submit-{}", self.req_id),
+            self.req_id,
+            self.accent,
+            self.accent_hover,
+            self.bg_base,
+            move |cx| submit_ent.read(cx).value().to_string(),
+        );
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(editor_el)
+            .child(submit_row)
+    }
 }
 
 pub fn render_extension_ui_request(
@@ -886,7 +1009,7 @@ pub fn render_extension_ui_request(
     message: &str,
     options: &[String],
     p: &ThemePalette,
-    cx: &mut Context<PrimeAgentApp>,
+    _cx: &mut Context<PrimeAgentApp>,
 ) -> AnyElement {
     let accent = p.c(&p.accent);
     let border_strong = p.c(&p.border_strong);
@@ -1119,120 +1242,27 @@ pub fn render_extension_ui_request(
             } else {
                 message.to_string()
             };
-            if let Some(ent) =
-                ensure_ext_input(req_id, "", &placeholder, req_id, cx)
-            {
-                let input_bg = p.c(&p.bg_input);
-                let input_el = Input::new(&ent)
-                    .small()
-                    .w_full()
-                    .h(px(30.))
-                    .appearance(true)
-                    .bordered(true)
-                    .cleanable(true)
-                    .bg(input_bg)
-                    .border_color(border_subtle)
-                    .text_size(px(12.));
-
-                let submit_rid = req_id.to_string();
-                let submit_ent = ent.clone();
-                let submit_btn = div()
-                    .id(SharedString::from(format!("ext-input-submit-{}", req_id)))
-                    .h(px(28.))
-                    .px(px(12.))
-                    .rounded(px(5.))
-                    .bg(accent)
-                    .hover(move |s| s.bg(p.c(&p.accent).alpha(0.85)))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.c(&p.bg_base))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        let val = submit_ent.read(cx).value().to_string();
-                        clear_extension_inputs(&submit_rid);
-                        push_reply(ExtensionUiReply {
-                            request_id: submit_rid.clone(),
-                            value: Some(val),
-                            confirmed: None,
-                            cancelled: None,
-                        });
-                        cx.refresh_windows();
-                    })
-                    .child("Submit");
-
-                card = card
-                    .child(input_el)
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .justify_end()
-                            .child(submit_btn),
-                    );
-            }
+            card = card.child(ExtInputDialogHost {
+                req_id: req_id.to_string(),
+                placeholder,
+                input_bg: p.c(&p.bg_input),
+                border_subtle,
+                accent,
+                accent_hover: p.c(&p.accent).alpha(0.85),
+                bg_base: p.c(&p.bg_base),
+            });
         }
         "editor" => {
             // In daemon `editor`, `message` carries `payload.prefill` from the main app.
-            if let Some(ent) = ensure_ext_editor(req_id, message, cx) {
-                let input_bg = p.c(&p.bg_input);
-                let editor_el = Textarea::new(&ent)
-                    .small()
-                    .w_full()
-                    .min_h(px(96.))
-                    .appearance(true)
-                    .bordered(true)
-                    .bg(input_bg)
-                    .border_color(border_subtle)
-                    .text_size(px(12.));
-
-                let submit_rid = req_id.to_string();
-                let submit_ent = ent.clone();
-                let submit_btn = div()
-                    .id(SharedString::from(format!("ext-editor-submit-{}", req_id)))
-                    .h(px(28.))
-                    .px(px(12.))
-                    .rounded(px(5.))
-                    .bg(accent)
-                    .hover(move |s| s.bg(p.c(&p.accent).alpha(0.85)))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.c(&p.bg_base))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        let val = submit_ent.read(cx).value().to_string();
-                        clear_extension_inputs(&submit_rid);
-                        push_reply(ExtensionUiReply {
-                            request_id: submit_rid.clone(),
-                            value: Some(val),
-                            confirmed: None,
-                            cancelled: None,
-                        });
-                        cx.refresh_windows();
-                    })
-                    .child("Submit");
-
-                card = card
-                    .child(editor_el)
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .justify_end()
-                            .child(submit_btn),
-                    );
-            }
+            card = card.child(ExtEditorDialogHost {
+                req_id: req_id.to_string(),
+                prefill: message.to_string(),
+                input_bg: p.c(&p.bg_input),
+                border_subtle,
+                accent,
+                accent_hover: p.c(&p.accent).alpha(0.85),
+                bg_base: p.c(&p.bg_base),
+            });
         }
         _ => {
             // Fallback for unknown methods: render as a dismissible notice with Close.

@@ -313,11 +313,11 @@ fn qa_selection_code_exact_and_block_isolation(cx: &mut TestAppContext) {
 
 
 
-    let r1 = cx.debug_bounds(Box::leak(format!("code-line-sel-{}:1-1", leaf).into_boxed_str())).expect("row1 bounds");
+    let r1 = cx.debug_bounds(Box::leak(format!("code-line-sel-s0:{}:1-1", leaf).into_boxed_str())).expect("row1 bounds");
 
-    let r2 = cx.debug_bounds(Box::leak(format!("code-line-sel-{}:1-2", leaf).into_boxed_str())).expect("row2 bounds");
+    let r2 = cx.debug_bounds(Box::leak(format!("code-line-sel-s0:{}:1-2", leaf).into_boxed_str())).expect("row2 bounds");
 
-    let r3 = cx.debug_bounds(Box::leak(format!("code-line-sel-{}:1-3", leaf).into_boxed_str())).expect("row3 bounds");
+    let r3 = cx.debug_bounds(Box::leak(format!("code-line-sel-s0:{}:1-3", leaf).into_boxed_str())).expect("row3 bounds");
 
 
 
@@ -395,7 +395,7 @@ fn qa_markdown_selection_copy_reply_and_context_menu(cx: &mut TestAppContext) {
 
     let leaf = cx.update(|_, app| app_ent.read(app).primary_conversation_leaf_id().unwrap_or_else(|| "focus-conv".into()));
 
-    let prefix = format!("md-body-msg-{}:0-", leaf);
+    let prefix = format!("md-body-msg-s0:{}:0-", leaf);
 
 
 
@@ -629,7 +629,7 @@ fn qa_markdown_rich_constructs_and_streaming_and_internal_notes(cx: &mut TestApp
 
     for ord in 0..60 {
 
-        let key = Box::leak(format!("md-body-msg-{}:0-{}", leaf, ord).into_boxed_str());
+        let key = Box::leak(format!("md-body-msg-s0:{}:0-{}", leaf, ord).into_boxed_str());
 
         if let Some(b) = cx.debug_bounds(key) {
 
@@ -1304,7 +1304,7 @@ fn qa_verbosity_three_states_sync_with_pill_menu_and_thinking_tools(cx: &mut Tes
 
     let leaf = cx.update(|_, app| app_ent.read(app).primary_conversation_leaf_id().unwrap_or_else(|| "focus-conv".into()));
 
-    let think_hdr_key = Box::leak(format!("thinking-header-{}:0", leaf).into_boxed_str());
+    let think_hdr_key = Box::leak(format!("thinking-header-s0:{}:0", leaf).into_boxed_str());
 
 
 
@@ -1538,7 +1538,7 @@ fn qa_python_richvalue_structured_raw_and_plain_logs(cx: &mut TestAppContext) {
 
     let leaf = cx.update(|_, app| app_ent.read(app).primary_conversation_leaf_id().unwrap_or_else(|| "focus-conv".into()));
 
-    let card_key = format!("{}:0", leaf);
+    let card_key = crate::layout::block_ui_state_key("s0", &leaf, 0);
 
     cx.update(|_w, app| app_ent.update(app, |a, _| {
 
@@ -1616,11 +1616,12 @@ fn qa_python_richvalue_structured_raw_and_plain_logs(cx: &mut TestAppContext) {
 
     let leaf2 = cx2.update(|_, app| app2.read(app).primary_conversation_leaf_id()).unwrap_or_else(|| "focus-conv".into());
 
-    cx2.update(|_w, app| app2.update(app, |a, _| { a.expanded_blocks.insert(format!("{}:0", leaf2)); }));
+    let card_key2 = crate::layout::block_ui_state_key("s0", &leaf2, 0);
+    cx2.update(|_w, app| app2.update(app, |a, _| { a.expanded_blocks.insert(card_key2.clone()); }));
 
     redraw_all(cx2);
 
-    assert!(cx2.debug_bounds(Box::leak(format!("rv-mode-debug-cell-stdout-{}:0-structured", leaf2).into_boxed_str())).is_none(), "plain log stdout is not given structured view");
+    assert!(cx2.debug_bounds(Box::leak(format!("rv-mode-debug-cell-stdout-{}-structured", card_key2).into_boxed_str())).is_none(), "plain log stdout is not given structured view");
 
 }
 
