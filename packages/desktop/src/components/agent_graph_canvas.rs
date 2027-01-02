@@ -30,11 +30,15 @@ use crate::mock::{AgentRole, AgentSessionData, AgentStatus};
 use crate::state::{PaneType, PrimeAgentApp, TileNode};
 use crate::theme::ThemePalette;
 
+use crate::components::graph_messages::{
+    self, build_graph_edge_metadata, route_message_bezier, route_spawn_bezier, CubicBezier,
+    EdgeDirectionRole, EdgeSelection, GraphMessageEdge, GraphNodeRef,
+};
 use crate::components::graph_perf;
 
 use graph_perf::{
-    choose_lod, compute_clusters, LayoutCache, RectF, RenderLod, DEFAULT_COL_GAP, DEFAULT_NODE_W,
-    DEFAULT_NODE_H, DEFAULT_ROW_GAP,
+    choose_lod, compute_clusters, enforce_no_overlaps, LayoutCache, RectF, RenderLod,
+    DEFAULT_COL_GAP, DEFAULT_NODE_H, DEFAULT_NODE_W, DEFAULT_ROW_GAP,
 };
 
 #[allow(dead_code)]
@@ -52,12 +56,33 @@ pub const MAX_ZOOM: f32 = 1.8;
 
 const MONO_FONT: &str = "Maple Mono NF CN";
 
+const NODE_DRAG_THRESHOLD_PX: f32 = 4.0;
+const EDGE_HIT_MSG_PX: f32 = 10.5;
+const EDGE_HIT_SPAWN_PX: f32 = 9.0;
+
+#[derive(Clone, Debug)]
+struct NodeDragState {
+    scope_tag: u64,
+    node_key: String,
+    node_idx: usize,
+    start_mx: f32,
+    start_my: f32,
+    start_wx: f32,
+    start_wy: f32,
+    moved: bool,
+}
+
 struct CanvasViewState {
     pan_x: f32,
     pan_y: f32,
     zoom: f32,
     dragging: bool,
     drag_moved: bool,
+    dragging_node: Option<NodeDragState>,
+    suppress_next_node_click: bool,
+    manual_positions: HashMap<u64, HashMap<String, (f32, f32)>>,
+    show_message_edges: bool,
+    hovered_edge: Option<EdgeSelection>,
     last_mx: f32,
     last_my: f32,
     origin_x: f32,
@@ -80,6 +105,11 @@ impl Default for CanvasViewState {
             zoom: 1.0,
             dragging: false,
             drag_moved: false,
+            dragging_node: None,
+            suppress_next_node_click: false,
+            manual_positions: HashMap::new(),
+            show_message_edges: true,
+            hovered_edge: None,
             last_mx: 0.0,
             last_my: 0.0,
             origin_x: 0.0,
@@ -99,6 +129,9 @@ impl Default for CanvasViewState {
 thread_local! {
     static VIEW_STATE: RefCell<CanvasViewState> = RefCell::new(CanvasViewState::default());
     static SELECTED_NODE_SESSION: RefCell<Option<String>> = const { RefCell::new(None) };
+    static SELECTED_EDGE: RefCell<Option<EdgeSelection>> = const { RefCell::new(None) };
+    static EXPANDED_EDGE_MSGS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static LAST_SEEN_MSG_EPOCH: Cell<u64> = const { Cell::new(0) };
     static GRAPH_SCOPE: Cell<GraphScope> = const { Cell::new(GraphScope::Workspace) };
 }
 
@@ -113,7 +146,164 @@ fn read_selected() -> Option<String> {
 }
 
 fn write_selected(sel: Option<String>) {
+    if sel.is_some() {
+        SELECTED_EDGE.with(|c| *c.borrow_mut() = None);
+    }
     SELECTED_NODE_SESSION.with(|c| *c.borrow_mut() = sel);
+}
+
+fn read_selected_edge() -> Option<EdgeSelection> {
+    SELECTED_EDGE.with(|c| c.borrow().clone())
+}
+
+fn write_selected_edge(sel: Option<EdgeSelection>) {
+    if sel.is_some() {
+        SELECTED_NODE_SESSION.with(|c| *c.borrow_mut() = None);
+    }
+    SELECTED_EDGE.with(|c| *c.borrow_mut() = sel);
+}
+
+fn is_edge_msg_expanded(msg_key: &str) -> bool {
+    EXPANDED_EDGE_MSGS.with(|c| c.borrow().contains(msg_key))
+}
+
+fn toggle_edge_msg_expanded(msg_key: &str) {
+    EXPANDED_EDGE_MSGS.with(|c| {
+        let mut s = c.borrow_mut();
+        if !s.remove(msg_key) {
+            if s.len() > 256 {
+                s.clear();
+            }
+            s.insert(msg_key.to_string());
+        }
+    });
+}
+
+fn start_node_drag(scope_t: u64, node_key: String, node_idx: usize, mx: f32, my: f32, wx: f32, wy: f32) {
+    VIEW_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.dragging = false;
+        st.drag_moved = false;
+        st.suppress_next_node_click = false;
+        st.dragging_node = Some(NodeDragState {
+            scope_tag: scope_t,
+            node_key,
+            node_idx,
+            start_mx: mx,
+            start_my: my,
+            start_wx: wx,
+            start_wy: wy,
+            moved: false,
+        });
+    });
+}
+
+/// Update active node drag position from mouse coordinates. Returns `true` if the node moved.
+fn step_node_drag(st: &mut CanvasViewState, mx: f32, my: f32) -> bool {
+    if !mx.is_finite() || !my.is_finite() {
+        return false;
+    }
+    let zoom = sanitize_zoom(st.zoom);
+    let Some(ref mut drag) = st.dragging_node else {
+        return false;
+    };
+    let dx = mx - drag.start_mx;
+    let dy = my - drag.start_my;
+    if !dx.is_finite() || !dy.is_finite() {
+        return false;
+    }
+    if !drag.moved && dx.hypot(dy) < NODE_DRAG_THRESHOLD_PX {
+        return false;
+    }
+    drag.moved = true;
+    st.suppress_next_node_click = true;
+    let nwx = drag.start_wx + dx / zoom;
+    let nwy = drag.start_wy + dy / zoom;
+    if !nwx.is_finite() || !nwy.is_finite() {
+        return false;
+    }
+    let scope_t = drag.scope_tag;
+    let key = drag.node_key.clone();
+    let idx = drag.node_idx;
+    st.manual_positions
+        .entry(scope_t)
+        .or_default()
+        .insert(key, (nwx, nwy));
+    if let Some(slot) = st.positions.get_mut(idx) {
+        *slot = (nwx, nwy);
+    }
+    st.fit_pending = false;
+    true
+}
+
+/// Finish any active node drag. Returns `(was_dragging_node, actually_moved)`.
+fn finish_node_drag(st: &mut CanvasViewState) -> (bool, bool) {
+    if let Some(drag) = st.dragging_node.take() {
+        if drag.moved {
+            st.suppress_next_node_click = true;
+        }
+        (true, drag.moved)
+    } else {
+        (false, false)
+    }
+}
+
+fn take_suppress_next_node_click() -> bool {
+    VIEW_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        let sup = st.suppress_next_node_click;
+        st.suppress_next_node_click = false;
+        st.dragging_node = None;
+        sup
+    })
+}
+
+fn reset_auto_layout_for_scope(scope_t: u64) {
+    layout_cache().invalidate_scope(scope_t);
+    VIEW_STATE.with(|cell| {
+        let mut st = cell.borrow_mut();
+        st.manual_positions.remove(&scope_t);
+        st.dragging_node = None;
+        st.suppress_next_node_click = false;
+        st.layout_fingerprint = 0;
+        st.fit_pending = true;
+    });
+}
+
+/// Distinct semantic color for Message `Send` edges (Violet/Purple across both dark & light themes,
+/// always well separated from `Receive` green, `accent`, `running` cyan, and neutral `Spawn` gray).
+fn edge_send_color(p: &ThemePalette) -> Hsla {
+    let sib = p.c(&p.sibling);
+    let run = p.c(&p.running);
+    let hue_sep = {
+        let d = (sib.h - run.h).abs();
+        d.min(1.0 - d)
+    };
+    if hue_sep >= 0.12 {
+        // cool-abyss (#a7a6e8), neutral-graphite (#bc9fdf), trans-aurora (#cbb8ff), trans-kawaii (#6d4ac2)
+        sib
+    } else {
+        // warm-slate where `sibling` is cyan: use high-contrast luminous violet matching theme lightness.
+        let is_light = p.c(&p.bg_base).l > 0.5;
+        Hsla {
+            h: 266.0 / 360.0,
+            s: 0.72,
+            l: if is_light { 0.46 } else { 0.74 },
+            a: 1.0,
+        }
+    }
+}
+
+/// Distinct semantic color for Message `Receive` edges (Emerald Green across both dark & light themes).
+fn edge_receive_color(p: &ThemePalette) -> Hsla {
+    p.c(&p.success)
+}
+
+fn edge_color_for_role(p: &ThemePalette, role: EdgeDirectionRole) -> Hsla {
+    match role {
+        EdgeDirectionRole::Send => edge_send_color(p),
+        EdgeDirectionRole::Receive => edge_receive_color(p),
+    }
 }
 
 fn read_scope() -> GraphScope {
@@ -341,9 +531,13 @@ fn lock_inspect_on(app: &mut PrimeAgentApp, agent_idx: usize, exclude_pane_hint:
 }
 
 
+#[allow(clippy::too_many_arguments)]
 fn render_node_card(
     s: &crate::mock::AgentSessionData,
     idx: usize,
+    local_idx: usize,
+    cur_scope_tag: u64,
+    is_being_dragged: bool,
     element_key: &str,
     selection_key: &str,
     session_path: &str,
@@ -358,12 +552,14 @@ fn render_node_card(
     p: &ThemePalette,
     cx: &mut Context<PrimeAgentApp>,
 ) -> AnyElement {
-    let is_focus = force_focus || selected_idx == Some(idx);
+    let is_focus = force_focus || is_being_dragged || selected_idx == Some(idx);
     let is_running = matches!(s.status, AgentStatus::Running);
     let accent = p.c(&p.accent);
     let text_primary = p.c(&p.text_primary);
     let text_muted = p.c(&p.text_muted);
-    let border_col = if is_focus {
+    let border_col = if is_being_dragged {
+        accent
+    } else if is_focus {
         accent
     } else if is_running {
         p.c(&p.border_strong)
@@ -396,7 +592,7 @@ fn render_node_card(
     let ctx_pct = s.ctx_percent.map(|v| v.min(100) as f32 / 100.0);
     let status_dot_col = status_color(p, &s.status);
     let status_tip = status_word(&s.status).to_string();
-    let node_tip = format!("{} - Click to select, double-click to Focus", s.name);
+    let node_tip = format!("{} — Drag to move · Click to select · Double-click to Focus", s.name);
     let role_icon = match s.role {
         AgentRole::Root => "prime-butterfly",
         AgentRole::Child => "cpu",
@@ -429,6 +625,7 @@ fn render_node_card(
     let element_key_owned = element_key.to_string();
     let status_dot_id = SharedString::from(format!("{}-status-dot", element_key_owned));
     let selection_key_click = selection_key.to_string();
+    let selection_key_drag = selection_key.to_string();
     let selection_key_menu = selection_key.to_string();
     let sp_dbl = session_path.to_string();
     let node_dbg_sel = element_key_owned.clone();
@@ -442,20 +639,46 @@ fn render_node_card(
         .h(px(h))
         .overflow_hidden()
         .rounded(px(8.0 * zoom))
-        .bg(p.c(&p.bg_card))
-        .border(px(if is_focus { 1.5 } else { 1.0 } * zoom))
+        .bg(if is_being_dragged { p.c(&p.bg_elevated) } else { p.c(&p.bg_card) })
+        .border(px(if is_being_dragged { 2.0 } else if is_focus { 1.5 } else { 1.0 } * zoom))
         .border_color(border_col)
+        .when(is_being_dragged, |d| d.shadow_lg())
         .hover(move |st| st.bg(card_hover_bg).border_color(card_hover_border))
         .px(px(pad_x))
         .py(px(pad_y))
         .flex()
         .flex_col()
         .justify_between()
-        .cursor_pointer()
+        .when(is_being_dragged, |d| d.cursor_grabbing())
+        .when(!is_being_dragged, |d| d.cursor_grab())
         .tooltip(tooltip_for(format!("{} ({})", node_tip, role_badge)))
-        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+        .on_mouse_down(MouseButton::Left, cx.listener(move |_this, ev: &gpui_kit::MouseDownEvent, _w, cx| {
             cx.stop_propagation();
-        })
+            if ev.click_count < 2 {
+                start_node_drag(
+                    cur_scope_tag,
+                    selection_key_drag.clone(),
+                    local_idx,
+                    f32::from(ev.position.x),
+                    f32::from(ev.position.y),
+                    x,
+                    y,
+                );
+            } else {
+                VIEW_STATE.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    st.suppress_next_node_click = false;
+                    st.dragging_node = None;
+                });
+            }
+        }))
+        .on_mouse_up(MouseButton::Left, cx.listener(move |_this, _ev: &gpui_kit::MouseUpEvent, _w, cx| {
+            let (was_node, moved) = VIEW_STATE.with(|cell| finish_node_drag(&mut cell.borrow_mut()));
+            if was_node && moved {
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }))
         .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _w, cx| {
             cx.stop_propagation();
             // Do not hijack main conversation pane focus on right-click; select node to show actions.
@@ -467,8 +690,12 @@ fn render_node_card(
         }))
         .on_click(cx.listener(move |this, ev: &gpui_kit::ClickEvent, _w, cx| {
             cx.stop_propagation();
+            if take_suppress_next_node_click() {
+                return;
+            }
             if ev.click_count() >= 2 {
                 write_selected(None);
+                write_selected_edge(None);
                 if idx < this.sessions.len() {
                     this.open_session_in_main_pane(idx, cx);
                 } else if !sp_dbl.is_empty() {
@@ -617,6 +844,12 @@ fn render_detail_popover(
         .flex_col()
         .gap(px(8.0))
         .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_up(MouseButton::Left, |_ev, _w, cx| {
+            cx.stop_propagation();
+        })
+        .on_scroll(|_ev, _w, cx: &mut gpui_kit::App| {
             cx.stop_propagation();
         })
         .on_click(|_ev, _w, cx: &mut gpui_kit::App| {
@@ -860,6 +1093,809 @@ where
         .into_any_element()
 }
 
+/// Render the interactive Edge Details popover for either a Message (`Send` / `Receive`) edge
+/// or a Spawn (Parent -> Child hierarchy) edge.
+#[allow(clippy::too_many_arguments)]
+fn render_edge_detail_popover(
+    selection: &EdgeSelection,
+    nodes: &[GraphNode],
+    message_edges: &[GraphMessageEdge],
+    spawn_tasks: &HashMap<(usize, usize), String>,
+    vp_w: f32,
+    vp_h: f32,
+    p: &ThemePalette,
+    cx: &mut Context<PrimeAgentApp>,
+) -> Option<AnyElement> {
+    let text_primary = p.c(&p.text_primary);
+    let text_secondary = p.c(&p.text_secondary);
+    let text_muted = p.c(&p.text_muted);
+    let border_sub = p.c(&p.border_subtle);
+    let border_strong = p.c(&p.border_strong);
+    let hover_bg = p.c(&p.bg_hover);
+    let bg_card = p.c(&p.bg_card);
+    let bg_elevated = p.c(&p.bg_elevated);
+    let send_col = edge_send_color(p);
+    let recv_col = edge_receive_color(p);
+
+    let pop_w = if vp_w > 40.0 {
+        (vp_w - 24.0).clamp(250.0, 384.0)
+    } else {
+        360.0
+    };
+    let list_max_h = if vp_h > 260.0 {
+        (vp_h - 230.0).clamp(140.0, 320.0)
+    } else {
+        180.0
+    };
+
+    let open_node_action = |node_slot: Option<usize>, node_path: String, split: bool| {
+        move |this: &mut PrimeAgentApp, cx: &mut Context<PrimeAgentApp>| {
+            write_selected_edge(None);
+            if let Some(si) = node_slot {
+                if si < this.sessions.len() {
+                    if split {
+                        this.open_agent_beside(si, cx);
+                    } else {
+                        this.open_session_in_main_pane(si, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+            if !node_path.is_empty() {
+                open_session_path_in(this, &node_path, split, cx);
+            }
+        }
+    };
+
+    match selection {
+        EdgeSelection::Message { key, .. } => {
+            let edge = message_edges.iter().find(|e| e.key == *key)?;
+            let from_node = nodes.get(edge.from_idx)?;
+            let to_node = nodes.get(edge.to_idx)?;
+            let edge_col = edge_color_for_role(p, edge.visual_kind);
+            let (dir_icon, kind_label) = match edge.visual_kind {
+                EdgeDirectionRole::Send => ("send", "Send"),
+                EdgeDirectionRole::Receive => ("mail", "Receive"),
+            };
+
+            let reverse_edge = message_edges
+                .iter()
+                .find(|e| e.from_idx == edge.to_idx && e.to_idx == edge.from_idx);
+
+            let from_key_sel = from_node.key.clone();
+            let to_key_sel = to_node.key.clone();
+            let from_slot = from_node.slot_idx;
+            let to_slot = to_node.slot_idx;
+            let from_path = from_node.session_path.clone();
+            let to_path = to_node.session_path.clone();
+
+            let mut summary_parts = vec![edge.role_summary.clone()];
+            if edge.delivered_count > 0 {
+                summary_parts.push(format!("{} delivered", edge.delivered_count));
+            }
+            if edge.queued_count > 0 {
+                summary_parts.push(format!("{} queued", edge.queued_count));
+            }
+            let summary_line = summary_parts.join(" · ");
+
+            // Scrollable message timeline (most recent first or chronological — chronological with clear numbering).
+            let mut msg_list = div()
+                .id("ag-edge-msg-scroll")
+                .w_full()
+                .max_h(px(list_max_h))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .pr(px(2.0));
+
+            let base_num = edge.total_count.saturating_sub(edge.messages.len());
+            for (mi, item) in edge.messages.iter().enumerate() {
+                let seq = base_num + mi + 1;
+                let msg_key = format!("{}#{}", edge.key, seq);
+                let expanded = is_edge_msg_expanded(&msg_key);
+                let body_chars = item.body.chars().count();
+                let is_long = body_chars > 220;
+                let shown_body: String = if !is_long || expanded {
+                    item.body.clone()
+                } else {
+                    let mut s: String = item.body.chars().take(220).collect();
+                    s.push_str("…");
+                    s
+                };
+                let delivery_lower = item.delivery.to_ascii_lowercase();
+                let (deliv_col, deliv_label) = if item.observed_received || delivery_lower.contains("deliver") {
+                    (p.c(&p.success), "Delivered")
+                } else if delivery_lower.contains("queue") {
+                    (p.c(&p.warning), "Queued")
+                } else {
+                    (edge_col, "Sent")
+                };
+                let copy_body = item.body.clone();
+                let toggle_key = msg_key.clone();
+                let short_id: String = if item.id.is_empty() {
+                    String::new()
+                } else {
+                    item.id.chars().take(20).collect()
+                };
+
+                let mut item_card = div()
+                    .w_full()
+                    .rounded(px(6.0))
+                    .bg(bg_card.alpha(0.9))
+                    .border_1()
+                    .border_color(border_sub.alpha(0.85))
+                    .p(px(7.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(9.5))
+                                    .text_color(text_muted)
+                                    .child(format!("#{}", seq)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(5.5))
+                                    .h(px(5.5))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(deliv_col),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(deliv_col)
+                                    .child(deliv_label),
+                            )
+                            .when(!item.role.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .px(px(4.0))
+                                        .py(px(0.5))
+                                        .rounded(px(3.0))
+                                        .bg(border_sub.alpha(0.45))
+                                        .text_size(px(8.5))
+                                        .text_color(text_muted)
+                                        .child(item.role.clone()),
+                                )
+                            })
+                            .when(!item.time_short.is_empty(), |d| {
+                                let ts_tip = if item.timestamp_raw.is_empty() {
+                                    item.time_short.clone()
+                                } else {
+                                    item.timestamp_raw.clone()
+                                };
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!("ag-edge-ts-{}", seq)))
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(9.5))
+                                        .text_color(text_muted)
+                                        .tooltip(tooltip_for(ts_tip))
+                                        .child(item.time_short.clone()),
+                                )
+                            })
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("ag-edge-copy-{}", seq)))
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |st| st.bg(hover_bg))
+                                    .tooltip(tooltip_for("Copy message text"))
+                                    .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy_body.clone()));
+                                    }))
+                                    .child(icon("copy", 11.0, text_muted)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(px(11.0))
+                            .text_color(text_primary)
+                            .child(shown_body),
+                    );
+
+                if is_long || !short_id.is_empty() {
+                    let mut foot = div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0));
+                    if !short_id.is_empty() {
+                        foot = foot.child(
+                            div()
+                                .font_family(MONO_FONT)
+                                .text_size(px(9.0))
+                                .text_color(p.c(&p.text_faint))
+                                .child(short_id),
+                        );
+                    } else {
+                        foot = foot.child(div());
+                    }
+                    if is_long {
+                        foot = foot.child(
+                            div()
+                                .id(SharedString::from(format!("ag-edge-exp-{}", seq)))
+                                .px(px(5.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .hover(move |st| st.bg(hover_bg))
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(edge_col)
+                                .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    toggle_edge_msg_expanded(&toggle_key);
+                                    cx.notify();
+                                }))
+                                .child(if expanded { "Show less" } else { "Expand" }),
+                        );
+                    }
+                    item_card = item_card.child(foot);
+                }
+
+                msg_list = msg_list.child(item_card);
+            }
+
+            let mut card = div()
+                .id("agent-graph-edge-popover")
+                .debug_selector(|| "agent-graph-edge-popover".to_string())
+                .absolute()
+                .left(px(12.0))
+                .bottom(px(52.0))
+                .w(px(pop_w))
+                .rounded(px(8.0))
+                .bg(bg_elevated.alpha(0.97))
+                .border_1()
+                .border_color(edge_col.alpha(0.65))
+                .shadow_lg()
+                .p(px(11.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_up(MouseButton::Left, |_ev, _w, cx| {
+                    cx.stop_propagation();
+                })
+                .on_scroll(|_ev, _w, cx: &mut gpui_kit::App| {
+                    cx.stop_propagation();
+                })
+                .on_click(|_ev, _w, cx: &mut gpui_kit::App| {
+                    cx.stop_propagation();
+                })
+                // Header row
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon(dir_icon, 13.0, edge_col))
+                        .child(
+                            div()
+                                .px(px(5.5))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(edge_col.alpha(0.18))
+                                .border_1()
+                                .border_color(edge_col.alpha(0.45))
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(edge_col)
+                                .child(kind_label),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_primary)
+                                .child(format!("{} → {}", edge.from_name, edge.to_name)),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(bg_card)
+                                .font_family(MONO_FONT)
+                                .text_size(px(9.5))
+                                .text_color(text_secondary)
+                                .child(format!("{} msg{}", edge.total_count, if edge.total_count == 1 { "" } else { "s" })),
+                        )
+                        .child(
+                            div()
+                                .id("ag-edge-pop-close")
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(5.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |st| st.bg(hover_bg))
+                                .tooltip(tooltip_for("Close edge details"))
+                                .on_click(cx.listener(|_this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    write_selected_edge(None);
+                                    cx.notify();
+                                }))
+                                .child(icon("x", 12.0, text_muted)),
+                        ),
+                )
+                // Summary + clickable endpoints
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .id("ag-edge-from-chip")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(bg_card)
+                                .border_1()
+                                .border_color(border_sub)
+                                .cursor_pointer()
+                                .hover(move |st| st.bg(hover_bg))
+                                .text_size(px(10.0))
+                                .text_color(text_secondary)
+                                .tooltip(tooltip_for("Select sender node"))
+                                .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    write_selected(Some(from_key_sel.clone()));
+                                    cx.notify();
+                                }))
+                                .child(format!("From: {}", from_node.card.name)),
+                        )
+                        .child(icon("arrow-right", 10.0, text_muted))
+                        .child(
+                            div()
+                                .id("ag-edge-to-chip")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(bg_card)
+                                .border_1()
+                                .border_color(border_sub)
+                                .cursor_pointer()
+                                .hover(move |st| st.bg(hover_bg))
+                                .text_size(px(10.0))
+                                .text_color(text_secondary)
+                                .tooltip(tooltip_for("Select receiver node"))
+                                .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    write_selected(Some(to_key_sel.clone()));
+                                    cx.notify();
+                                }))
+                                .child(format!("To: {}", to_node.card.name)),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(10.0))
+                                .text_color(text_muted)
+                                .child(summary_line),
+                        )
+                        .when_some(reverse_edge, |d, rev| {
+                            let rev_col = edge_color_for_role(p, rev.visual_kind);
+                            let rev_label = match rev.visual_kind {
+                                EdgeDirectionRole::Send => format!("Send ({})", rev.total_count),
+                                EdgeDirectionRole::Receive => format!("Receive ({})", rev.total_count),
+                            };
+                            let rev_sel = EdgeSelection::Message {
+                                key: rev.key.clone(),
+                                from_key: rev.from_key.clone(),
+                                to_key: rev.to_key.clone(),
+                            };
+                            d.child(
+                                div()
+                                    .id("ag-edge-switch-reverse")
+                                    .debug_selector(|| "ag-edge-switch-reverse".to_string())
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(rev_col.alpha(0.14))
+                                    .border_1()
+                                    .border_color(rev_col.alpha(0.45))
+                                    .cursor_pointer()
+                                    .hover(move |st| st.bg(rev_col.alpha(0.24)))
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rev_col)
+                                    .tooltip(tooltip_for("Inspect reverse direction messages"))
+                                    .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                                        cx.stop_propagation();
+                                        write_selected_edge(Some(rev_sel.clone()));
+                                        cx.notify();
+                                    }))
+                                    .child(format!("⇄ {}", rev_label)),
+                            )
+                        }),
+                )
+                .child(msg_list);
+
+            // Footer quick-open actions
+            card = card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .gap(px(6.0))
+                    .child(popover_btn(
+                        "graph-edge-open-from",
+                        "arrow-up-right",
+                        "Open Sender",
+                        "Open sender session in main pane",
+                        false,
+                        p,
+                        cx,
+                        open_node_action(from_slot, from_path, false),
+                    ))
+                    .child(popover_btn(
+                        "graph-edge-open-to",
+                        "arrow-up-right",
+                        "Open Receiver",
+                        "Open receiver session in main pane",
+                        true,
+                        p,
+                        cx,
+                        open_node_action(to_slot, to_path, false),
+                    )),
+            );
+
+            Some(card.into_any_element())
+        }
+        EdgeSelection::Spawn {
+            parent_key,
+            child_key,
+            ..
+        } => {
+            let par_idx = nodes.iter().position(|n| n.key == *parent_key)?;
+            let ch_idx = nodes.iter().position(|n| n.key == *child_key)?;
+            let par_node = &nodes[par_idx];
+            let ch_node = &nodes[ch_idx];
+            let task_text = spawn_tasks
+                .get(&(par_idx, ch_idx))
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| (!ch_node.card.summary.trim().is_empty()).then(|| ch_node.card.summary.clone()));
+
+            let send_edge = message_edges
+                .iter()
+                .find(|e| e.from_idx == par_idx && e.to_idx == ch_idx);
+            let recv_edge = message_edges
+                .iter()
+                .find(|e| e.from_idx == ch_idx && e.to_idx == par_idx);
+
+            let par_slot = par_node.slot_idx;
+            let ch_slot = ch_node.slot_idx;
+            let par_path = par_node.session_path.clone();
+            let ch_path = ch_node.session_path.clone();
+            let ch_path_split = ch_node.session_path.clone();
+            let status_dot = status_color(p, &ch_node.card.status);
+            let status_txt = status_word(&ch_node.card.status);
+
+            let mut card = div()
+                .id("agent-graph-edge-popover")
+                .debug_selector(|| "agent-graph-edge-popover".to_string())
+                .absolute()
+                .left(px(12.0))
+                .bottom(px(52.0))
+                .w(px(pop_w))
+                .rounded(px(8.0))
+                .bg(bg_elevated.alpha(0.97))
+                .border_1()
+                .border_color(border_strong)
+                .shadow_lg()
+                .p(px(11.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_up(MouseButton::Left, |_ev, _w, cx| {
+                    cx.stop_propagation();
+                })
+                .on_scroll(|_ev, _w, cx: &mut gpui_kit::App| {
+                    cx.stop_propagation();
+                })
+                .on_click(|_ev, _w, cx: &mut gpui_kit::App| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon("git-fork", 13.0, text_secondary))
+                        .child(
+                            div()
+                                .px(px(5.5))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(bg_card)
+                                .border_1()
+                                .border_color(border_sub)
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_secondary)
+                                .child("Spawn"),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_primary)
+                                .child(format!("{} → {}", par_node.card.name, ch_node.card.name)),
+                        )
+                        .child(
+                            div()
+                                .id("ag-edge-pop-close")
+                                .w(px(22.0))
+                                .h(px(22.0))
+                                .rounded(px(5.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |st| st.bg(hover_bg))
+                                .tooltip(tooltip_for("Close edge details"))
+                                .on_click(cx.listener(|_this, _ev, _w, cx| {
+                                    cx.stop_propagation();
+                                    write_selected_edge(None);
+                                    cx.notify();
+                                }))
+                                .child(icon("x", 12.0, text_muted)),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(div().w(px(6.5)).h(px(6.5)).rounded_full().bg(status_dot))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(text_secondary)
+                                .child(format!("Child: {} · {}", status_txt, short_model_name(&ch_node.card.model))),
+                        ),
+                );
+
+            if let Some(task) = task_text {
+                let copy_task = task.clone();
+                card = card.child(
+                    div()
+                        .w_full()
+                        .rounded(px(6.0))
+                        .bg(bg_card.alpha(0.9))
+                        .border_1()
+                        .border_color(border_sub)
+                        .p(px(7.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(text_muted)
+                                        .child("Spawn Task"),
+                                )
+                                .child(
+                                    div()
+                                        .id("ag-spawn-task-copy")
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(move |st| st.bg(hover_bg))
+                                        .tooltip(tooltip_for("Copy spawn task"))
+                                        .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                                            cx.stop_propagation();
+                                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copy_task.clone()));
+                                        }))
+                                        .child(icon("copy", 11.0, text_muted)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("ag-spawn-task-scroll")
+                                .w_full()
+                                .max_h(px(140.0))
+                                .overflow_y_scroll()
+                                .text_size(px(10.5))
+                                .text_color(text_primary)
+                                .child(task),
+                        ),
+                );
+            }
+
+            if send_edge.is_some() || recv_edge.is_some() {
+                let mut msg_row = div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0));
+                if let Some(se) = send_edge {
+                    let sel = EdgeSelection::Message {
+                        key: se.key.clone(),
+                        from_key: se.from_key.clone(),
+                        to_key: se.to_key.clone(),
+                    };
+                    msg_row = msg_row.child(
+                        div()
+                            .id("ag-spawn-jump-send")
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(send_col.alpha(0.16))
+                            .border_1()
+                            .border_color(send_col.alpha(0.45))
+                            .cursor_pointer()
+                            .hover(move |st| st.bg(send_col.alpha(0.26)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(send_col)
+                            .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                                cx.stop_propagation();
+                                write_selected_edge(Some(sel.clone()));
+                                cx.notify();
+                            }))
+                            .child(icon("send", 10.5, send_col))
+                            .child(format!("Sent ({})", se.total_count)),
+                    );
+                }
+                if let Some(re) = recv_edge {
+                    let sel = EdgeSelection::Message {
+                        key: re.key.clone(),
+                        from_key: re.from_key.clone(),
+                        to_key: re.to_key.clone(),
+                    };
+                    msg_row = msg_row.child(
+                        div()
+                            .id("ag-spawn-jump-recv")
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(5.0))
+                            .bg(recv_col.alpha(0.16))
+                            .border_1()
+                            .border_color(recv_col.alpha(0.45))
+                            .cursor_pointer()
+                            .hover(move |st| st.bg(recv_col.alpha(0.26)))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(recv_col)
+                            .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                                cx.stop_propagation();
+                                write_selected_edge(Some(sel.clone()));
+                                cx.notify();
+                            }))
+                            .child(icon("mail", 10.5, recv_col))
+                            .child(format!("Received ({})", re.total_count)),
+                    );
+                }
+                card = card.child(msg_row);
+            }
+
+            card = card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .gap(px(6.0))
+                    .child(popover_btn(
+                        "graph-spawn-open-parent",
+                        "arrow-up-right",
+                        "Parent",
+                        "Focus parent session",
+                        false,
+                        p,
+                        cx,
+                        open_node_action(par_slot, par_path, false),
+                    ))
+                    .child(popover_btn(
+                        "graph-spawn-open-child",
+                        "arrow-up-right",
+                        "Child",
+                        "Focus child session",
+                        true,
+                        p,
+                        cx,
+                        open_node_action(ch_slot, ch_path, false),
+                    ))
+                    .child(popover_btn(
+                        "graph-spawn-split-child",
+                        "split-right",
+                        "Beside",
+                        "Open child session beside current pane",
+                        false,
+                        p,
+                        cx,
+                        open_node_action(ch_slot, ch_path_split, true),
+                    )),
+            );
+
+            Some(card.into_any_element())
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraphScope {
     Workspace,
@@ -949,8 +1985,12 @@ fn session_cwd_for_core(s: &AgentSessionData, cache_item: Option<&serde_json::Va
 
 
 
+#[allow(clippy::too_many_arguments)]
 fn render_simple_node_card(
     node: &GraphNode,
+    local_idx: usize,
+    cur_scope_tag: u64,
+    is_being_dragged: bool,
     x: f32,
     y: f32,
     pan_x: f32,
@@ -964,11 +2004,12 @@ fn render_simple_node_card(
     let top = pan_y + y * zoom;
     let w = NODE_W * zoom;
     let h = NODE_H * zoom;
-    let border_col = if selected { p.c(&p.accent) } else { p.c(&p.border_subtle) };
+    let border_col = if selected || is_being_dragged { p.c(&p.accent) } else { p.c(&p.border_subtle) };
     let dot_col = status_color(p, &node.card.status);
     let name = node.card.name.chars().take(20).collect::<String>();
     let element_id = node.element_id.clone();
     let sel_key = node.key.clone();
+    let drag_key = node.key.clone();
     let idx = node.slot_idx.unwrap_or(usize::MAX);
     let sp = node.session_path.clone();
     div()
@@ -980,21 +2021,50 @@ fn render_simple_node_card(
         .w(px(w.max(4.0)))
         .h(px(h.max(4.0)))
         .rounded(px(6.0 * zoom))
-        .bg(p.c(&p.bg_card))
+        .bg(if is_being_dragged { p.c(&p.bg_elevated) } else { p.c(&p.bg_card) })
         .border_1()
         .border_color(border_col)
-        .cursor_pointer()
+        .when(is_being_dragged, |d| d.cursor_grabbing())
+        .when(!is_being_dragged, |d| d.cursor_grab())
         .flex()
         .flex_col()
         .justify_center()
         .items_center()
-        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+        .on_mouse_down(MouseButton::Left, cx.listener(move |_this, ev: &gpui_kit::MouseDownEvent, _w, cx| {
             cx.stop_propagation();
-        })
+            if ev.click_count < 2 {
+                start_node_drag(
+                    cur_scope_tag,
+                    drag_key.clone(),
+                    local_idx,
+                    f32::from(ev.position.x),
+                    f32::from(ev.position.y),
+                    x,
+                    y,
+                );
+            } else {
+                VIEW_STATE.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    st.suppress_next_node_click = false;
+                    st.dragging_node = None;
+                });
+            }
+        }))
+        .on_mouse_up(MouseButton::Left, cx.listener(move |_this, _ev: &gpui_kit::MouseUpEvent, _w, cx| {
+            let (was_node, moved) = VIEW_STATE.with(|cell| finish_node_drag(&mut cell.borrow_mut()));
+            if was_node && moved {
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }))
         .on_click(cx.listener(move |this, ev: &gpui_kit::ClickEvent, _w, cx| {
             cx.stop_propagation();
+            if take_suppress_next_node_click() {
+                return;
+            }
             if ev.click_count() >= 2 {
                 write_selected(None);
+                write_selected_edge(None);
                 if idx < this.sessions.len() {
                     this.open_session_in_main_pane(idx, cx);
                 } else {
@@ -1286,6 +2356,15 @@ fn ensure_inventory_poller(cx: &mut Context<PrimeAgentApp>) {
                 .timer(std::time::Duration::from_millis(2000))
                 .await;
             let changed = drain_inventory_channel();
+            let msg_epoch = graph_messages::message_scan_epoch();
+            let msg_changed = LAST_SEEN_MSG_EPOCH.with(|c| {
+                if c.get() != msg_epoch {
+                    c.set(msg_epoch);
+                    true
+                } else {
+                    false
+                }
+            });
             let recent_graph = GRAPH_LAST_RENDER_MS.with(|c| {
                 let now = crate::ui_orchestrator::now_ms();
                 c.get() > 0 && now.saturating_sub(c.get()) < 8000
@@ -1303,7 +2382,7 @@ fn ensure_inventory_poller(cx: &mut Context<PrimeAgentApp>) {
                         };
                         request_graph_inventory(app, target, false);
                     }
-                    if changed {
+                    if changed || msg_changed {
                         cx.notify();
                     }
                 })
@@ -1594,9 +2673,26 @@ impl NodePool {
         Self { nodes: Vec::new(), tokens: HashMap::new() }
     }
 
-    /// O(1) token lookup dedup; returns pool index (existing or newly inserted).
+    /// O(1) token lookup dedup; returns pool index (existing or newly inserted),
+    /// enriching existing nodes with any missing session_path / IDs / parent_refs.
     fn push_dedup(&mut self, node: GraphNode) -> usize {
         if let Some(existing) = node.matches_tokens(&self.tokens) {
+            let dst = &mut self.nodes[existing];
+            if dst.session_path.is_empty() && !node.session_path.is_empty() {
+                dst.session_path = node.session_path;
+            }
+            if dst.active_id.is_empty() && !node.active_id.is_empty() {
+                dst.active_id = node.active_id;
+            }
+            if dst.session_id.is_empty() && !node.session_id.is_empty() {
+                dst.session_id = node.session_id;
+            }
+            for pr in node.parent_refs {
+                if !dst.parent_refs.contains(&pr) {
+                    dst.parent_refs.push(pr);
+                }
+            }
+            dst.index_tokens(&mut self.tokens, existing);
             return existing;
         }
         let idx = self.nodes.len();
@@ -2178,11 +3274,14 @@ fn scope_segment_btn(scope: GraphScope, active: bool, p: &ThemePalette, cx: &mut
             if read_scope() != scope {
                 write_scope(scope);
                 write_selected(None);
+                write_selected_edge(None);
                 VIEW_STATE.with(|cell| {
                     let mut st = cell.borrow_mut();
                     st.fit_pending = true;
                     st.dragging = false;
                     st.drag_moved = false;
+                    st.dragging_node = None;
+                    st.hovered_edge = None;
                 });
                 // Force a fresh background inventory fetch on next render/poll tick.
                 if let Ok(mut g) = inventory_cache().lock() {
@@ -2351,6 +3450,102 @@ fn spawn_edges(parents: &[Option<usize>]) -> Vec<(usize, usize)> {
 }
 
 
+#[derive(Clone, Debug)]
+enum HitEdgeKind {
+    Spawn,
+    Message {
+        visual_kind: EdgeDirectionRole,
+        has_reverse: bool,
+        has_spawn_between: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct HitEdgeEntry {
+    selection: EdgeSelection,
+    src_idx: usize,
+    dst_idx: usize,
+    kind: HitEdgeKind,
+}
+
+fn push_bezier_with_arrow(pb: &mut gpui_kit::PathBuilder, bz: &CubicBezier, arrow_sz: f32) {
+    pb.move_to(point(px(bz.p0.0), px(bz.p0.1)));
+    pb.cubic_bezier_to(
+        point(px(bz.p3.0), px(bz.p3.1)),
+        point(px(bz.p1.0), px(bz.p1.1)),
+        point(px(bz.p2.0), px(bz.p2.1)),
+    );
+    let (tip, left, right) = bz.arrowhead_points(arrow_sz);
+    pb.move_to(point(px(left.0), px(left.1)));
+    pb.line_to(point(px(tip.0), px(tip.1)));
+    pb.line_to(point(px(right.0), px(right.1)));
+}
+
+fn hit_test_edges_screen(
+    hit_edges: &[HitEdgeEntry],
+    positions: &[(f32, f32)],
+    sx: f32,
+    sy: f32,
+    ox: f32,
+    oy: f32,
+    pan_x: f32,
+    pan_y: f32,
+    zoom: f32,
+) -> Option<EdgeSelection> {
+    if !sx.is_finite() || !sy.is_finite() || !zoom.is_finite() || zoom <= 0.0 {
+        return None;
+    }
+    let screen = |wx: f32, wy: f32| -> (f32, f32) {
+        (ox + pan_x + wx * zoom, oy + pan_y + wy * zoom)
+    };
+    let mut best_msg: Option<(f32, &EdgeSelection)> = None;
+    let mut best_spawn: Option<(f32, &EdgeSelection)> = None;
+
+    for e in hit_edges {
+        let (Some(&sp), Some(&dp)) = (positions.get(e.src_idx), positions.get(e.dst_idx)) else {
+            continue;
+        };
+        let world_bz = match e.kind {
+            HitEdgeKind::Spawn => route_spawn_bezier(sp, dp, NODE_W, NODE_H),
+            HitEdgeKind::Message {
+                visual_kind,
+                has_reverse,
+                has_spawn_between,
+            } => route_message_bezier(sp, dp, NODE_W, NODE_H, visual_kind, has_reverse, has_spawn_between),
+        };
+        let scr_bz = world_bz.map_points(&screen);
+        let dist = scr_bz.distance_to_point(sx, sy);
+        match e.kind {
+            HitEdgeKind::Message { .. } => {
+                if dist <= EDGE_HIT_MSG_PX && best_msg.map(|(bd, _)| dist < bd).unwrap_or(true) {
+                    best_msg = Some((dist, &e.selection));
+                }
+            }
+            HitEdgeKind::Spawn => {
+                if dist <= EDGE_HIT_SPAWN_PX && best_spawn.map(|(bd, _)| dist < bd).unwrap_or(true) {
+                    best_spawn = Some((dist, &e.selection));
+                }
+            }
+        }
+    }
+
+    best_msg
+        .or(best_spawn)
+        .map(|(_, sel)| sel.clone())
+}
+
+fn hit_test_node_rects(positions: &[(f32, f32)], wx: f32, wy: f32) -> Option<usize> {
+    if !wx.is_finite() || !wy.is_finite() {
+        return None;
+    }
+    for (i, &(x, y)) in positions.iter().enumerate().rev() {
+        if wx >= x && wx <= x + NODE_W && wy >= y && wy <= y + NODE_H {
+            return Some(i);
+        }
+    }
+    None
+}
+
 pub fn render_agent_graph_canvas(
     app: &crate::state::PrimeAgentApp,
     agent_idx: usize,
@@ -2360,6 +3555,7 @@ pub fn render_agent_graph_canvas(
     GRAPH_LAST_RENDER_MS.with(|c| c.set(crate::ui_orchestrator::now_ms()));
     ensure_inventory_poller(cx);
     let scope = read_scope();
+    let cur_scope_tag = scope_tag(scope);
     let inv_target = match scope {
         GraphScope::All => InventoryTarget::All,
         _ => InventoryTarget::Workspace,
@@ -2368,27 +3564,72 @@ pub fn render_agent_graph_canvas(
     // ensure inventory arrives even immediately after clicking the Graph tab or switching scope.
     request_graph_inventory(app, inv_target, false);
 
-    let (nodes, _parents, layout_arc, workspace_label, workspace_full_path, _picked_anchor) =
+    let (nodes, parents, layout_arc, workspace_label, workspace_full_path, _picked_anchor) =
         merge_and_layout(app, agent_idx, scope);
 
-    let positions = &layout_arc.positions;
+    let node_count = nodes.len();
+
+    // Kick off non-blocking background JSONL message scan for nodes in the current scope (cached by len+mtime).
+    let scan_paths: Vec<String> = nodes
+        .iter()
+        .filter(|n| !n.session_path.is_empty())
+        .map(|n| n.session_path.clone())
+        .collect();
+    let _ = graph_messages::request_background_message_scan(scan_paths);
+
+    // Overlay per-scope user-dragged manual positions onto auto-layout positions.
+    // While not actively dragging, enforce non-overlap treating manual positions as pinned so
+    // newly spawned/arrived nodes never collide with user-arranged nodes.
+    let (mut effective_positions, has_manual_positions, dragging_node_key, show_message_edges, hovered_edge_now) =
+        VIEW_STATE.with(|cell| {
+            let st = cell.borrow();
+            let manual_map = st.manual_positions.get(&cur_scope_tag);
+            let mut pos = layout_arc.positions.clone();
+            let mut pinned = vec![false; pos.len()];
+            let mut any_manual = false;
+            if let Some(mm) = manual_map {
+                for (i, node) in nodes.iter().enumerate() {
+                    if let Some(&(mx, my)) = mm.get(&node.key) {
+                        if mx.is_finite() && my.is_finite() && i < pos.len() {
+                            pos[i] = (mx, my);
+                            pinned[i] = true;
+                            any_manual = true;
+                        }
+                    }
+                }
+            }
+            let drag_key = st
+                .dragging_node
+                .as_ref()
+                .filter(|d| d.moved)
+                .map(|d| d.node_key.clone());
+            if any_manual && st.dragging_node.is_none() {
+                enforce_no_overlaps(&mut pos, Some(&pinned), NODE_W, NODE_H, 16.0, 16.0);
+            }
+            (pos, any_manual, drag_key, st.show_message_edges, st.hovered_edge.clone())
+        });
+
     let selected_key = read_selected();
     let selected_local: Option<usize> = selected_key
         .as_ref()
         .and_then(|sk| layout_arc.keys.iter().position(|k| k == sk));
     let focus_slot = if app.sessions.is_empty() { 0 } else { app.focus_agent_idx.min(app.sessions.len() - 1) };
     let focus_idx = nodes.iter().position(|n| n.slot_idx == Some(focus_slot)).unwrap_or(0);
-    let node_count = nodes.len();
 
     // Layout / fit state update (short scoped borrow). Auto-fit ONLY when content fingerprint changes.
     let (pan_x, pan_y, zoom) = VIEW_STATE.with(|cell| {
         let mut st = cell.borrow_mut();
-        let sig_changed = st.layout_fingerprint != layout_arc.fingerprint || st.positions.len() != positions.len();
+        let sig_changed = st.layout_fingerprint != layout_arc.fingerprint || st.positions.len() != effective_positions.len();
         if sig_changed {
-            st.positions = positions.clone();
+            st.positions = effective_positions.clone();
             st.signature = format!("{}:{}", scope.label(), layout_arc.fingerprint);
             st.layout_fingerprint = layout_arc.fingerprint;
             st.fit_pending = true;
+        } else if st.dragging_node.is_none() {
+            st.positions = effective_positions.clone();
+        } else if st.positions.len() == effective_positions.len() {
+            // While dragging, mirror live cursor-updated positions back into `effective_positions`.
+            effective_positions = st.positions.clone();
         }
         st.last_session_count = node_count;
         if st.fit_pending {
@@ -2401,23 +3642,66 @@ pub fn render_agent_graph_canvas(
         (st.pan_x, st.pan_y, st.zoom)
     });
 
-    // Quadtree viewport culling in world coordinates (margin covers one full card so panning is smooth).
+    let positions = &effective_positions;
+
+    // Quadtree viewport culling in world coordinates + manual-position visibility union so dragged
+    // nodes never disappear when moved outside their original quadtree cell.
     let zoom = sanitize_zoom(zoom);
     let vp_w = VIEW_STATE.with(|c| c.borrow().viewport_w);
     let vp_h = VIEW_STATE.with(|c| c.borrow().viewport_h);
     let world_rect = world_viewport_rect(pan_x, pan_y, vp_w, vp_h, zoom);
     let visible_indices: Vec<usize> = if layout_arc.quadtree.is_empty() {
         (0..node_count).collect()
+    } else if has_manual_positions {
+        // Check effective positions directly for manual overrides while keeping fast quadtree culling.
+        let mut vis_set = vec![false; node_count];
+        for vi in layout_arc.quadtree.visible_indices(&layout_arc.positions, &world_rect, NODE_W, NODE_H) {
+            if vi < node_count {
+                let (px_e, py_e) = positions[vi];
+                let r = RectF { x: px_e, y: py_e, w: NODE_W, h: NODE_H };
+                if r.intersects(&world_rect) {
+                    vis_set[vi] = true;
+                }
+            }
+        }
+        for (i, &(px_e, py_e)) in positions.iter().enumerate() {
+            if !vis_set[i] {
+                let r = RectF { x: px_e, y: py_e, w: NODE_W, h: NODE_H };
+                if r.intersects(&world_rect) {
+                    vis_set[i] = true;
+                }
+            }
+        }
+        (0..node_count).filter(|&i| vis_set[i]).collect()
     } else {
         layout_arc.quadtree.visible_indices(positions, &world_rect, NODE_W, NODE_H)
     };
     let visible_count = visible_indices.len();
     let lod = choose_lod(zoom, visible_count);
 
+    // Build real inter-agent message edges (Send & Receive) + spawn task metadata.
+    let node_refs: Vec<GraphNodeRef<'_>> = nodes
+        .iter()
+        .map(|n| GraphNodeRef {
+            key: &n.key,
+            name: &n.card.name,
+            active_id: &n.active_id,
+            session_id: &n.session_id,
+            session_path: &n.session_path,
+            slot_idx: n.slot_idx,
+        })
+        .collect();
+    let edge_meta = build_graph_edge_metadata(&node_refs, &parents, &app.sessions, selected_local, focus_idx);
+    let total_msg_edge_count = edge_meta.message_edges.len();
+
+    let selected_edge = read_selected_edge();
+
     let p_bg = p.c(&p.bg_base);
     let text_muted = p.c(&p.text_muted);
     let accent = p.c(&p.accent);
     let border_sub = p.c(&p.border_subtle);
+    let send_col = edge_send_color(p);
+    let recv_col = edge_receive_color(p);
 
     // Build screen-space edges list only for edges touching the visible node set.
     let visible_flag: Vec<bool> = {
@@ -2429,10 +3713,14 @@ pub fn render_agent_graph_canvas(
         }
         flags
     };
-    // World-space viewport bounds for edge culling (edge bbox intersect).
     let edge_world_rect = world_rect;
 
-    let positions_paint = positions.clone();
+    let mut spawn_pair_set: HashSet<(usize, usize)> = HashSet::with_capacity(layout_arc.edges.len() * 2);
+    for &(par, ch) in &layout_arc.edges {
+        spawn_pair_set.insert((par, ch));
+        spawn_pair_set.insert((ch, par));
+    }
+
     let edges_normal: Vec<(usize, usize)> = layout_arc
         .edges
         .iter()
@@ -2441,20 +3729,123 @@ pub fn render_agent_graph_canvas(
             if !visible_flag[par] && !visible_flag[ch] {
                 return false;
             }
-            let (px1, py1) = positions_paint[par];
-            let (cx1, cy1) = positions_paint[ch];
-            let bx = RectF { x: px1.min(cx1), y: py1.min(cy1), w: (px1 - cx1).abs() + NODE_W, h: (py1 - cy1).abs() + NODE_H };
+            let (px1, py1) = positions[par];
+            let (cx1, cy1) = positions[ch];
+            let bx = RectF {
+                x: px1.min(cx1),
+                y: py1.min(cy1),
+                w: (px1 - cx1).abs() + NODE_W,
+                h: (py1 - cy1).abs() + NODE_H,
+            };
             bx.intersects(&edge_world_rect)
         })
         .collect();
+
+    let visible_msg_edges: Vec<GraphMessageEdge> = if show_message_edges {
+        edge_meta
+            .message_edges
+            .iter()
+            .filter(|e| {
+                if !visible_flag[e.from_idx] && !visible_flag[e.to_idx] {
+                    return false;
+                }
+                let (x1, y1) = positions[e.from_idx];
+                let (x2, y2) = positions[e.to_idx];
+                let margin = 120.0;
+                let bx = RectF {
+                    x: x1.min(x2) - margin,
+                    y: y1.min(y2) - margin,
+                    w: (x1 - x2).abs() + NODE_W + margin * 2.0,
+                    h: (y1 - y2).abs() + NODE_H + margin * 2.0,
+                };
+                bx.intersects(&edge_world_rect)
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let msg_pair_set: HashSet<(usize, usize)> = visible_msg_edges
+        .iter()
+        .flat_map(|e| [(e.from_idx, e.to_idx), (e.to_idx, e.from_idx)])
+        .collect();
+
     let sibling_bridges: Vec<(usize, usize)> = layout_arc
         .sibling_bridges
         .iter()
         .copied()
-        .filter(|&(a, b)| visible_flag[a] || visible_flag[b])
+        .filter(|&(a, b)| (visible_flag[a] || visible_flag[b]) && !msg_pair_set.contains(&(a, b)))
         .collect();
+
+    // Shared edge list for exact curve hover & click hit-testing.
+    let mut hit_entries: Vec<HitEdgeEntry> = Vec::with_capacity(visible_msg_edges.len() + edges_normal.len());
+    for e in &visible_msg_edges {
+        hit_entries.push(HitEdgeEntry {
+            selection: EdgeSelection::Message {
+                key: e.key.clone(),
+                from_key: e.from_key.clone(),
+                to_key: e.to_key.clone(),
+            },
+            src_idx: e.from_idx,
+            dst_idx: e.to_idx,
+            kind: HitEdgeKind::Message {
+                visual_kind: e.visual_kind,
+                has_reverse: e.has_reverse,
+                has_spawn_between: spawn_pair_set.contains(&(e.from_idx, e.to_idx)),
+            },
+        });
+    }
+    for &(par, ch) in &edges_normal {
+        let pkey = nodes[par].key.clone();
+        let ckey = nodes[ch].key.clone();
+        let skey = format!("spawn:{}->{}", pkey, ckey);
+        hit_entries.push(HitEdgeEntry {
+            selection: EdgeSelection::Spawn {
+                key: skey,
+                parent_key: pkey,
+                child_key: ckey,
+            },
+            src_idx: par,
+            dst_idx: ch,
+            kind: HitEdgeKind::Spawn,
+        });
+    }
+    let hit_edges_arc = Arc::new(hit_entries);
+
+    // Paint data cloned cheaply for the GPUI canvas closure.
+    #[derive(Clone)]
+    struct PaintMsgEdge {
+        key: String,
+        from_idx: usize,
+        to_idx: usize,
+        visual_kind: EdgeDirectionRole,
+        has_reverse: bool,
+        has_spawn_between: bool,
+        queued_only: bool,
+    }
+    let paint_msg_edges: Vec<PaintMsgEdge> = visible_msg_edges
+        .iter()
+        .map(|e| PaintMsgEdge {
+            key: e.key.clone(),
+            from_idx: e.from_idx,
+            to_idx: e.to_idx,
+            visual_kind: e.visual_kind,
+            has_reverse: e.has_reverse,
+            has_spawn_between: spawn_pair_set.contains(&(e.from_idx, e.to_idx)),
+            queued_only: e.delivered_count == 0 && e.queued_count > 0,
+        })
+        .collect();
+    let paint_spawn_keys: Vec<(usize, usize, String)> = edges_normal
+        .iter()
+        .map(|&(par, ch)| (par, ch, format!("spawn:{}->{}", nodes[par].key, nodes[ch].key)))
+        .collect();
+
+    let positions_fallback = positions.clone();
     let focus_key_for_paint = selected_local.or(Some(focus_idx));
     let selected_local_for_paint = selected_local;
+    let selected_edge_key_for_paint = selected_edge.as_ref().map(|e| e.key().to_string());
+    let hovered_edge_key_for_paint = hovered_edge_now.as_ref().map(|e| e.key().to_string());
     let p_edges = p.clone();
 
     let lines_canvas = canvas(
@@ -2479,9 +3870,15 @@ pub fn render_agent_graph_canvas(
             });
         },
         move |b: Bounds<Pixels>, _prep: (), window, _cx| {
-            let (vp_pan_x, vp_pan_y, vp_zoom) = VIEW_STATE.with(|cell| {
+            // Read live pan/zoom/positions directly from VIEW_STATE so dragged nodes update edges at 60fps.
+            let (vp_pan_x, vp_pan_y, vp_zoom, live_positions) = VIEW_STATE.with(|cell| {
                 let st = cell.borrow();
-                (st.pan_x, st.pan_y, st.zoom)
+                let pos = if st.positions.len() == positions_fallback.len() {
+                    st.positions.clone()
+                } else {
+                    positions_fallback.clone()
+                };
+                (st.pan_x, st.pan_y, sanitize_zoom(st.zoom), pos)
             });
             let origin_x = f32::from(b.origin.x);
             let origin_y = f32::from(b.origin.y);
@@ -2489,14 +3886,14 @@ pub fn render_agent_graph_canvas(
                 (origin_x + vp_pan_x + x * vp_zoom, origin_y + vp_pan_y + y * vp_zoom)
             };
 
-            // Batch all sibling bridges into a SINGLE PathBuilder and paint with 1 draw call.
+            // 1. Sibling bridges (muted dashed arcs between adjacent siblings without direct message edges).
             if !sibling_bridges.is_empty() {
                 let dash_w = (1.0 * vp_zoom).max(0.7);
                 let mut pb = gpui_kit::PathBuilder::stroke(px(dash_w))
                     .dash_array(&[px((4.0 * vp_zoom).max(2.0)), px((4.0 * vp_zoom).max(2.0))]);
                 for &(a, bidx) in &sibling_bridges {
-                    let (ax, ay) = positions_paint[a];
-                    let (bx, by) = positions_paint[bidx];
+                    let (ax, ay) = live_positions[a];
+                    let (bx, by) = live_positions[bidx];
                     let (x1, y1) = screen(ax + NODE_W * 0.5, ay);
                     let (x2, y2) = screen(bx + NODE_W * 0.5, by);
                     let lift = (24.0 * vp_zoom).min(30.0);
@@ -2508,55 +3905,187 @@ pub fn render_agent_graph_canvas(
                     );
                 }
                 if let Ok(path) = pb.build() {
-                    window.paint_path(path, p_edges.c(&p_edges.sibling).alpha(0.55));
+                    window.paint_path(path, p_edges.c(&p_edges.sibling).alpha(0.32));
                 }
             }
 
-            // Batch normal spawn edges into ONE cubic-Bezier path (single draw call), active edges separately.
-            let normal_col = p_edges.c(&p_edges.border_strong).alpha(0.75);
+            // 2. Parent -> Child Spawn edges (dynamic ports when dragged, batched by normal / active / highlighted).
+            let normal_col = p_edges.c(&p_edges.border_strong).alpha(0.72);
             let stroke_w = (1.2 * vp_zoom).max(0.8);
+            let arrow_sz = (5.2 * vp_zoom).clamp(2.8, 7.0);
             let mut pb_normal = gpui_kit::PathBuilder::stroke(px(stroke_w));
-            let mut pb_active = gpui_kit::PathBuilder::stroke(px((stroke_w * 1.4).max(1.0)));
+            let mut pb_active = gpui_kit::PathBuilder::stroke(px((stroke_w * 1.45).max(1.1)));
+            let mut pb_spawn_glow = gpui_kit::PathBuilder::stroke(px((stroke_w * 3.4).max(3.0)));
+            let mut any_normal = false;
             let mut any_active = false;
-            for &(par, ch) in &edges_normal {
-                let (px_c, py_c) = positions_paint[par];
-                let (cx_c, cy_c) = positions_paint[ch];
-                let (x1, y1) = screen(px_c + NODE_W, py_c + NODE_H * 0.5);
-                let (x2, y2) = screen(cx_c, cy_c + NODE_H * 0.5);
-                let mx = (x1 + x2) * 0.5;
-                let active = focus_key_for_paint == Some(ch)
-                    || selected_local_for_paint == Some(par)
-                    || selected_local_for_paint == Some(ch);
-                let ah = (5.0 * vp_zoom).clamp(2.5, 6.5);
-                if active {
-                    pb_active.move_to(point(px(x1), px(y1)));
-                    pb_active.cubic_bezier_to(
-                        point(px(x2), px(y2)),
-                        point(px(mx), px(y1)),
-                        point(px(mx), px(y2)),
+            let mut any_spawn_glow = false;
+
+            for (par, ch, skey) in &paint_spawn_keys {
+                let bz = route_spawn_bezier(live_positions[*par], live_positions[*ch], NODE_W, NODE_H)
+                    .map_points(&screen);
+                let is_sel_or_hov = selected_edge_key_for_paint.as_deref() == Some(skey.as_str())
+                    || hovered_edge_key_for_paint.as_deref() == Some(skey.as_str());
+                let is_active = is_sel_or_hov
+                    || focus_key_for_paint == Some(*ch)
+                    || selected_local_for_paint == Some(*par)
+                    || selected_local_for_paint == Some(*ch);
+                if is_sel_or_hov {
+                    pb_spawn_glow.move_to(point(px(bz.p0.0), px(bz.p0.1)));
+                    pb_spawn_glow.cubic_bezier_to(
+                        point(px(bz.p3.0), px(bz.p3.1)),
+                        point(px(bz.p1.0), px(bz.p1.1)),
+                        point(px(bz.p2.0), px(bz.p2.1)),
                     );
-                    pb_active.move_to(point(px(x2 - ah), px(y2 - ah * 0.6)));
-                    pb_active.line_to(point(px(x2), px(y2)));
-                    pb_active.line_to(point(px(x2 - ah), px(y2 + ah * 0.6)));
+                    any_spawn_glow = true;
+                }
+                if is_active {
+                    push_bezier_with_arrow(&mut pb_active, &bz, arrow_sz);
                     any_active = true;
                 } else {
-                    pb_normal.move_to(point(px(x1), px(y1)));
-                    pb_normal.cubic_bezier_to(
-                        point(px(x2), px(y2)),
-                        point(px(mx), px(y1)),
-                        point(px(mx), px(y2)),
-                    );
-                    pb_normal.move_to(point(px(x2 - ah), px(y2 - ah * 0.6)));
-                    pb_normal.line_to(point(px(x2), px(y2)));
-                    pb_normal.line_to(point(px(x2 - ah), px(y2 + ah * 0.6)));
+                    push_bezier_with_arrow(&mut pb_normal, &bz, arrow_sz);
+                    any_normal = true;
                 }
             }
-            if let Ok(path) = pb_normal.build() {
-                window.paint_path(path, normal_col);
+            if any_normal {
+                if let Ok(path) = pb_normal.build() {
+                    window.paint_path(path, normal_col);
+                }
+            }
+            if any_spawn_glow {
+                if let Ok(path) = pb_spawn_glow.build() {
+                    window.paint_path(path, accent.alpha(0.22));
+                }
             }
             if any_active {
                 if let Ok(path) = pb_active.build() {
-                    window.paint_path(path, accent.alpha(0.9));
+                    window.paint_path(path, accent.alpha(0.88));
+                }
+            }
+
+            // 3. Inter-agent Message edges: Send (violet, upper arc) & Receive (emerald green, lower arc).
+            if !paint_msg_edges.is_empty() {
+                let msg_w = (1.65 * vp_zoom).clamp(1.1, 2.8);
+                let msg_w_hi = (2.35 * vp_zoom).clamp(1.6, 3.8);
+                let msg_w_glow = (msg_w_hi * 2.7).max(4.5);
+                let msg_arrow = (6.5 * vp_zoom).clamp(3.6, 8.5);
+                let dash_on = px((5.5 * vp_zoom).max(3.0));
+                let dash_off = px((3.5 * vp_zoom).max(2.0));
+
+                let mut pb_send = gpui_kit::PathBuilder::stroke(px(msg_w));
+                let mut pb_send_q = gpui_kit::PathBuilder::stroke(px(msg_w)).dash_array(&[dash_on, dash_off]);
+                let mut pb_send_hi = gpui_kit::PathBuilder::stroke(px(msg_w_hi));
+                let mut pb_send_glow = gpui_kit::PathBuilder::stroke(px(msg_w_glow));
+
+                let mut pb_recv = gpui_kit::PathBuilder::stroke(px(msg_w));
+                let mut pb_recv_q = gpui_kit::PathBuilder::stroke(px(msg_w)).dash_array(&[dash_on, dash_off]);
+                let mut pb_recv_hi = gpui_kit::PathBuilder::stroke(px(msg_w_hi));
+                let mut pb_recv_glow = gpui_kit::PathBuilder::stroke(px(msg_w_glow));
+
+                let (mut any_s, mut any_sq, mut any_shi, mut any_sglow) = (false, false, false, false);
+                let (mut any_r, mut any_rq, mut any_rhi, mut any_rglow) = (false, false, false, false);
+
+                for e in &paint_msg_edges {
+                    let bz = route_message_bezier(
+                        live_positions[e.from_idx],
+                        live_positions[e.to_idx],
+                        NODE_W,
+                        NODE_H,
+                        e.visual_kind,
+                        e.has_reverse,
+                        e.has_spawn_between,
+                    )
+                    .map_points(&screen);
+                    let is_sel = selected_edge_key_for_paint.as_deref() == Some(e.key.as_str());
+                    let is_hov = hovered_edge_key_for_paint.as_deref() == Some(e.key.as_str());
+                    let is_node_hi = selected_local_for_paint == Some(e.from_idx)
+                        || selected_local_for_paint == Some(e.to_idx);
+                    match e.visual_kind {
+                        EdgeDirectionRole::Send => {
+                            if is_sel || is_hov {
+                                pb_send_glow.move_to(point(px(bz.p0.0), px(bz.p0.1)));
+                                pb_send_glow.cubic_bezier_to(
+                                    point(px(bz.p3.0), px(bz.p3.1)),
+                                    point(px(bz.p1.0), px(bz.p1.1)),
+                                    point(px(bz.p2.0), px(bz.p2.1)),
+                                );
+                                any_sglow = true;
+                                push_bezier_with_arrow(&mut pb_send_hi, &bz, msg_arrow * 1.12);
+                                any_shi = true;
+                            } else if is_node_hi {
+                                push_bezier_with_arrow(&mut pb_send_hi, &bz, msg_arrow);
+                                any_shi = true;
+                            } else if e.queued_only {
+                                push_bezier_with_arrow(&mut pb_send_q, &bz, msg_arrow);
+                                any_sq = true;
+                            } else {
+                                push_bezier_with_arrow(&mut pb_send, &bz, msg_arrow);
+                                any_s = true;
+                            }
+                        }
+                        EdgeDirectionRole::Receive => {
+                            if is_sel || is_hov {
+                                pb_recv_glow.move_to(point(px(bz.p0.0), px(bz.p0.1)));
+                                pb_recv_glow.cubic_bezier_to(
+                                    point(px(bz.p3.0), px(bz.p3.1)),
+                                    point(px(bz.p1.0), px(bz.p1.1)),
+                                    point(px(bz.p2.0), px(bz.p2.1)),
+                                );
+                                any_rglow = true;
+                                push_bezier_with_arrow(&mut pb_recv_hi, &bz, msg_arrow * 1.12);
+                                any_rhi = true;
+                            } else if is_node_hi {
+                                push_bezier_with_arrow(&mut pb_recv_hi, &bz, msg_arrow);
+                                any_rhi = true;
+                            } else if e.queued_only {
+                                push_bezier_with_arrow(&mut pb_recv_q, &bz, msg_arrow);
+                                any_rq = true;
+                            } else {
+                                push_bezier_with_arrow(&mut pb_recv, &bz, msg_arrow);
+                                any_r = true;
+                            }
+                        }
+                    }
+                }
+
+                if any_sglow {
+                    if let Ok(path) = pb_send_glow.build() {
+                        window.paint_path(path, send_col.alpha(0.24));
+                    }
+                }
+                if any_rglow {
+                    if let Ok(path) = pb_recv_glow.build() {
+                        window.paint_path(path, recv_col.alpha(0.24));
+                    }
+                }
+                if any_s {
+                    if let Ok(path) = pb_send.build() {
+                        window.paint_path(path, send_col.alpha(0.84));
+                    }
+                }
+                if any_sq {
+                    if let Ok(path) = pb_send_q.build() {
+                        window.paint_path(path, send_col.alpha(0.74));
+                    }
+                }
+                if any_r {
+                    if let Ok(path) = pb_recv.build() {
+                        window.paint_path(path, recv_col.alpha(0.84));
+                    }
+                }
+                if any_rq {
+                    if let Ok(path) = pb_recv_q.build() {
+                        window.paint_path(path, recv_col.alpha(0.74));
+                    }
+                }
+                if any_shi {
+                    if let Ok(path) = pb_send_hi.build() {
+                        window.paint_path(path, send_col.alpha(0.98));
+                    }
+                }
+                if any_rhi {
+                    if let Ok(path) = pb_recv_hi.build() {
+                        window.paint_path(path, recv_col.alpha(0.98));
+                    }
                 }
             }
         },
@@ -2566,8 +4095,20 @@ pub fn render_agent_graph_canvas(
     .w_full()
     .h_full();
 
-    let is_dragging_now = VIEW_STATE.with(|cell| cell.borrow().dragging);
-    let mut viewport = div()
+    let (is_dragging_now, is_hovering_edge_now) = VIEW_STATE.with(|cell| {
+        let st = cell.borrow();
+        (st.dragging || st.dragging_node.as_ref().map(|d| d.moved).unwrap_or(false), st.hovered_edge.is_some())
+    });
+
+    let hit_edges_move = Arc::clone(&hit_edges_arc);
+    let hit_edges_up = Arc::clone(&hit_edges_arc);
+    let keys_for_batch_down: Option<Arc<Vec<String>>> = match lod {
+        RenderLod::BatchRects => Some(Arc::new(layout_arc.keys.clone())),
+        _ => None,
+    };
+    let keys_for_batch_up = keys_for_batch_down.clone();
+
+    let viewport = div()
         .id(SharedString::from(format!("agent-graph-viewport-{}", agent_idx)))
         .relative()
         .w_full()
@@ -2577,7 +4118,8 @@ pub fn render_agent_graph_canvas(
         .overflow_hidden()
         .bg(p_bg)
         .when(is_dragging_now, |d| d.cursor_grabbing())
-        .when(!is_dragging_now, |d| d.cursor_grab())
+        .when(!is_dragging_now && is_hovering_edge_now, |d| d.cursor_pointer())
+        .when(!is_dragging_now && !is_hovering_edge_now, |d| d.cursor_grab())
         .on_scroll(cx.listener(move |_this, ev: &gpui_kit::ScrollEvent, _w, cx| {
             let (origin_x, origin_y, old_zoom) = VIEW_STATE.with(|cell| {
                 let st = cell.borrow();
@@ -2619,35 +4161,74 @@ pub fn render_agent_graph_canvas(
             cx.notify();
         }))
         .on_mouse_down(MouseButton::Left, cx.listener(move |_this, ev: &gpui_kit::MouseDownEvent, _w, cx| {
+            let mx = f32::from(ev.position.x);
+            let my = f32::from(ev.position.y);
+            // In BatchRects mode, allow dragging any node tile directly from the viewport.
+            if ev.click_count < 2 {
+                if let Some(ref batch_keys) = keys_for_batch_down {
+                    let hit_node = VIEW_STATE.with(|cell| {
+                        let st = cell.borrow();
+                        let (wx, wy) = screen_to_world_point(mx, my, st.origin_x, st.origin_y, st.pan_x, st.pan_y, st.zoom)?;
+                        let ni = hit_test_node_rects(&st.positions, wx, wy)?;
+                        let k = batch_keys.get(ni)?.clone();
+                        let (nx, ny) = st.positions[ni];
+                        Some((ni, k, nx, ny))
+                    });
+                    if let Some((ni, k, nx, ny)) = hit_node {
+                        start_node_drag(cur_scope_tag, k, ni, mx, my, nx, ny);
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+            }
             VIEW_STATE.with(|cell| {
                 let mut st = cell.borrow_mut();
                 if ev.click_count >= 2 {
                     st.dragging = false;
                     st.drag_moved = false;
+                    st.dragging_node = None;
                     st.fit_pending = true;
                     if st.viewport_measured || st.positions.is_empty() {
                         apply_fit(&mut st);
                         st.fit_pending = false;
                     }
                     write_selected(None);
+                    write_selected_edge(None);
                     cx.notify();
                     return;
                 }
                 st.dragging = true;
                 st.drag_moved = false;
-                st.last_mx = f32::from(ev.position.x);
-                st.last_my = f32::from(ev.position.y);
+                st.dragging_node = None;
+                st.suppress_next_node_click = false;
+                st.last_mx = mx;
+                st.last_my = my;
             });
             cx.stop_propagation();
             cx.notify();
         }))
-        .on_mouse_move(cx.listener(|_this, ev: &gpui_kit::MouseMoveEvent, _w, cx| {
+        .on_mouse_move(cx.listener(move |_this, ev: &gpui_kit::MouseMoveEvent, _w, cx| {
+            let mx = f32::from(ev.position.x);
+            let my = f32::from(ev.position.y);
             let mut changed = false;
             VIEW_STATE.with(|cell| {
                 let mut st = cell.borrow_mut();
+                if st.dragging_node.is_some() {
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        let (_, moved) = finish_node_drag(&mut st);
+                        changed = moved;
+                    } else if step_node_drag(&mut st, mx, my) {
+                        st.hovered_edge = None;
+                        changed = true;
+                    }
+                    return;
+                }
                 if st.dragging {
-                    let mx = f32::from(ev.position.x);
-                    let my = f32::from(ev.position.y);
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        st.dragging = false;
+                        changed = true;
+                        return;
+                    }
                     let dx = mx - st.last_mx;
                     let dy = my - st.last_my;
                     if dx.is_finite() && dy.is_finite() && (dx.abs() > 0.5 || dy.abs() > 0.5) {
@@ -2656,72 +4237,108 @@ pub fn render_agent_graph_canvas(
                         st.last_mx = mx;
                         st.last_my = my;
                         st.drag_moved = true;
+                        st.hovered_edge = None;
                         changed = true;
                     }
+                    return;
+                }
+                // Hover hit-testing for clickable edges (only notifies when hovered edge changes).
+                let next_hov = if hit_edges_move.is_empty() {
+                    None
+                } else {
+                    hit_test_edges_screen(
+                        &hit_edges_move,
+                        &st.positions,
+                        mx,
+                        my,
+                        st.origin_x,
+                        st.origin_y,
+                        st.pan_x,
+                        st.pan_y,
+                        sanitize_zoom(st.zoom),
+                    )
+                };
+                if st.hovered_edge != next_hov {
+                    st.hovered_edge = next_hov;
+                    changed = true;
                 }
             });
             if changed {
                 cx.notify();
             }
         }))
-        .on_mouse_up(MouseButton::Left, cx.listener(|_this, _ev, _w, cx| {
-            let was_dragging = VIEW_STATE.with(|cell| {
-                let mut st = cell.borrow_mut();
-                let was = st.dragging;
-                st.dragging = false;
-                was
-            });
-            if was_dragging {
+        .on_mouse_up(MouseButton::Left, cx.listener(move |_this, ev: &gpui_kit::MouseUpEvent, _w, cx| {
+            let mx = f32::from(ev.position.x);
+            let my = f32::from(ev.position.y);
+            let (was_node_drag, node_moved, was_pan_drag, ox, oy, px_v, py_v, z_v, pos_snap) =
+                VIEW_STATE.with(|cell| {
+                    let mut st = cell.borrow_mut();
+                    let (wn, nm) = finish_node_drag(&mut st);
+                    let wd = st.drag_moved;
+                    st.drag_moved = false;
+                    st.dragging = false;
+                    (wn, nm, wd, st.origin_x, st.origin_y, st.pan_x, st.pan_y, sanitize_zoom(st.zoom), st.positions.clone())
+                });
+
+            if was_node_drag {
+                if node_moved {
+                    cx.notify();
+                    return;
+                }
+                // BatchRects single click on a node without moving selects that node.
+                if let Some(ref batch_keys) = keys_for_batch_up {
+                    if let Some((wx, wy)) = screen_to_world_point(mx, my, ox, oy, px_v, py_v, z_v) {
+                        if let Some(ni) = hit_test_node_rects(&pos_snap, wx, wy) {
+                            if let Some(k) = batch_keys.get(ni) {
+                                write_selected(Some(k.clone()));
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+
+            if !was_pan_drag {
+                // 1. BatchRects node hit-test
+                if let Some(ref batch_keys) = keys_for_batch_up {
+                    if let Some((wx, wy)) = screen_to_world_point(mx, my, ox, oy, px_v, py_v, z_v) {
+                        if let Some(ni) = hit_test_node_rects(&pos_snap, wx, wy) {
+                            if let Some(k) = batch_keys.get(ni) {
+                                write_selected(Some(k.clone()));
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+                }
+                // 2. Edge curve hit-test (Message edges first, then Spawn edges)
+                if let Some(edge_sel) = hit_test_edges_screen(&hit_edges_up, &pos_snap, mx, my, ox, oy, px_v, py_v, z_v) {
+                    write_selected_edge(Some(edge_sel));
+                    cx.notify();
+                    return;
+                }
+                // 3. Background click clears both node & edge selection
+                write_selected(None);
+                write_selected_edge(None);
                 cx.notify();
             }
         }))
         .on_mouse_up_out(MouseButton::Left, cx.listener(|_this, _ev, _w, cx| {
-            let was_dragging = VIEW_STATE.with(|cell| {
+            let changed = VIEW_STATE.with(|cell| {
                 let mut st = cell.borrow_mut();
-                let was = st.dragging;
+                let (wn, _) = finish_node_drag(&mut st);
+                let was = st.dragging || wn;
                 st.dragging = false;
+                st.hovered_edge = None;
                 was
             });
-            if was_dragging {
+            if changed {
                 cx.notify();
             }
         }))
         .child(lines_canvas);
-
-    let hit_test_layout: Option<Arc<graph_perf::CachedLayout>> = match lod {
-        RenderLod::BatchRects => Some(Arc::clone(&layout_arc)),
-        _ => None,
-    };
-    viewport = viewport.on_mouse_up(MouseButton::Left, cx.listener(move |_this, ev: &gpui_kit::MouseUpEvent, _w, cx| {
-        let (was_drag, ox, oy) = VIEW_STATE.with(|cell| {
-            let mut st = cell.borrow_mut();
-            let d = st.drag_moved;
-            st.drag_moved = false;
-            st.dragging = false;
-            (d, st.origin_x, st.origin_y)
-        });
-        if !was_drag {
-            let mut hit_selected = false;
-            if let Some(ref lay) = hit_test_layout {
-                let (px, py, z) = VIEW_STATE.with(|cell| {
-                    let st = cell.borrow();
-                    (st.pan_x, st.pan_y, st.zoom)
-                });
-                if let Some((wx, wy)) = screen_to_world_point(f32::from(ev.position.x), f32::from(ev.position.y), ox, oy, px, py, z) {
-                    if let Some(ni) = lay.quadtree.hit_test(&lay.positions, wx, wy, NODE_W, NODE_H) {
-                        if let Some(k) = lay.keys.get(ni) {
-                            write_selected(Some(k.clone()));
-                            hit_selected = true;
-                        }
-                    }
-                }
-            }
-            if !hit_selected {
-                write_selected(None);
-            }
-            cx.notify();
-        }
-    }));
 
     let mut content = viewport;
 
@@ -2764,10 +4381,12 @@ pub fn render_agent_graph_canvas(
                     .text_size(px(11.0))
                     .text_color(accent)
                     .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
                     .on_click(cx.listener(|_this, _ev, _w, cx| {
                         cx.stop_propagation();
                         write_scope(GraphScope::All);
                         write_selected(None);
+                        write_selected_edge(None);
                         VIEW_STATE.with(|cell| {
                             let mut st = cell.borrow_mut();
                             st.fit_pending = true;
@@ -2782,6 +4401,100 @@ pub fn render_agent_graph_canvas(
         }
         content = content.child(empty_box);
     } else {
+        // Clickable midpoint pill badges on visible Message edges (Send & Receive).
+        if show_message_edges
+            && matches!(lod, RenderLod::FullCards | RenderLod::SimpleCards)
+            && zoom >= 0.35
+            && !visible_msg_edges.is_empty()
+        {
+            let mut pills_layer = div().absolute().inset_0().w_full().h_full();
+            let pill_scale = zoom.clamp(0.68, 1.12);
+            let pill_h = 18.0 * pill_scale;
+            let pill_fs = 9.5 * pill_scale;
+            let pill_icon_sz = 9.5 * pill_scale;
+            for (ei, e) in visible_msg_edges.iter().take(120).enumerate() {
+                let bz = route_message_bezier(
+                    positions[e.from_idx],
+                    positions[e.to_idx],
+                    NODE_W,
+                    NODE_H,
+                    e.visual_kind,
+                    e.has_reverse,
+                    spawn_pair_set.contains(&(e.from_idx, e.to_idx)),
+                );
+                let (mwx, mwy) = bz.midpoint();
+                let sx = pan_x + mwx * zoom;
+                let sy = pan_y + mwy * zoom;
+                let count_txt = e.total_count.to_string();
+                let pill_w = (26.0 + count_txt.len() as f32 * 6.5) * pill_scale;
+                let col = edge_color_for_role(p, e.visual_kind);
+                let (ic_name, kind_str) = match e.visual_kind {
+                    EdgeDirectionRole::Send => ("send", "Send"),
+                    EdgeDirectionRole::Receive => ("mail", "Receive"),
+                };
+                let is_sel = selected_edge.as_ref().map(|s| s.key() == e.key).unwrap_or(false);
+                let is_hov = hovered_edge_now.as_ref().map(|s| s.key() == e.key).unwrap_or(false);
+                let sel_obj = EdgeSelection::Message {
+                    key: e.key.clone(),
+                    from_key: e.from_key.clone(),
+                    to_key: e.to_key.clone(),
+                };
+                let tip = format!(
+                    "{}: {} → {} ({} msg{}) — Click for details",
+                    kind_str,
+                    e.from_name,
+                    e.to_name,
+                    e.total_count,
+                    if e.total_count == 1 { "" } else { "s" }
+                );
+                let pill_id = format!("agent-graph-msg-pill-{}", ei);
+                pills_layer = pills_layer.child(
+                    div()
+                        .id(SharedString::from(pill_id.clone()))
+                        .debug_selector(move || pill_id.clone())
+                        .absolute()
+                        .left(px(sx - pill_w * 0.5))
+                        .top(px(sy - pill_h * 0.5))
+                        .h(px(pill_h))
+                        .min_w(px(pill_w))
+                        .px(px(5.0 * pill_scale))
+                        .rounded_full()
+                        .bg(if is_sel { col.alpha(0.26) } else { p.c(&p.bg_card).alpha(0.94) })
+                        .border(px(if is_sel || is_hov { 1.4 } else { 1.0 }))
+                        .border_color(if is_sel || is_hov { col } else { col.alpha(0.65) })
+                        .hover(move |st| st.bg(col.alpha(0.24)).border_color(col))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(3.0 * pill_scale))
+                        .tooltip(tooltip_for(tip))
+                        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_up(MouseButton::Left, |_ev, _w, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |_this, _ev, _w, cx| {
+                            cx.stop_propagation();
+                            write_selected_edge(Some(sel_obj.clone()));
+                            cx.notify();
+                        }))
+                        .child(icon(ic_name, pill_icon_sz, col))
+                        .child(
+                            div()
+                                .font_family(MONO_FONT)
+                                .text_size(px(pill_fs))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(col)
+                                .child(count_txt),
+                        ),
+                );
+            }
+            content = content.child(pills_layer);
+        }
+
         match lod {
             RenderLod::FullCards => {
                 let mut nodes_layer = div().absolute().inset_0().w_full().h_full();
@@ -2789,9 +4502,13 @@ pub fn render_agent_graph_canvas(
                     let Some(node) = nodes.get(i) else { continue };
                     let (x, y) = positions[i];
                     let is_sel = selected_local == Some(i);
+                    let is_drag = dragging_node_key.as_deref() == Some(node.key.as_str());
                     nodes_layer = nodes_layer.child(render_node_card(
                         &node.card,
                         node.slot_idx.unwrap_or(usize::MAX),
+                        i,
+                        cur_scope_tag,
+                        is_drag,
                         &node.element_id,
                         &node.key,
                         &node.session_path,
@@ -2814,14 +4531,25 @@ pub fn render_agent_graph_canvas(
                 for &i in &visible_indices {
                     let Some(node) = nodes.get(i) else { continue };
                     let (x, y) = positions[i];
+                    let is_drag = dragging_node_key.as_deref() == Some(node.key.as_str());
                     nodes_layer = nodes_layer.child(render_simple_node_card(
-                        node, x, y, pan_x, pan_y, zoom, selected_local == Some(i), p, cx,
+                        node,
+                        i,
+                        cur_scope_tag,
+                        is_drag,
+                        x,
+                        y,
+                        pan_x,
+                        pan_y,
+                        zoom,
+                        selected_local == Some(i),
+                        p,
+                        cx,
                     ));
                 }
                 content = content.child(nodes_layer);
             }
             RenderLod::BatchRects => {
-                // Batch all visible simplified node tiles on ONE canvas (paint_quad per tile).
                 let mut items = Vec::with_capacity(visible_indices.len());
                 for &i in &visible_indices {
                     let Some(node) = nodes.get(i) else { continue };
@@ -2839,16 +4567,17 @@ pub fn render_agent_graph_canvas(
                 content = content.child(render_batch_nodes_layer(
                     items, p.c(&p.bg_card), border_sub, accent,
                 ));
-                // Clicking in BatchRects mode still selects the node under cursor via quadtree hit-test
-                // on mouse down/up is already handled by background (clears selection), and double-click
-                // zooms/fits. Selected node (if visible) gets a full interactive card overlay for popover focus.
                 if let Some(si) = selected_local {
                     if visible_flag[si] {
                         let (wx, wy) = positions[si];
                         let node = &nodes[si];
+                        let is_drag = dragging_node_key.as_deref() == Some(node.key.as_str());
                         content = content.child(render_node_card(
                             &node.card,
                             node.slot_idx.unwrap_or(usize::MAX),
+                            si,
+                            cur_scope_tag,
+                            is_drag,
                             &node.element_id,
                             &node.key,
                             &node.session_path,
@@ -2867,14 +4596,12 @@ pub fn render_agent_graph_canvas(
                 }
             }
             RenderLod::Clusters => {
-                // Spatial cluster supernodes: aggregate nearby visible nodes into non-overlapping clusters.
                 let cell_px = 42.0_f32;
                 let clusters = compute_clusters(&visible_indices, positions, zoom, NODE_W, NODE_H, cell_px);
                 let mut items = Vec::with_capacity(clusters.len().min(1200));
                 let mut badges_layer = div().absolute().inset_0().w_full().h_full();
                 for cl in clusters.iter().take(1200) {
                     let count = cl.members.len();
-                    // Cluster tile grows gently with count (capped so clusters stay readable and compact).
                     let side_px: f32 = if count == 1 {
                         ((NODE_W * zoom).min(64.0)).max(10.0)
                     } else {
@@ -2893,8 +4620,6 @@ pub fn render_agent_graph_canvas(
                         focused: cl.members.contains(&focus_idx) || selected_local.map(|s| cl.members.contains(&s)).unwrap_or(false),
                         cluster: count > 1,
                     });
-                    // Lightweight interactive cluster badge with count label. Click zooms into the cluster
-                    // and expands it into real nodes, or selects the representative if double-clicked.
                     let rep = cl.representative;
                     let rep_key = nodes[rep].key.clone();
                     let rep_sp = nodes[rep].session_path.clone();
@@ -2924,6 +4649,9 @@ pub fn render_agent_graph_canvas(
                             .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
                                 cx.stop_propagation();
                             })
+                            .on_mouse_up(MouseButton::Left, |_ev, _w, cx| {
+                                cx.stop_propagation();
+                            })
                             .on_click(cx.listener(move |this, ev: &gpui_kit::ClickEvent, _w, cx| {
                                 cx.stop_propagation();
                                 if count <= 1 || ev.click_count() >= 2 {
@@ -2939,11 +4667,10 @@ pub fn render_agent_graph_canvas(
                                     }
                                     return;
                                 }
-                                // Expand cluster: center on world point at single-node LOD.
                                 if center_x.is_finite() && center_y.is_finite() {
                                     VIEW_STATE.with(|cell| {
                                         let mut st = cell.borrow_mut();
-                                        let target_z = (sanitize_zoom(st.zoom) * 2.4).clamp(0.55, 1.4);
+                                        let target_z = 0.65_f32.clamp(MIN_ZOOM, MAX_ZOOM);
                                         let next_px = st.viewport_w * 0.5 - center_x * target_z;
                                         let next_py = st.viewport_h * 0.5 - center_y * target_z;
                                         if next_px.is_finite() && next_py.is_finite() {
@@ -2960,9 +4687,6 @@ pub fn render_agent_graph_canvas(
                 }
                 content = content.child(render_batch_nodes_layer(items, p.c(&p.bg_card), border_sub, accent));
                 content = content.child(badges_layer);
-
-                // If the selected node is currently aggregated into a cluster, still show its detail card
-                // floating beside the popover anchor via popover below (popover uses key directly).
             }
         }
     }
@@ -2971,8 +4695,8 @@ pub fn render_agent_graph_canvas(
     let legend_running_color = p.c(&p.running);
     let legend_idle_color = p.c(&p.idle);
     let legend_saved_color = p.c(&p.text_faint);
-    let show_legend_labels = vp_w >= 560.0;
-    let show_legend_dots = vp_w >= 340.0;
+    let show_legend_labels = vp_w >= 620.0;
+    let show_legend_dots = vp_w >= 360.0;
     let ws_short = if scope == GraphScope::Workspace { workspace_label.clone() } else { scope.label().to_string() };
     let ws_tip = if scope == GraphScope::Workspace && !workspace_full_path.is_empty() {
         format!("Workspace: {}", workspace_full_path)
@@ -3007,6 +4731,113 @@ pub fn render_agent_graph_canvas(
         }
         chip
     };
+    let hover_bg_tb = p.c(&p.bg_hover);
+    let msg_toggle_tip = if show_message_edges {
+        format!(
+            "Message edges ON ({}) · Violet = Send, Green = Receive · Click to hide",
+            total_msg_edge_count
+        )
+    } else {
+        format!("Message edges OFF ({}) · Click to show Send/Receive edges", total_msg_edge_count)
+    };
+    let mut msg_toggle_btn = div()
+        .id("agent-graph-msg-edges-toggle")
+        .debug_selector(|| "agent-graph-msg-edges-toggle".to_string())
+        .flex_shrink_0()
+        .h(px(24.0))
+        .px(px(6.0))
+        .rounded(px(5.0))
+        .bg(if show_message_edges {
+            p.c(&p.bg_elevated)
+        } else {
+            p.c(&p.bg_card)
+        })
+        .border_1()
+        .border_color(if show_message_edges {
+            send_col.alpha(0.5)
+        } else {
+            border_sub
+        })
+        .hover(move |st| st.bg(hover_bg_tb))
+        .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .tooltip(tooltip_for(msg_toggle_tip))
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+        .on_mouse_up(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+        .on_click(cx.listener(|_this, _ev, _w, cx| {
+            cx.stop_propagation();
+            let now_on = VIEW_STATE.with(|cell| {
+                let mut st = cell.borrow_mut();
+                st.show_message_edges = !st.show_message_edges;
+                if !st.show_message_edges {
+                    st.hovered_edge = None;
+                }
+                st.show_message_edges
+            });
+            if !now_on {
+                if matches!(read_selected_edge(), Some(EdgeSelection::Message { .. })) {
+                    write_selected_edge(None);
+                }
+            }
+            cx.notify();
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.5))
+                .child(div().w(px(10.0)).h(px(2.0)).rounded_full().bg(if show_message_edges { send_col } else { text_muted.alpha(0.45) }))
+                .child(div().w(px(10.0)).h(px(2.0)).rounded_full().bg(if show_message_edges { recv_col } else { text_muted.alpha(0.45) })),
+        );
+    if vp_w >= 430.0 {
+        let lbl = if total_msg_edge_count > 0 {
+            format!("Msg {}", total_msg_edge_count)
+        } else {
+            "Msg".to_string()
+        };
+        msg_toggle_btn = msg_toggle_btn.child(
+            div()
+                .font_family(MONO_FONT)
+                .text_size(px(9.5))
+                .text_color(if show_message_edges { p.c(&p.text_primary) } else { text_muted })
+                .whitespace_nowrap()
+                .child(lbl),
+        );
+    }
+
+    let auto_layout_tip = if has_manual_positions {
+        "Auto-layout: prevent overlaps & reset dragged node positions"
+    } else {
+        "Auto-layout: re-arrange nodes without overlaps & fit"
+    };
+    let auto_layout_btn = div()
+        .id("agent-graph-auto-layout")
+        .debug_selector(|| "agent-graph-auto-layout".to_string())
+        .flex_shrink_0()
+        .w(px(26.0))
+        .h(px(24.0))
+        .rounded(px(5.0))
+        .when(has_manual_positions, |d| {
+            d.bg(accent.alpha(0.14)).border_1().border_color(accent.alpha(0.45))
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |st| st.bg(hover_bg_tb))
+        .tooltip(tooltip_for(auto_layout_tip))
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+        .on_mouse_up(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |_this, _ev, _w, cx| {
+            cx.stop_propagation();
+            reset_auto_layout_for_scope(cur_scope_tag);
+            cx.notify();
+        }))
+        .child(icon("layers", 13.0, if has_manual_positions { accent } else { text_muted }));
+
     let mut top_toolbar = div()
         .id("agent-graph-top-toolbar")
         .absolute()
@@ -3029,6 +4860,12 @@ pub fn render_agent_graph_canvas(
         .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
             cx.stop_propagation();
         })
+        .on_mouse_up(MouseButton::Left, |_ev, _w, cx| {
+            cx.stop_propagation();
+        })
+        .on_scroll(|_ev, _w, cx: &mut gpui_kit::App| {
+            cx.stop_propagation();
+        })
         .on_click(|_ev, _w, cx: &mut gpui_kit::App| {
             cx.stop_propagation();
         })
@@ -3040,7 +4877,7 @@ pub fn render_agent_graph_canvas(
                 .id("agent-graph-scope-context-label")
                 .debug_selector(|| "agent-graph-scope-context-label".to_string())
                 .flex_1()
-                .min_w(px(64.0))
+                .min_w(px(56.0))
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .truncate()
@@ -3050,11 +4887,13 @@ pub fn render_agent_graph_canvas(
                 .text_color(text_muted)
                 .tooltip(tooltip_for(ws_tip.clone()))
                 .child(if scope == GraphScope::Workspace {
-                    if vp_w < 440.0 { ws_short } else { format!("Workspace: {}", ws_short) }
+                    if vp_w < 460.0 { ws_short } else { format!("Workspace: {}", ws_short) }
                 } else {
                     lod_label
                 }),
         )
+        .child(msg_toggle_btn)
+        .child(auto_layout_btn)
         .child(
             div()
                 .id("agent-graph-fit-top")
@@ -3066,8 +4905,10 @@ pub fn render_agent_graph_canvas(
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .hover(move |st| st.bg(p.c(&p.bg_hover)))
+                .hover(move |st| st.bg(hover_bg_tb))
                 .tooltip(tooltip_for("Refresh topology and fit to screen"))
+                .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+                .on_mouse_up(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _ev, _w, cx| {
                     cx.stop_propagation();
                     if let Ok(mut g) = inventory_cache().lock() {
@@ -3094,6 +4935,11 @@ pub fn render_agent_graph_canvas(
             .child(legend_chip("ag-tip-legend-running", "Running", legend_running_color, "Running agent"))
             .child(legend_chip("ag-tip-legend-idle", "Idle", legend_idle_color, "Idle active agent"))
             .child(legend_chip("ag-tip-legend-saved", "Saved", legend_saved_color, "Saved / historical session"));
+        if show_message_edges && show_legend_labels {
+            top_toolbar = top_toolbar
+                .child(legend_chip("ag-tip-legend-send", "Send", send_col, "Outbound message edge (click for details)"))
+                .child(legend_chip("ag-tip-legend-recv", "Recv", recv_col, "Inbound message edge (click for details)"));
+        }
     }
     content = content.child(top_toolbar);
 
@@ -3118,6 +4964,12 @@ pub fn render_agent_graph_canvas(
             .items_center()
             .gap(px(4.0))
             .on_mouse_down(MouseButton::Left, |_ev, _w, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_up(MouseButton::Left, |_ev, _w, cx| {
+                cx.stop_propagation();
+            })
+            .on_scroll(|_ev, _w, cx: &mut gpui_kit::App| {
                 cx.stop_propagation();
             })
             .on_click(|_ev, _w, cx: &mut gpui_kit::App| {
@@ -3189,7 +5041,7 @@ pub fn render_agent_graph_canvas(
             )),
     );
 
-    // 4. Detail popover for the selected node (single click). O(1) lookup via layout keys.
+    // 4. Detail popover for either the selected node or the selected edge (mutually exclusive).
     if let Some(si) = selected_local {
         if let Some(node) = nodes.get(si) {
             content = content.child(render_detail_popover(
@@ -3201,6 +5053,21 @@ pub fn render_agent_graph_canvas(
                 p,
                 cx,
             ));
+        }
+    } else if let Some(ref edge_sel) = selected_edge {
+        if let Some(pop) = render_edge_detail_popover(
+            edge_sel,
+            &nodes,
+            &edge_meta.message_edges,
+            &edge_meta.spawn_tasks,
+            vp_w,
+            vp_h,
+            p,
+            cx,
+        ) {
+            content = content.child(pop);
+        } else {
+            write_selected_edge(None);
         }
     }
 
@@ -3509,5 +5376,337 @@ mod tests {
         let (pan_x, pan_y, zoom) = compute_fit(&positions, 420.0, 650.0);
         assert!(pan_x.is_finite() && pan_y.is_finite() && zoom.is_finite());
         assert!(zoom >= 0.45, "expected readable zoom >= 0.45 for 6 sessions in 420x650 pane, got {}", zoom);
+    }
+
+    #[test]
+    fn test_node_drag_threshold_zoom_scaling_and_auto_layout_reset() {
+        let mut st = CanvasViewState::default();
+        st.zoom = 0.5;
+        st.positions = vec![(100.0, 200.0), (400.0, 200.0)];
+        st.dragging_node = Some(NodeDragState {
+            scope_tag: 1,
+            node_key: "node-a".into(),
+            node_idx: 0,
+            start_mx: 50.0,
+            start_my: 60.0,
+            start_wx: 100.0,
+            start_wy: 200.0,
+            moved: false,
+        });
+
+        // Sub-threshold jitter (< 4px) must NOT count as a drag.
+        assert!(!step_node_drag(&mut st, 52.0, 61.0));
+        assert!(!st.suppress_next_node_click);
+        assert_eq!(st.positions[0], (100.0, 200.0));
+
+        // Moving 50px right and 25px down at zoom 0.5 shifts world position by (+100, +50).
+        assert!(step_node_drag(&mut st, 100.0, 85.0));
+        assert!(st.suppress_next_node_click);
+        assert!((st.positions[0].0 - 200.0).abs() < 1e-3);
+        assert!((st.positions[0].1 - 250.0).abs() < 1e-3);
+        assert_eq!(
+            st.manual_positions.get(&1).and_then(|m| m.get("node-a")).copied(),
+            Some((200.0, 250.0))
+        );
+
+        let (was_node, moved) = finish_node_drag(&mut st);
+        assert!(was_node && moved);
+        assert!(st.dragging_node.is_none());
+        assert!(st.suppress_next_node_click);
+    }
+
+    #[test]
+    fn test_edge_hit_testing_prefers_message_edge_and_supports_spawn_edge() {
+        let positions = vec![(0.0_f32, 100.0_f32), (300.0_f32, 100.0_f32)];
+        let send_sel = EdgeSelection::Message {
+            key: "msg:a->b".into(),
+            from_key: "a".into(),
+            to_key: "b".into(),
+        };
+        let recv_sel = EdgeSelection::Message {
+            key: "msg:b->a".into(),
+            from_key: "b".into(),
+            to_key: "a".into(),
+        };
+        let spawn_sel = EdgeSelection::Spawn {
+            key: "spawn:a->b".into(),
+            parent_key: "a".into(),
+            child_key: "b".into(),
+        };
+        let hit_edges = vec![
+            HitEdgeEntry {
+                selection: send_sel.clone(),
+                src_idx: 0,
+                dst_idx: 1,
+                kind: HitEdgeKind::Message {
+                    visual_kind: EdgeDirectionRole::Send,
+                    has_reverse: true,
+                    has_spawn_between: true,
+                },
+            },
+            HitEdgeEntry {
+                selection: recv_sel.clone(),
+                src_idx: 1,
+                dst_idx: 0,
+                kind: HitEdgeKind::Message {
+                    visual_kind: EdgeDirectionRole::Receive,
+                    has_reverse: true,
+                    has_spawn_between: true,
+                },
+            },
+            HitEdgeEntry {
+                selection: spawn_sel.clone(),
+                src_idx: 0,
+                dst_idx: 1,
+                kind: HitEdgeKind::Spawn,
+            },
+        ];
+
+        let send_mid = route_message_bezier(positions[0], positions[1], NODE_W, NODE_H, EdgeDirectionRole::Send, true, true).midpoint();
+        let recv_mid = route_message_bezier(positions[1], positions[0], NODE_W, NODE_H, EdgeDirectionRole::Receive, true, true).midpoint();
+        let spawn_mid = route_spawn_bezier(positions[0], positions[1], NODE_W, NODE_H).midpoint();
+
+        assert_eq!(
+            hit_test_edges_screen(&hit_edges, &positions, send_mid.0, send_mid.1, 0.0, 0.0, 0.0, 0.0, 1.0),
+            Some(send_sel)
+        );
+        assert_eq!(
+            hit_test_edges_screen(&hit_edges, &positions, recv_mid.0, recv_mid.1, 0.0, 0.0, 0.0, 0.0, 1.0),
+            Some(recv_sel)
+        );
+        assert_eq!(
+            hit_test_edges_screen(&hit_edges, &positions, spawn_mid.0, spawn_mid.1, 0.0, 0.0, 0.0, 0.0, 1.0),
+            Some(spawn_sel)
+        );
+        assert_eq!(
+            hit_test_edges_screen(&hit_edges, &positions, 500.0, 500.0, 0.0, 0.0, 0.0, 0.0, 1.0),
+            None
+        );
+    }
+
+    #[test]
+    fn test_send_and_receive_edge_colors_are_distinct_across_shipped_themes() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/themes");
+        let mut checked = 0usize;
+        for entry in std::fs::read_dir(&dir).expect("themes dir must exist") {
+            let p = entry.expect("dir entry").path();
+            if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&p).expect("read theme json");
+            let pal: ThemePalette = serde_json::from_str(&raw).expect("parse theme json");
+            let s = edge_send_color(&pal);
+            let r = edge_receive_color(&pal);
+            let dh = (s.h - r.h).abs();
+            let hue_sep = dh.min(1.0 - dh);
+            assert!(
+                hue_sep >= 0.15,
+                "theme {:?} Send ({:?}) and Receive ({:?}) edge hues must be well separated (sep={})",
+                p.file_name(), s, r, hue_sep
+            );
+            checked += 1;
+        }
+        assert!(checked >= 5, "expected at least 5 shipped themes, checked {}", checked);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[gpui_kit::test]
+    fn test_gpui_graph_drag_node_message_edges_and_edge_detail_popover_e2e(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::{Modifiers, MouseButton};
+
+        cx.update(|cx: &mut gpui_kit::App| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+            crate::bind_global_keys(cx);
+        });
+
+        // Reset graph thread-locals for deterministic test isolation.
+        write_scope(GraphScope::Session);
+        write_selected(None);
+        write_selected_edge(None);
+        reset_auto_layout_for_scope(scope_tag(GraphScope::Session));
+
+        let (app_entity, cx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_entity.downgrade()));
+
+        // Build a 2-node parent/child session graph with bidirectional Send & Receive agent messages.
+        app_entity.update(cx, |a, cx| {
+            let mut root = mk_session("leader-agent", "C:\\ws-graph-e2e", None, AgentRole::Root);
+            root.status = AgentStatus::Running;
+            root.blocks.push(crate::mock::Block::Spawn {
+                child_name: "worker-agent".into(),
+                child_agent_idx: 1,
+                task: "Audit graph layout and edges".into(),
+                model: "test/model".into(),
+            });
+            root.blocks.push(crate::mock::Block::AgentMessage {
+                direction: "out".into(),
+                peer_name: "worker-agent".into(),
+                peer_role: "child".into(),
+                peer_agent_idx: 1,
+                label: "Sent agent message".into(),
+                body: "Please inspect message edge routing".into(),
+                delivery: "delivered".into(),
+                time: "20:10".into(),
+            });
+            root.blocks.push(crate::mock::Block::AgentMessage {
+                direction: "in".into(),
+                peer_name: "worker-agent".into(),
+                peer_role: "child".into(),
+                peer_agent_idx: 1,
+                label: "Agent message".into(),
+                body: "All checks passed with zero overlaps!".into(),
+                delivery: "delivered".into(),
+                time: "20:12".into(),
+            });
+
+            let mut child = mk_session("worker-agent", "C:\\ws-graph-e2e", Some(0), AgentRole::Child);
+            child.status = AgentStatus::Idle;
+            child.blocks.push(crate::mock::Block::AgentMessage {
+                direction: "in".into(),
+                peer_name: "leader-agent".into(),
+                peer_role: "parent".into(),
+                peer_agent_idx: 0,
+                label: "Agent message".into(),
+                body: "Please inspect message edge routing".into(),
+                delivery: "delivered".into(),
+                time: "20:10".into(),
+            });
+            child.blocks.push(crate::mock::Block::AgentMessage {
+                direction: "out".into(),
+                peer_name: "leader-agent".into(),
+                peer_role: "parent".into(),
+                peer_agent_idx: 0,
+                label: "Sent agent message".into(),
+                body: "All checks passed with zero overlaps!".into(),
+                delivery: "delivered".into(),
+                time: "20:12".into(),
+            });
+
+            a.sessions = vec![root, child];
+            a.focus_agent_idx = 0;
+            a.sidebar_open = false;
+            // Mount the Graph pane directly in the active preset tree.
+            a.preset_idx = 0;
+            a.bundle.trees[0] = TileNode::Leaf {
+                id: "graph-e2e-leaf".into(),
+                pane_type: PaneType::Graph,
+                agent_idx: 0,
+            };
+            cx.notify();
+        });
+
+        let pump = |cx: &mut gpui_kit::VisualTestContext| {
+            for _ in 0..3 {
+                cx.update(|w, cx| crate::test_redraw(w, cx));
+                cx.run_until_parked();
+            }
+        };
+        pump(cx);
+
+        // 1. Both node cards AND both Send/Receive message edge pills must render without overlapping.
+        let b0 = cx.debug_bounds("agent-graph-node-0").expect("node 0 rendered");
+        let b1 = cx.debug_bounds("agent-graph-node-1").expect("node 1 rendered");
+        let pill0 = cx.debug_bounds("agent-graph-msg-pill-0").expect("send edge pill rendered");
+        let pill1 = cx.debug_bounds("agent-graph-msg-pill-1").expect("receive edge pill rendered");
+
+        // Verify node 0 and node 1 do not overlap and pills are vertically separated (Send above, Receive below).
+        let overlap_nodes = b0.origin.x < b1.origin.x + b1.size.width
+            && b1.origin.x < b0.origin.x + b0.size.width
+            && b0.origin.y < b1.origin.y + b1.size.height
+            && b1.origin.y < b0.origin.y + b0.size.height;
+        assert!(!overlap_nodes, "nodes must not overlap: {:?} vs {:?}", b0, b1);
+        let pill_sep_y = (f32::from(pill0.center().y) - f32::from(pill1.center().y)).abs();
+        assert!(pill_sep_y > 25.0, "Send and Receive midpoint pills must be clearly separated: sep_y={}", pill_sep_y);
+
+        // 2. Drag node 1 vertically downward by +90px and verify it actually moves without opening node popover!
+        let start_pt = b1.center();
+        let end_pt = point(start_pt.x + px(40.0), start_pt.y + px(90.0));
+        cx.simulate_mouse_down(start_pt, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(point(start_pt.x + px(15.0), start_pt.y + px(30.0)), Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_move(end_pt, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(end_pt, MouseButton::Left, Modifiers::default());
+        pump(cx);
+
+        let b1_after = cx.debug_bounds("agent-graph-node-1").expect("node 1 still rendered after drag");
+        let moved_dy = f32::from(b1_after.origin.y) - f32::from(b1.origin.y);
+        let moved_dx = f32::from(b1_after.origin.x) - f32::from(b1.origin.x);
+        assert!(
+            moved_dy > 60.0 && moved_dx > 20.0,
+            "node 1 must move when dragged: dx={}, dy={} (before={:?}, after={:?})",
+            moved_dx, moved_dy, b1, b1_after
+        );
+        assert!(
+            cx.debug_bounds("agent-graph-detail-popover").is_none(),
+            "dragging a node must NOT trigger a phantom click opening detail popover"
+        );
+
+        // 3. Click message edge pill -> must open Edge Detail popover!
+        let pill0_now = cx.debug_bounds("agent-graph-msg-pill-0").expect("pill 0 after drag");
+        cx.simulate_click(pill0_now.center(), Modifiers::default());
+        pump(cx);
+        assert!(
+            cx.debug_bounds("agent-graph-edge-popover").is_some(),
+            "clicking a message edge pill must open agent-graph-edge-popover"
+        );
+        assert!(matches!(read_selected_edge(), Some(EdgeSelection::Message { .. })));
+
+        // 3b. Click reverse-edge switcher inside the popover -> switches to the opposite direction edge!
+        let first_edge_key = read_selected_edge().map(|e| e.key().to_string()).unwrap_or_default();
+        let rev_btn = cx.debug_bounds("ag-edge-switch-reverse").expect("reverse-edge switch chip rendered");
+        cx.simulate_click(rev_btn.center(), Modifiers::default());
+        pump(cx);
+        let second_edge_key = read_selected_edge().map(|e| e.key().to_string()).unwrap_or_default();
+        assert_ne!(first_edge_key, second_edge_key, "reverse switcher must flip to the opposite message edge");
+        assert!(cx.debug_bounds("agent-graph-edge-popover").is_some());
+
+        // 4. Click normal single click on node 0 -> switches from edge popover to node detail popover!
+        let b0_now = cx.debug_bounds("agent-graph-node-0").expect("node 0 bounds");
+        cx.simulate_click(b0_now.center(), Modifiers::default());
+        pump(cx);
+        assert!(
+            cx.debug_bounds("agent-graph-detail-popover").is_some(),
+            "clicking node 0 after a drag must work normally and open detail popover"
+        );
+        assert!(cx.debug_bounds("agent-graph-edge-popover").is_none());
+
+        // 5. Click Auto Layout button -> resets manual position back to aligned layout!
+        let auto_btn = cx.debug_bounds("agent-graph-auto-layout").expect("auto layout button");
+        cx.simulate_click(auto_btn.center(), Modifiers::default());
+        pump(cx);
+        let b1_reset = cx.debug_bounds("agent-graph-node-1").expect("node 1 after auto-layout");
+        assert!(
+            (f32::from(b1_reset.origin.y) - f32::from(b1.origin.y)).abs() < 15.0,
+            "Auto Layout must reset dragged node position cleanly: orig={:?}, reset={:?}",
+            b1, b1_reset
+        );
+
+        // 6. Toggle message edges off -> pills hide; toggle back on -> pills return!
+        let msg_btn = cx.debug_bounds("agent-graph-msg-edges-toggle").expect("msg toggle button");
+        cx.simulate_click(msg_btn.center(), Modifiers::default());
+        pump(cx);
+        assert!(cx.debug_bounds("agent-graph-msg-pill-0").is_none(), "message edge pills must hide when toggled off");
+        // 6b. While message edges are hidden, clicking directly on the Spawn edge curve opens Spawn edge details!
+        let b0_sp = cx.debug_bounds("agent-graph-node-0").expect("node 0 for spawn hit");
+        let b1_sp = cx.debug_bounds("agent-graph-node-1").expect("node 1 for spawn hit");
+        let spawn_mid_pt = point(
+            px((f32::from(b0_sp.origin.x + b0_sp.size.width) + f32::from(b1_sp.origin.x)) * 0.5),
+            px((f32::from(b0_sp.center().y) + f32::from(b1_sp.center().y)) * 0.5),
+        );
+        cx.simulate_click(spawn_mid_pt, Modifiers::default());
+        pump(cx);
+        assert!(
+            matches!(read_selected_edge(), Some(EdgeSelection::Spawn { .. })),
+            "clicking directly on the Spawn Bezier curve must select EdgeSelection::Spawn, got {:?}",
+            read_selected_edge()
+        );
+        assert!(cx.debug_bounds("agent-graph-edge-popover").is_some(), "Spawn edge popover must open");
+
+        // 6c. Toggle message edges back on -> pills reappear!
+        let msg_btn2 = cx.debug_bounds("agent-graph-msg-edges-toggle").expect("msg toggle button 2");
+        cx.simulate_click(msg_btn2.center(), Modifiers::default());
+        pump(cx);
+        assert!(cx.debug_bounds("agent-graph-msg-pill-0").is_some(), "message edge pills must reappear when toggled back on");
     }
 }

@@ -404,34 +404,87 @@ fn layout_component_sugiyama(
             let ordered_desired: Vec<f32> = order.iter().map(|&i| desired[i]).collect();
             let mut ys = isotonic_non_overlap(&ordered_desired, pitch);
             ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            for (row, &v) in col.iter().enumerate() {
-                pos_local[v] = (min_x, ys[row]);
+            for (row, &idx_in_col) in order.iter().enumerate() {
+                pos_local[col[idx_in_col]] = (min_x, ys[row]);
             }
         }
     }
 
-    // Compact vertical alignment: shift each column so its median y is near 0 (reduces whitespace
-    // while keeping relative structure and column separation along x).
-    let mut max_x = 0.0_f32;
-    for &(x, y) in &pos_local {
-        max_x = max_x.max(x + node_w);
-        let _ = y;
+    // Bottom-up vertical centering pass: center each parent between its children's vertical span,
+    // then re-apply PAVA non-overlap so siblings in the same layer never collide.
+    // On incremental updates for large components, preserve anchored y-positions to avoid visual jitter.
+    let run_centering = num_layers >= 2 && (prev_local.is_none() || local_count <= 8);
+    if run_centering {
+        for l in (0..(num_layers - 1)).rev() {
+            let col = &layers[l];
+            if col.is_empty() {
+                continue;
+            }
+            let min_x = l as f32 * layer_pitch;
+            let mut desired: Vec<f32> = Vec::with_capacity(col.len());
+            for &v in col {
+                let mut min_cy = f32::MAX;
+                let mut max_cy = f32::MIN;
+                for &c in &out_adj[v] {
+                    if layer[c] > l {
+                        let cy = pos_local[c].1;
+                        min_cy = min_cy.min(cy);
+                        max_cy = max_cy.max(cy);
+                    }
+                }
+                if min_cy <= max_cy {
+                    desired.push((min_cy + max_cy) * 0.5);
+                } else {
+                    desired.push(pos_local[v].1);
+                }
+            }
+            let mut order: Vec<usize> = (0..col.len()).collect();
+            order.sort_by(|&a, &b| {
+                desired[a]
+                    .partial_cmp(&desired[b])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| {
+                        pos_local[col[a]]
+                            .1
+                            .partial_cmp(&pos_local[col[b]].1)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .then(col[a].cmp(&col[b]))
+            });
+            let ordered_desired: Vec<f32> = order.iter().map(|&i| desired[i]).collect();
+            let ys = isotonic_non_overlap(&ordered_desired, pitch);
+            for (row, &idx_in_col) in order.iter().enumerate() {
+                pos_local[col[idx_in_col]] = (min_x, ys[row]);
+            }
+        }
     }
+
+    // Normalize local bounding box to origin (0, 0) so component width/height are exact.
+    let mut min_x = f32::MAX;
+    let mut max_x = f32::MIN;
     let mut min_y = f32::MAX;
     let mut max_y = f32::MIN;
-    for &(_, y) in &pos_local {
+    for &(x, y) in &pos_local {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x + node_w);
         min_y = min_y.min(y);
         max_y = max_y.max(y + node_h);
     }
+    if min_x == f32::MAX {
+        min_x = 0.0;
+        max_x = node_w;
+    }
     if min_y == f32::MAX {
         min_y = 0.0;
+        max_y = node_h;
     }
     for p in &mut pos_local {
+        p.0 -= min_x;
         p.1 -= min_y;
     }
     LayerLayout {
         positions: pos_local,
-        width: max_x.max(node_w),
+        width: (max_x - min_x).max(node_w),
         height: (max_y - min_y).max(node_h),
     }
 }
@@ -514,7 +567,7 @@ pub fn compute_advanced_layout(
     let mut cur_x = 0.0_f32;
     let mut cur_y = 0.0_f32;
     let mut row_h = 0.0_f32;
-    for ci in order {
+    for &ci in &order {
         let ll = &comp_results[ci];
         let cw = ll.width;
         let ch = ll.height;
@@ -532,35 +585,171 @@ pub fn compute_advanced_layout(
     }
 
     if let Some(prev) = prev_positions {
-        // Preserve previous exact coordinates for nodes whose previous rectangles do not
-        // collide with earlier-priority preserved or placed nodes. O(N) via spatial hash grid.
-        let cell = node_w.max(node_h) * 2.0;
-        let mut placed: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
-        let mut anchor_ok = vec![false; n];
-        for i in 0..n {
-            let Some(&(px, py)) = prev.get(&i) else { continue; };
-            let gx = (px / cell).floor() as i32;
-            let gy = (py / cell).floor() as i32;
-            let mut collide = false;
-            for dy in -2..=2 {
-                for dx in -2..=2 {
-                    if let Some(list) = placed.get(&(gx + dx, gy + dy)) {
-                        for &j in list {
-                            let (ox, oy) = if anchor_ok[j] { prev.get(&j).copied().unwrap() } else { out[j] };
-                            if (px - ox).abs() < node_w - 0.5 && (py - oy).abs() < node_h - 0.5 {
-                                collide = true;
-                            }
-                        }
+        // Conflict-free two-phase incremental placement using an exact spatial hash grid:
+        // Phase A preserves whole unchanged components (and cleanly anchors grown components)
+        // ONLY when every node in the component is finite and strictly collision-free against
+        // all previously committed nodes (with visual padding margins).
+        // Phase B places deferred/new components at their shelf-packed coordinates if collision-free,
+        // or in a fresh non-overlapping shelf band below occupied bounds.
+        let pad_x = col_gap.min(24.0).max(12.0);
+        let pad_y = row_gap.min(24.0).max(12.0);
+        let req_dx = node_w + pad_x;
+        let req_dy = node_h + pad_y;
+        let mut grid = SpatialOccupancyGrid::new(req_dx, req_dy);
+        let mut deferred: Vec<usize> = Vec::new();
+        let mut max_occ_y = 0.0_f32;
+        let mut any_occ = false;
+
+        for &ci in &order {
+            let comp = &comps[ci];
+            let ll = &comp_results[ci];
+            let all_prev = comp.iter().all(|g| {
+                prev.get(g)
+                    .map(|&(px, py)| px.is_finite() && py.is_finite())
+                    .unwrap_or(false)
+            });
+
+            let mut candidate: Option<Vec<(f32, f32)>> = None;
+            if all_prev {
+                let pts: Vec<(f32, f32)> = comp.iter().map(|g| prev[g]).collect();
+                if !has_internal_overlap(&pts, req_dx, req_dy)
+                    && pts.iter().all(|&(x, y)| !grid.collides(x, y))
+                {
+                    candidate = Some(pts);
+                }
+            }
+            if candidate.is_none() {
+                // Grown component (some nodes anchored in prev, some new): shift the fresh
+                // overlap-free Sugiyama layout to align its first anchored node with prev.
+                if let Some((anchor_li, &(px, py))) = comp
+                    .iter()
+                    .enumerate()
+                    .find_map(|(li, g)| prev.get(g).filter(|&&(x, y)| x.is_finite() && y.is_finite()).map(|p| (li, p)))
+                {
+                    let (lx, ly) = ll.positions[anchor_li];
+                    let dx = px - lx;
+                    let dy = py - ly;
+                    let pts: Vec<(f32, f32)> = ll
+                        .positions
+                        .iter()
+                        .map(|&(x, y)| (x + dx, y + dy))
+                        .collect();
+                    if pts.iter().all(|&(x, y)| x.is_finite() && y.is_finite() && !grid.collides(x, y)) {
+                        candidate = Some(pts);
                     }
                 }
             }
-            if !collide {
-                out[i] = (px, py);
-                anchor_ok[i] = true;
+
+            if let Some(pts) = candidate {
+                for (&g, (x, y)) in comp.iter().zip(pts.into_iter()) {
+                    out[g] = (x, y);
+                    grid.insert(x, y);
+                    max_occ_y = if any_occ { max_occ_y.max(y + node_h) } else { y + node_h };
+                    any_occ = true;
+                }
+            } else if comp.len() > 1
+                && comp.iter().any(|g| prev.get(g).map(|&(x, y)| x.is_finite() && y.is_finite()).unwrap_or(false))
+            {
+                // Partial incremental preservation for large grown components: keep collision-free
+                // previous positions for existing nodes, and place new/collided nodes nearby without
+                // ever overlapping any already-committed rectangle.
+                let mut anchor_delta: Option<(f32, f32)> = None;
+                let mut unplaced_in_comp: Vec<(usize, usize)> = Vec::new();
+                for (li, &g) in comp.iter().enumerate() {
+                    if let Some(&(px, py)) = prev.get(&g).filter(|&&(x, y)| x.is_finite() && y.is_finite()) {
+                        if !grid.collides(px, py) {
+                            out[g] = (px, py);
+                            grid.insert(px, py);
+                            max_occ_y = if any_occ { max_occ_y.max(py + node_h) } else { py + node_h };
+                            any_occ = true;
+                            if anchor_delta.is_none() {
+                                anchor_delta = Some((px - ll.positions[li].0, py - ll.positions[li].1));
+                            }
+                            continue;
+                        }
+                    }
+                    unplaced_in_comp.push((li, g));
+                }
+                let (adx, ady) = anchor_delta.unwrap_or((0.0, if any_occ { max_occ_y + pack_gap } else { 0.0 }));
+                for (li, g) in unplaced_in_comp {
+                    let (mut x, mut y) = (ll.positions[li].0 + adx, ll.positions[li].1 + ady);
+                    if !x.is_finite() { x = 0.0; }
+                    if !y.is_finite() { y = 0.0; }
+                    let mut tries = 0usize;
+                    while let Some(next_y) = grid.first_blocker_bottom(x, y) {
+                        y = next_y;
+                        tries += 1;
+                        if tries >= 64 {
+                            x += req_dx;
+                            y = ll.positions[li].1 + ady;
+                            tries = 0;
+                        }
+                    }
+                    out[g] = (x, y);
+                    grid.insert(x, y);
+                    max_occ_y = if any_occ { max_occ_y.max(y + node_h) } else { y + node_h };
+                    any_occ = true;
+                }
+            } else {
+                deferred.push(ci);
             }
-            placed.entry((gx, gy)).or_default().push(i);
+        }
+
+        // Phase B: try fresh shelf-packed positions first; if any collides, pack into a new
+        // non-overlapping shelf below `max_occ_y + pack_gap`.
+        let mut band_x = 0.0_f32;
+        let mut band_y = if any_occ { max_occ_y + pack_gap } else { 0.0 };
+        let mut band_row_h = 0.0_f32;
+        for ci in deferred {
+            let comp = &comps[ci];
+            let ll = &comp_results[ci];
+            let shelf_ok = comp
+                .iter()
+                .all(|&g| out[g].0.is_finite() && out[g].1.is_finite() && !grid.collides(out[g].0, out[g].1));
+            if shelf_ok {
+                for &g in comp {
+                    let (x, y) = out[g];
+                    grid.insert(x, y);
+                    max_occ_y = if any_occ { max_occ_y.max(y + node_h) } else { y + node_h };
+                    any_occ = true;
+                }
+            } else {
+                let cw = ll.width;
+                let ch = ll.height;
+                if band_x > 0.0 && band_x + cw > target_w {
+                    band_x = 0.0;
+                    band_y += band_row_h + pack_gap;
+                    band_row_h = 0.0;
+                }
+                // Advance band_y if anything in grid still occupies this rectangle.
+                let mut tries = 0usize;
+                while tries < 64
+                    && ll
+                        .positions
+                        .iter()
+                        .any(|&(lx, ly)| grid.collides(band_x + lx, band_y + ly))
+                {
+                    band_y += req_dy;
+                    tries += 1;
+                }
+                for (li, &g) in comp.iter().enumerate() {
+                    let (lx, ly) = ll.positions[li];
+                    let (nx, ny) = (band_x + lx, band_y + ly);
+                    out[g] = (nx, ny);
+                    grid.insert(nx, ny);
+                    max_occ_y = if any_occ { max_occ_y.max(ny + node_h) } else { ny + node_h };
+                    any_occ = true;
+                }
+                band_x += cw + pack_gap;
+                band_row_h = band_row_h.max(ch);
+            }
         }
     }
+
+    // Hard O(N) non-overlap invariant guard: guarantees zero overlapping pairs in all cases.
+    let min_gap_x = col_gap.min(16.0).max(8.0);
+    let min_gap_y = row_gap.min(16.0).max(8.0);
+    enforce_no_overlaps(&mut out, None, node_w, node_h, min_gap_x, min_gap_y);
 
     let mut kids_of: HashMap<usize, Vec<usize>> = HashMap::new();
     for i in 0..n {
@@ -582,6 +771,158 @@ pub fn compute_advanced_layout(
     }
 
     (out, edges, bridges, comps.len())
+}
+
+/// Exact O(1)-amortized spatial occupancy grid where cell size = `max(req_dx, req_dy)`.
+/// Checking the 3x3 neighborhood (`dx in -1..=1, dy in -1..=1`) is mathematically guaranteed
+/// to find every colliding rectangle whose center-to-center distance is `< (req_dx, req_dy)`.
+struct SpatialOccupancyGrid {
+    cell: f32,
+    req_dx: f32,
+    req_dy: f32,
+    buckets: HashMap<(i32, i32), Vec<(f32, f32)>>,
+}
+
+impl SpatialOccupancyGrid {
+    fn new(req_dx: f32, req_dy: f32) -> Self {
+        let rx = req_dx.max(1.0);
+        let ry = req_dy.max(1.0);
+        Self {
+            cell: rx.max(ry),
+            req_dx: rx,
+            req_dy: ry,
+            buckets: HashMap::new(),
+        }
+    }
+
+    #[inline]
+    fn bucket_of(&self, x: f32, y: f32) -> (i32, i32) {
+        ((x / self.cell).floor() as i32, (y / self.cell).floor() as i32)
+    }
+
+    fn collides(&self, x: f32, y: f32) -> bool {
+        self.first_blocker_bottom(x, y).is_some()
+    }
+
+    /// If `(x, y)` collides with any occupied rect, returns the maximum `oy + req_dy`
+    /// needed to clear all colliding blockers vertically.
+    fn first_blocker_bottom(&self, x: f32, y: f32) -> Option<f32> {
+        let (gx, gy) = self.bucket_of(x, y);
+        let eps = 0.25_f32;
+        let mut clear_y: Option<f32> = None;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(list) = self.buckets.get(&(gx + dx, gy + dy)) {
+                    for &(ox, oy) in list {
+                        if (x - ox).abs() < self.req_dx - eps && (y - oy).abs() < self.req_dy - eps {
+                            let next_y = oy + self.req_dy;
+                            clear_y = Some(match clear_y {
+                                Some(prev) => prev.max(next_y),
+                                None => next_y,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        clear_y
+    }
+
+    fn insert(&mut self, x: f32, y: f32) {
+        let b = self.bucket_of(x, y);
+        self.buckets.entry(b).or_default().push((x, y));
+    }
+}
+
+fn has_internal_overlap(pts: &[(f32, f32)], req_dx: f32, req_dy: f32) -> bool {
+    if pts.len() <= 1 {
+        return false;
+    }
+    let mut g = SpatialOccupancyGrid::new(req_dx, req_dy);
+    for &(x, y) in pts {
+        if !x.is_finite() || !y.is_finite() || g.collides(x, y) {
+            return true;
+        }
+        g.insert(x, y);
+    }
+    false
+}
+
+/// Hard O(N) overlap resolution pass.
+///
+/// Any node with `pinned == Some(flags)` and `flags[i] == true` stays fixed at its exact
+/// coordinates (preserving manual user drags); unpinned nodes are nudged cleanly clear of
+/// all colliding nodes (both pinned and already-placed unpinned) so zero overlaps remain.
+/// Returns the number of unpinned nodes adjusted.
+pub fn enforce_no_overlaps(
+    positions: &mut [(f32, f32)],
+    pinned: Option<&[bool]>,
+    node_w: f32,
+    node_h: f32,
+    min_gap_x: f32,
+    min_gap_y: f32,
+) -> usize {
+    let n = positions.len();
+    if n <= 1 {
+        return 0;
+    }
+    let req_dx = node_w.max(1.0) + min_gap_x.max(0.0);
+    let req_dy = node_h.max(1.0) + min_gap_y.max(0.0);
+    let mut grid = SpatialOccupancyGrid::new(req_dx, req_dy);
+    let mut unpinned: Vec<usize> = Vec::with_capacity(n);
+
+    for i in 0..n {
+        if !positions[i].0.is_finite() {
+            positions[i].0 = 0.0;
+        }
+        if !positions[i].1.is_finite() {
+            positions[i].1 = 0.0;
+        }
+        let is_pin = pinned.and_then(|p| p.get(i).copied()).unwrap_or(false);
+        if is_pin {
+            grid.insert(positions[i].0, positions[i].1);
+        } else {
+            unpinned.push(i);
+        }
+    }
+
+    // Deterministic top-to-bottom, left-to-right placement preserves layout reading order.
+    unpinned.sort_by(|&a, &b| {
+        positions[a]
+            .1
+            .partial_cmp(&positions[b].1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                positions[a]
+                    .0
+                    .partial_cmp(&positions[b].0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then(a.cmp(&b))
+    });
+
+    let mut moved = 0usize;
+    for i in unpinned {
+        let orig = positions[i];
+        let mut x = orig.0;
+        let mut y = orig.1;
+        let mut steps = 0usize;
+        while let Some(next_y) = grid.first_blocker_bottom(x, y) {
+            y = next_y;
+            steps += 1;
+            if steps >= 64 {
+                x += req_dx;
+                y = orig.1;
+                steps = 0;
+            }
+        }
+        if (x - orig.0).abs() > 1e-3 || (y - orig.1).abs() > 1e-3 {
+            positions[i] = (x, y);
+            moved += 1;
+        }
+        grid.insert(x, y);
+    }
+    moved
 }
 
 
@@ -1075,6 +1416,12 @@ impl LayoutCache {
         }
     }
 
+    pub fn invalidate_scope(&self, scope_tag: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.entries.retain(|e| e.scope_tag != scope_tag);
+        }
+    }
+
     /// Returns `(layout, cache_hit, compute_duration_ms)`.
     /// On a cache hit returns precomputed positions/edges/quadtree immediately.
     /// On a miss seeds from previous positions of the same scope for incremental stability.
@@ -1353,6 +1700,14 @@ mod tests {
             .filter(|&i| (l1.positions[i].1 - l2.positions[i].1).abs() < 120.0)
             .count();
         assert!(close >= 60, "incremental layout moved too many old nodes: close={}", close);
+        // Zero overlaps across all 130 nodes after incremental addition.
+        for i in 0..l2.positions.len() {
+            for j in (i + 1)..l2.positions.len() {
+                let ov = (l2.positions[i].0 - l2.positions[j].0).abs() < DEFAULT_NODE_W + 7.5
+                    && (l2.positions[i].1 - l2.positions[j].1).abs() < DEFAULT_NODE_H + 7.5;
+                assert!(!ov, "incremental layout produced overlap {} vs {}: {:?} vs {:?}", i, j, l2.positions[i], l2.positions[j]);
+            }
+        }
     }
 
     #[test]
@@ -1401,5 +1756,87 @@ mod tests {
         assert_eq!(choose_lod(0.23, 100), RenderLod::Clusters);
         assert_eq!(choose_lod(0.10, 6), RenderLod::Clusters);
         assert_eq!(choose_lod(f32::NAN, 10), RenderLod::Clusters);
+    }
+
+    #[test]
+    fn test_incremental_tree_growth_never_overlaps_standalone_roots() {
+        // Exact reproduction of the real-world overlap bug:
+        // Stage 1: tree A (root + 2 kids), tree B (root + 1 kid), plus 9 standalone roots.
+        // Stage 2: tree B gains a 2nd child (growing downward toward row 3 standalone roots).
+        let cache = LayoutCache::new(4);
+        let keys1: Vec<String> = vec![
+            "xdcli-works", "c-study", "c-affair",
+            "xdcli-works--1", "qr-relay-research",
+            "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parents1 = vec![
+            None, Some(0), Some(0),
+            None, Some(3),
+            None, None, None, None, None, None, None, None, None,
+        ];
+        let (l1, _, _) = cache.get_or_compute(
+            1, &keys1, &parents1, DEFAULT_NODE_W, DEFAULT_NODE_H, DEFAULT_COL_GAP, DEFAULT_ROW_GAP,
+        );
+        // Check zero overlaps in stage 1 AND verify xdcli-works is vertically centered between its 2 kids.
+        for i in 0..l1.positions.len() {
+            for j in (i + 1)..l1.positions.len() {
+                let ov = (l1.positions[i].0 - l1.positions[j].0).abs() < DEFAULT_NODE_W - 0.1
+                    && (l1.positions[i].1 - l1.positions[j].1).abs() < DEFAULT_NODE_H - 0.1;
+                assert!(!ov, "stage1 overlap {} vs {}: {:?} vs {:?}", i, j, l1.positions[i], l1.positions[j]);
+            }
+        }
+        let mid_kids_a = (l1.positions[1].1 + l1.positions[2].1) * 0.5;
+        assert!(
+            (l1.positions[0].1 - mid_kids_a).abs() < 1.0,
+            "root should center vertically between children: root_y={}, kids_mid={}",
+            l1.positions[0].1, mid_kids_a
+        );
+
+        // Stage 2: add 2nd child `qr-public-tunnel` under `xdcli-works--1` (idx 3).
+        let mut keys2 = keys1.clone();
+        keys2.insert(5, "qr-public-tunnel".to_string());
+        let parents2 = vec![
+            None, Some(0), Some(0),
+            None, Some(3), Some(3),
+            None, None, None, None, None, None, None, None, None,
+        ];
+        let (l2, _, _) = cache.get_or_compute(
+            1, &keys2, &parents2, DEFAULT_NODE_W, DEFAULT_NODE_H, DEFAULT_COL_GAP, DEFAULT_ROW_GAP,
+        );
+        assert_eq!(l2.positions.len(), keys2.len());
+        for i in 0..l2.positions.len() {
+            for j in (i + 1)..l2.positions.len() {
+                let ov = (l2.positions[i].0 - l2.positions[j].0).abs() < DEFAULT_NODE_W + 7.5
+                    && (l2.positions[i].1 - l2.positions[j].1).abs() < DEFAULT_NODE_H + 7.5;
+                assert!(
+                    !ov,
+                    "stage2 overlap {} ({}) vs {} ({}): {:?} vs {:?}",
+                    i, keys2[i], j, keys2[j], l2.positions[i], l2.positions[j]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_enforce_no_overlaps_respects_pinned_manual_nodes() {
+        let mut pos = vec![
+            (100.0, 100.0), // pinned (manually dragged)
+            (110.0, 110.0), // unpinned, collides with 0
+            (100.0, 105.0), // unpinned, collides with 0
+        ];
+        let pinned = vec![true, false, false];
+        let moved = enforce_no_overlaps(&mut pos, Some(&pinned), DEFAULT_NODE_W, DEFAULT_NODE_H, 16.0, 16.0);
+        assert_eq!(moved, 2);
+        assert_eq!(pos[0], (100.0, 100.0), "pinned node must stay fixed");
+        for i in 0..pos.len() {
+            for j in (i + 1)..pos.len() {
+                let ov = (pos[i].0 - pos[j].0).abs() < DEFAULT_NODE_W + 15.5
+                    && (pos[i].1 - pos[j].1).abs() < DEFAULT_NODE_H + 15.5;
+                assert!(!ov, "overlap remaining {} vs {}: {:?}", i, j, pos);
+            }
+        }
     }
 }
