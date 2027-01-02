@@ -63,9 +63,19 @@ pub enum SessionMgmtAction {
     Rename { session_path: Option<String>, session_id: Option<String>, name: String },
     Export { session_path: String, format: String },
     ExportBundlePrompt { session_path: String, suggested_name: Option<String> },
-    ExportToPath { session_path: String, format: String, output_path: Option<String> },
+    ExportToPath {
+        session_path: String,
+        format: String,
+        output_path: Option<String>,
+        daemon_socket: Option<String>,
+    },
     ImportPrompt,
-    Import { input_path: String, cwd_override: Option<String>, include_kernel_state: bool },
+    Import {
+        input_path: String,
+        cwd_override: Option<String>,
+        include_kernel_state: bool,
+        daemon_socket: Option<String>,
+    },
     RefreshStats { session_path: Option<String>, session_id: Option<String> },
 }
 
@@ -89,7 +99,6 @@ pub struct SessionStatsDetail {
     pub parent_session_path: Option<String>,
     pub is_active: Option<bool>,
     pub is_streaming: Option<bool>,
-    #[allow(dead_code)]
     pub daemon_socket: Option<String>,
     pub daemon_label: Option<String>,
 }
@@ -215,8 +224,39 @@ thread_local! {
     static OPTIMISTIC_SWITCH_AGENT: Cell<Option<usize>> = const { Cell::new(None) };
     static SESSION_MGMT_LOCAL_REVISION: Cell<u64> = const { Cell::new(0) };
     static DELETED_ROW_BACKUP: RefCell<Option<(String, Value)>> = const { RefCell::new(None) };
-    static LAST_PALETTE_BRIDGE: RefCell<Option<(crate::theme::ThemePalette, Option<std::sync::Arc<crate::bridge_state::BridgeController>>)>> = const { RefCell::new(None) };
+    static LAST_PALETTE_BRIDGE: RefCell<Option<(crate::theme::ThemePalette, Option<std::sync::Weak<crate::bridge_state::BridgeController>>)>> = const { RefCell::new(None) };
     static NAME_COPIED_AT: RefCell<Option<(&'static str, std::time::Instant)>> = const { RefCell::new(None) };
+    /// Per-session-path daemon socket hints captured when exporting from the Session Manager modal.
+    static PENDING_EXPORT_DAEMON_SOCKETS: RefCell<std::collections::HashMap<String, String>> = RefCell::new(std::collections::HashMap::new());
+}
+
+fn note_pending_export_daemon_socket(session_path: &str, daemon_socket: Option<&str>) {
+    let key = crate::components::subagent_runtime::normalize_session_path_key(session_path);
+    if key.is_empty() {
+        return;
+    }
+    PENDING_EXPORT_DAEMON_SOCKETS.with(|m| {
+        let mut map = m.borrow_mut();
+        match daemon_socket.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(sock) => {
+                if map.len() > 64 {
+                    map.clear();
+                }
+                map.insert(key, sock.to_string());
+            }
+            None => {
+                map.remove(&key);
+            }
+        }
+    });
+}
+
+fn take_pending_export_daemon_socket(session_path: &str) -> Option<String> {
+    let key = crate::components::subagent_runtime::normalize_session_path_key(session_path);
+    if key.is_empty() {
+        return None;
+    }
+    PENDING_EXPORT_DAEMON_SOCKETS.with(|m| m.borrow_mut().remove(&key))
 }
 
 const SM_MODAL_LEAF_ID: &str = "modal:session-manager";
@@ -610,7 +650,23 @@ fn ensure_inputs_with_window(window: &mut Window, cx: &mut gpui_kit::App) -> (En
 
 #[allow(dead_code)]
 pub fn set_session_manager_palette(p: crate::theme::ThemePalette, bridge: Option<std::sync::Arc<crate::bridge_state::BridgeController>>) {
-    LAST_PALETTE_BRIDGE.with(|r| *r.borrow_mut() = Some((p, bridge)));
+    let weak = bridge.as_ref().map(std::sync::Arc::downgrade);
+    LAST_PALETTE_BRIDGE.with(|r| *r.borrow_mut() = Some((p, weak)));
+}
+
+/// Drop cached palette/bridge handle and window-bound modal inputs when the last window closes
+/// (e.g. macOS close-last-window + Dock reopen), so a closing window's `BridgeController` never
+/// lingers until the reopened window renders.
+pub(crate) fn clear_palette_bridge_for_reopen() {
+    LAST_PALETTE_BRIDGE.with(|r| *r.borrow_mut() = None);
+    RENAME_INPUT_ENT.with(|r| *r.borrow_mut() = None);
+    DELETE_INPUT_ENT.with(|r| *r.borrow_mut() = None);
+    MODAL_FOCUS.with(|f| *f.borrow_mut() = None);
+    RENAME_SUB_ENT_ID.with(|c| c.set(None));
+    DELETE_SUB_ENT_ID.with(|c| c.set(None));
+    RENAME_SYNC_KEY.with(|k| *k.borrow_mut() = None);
+    FOCUS_SYNC_VIEW.with(|f| *f.borrow_mut() = None);
+    PENDING_EXPORT_DAEMON_SOCKETS.with(|m| m.borrow_mut().clear());
 }
 
 /// Standalone public entry point (recommended mounting point: `app.rs` render with `window`).
@@ -628,7 +684,7 @@ fn render_session_manager_modal_generic<T: 'static>(
     let inputs = ensure_inputs_with_window(window, cx);
     let cached = LAST_PALETTE_BRIDGE.with(|r| r.borrow().clone());
     let palette = cached.as_ref().map(|(p, _)| p.clone()).or_else(|| crate::ThemeRegistry::preset_list(cx).into_iter().next());
-    let bridge_for_render = cached.and_then(|(_, b)| b);
+    let bridge_for_render = cached.and_then(|(_, b)| b.and_then(|w| w.upgrade()));
     if let Some(p) = palette {
         return render_session_manager_impl(Some(inputs), &p, bridge_for_render, Some(window), cx);
     }
@@ -994,8 +1050,11 @@ fn render_session_manager_impl(
             .clone()
             .filter(|n| !n.trim().is_empty())
             .or_else(|| (!target.name.trim().is_empty()).then(|| target.name.clone()));
-        let sp_export_html = target.session_path.clone();
-        let sp_export_jsonl = target.session_path.clone();
+        let sp_export_html = sp_export_bundle.clone();
+        let sp_export_jsonl = sp_export_bundle.clone();
+        let daemon_sock_bundle = s.daemon_socket.clone();
+        let daemon_sock_html = s.daemon_socket.clone();
+        let daemon_sock_jsonl = s.daemon_socket.clone();
         let sp_refresh = target.session_path.clone();
         let sid_refresh = target.session_id.clone();
         body = body.child(
@@ -1037,6 +1096,7 @@ fn render_session_manager_impl(
                     p.c(&p.bg_card), p.c(&p.text_secondary), p.c(&p.border_subtle),
                     move |_ev, _w, cx| {
                         if let Some(sp) = sp_export_bundle.clone().filter(|p| !p.trim().is_empty()) {
+                            note_pending_export_daemon_socket(&sp, daemon_sock_bundle.as_deref());
                             enqueue_action(
                                 SessionMgmtAction::ExportBundlePrompt {
                                     session_path: sp,
@@ -1053,6 +1113,7 @@ fn render_session_manager_impl(
                     p.c(&p.bg_card), p.c(&p.text_secondary), p.c(&p.border_subtle),
                     move |_ev, _w, cx| {
                         if let Some(sp) = sp_export_html.clone().filter(|p| !p.trim().is_empty()) {
+                            note_pending_export_daemon_socket(&sp, daemon_sock_html.as_deref());
                             enqueue_action(SessionMgmtAction::Export { session_path: sp, format: "html".into() }, cx);
                             close_session_manager(cx);
                         }
@@ -1063,6 +1124,7 @@ fn render_session_manager_impl(
                     p.c(&p.bg_card), p.c(&p.text_secondary), p.c(&p.border_subtle),
                     move |_ev, _w, cx| {
                         if let Some(sp) = sp_export_jsonl.clone().filter(|p| !p.trim().is_empty()) {
+                            note_pending_export_daemon_socket(&sp, daemon_sock_jsonl.as_deref());
                             enqueue_action(SessionMgmtAction::Export { session_path: sp, format: "jsonl".into() }, cx);
                             close_session_manager(cx);
                         }
@@ -2241,6 +2303,156 @@ mod tests {
         assert_eq!(imports[0]["params"]["includeKernelState"], json!(false));
         assert_eq!(imports[0]["params"]["cwdOverride"], json!(existing_cwd));
     }
+
+    #[gpui_kit::test]
+    fn clear_palette_bridge_for_reopen_does_not_retain_closed_window_bridge(cx: &mut TestAppContext) {
+        setup_gpui(cx);
+        let (app_entity, wcx) = make_app(cx);
+        let ctrl = std::sync::Arc::new(crate::bridge_state::BridgeController::new());
+        let weak = std::sync::Arc::downgrade(&ctrl);
+
+        app_entity.update(wcx, |app, c| {
+            app.bridge = Some(ctrl.clone());
+            session_mgmt_pump_tick(app, c);
+            app.bridge = None;
+        });
+        drop(ctrl);
+
+        assert!(
+            weak.upgrade().is_none(),
+            "LAST_PALETTE_BRIDGE must hold Weak<BridgeController> so dropping app releases the bridge immediately"
+        );
+        clear_palette_bridge_for_reopen();
+        assert!(
+            LAST_PALETTE_BRIDGE.with(|r| r.borrow().is_none()),
+            "clear_palette_bridge_for_reopen must reset LAST_PALETTE_BRIDGE"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn multi_daemon_export_and_import_forward_daemon_socket(cx: &mut TestAppContext) {
+        setup_gpui(cx);
+        let (app_entity, wcx) = make_app(cx);
+        let rec = MiniIpcRecorder::start("sm-multidaemon");
+
+        // 1. Export Bundle from Session Manager modal forwards stats.daemonSocket through Save dialog.
+        let modal_path = "C:/sessions/secondary-daemon.jsonl";
+        let secondary_sock = "/tmp/daemon-secondary.sock";
+        app_entity.update(wcx, |app, c| {
+            rec.attach(app);
+            open_session_manager(
+                SessionTargetInfo {
+                    session_path: Some(modal_path.into()),
+                    session_id: Some("sid-sec".into()),
+                    name: "Secondary Work".into(),
+                    cwd: "C:/work".into(),
+                    model: "m".into(),
+                    daemon_label: Some("Secondary".into()),
+                    is_active: true,
+                    preview_message: None,
+                },
+                SessionManagerOpenMode::Details,
+                c,
+            );
+            apply_session_stats_detail(
+                modal_path,
+                true,
+                &json!({
+                    "sessionFile": modal_path,
+                    "sessionName": "Secondary Work",
+                    "daemonSocket": secondary_sock,
+                    "messageCount": 4
+                }),
+                None,
+            );
+        });
+        redraw_host(wcx);
+        click_debug(wcx, "sm-btn-export-bundle");
+        app_entity.update(wcx, |app, c| {
+            session_mgmt_pump_tick(app, c);
+        });
+        wcx.simulate_new_path_selection(|dir| Some(dir.join("secondary-export")));
+        wcx.run_until_parked();
+
+        let exports = rec.wait_for_method("session.export");
+        assert_eq!(exports.len(), 1);
+        assert_eq!(exports[0]["params"]["sessionPath"], json!(modal_path));
+        assert_eq!(exports[0]["params"]["format"], json!("bundle"));
+        assert_eq!(exports[0]["params"]["daemonSocket"], json!(secondary_sock));
+
+        // 2. Sidebar-style Export action for an active session in session_list_cache resolves daemonSocket.
+        rec.received.lock().unwrap().clear();
+        let cached_path = "C:/sessions/cached-remote.jsonl";
+        let remote_sock = "/tmp/daemon-remote.sock";
+        app_entity.update(wcx, |app, c| {
+            if let Some(ctrl) = app.bridge.as_ref() {
+                if let Ok(mut cache) = ctrl.session_list_cache.lock() {
+                    cache.insert(
+                        "sid-remote".into(),
+                        json!({
+                            "activeSessionId": "sid-remote",
+                            "sessionFile": cached_path,
+                            "daemonSocket": remote_sock
+                        }),
+                    );
+                }
+            }
+            enqueue_action(
+                SessionMgmtAction::Export {
+                    session_path: cached_path.into(),
+                    format: "html".into(),
+                },
+                c,
+            );
+            session_mgmt_pump_tick(app, c);
+        });
+        let exports2 = rec.wait_for_method("session.export");
+        assert!(exports2.len() >= 2 || exports2.iter().any(|r| r["params"]["sessionPath"] == json!(cached_path)));
+        let html_req = rec
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.get("method").and_then(Value::as_str) == Some("session.export") && r["params"]["format"] == json!("html"))
+            .cloned()
+            .expect("html session.export RPC sent");
+        assert_eq!(html_req["params"]["daemonSocket"], json!(remote_sock));
+
+        // 3. Explicit Import with daemon_socket + import result forwarding daemonSocket into session.open.
+        app_entity.update(wcx, |app, c| {
+            enqueue_action(
+                SessionMgmtAction::Import {
+                    input_path: "C:/downloads/sec.prime-session".into(),
+                    cwd_override: None,
+                    include_kernel_state: false,
+                    daemon_socket: Some(secondary_sock.into()),
+                },
+                c,
+            );
+            session_mgmt_pump_tick(app, c);
+        });
+        let imports = rec.wait_for_method("session.import");
+        assert_eq!(imports.len(), 1);
+        assert_eq!(imports[0]["params"]["daemonSocket"], json!(secondary_sock));
+
+        app_entity.update(wcx, |app, _c| {
+            handle_session_mgmt_rpc_result(
+                app,
+                "session.import",
+                true,
+                &json!({
+                    "sessionPath": "C:/sessions/imported-sec.jsonl",
+                    "sessionName": "Imported Secondary",
+                    "cwd": "C:/work",
+                    "daemonSocket": secondary_sock
+                }),
+                None,
+            );
+        });
+        let opens = rec.wait_for_method("session.open");
+        assert!(!opens.is_empty());
+        assert_eq!(opens[0]["params"]["daemonSocket"], json!(secondary_sock));
+    }
 }
 
 #[cfg(test)]
@@ -2377,12 +2589,95 @@ fn resolve_import_cwd_override(app: &PrimeAgentApp) -> Option<String> {
     }
 }
 
+fn resolve_daemon_socket_for_session_path(
+    app: &PrimeAgentApp,
+    session_path: &str,
+    explicit: Option<&str>,
+) -> Option<String> {
+    if let Some(sock) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        // Consume any stale pending hint for this path while honoring the explicit override.
+        let _ = take_pending_export_daemon_socket(session_path);
+        return Some(sock.to_string());
+    }
+    if let Some(sock) = take_pending_export_daemon_socket(session_path) {
+        return Some(sock);
+    }
+    if let Some(ctrl) = app.bridge.as_ref() {
+        if let Ok(cache) = ctrl.session_list_cache.lock() {
+            for item in cache.values() {
+                let path_matches = ["sessionFile", "sessionPath", "path"]
+                    .into_iter()
+                    .filter_map(|k| item.get(k).and_then(Value::as_str))
+                    .any(|p| crate::components::subagent_runtime::session_keys_equal(p, session_path));
+                if path_matches {
+                    if let Some(sock) = item
+                        .get("daemonSocket")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(sock.to_string());
+                    }
+                }
+            }
+        }
+    }
+    MODAL_STATE.with(|s| {
+        s.borrow().as_ref().and_then(|m| {
+            let matches_modal = m
+                .target
+                .session_path
+                .as_deref()
+                .map(|p| crate::components::subagent_runtime::session_keys_equal(p, session_path))
+                .unwrap_or(false)
+                || m.stats
+                    .as_ref()
+                    .and_then(|st| st.session_file.as_deref())
+                    .map(|p| crate::components::subagent_runtime::session_keys_equal(p, session_path))
+                    .unwrap_or(false);
+            if matches_modal {
+                m.stats
+                    .as_ref()
+                    .and_then(|st| st.daemon_socket.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        })
+    })
+}
+
+fn resolve_import_daemon_socket(app: &PrimeAgentApp) -> Option<String> {
+    let ctrl = app.bridge.as_ref()?;
+    let focus_sid = app
+        .session_id_for_agent(app.focus_agent_idx)
+        .or_else(|| app.active_session_id.clone())?;
+    let cache = ctrl.session_list_cache.lock().ok()?;
+    let item = cache.get(&focus_sid).or_else(|| {
+        cache.values().find(|it| {
+            ["activeSessionId", "sessionId", "id"]
+                .into_iter()
+                .filter_map(|k| it.get(k).and_then(Value::as_str))
+                .any(|id| id == focus_sid)
+        })
+    })?;
+    item.get("daemonSocket")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn dispatch_session_export(
     app: &mut PrimeAgentApp,
     session_path: &str,
     format: &str,
     output_path: Option<&str>,
+    daemon_socket: Option<&str>,
 ) {
+    let resolved_socket = resolve_daemon_socket_for_session_path(app, session_path, daemon_socket);
     if let Some(b) = app.bridge.as_ref().filter(|b| b.current_state().is_connected()) {
         let mut params = json!({
             "sessionPath": session_path,
@@ -2393,6 +2688,9 @@ fn dispatch_session_export(
         }
         if let Some(out) = output_path.map(str::trim).filter(|s| !s.is_empty()) {
             params["outputPath"] = json!(out);
+        }
+        if let Some(sock) = resolved_socket.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            params["daemonSocket"] = json!(sock);
         }
         b.send_rpc_tracked(
             "session.export",
@@ -2415,6 +2713,7 @@ fn dispatch_session_import(
     input_path: &str,
     cwd_override: Option<&str>,
     include_kernel_state: bool,
+    daemon_socket: Option<&str>,
 ) {
     if let Some(b) = app.bridge.as_ref().filter(|b| b.current_state().is_connected()) {
         let mut params = json!({
@@ -2423,6 +2722,9 @@ fn dispatch_session_import(
         });
         if let Some(cwd) = cwd_override.map(str::trim).filter(|s| !s.is_empty()) {
             params["cwdOverride"] = json!(cwd);
+        }
+        if let Some(sock) = daemon_socket.map(str::trim).filter(|s| !s.is_empty()) {
+            params["daemonSocket"] = json!(sock);
         }
         b.send_rpc_tracked(
             "session.import",
@@ -2439,8 +2741,10 @@ fn prompt_export_bundle_save_dialog(
     app: &mut PrimeAgentApp,
     session_path: String,
     suggested_name: Option<String>,
+    daemon_socket: Option<String>,
     cx: &mut gpui_kit::Context<PrimeAgentApp>,
 ) {
+    let resolved_socket = resolve_daemon_socket_for_session_path(app, &session_path, daemon_socket.as_deref());
     let default_dir = default_export_dir(app);
     let suggested = build_suggested_bundle_filename(&session_path, suggested_name.as_deref());
     let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
@@ -2454,6 +2758,7 @@ fn prompt_export_bundle_save_dialog(
                             session_path,
                             format: "bundle".into(),
                             output_path: Some(output_path),
+                            daemon_socket: resolved_socket,
                         },
                         c,
                     );
@@ -2473,6 +2778,7 @@ fn prompt_export_bundle_save_dialog(
                             session_path,
                             format: "bundle".into(),
                             output_path: None,
+                            daemon_socket: resolved_socket,
                         },
                         c,
                     );
@@ -2491,6 +2797,7 @@ fn prompt_import_session_open_dialog(
     cx: &mut gpui_kit::Context<PrimeAgentApp>,
 ) {
     let cwd_override = resolve_import_cwd_override(app);
+    let daemon_socket = resolve_import_daemon_socket(app);
     let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
         files: true,
         directories: false,
@@ -2508,6 +2815,7 @@ fn prompt_import_session_open_dialog(
                                 input_path,
                                 cwd_override,
                                 include_kernel_state: false,
+                                daemon_socket,
                             },
                             c,
                         );
@@ -2535,8 +2843,10 @@ fn prompt_import_session_open_dialog(
 /// Non-blocking: dispatches tracked RPCs only. Results are handled by `bridge_state` (for `sidebar.session.open`)
 /// or by `handle_session_stats_detail` / `handle_session_mgmt_rpc_result` for modal action tags.
 pub fn session_mgmt_pump_tick(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<PrimeAgentApp>) {
-    // Also keep LAST_PALETTE_BRIDGE fresh so standalone `render_session_manager_modal` uses current theme & bridge.
-    LAST_PALETTE_BRIDGE.with(|r| *r.borrow_mut() = Some((app.theme().clone(), app.bridge.clone())));
+    // Also keep LAST_PALETTE_BRIDGE fresh using a Weak bridge reference so standalone
+    // `render_session_manager_modal` sees current theme & bridge without keeping a closed window's bridge alive.
+    let weak_bridge = app.bridge.as_ref().map(std::sync::Arc::downgrade);
+    LAST_PALETTE_BRIDGE.with(|r| *r.borrow_mut() = Some((app.theme().clone(), weak_bridge)));
 
     let Some(bridge_ref) = app.bridge.as_ref() else {
         // Standalone offline UI test without an attached bridge controller:
@@ -2641,22 +2951,28 @@ pub fn session_mgmt_pump_tick(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Contex
             }
             SessionMgmtAction::Export { session_path, format } => {
                 if format.eq_ignore_ascii_case("bundle") {
-                    prompt_export_bundle_save_dialog(app, session_path, None, cx);
+                    prompt_export_bundle_save_dialog(app, session_path, None, None, cx);
                 } else {
-                    dispatch_session_export(app, &session_path, &format, None);
+                    dispatch_session_export(app, &session_path, &format, None, None);
                 }
             }
             SessionMgmtAction::ExportBundlePrompt { session_path, suggested_name } => {
-                prompt_export_bundle_save_dialog(app, session_path, suggested_name, cx);
+                prompt_export_bundle_save_dialog(app, session_path, suggested_name, None, cx);
             }
-            SessionMgmtAction::ExportToPath { session_path, format, output_path } => {
-                dispatch_session_export(app, &session_path, &format, output_path.as_deref());
+            SessionMgmtAction::ExportToPath { session_path, format, output_path, daemon_socket } => {
+                dispatch_session_export(app, &session_path, &format, output_path.as_deref(), daemon_socket.as_deref());
             }
             SessionMgmtAction::ImportPrompt => {
                 prompt_import_session_open_dialog(app, cx);
             }
-            SessionMgmtAction::Import { input_path, cwd_override, include_kernel_state } => {
-                dispatch_session_import(app, &input_path, cwd_override.as_deref(), include_kernel_state);
+            SessionMgmtAction::Import { input_path, cwd_override, include_kernel_state, daemon_socket } => {
+                dispatch_session_import(
+                    app,
+                    &input_path,
+                    cwd_override.as_deref(),
+                    include_kernel_state,
+                    daemon_socket.as_deref(),
+                );
             }
             SessionMgmtAction::RefreshStats { session_path, session_id } => {
                 if let Some(b) = app.bridge.as_ref().filter(|b| b.current_state().is_connected()) {
@@ -2798,6 +3114,14 @@ pub fn handle_session_mgmt_rpc_result(
                             .filter(|s| !s.is_empty())
                         {
                             open_params["cwd"] = json!(cwd);
+                        }
+                        if let Some(sock) = result
+                            .get("daemonSocket")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            open_params["daemonSocket"] = json!(sock);
                         }
                         b.send_rpc_tracked(
                             "session.open",

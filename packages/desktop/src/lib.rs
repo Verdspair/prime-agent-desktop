@@ -97,8 +97,28 @@ actions!(prime_agent_gui, [
     NewSession, OpenWorkspace
 ]);
 
+static MAIN_WINDOW_OPENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn try_begin_main_window_open() -> bool {
+    MAIN_WINDOW_OPENING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
+}
+
+fn finish_main_window_open() {
+    MAIN_WINDOW_OPENING.store(false, std::sync::atomic::Ordering::Release);
+}
+
 thread_local! {
     pub static MAIN_APP: std::cell::RefCell<Option<gpui_kit::WeakEntity<state::PrimeAgentApp>>> = const { std::cell::RefCell::new(None) };
+    /// Captures whether any composer input had an active IME composition (`marked_text`)
+    /// at the moment an `escape` keystroke arrived, before `Input::Escape` unmarks and propagates.
+    static IME_ESCAPE_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn with_main_app<F: FnOnce(&mut state::PrimeAgentApp, &mut gpui_kit::Context<state::PrimeAgentApp>)>(f: F, cx: &mut App) {
@@ -106,6 +126,236 @@ fn with_main_app<F: FnOnce(&mut state::PrimeAgentApp, &mut gpui_kit::Context<sta
     if let Some(h) = handle {
         h.update(cx, |this, cx| f(this, cx)).ok();
     }
+}
+
+fn any_composer_input_composing_with_app(this: &state::PrimeAgentApp, cx: &App) -> bool {
+    this.composer.input.read(cx).is_composing()
+        || this.composer_inputs.values().any(|inp| inp.read(cx).is_composing())
+}
+
+fn any_composer_input_composing_global(cx: &App) -> bool {
+    MAIN_APP.with(|m| {
+        m.borrow()
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .map(|e| any_composer_input_composing_with_app(e.read(cx), cx))
+            .unwrap_or(false)
+    })
+}
+
+fn cancel_active_composer_history(this: &mut state::PrimeAgentApp) -> Option<(String, String)> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(focused) = crate::agent_gui::focused_pane_id(this) {
+        if !focused.is_empty() {
+            candidates.push(focused);
+        }
+    }
+    if let Some(primary) = this.primary_conversation_leaf_id() {
+        if !primary.is_empty() && !candidates.iter().any(|k| k == &primary) {
+            candidates.push(primary);
+        }
+    }
+    if let Some(draft_leaf) = this.composer_draft_leaf.as_deref() {
+        if !draft_leaf.is_empty() && !candidates.iter().any(|k| k == draft_leaf) {
+            candidates.push(draft_leaf.to_string());
+        }
+    }
+    for k in this.composer_drafts.keys() {
+        if !k.is_empty() && !candidates.iter().any(|c| c == k) {
+            candidates.push(k.clone());
+        }
+    }
+    for k in this.composer_inputs.keys() {
+        if !k.is_empty() && !candidates.iter().any(|c| c == k) {
+            candidates.push(k.clone());
+        }
+    }
+    for lid in candidates {
+        if let Some(draft) = crate::components::composer_history::cancel_history_browse(&lid) {
+            this.composer_drafts.insert(lid.clone(), draft.clone());
+            return Some((lid, draft));
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EscapeOutcome {
+    DeferredToIme,
+    DismissedLayer { restore_focus: bool },
+    DismissedHistoryDraft { leaf_id: String, draft: String },
+    AbortedAgent,
+    Unhandled,
+}
+
+/// Ordered Escape dismissal pipeline: checks IME composition first, then dismisses
+/// overlays/menus/dialogs/selections/composer modes strictly top-down BEFORE ever
+/// allowing Escape to abort a running agent.
+fn handle_escape_global_for_app(
+    this: &mut state::PrimeAgentApp,
+    wcx: &mut gpui_kit::Context<state::PrimeAgentApp>,
+    ime_escape_hint: bool,
+) -> EscapeOutcome {
+    // 0. Never steal Escape or abort an agent during active IME composition (e.g. CJK candidate cancel).
+    if ime_escape_hint || any_composer_input_composing_with_app(this, wcx) {
+        return EscapeOutcome::DeferredToIme;
+    }
+
+    // 1. Active pane drag
+    if this.escape_pane_dock(wcx) {
+        return EscapeOutcome::DismissedLayer { restore_focus: false };
+    }
+
+    // 2. Topmost floating context menus / variable peek popovers
+    if crate::components::markdown::link_pills::link_pill_context_menu_is_open() {
+        crate::components::markdown::link_pills::close_link_pill_context_menu(wcx);
+        return EscapeOutcome::DismissedLayer { restore_focus: false };
+    }
+    if crate::components::path_pills::path_pill_context_menu_is_open() {
+        crate::components::path_pills::close_path_pill_context_menu(wcx);
+        return EscapeOutcome::DismissedLayer { restore_focus: false };
+    }
+    if crate::components::code_vars::active_peek().is_some() {
+        crate::components::code_vars::close_variable_peek();
+        return EscapeOutcome::DismissedLayer { restore_focus: false };
+    }
+    if this.sidebar_menu.is_some() {
+        this.sidebar_menu = None;
+        return EscapeOutcome::DismissedLayer { restore_focus: false };
+    }
+
+    // 3. Topmost modals & extension UI dialogs (strictly top-down)
+    if crate::components::image_view::OPEN_IMAGE_MODAL.with(|m| m.borrow().is_some()) {
+        crate::components::image_view::close_image_modal(wcx);
+        return EscapeOutcome::DismissedLayer { restore_focus: true };
+    }
+    if crate::components::rename_modal::rename_modal_is_open() {
+        crate::components::rename_modal::close_rename_modal(wcx);
+        return EscapeOutcome::DismissedLayer { restore_focus: true };
+    }
+    if crate::components::session_manager_modal::is_session_manager_open() {
+        crate::components::session_manager_modal::close_session_manager(wcx);
+        return EscapeOutcome::DismissedLayer { restore_focus: true };
+    }
+    if let Some(req_id) = this.gui_ext_dialogs.first().map(|d| d.request_id.clone()) {
+        crate::components::dynamic_ui::cancel_extension_ui_request(&req_id);
+        this.gui_ext_dialog_deadlines.remove(&req_id);
+        crate::agent_gui::tick_gui(this, wcx);
+        return EscapeOutcome::DismissedLayer { restore_focus: true };
+    }
+    if crate::components::background_tasks_panel::is_background_tasks_panel_open() {
+        crate::components::background_tasks_panel::set_background_tasks_panel_open(false);
+        return EscapeOutcome::DismissedLayer { restore_focus: true };
+    }
+    if crate::components::command_palette::command_palette_is_open() {
+        crate::components::command_palette::set_command_palette_open(false);
+        return EscapeOutcome::DismissedLayer { restore_focus: true };
+    }
+    if crate::components::session_tree_view::session_tree_view_is_open()
+        || crate::components::session_tree_view::session_fork_view_is_open()
+    {
+        let (tree_handled, closed) = crate::components::session_tree_view::handle_session_tree_escape(wcx);
+        if tree_handled {
+            return EscapeOutcome::DismissedLayer { restore_focus: closed };
+        }
+        return EscapeOutcome::Unhandled;
+    }
+    if crate::components::workspace_picker::is_workspace_picker_open() {
+        crate::components::workspace_picker::set_workspace_picker_open(false, wcx);
+        return EscapeOutcome::DismissedLayer { restore_focus: true };
+    }
+    if crate::components::context_card::context_card_is_open() {
+        crate::components::context_card::set_context_card_open(false);
+        return EscapeOutcome::DismissedLayer { restore_focus: true };
+    }
+    if crate::components::verbosity_pill::is_verbosity_menu_open() {
+        crate::components::verbosity_pill::set_verbosity_menu_open(false);
+        return EscapeOutcome::DismissedLayer { restore_focus: true };
+    }
+    if crate::components::chat_search::active_chat_search_leaf().is_some() {
+        crate::components::chat_search::close_active_chat_search(wcx);
+        return EscapeOutcome::DismissedLayer { restore_focus: true };
+    }
+    if crate::components::daemon_manager_panel::cancel_daemon_alias_edit() {
+        // Cancel inline daemon alias edit inside Settings without closing Settings.
+        return EscapeOutcome::DismissedLayer { restore_focus: false };
+    }
+    if this.settings_open {
+        this.settings_open = false;
+        return EscapeOutcome::DismissedLayer { restore_focus: true };
+    }
+    if this.heartbeat_panel_open {
+        this.heartbeat_panel_open = false;
+        return EscapeOutcome::DismissedLayer { restore_focus: true };
+    }
+    if this.open_dropdown.is_some()
+        || crate::components::model_selector::is_model_selector_open()
+        || crate::components::composer::MODEL_DROPDOWN_OPEN.with(|o| o.get())
+    {
+        this.open_dropdown = None;
+        crate::components::composer::close_model_dropdown_state();
+        return EscapeOutcome::DismissedLayer { restore_focus: false };
+    }
+    if this.zoomed_leaf.is_some() {
+        this.zoomed_leaf = None;
+        return EscapeOutcome::DismissedLayer { restore_focus: false };
+    }
+
+    // 4. Clear active chat text selection if any
+    if crate::components::chat_interaction::active_selection_text().is_some() {
+        crate::components::chat_interaction::clear_selection_public();
+        return EscapeOutcome::DismissedLayer { restore_focus: false };
+    }
+
+    // 5. Composer transient modes (history browse, slash menu, Python mode) even when focus is outside Input
+    if let Some((leaf_id, draft)) = cancel_active_composer_history(this) {
+        return EscapeOutcome::DismissedHistoryDraft { leaf_id, draft };
+    }
+    if this.composer.menu_open.get() {
+        this.composer.menu_open.set(false);
+        return EscapeOutcome::DismissedLayer { restore_focus: false };
+    }
+    if this.py_mode {
+        this.py_mode = false;
+        return EscapeOutcome::DismissedLayer { restore_focus: false };
+    }
+
+    // 6. Defer to element-owned Escape handlers when chat context menu or sidebar filter is open
+    //    so Escape never accidentally aborts a running agent.
+    if crate::components::chat_interaction::context_menu_is_open_for_tests()
+        || crate::components::sidebar::sidebar_filter_open_for_test()
+    {
+        return EscapeOutcome::Unhandled;
+    }
+
+    // 7. Running agent -> interrupt (abort) on Escape when no overlay/menu/mode/IME is active,
+    //    and surface a brief toast so the user always knows Escape triggered the stop.
+    let idx = this.focus_agent_idx.min(this.sessions.len().saturating_sub(1));
+    let running = this
+        .sessions
+        .get(idx)
+        .map(|s| s.status == crate::mock::AgentStatus::Running)
+        .unwrap_or(false);
+    if running {
+        let before_toasts = this.gui_toasts.len();
+        this.abort_agent(idx, wcx);
+        let pushed_error = this.gui_toasts.len() > before_toasts
+            && this.gui_toasts.last().map(|t| t.level == "error").unwrap_or(false);
+        if !pushed_error {
+            this.gui_toasts.push(crate::agent_gui::GuiToast {
+                id: format!("escape-abort-toast-{}", crate::ui_orchestrator::now_ms()),
+                message: "Stopping agent (Esc)...".to_string(),
+                level: "info".to_string(),
+                expires_at: std::time::Instant::now() + std::time::Duration::from_millis(3_000),
+            });
+            while this.gui_toasts.len() > 5 {
+                this.gui_toasts.remove(0);
+            }
+        }
+        return EscapeOutcome::AbortedAgent;
+    }
+
+    EscapeOutcome::Unhandled
 }
 
 pub fn bind_global_keys(cx: &mut App) {
@@ -171,6 +421,13 @@ pub fn bind_global_keys(cx: &mut App) {
         ]);
     }
     cx.bind_keys(bindings);
+
+    cx.intercept_keystrokes(|ev, _window, cx| {
+        let composing_on_escape =
+            ev.keystroke.key.as_str() == "escape" && any_composer_input_composing_global(cx);
+        IME_ESCAPE_GUARD.with(|g| g.set(composing_on_escape));
+    })
+    .detach();
 
     cx.on_action(|_: &Quit, cx| {
         cx.quit();
@@ -345,108 +602,63 @@ pub fn bind_global_keys(cx: &mut App) {
     });
     cx.on_action(|_: &EscapeGlobal, cx: &mut gpui_kit::App| {
         // GPUI dispatches matched global keymap actions BEFORE element `on_key_down` handlers.
-        // Dismiss overlays strictly top-down BEFORE ever aborting a running agent, and always
-        // notify + refresh windows whenever an overlay or state changes.
-        let mut consumed = false;
-        let mut restore_focus = false;
+        // Guard against active IME composition and dismiss overlays/menus/modes strictly top-down
+        // BEFORE ever aborting a running agent.
+        let ime_hint = IME_ESCAPE_GUARD.with(|g| g.replace(false));
+        let mut outcome = EscapeOutcome::Unhandled;
         with_main_app(|this, wcx| {
-            // 1. Active pane drag
-            if this.escape_pane_dock(wcx) {
-                consumed = true;
-            }
-            // 2. Topmost overlays / modals (strictly top-down)
-            else if crate::components::image_view::OPEN_IMAGE_MODAL.with(|m| m.borrow().is_some()) {
-                crate::components::image_view::close_image_modal(wcx);
-                consumed = true;
-                restore_focus = true;
-            } else if crate::components::rename_modal::rename_modal_is_open() {
-                crate::components::rename_modal::close_rename_modal(wcx);
-                consumed = true;
-                restore_focus = true;
-            } else if crate::components::session_manager_modal::is_session_manager_open() {
-                crate::components::session_manager_modal::close_session_manager(wcx);
-                consumed = true;
-                restore_focus = true;
-            } else if crate::components::background_tasks_panel::is_background_tasks_panel_open() {
-                crate::components::background_tasks_panel::set_background_tasks_panel_open(false);
-                consumed = true;
-                restore_focus = true;
-            } else if crate::components::command_palette::command_palette_is_open() {
-                crate::components::command_palette::set_command_palette_open(false);
-                consumed = true;
-                restore_focus = true;
-            } else if crate::components::session_tree_view::session_tree_view_is_open()
-                || crate::components::session_tree_view::session_fork_view_is_open()
-            {
-                let (tree_handled, closed) = crate::components::session_tree_view::handle_session_tree_escape(wcx);
-                consumed = tree_handled;
-                restore_focus = closed;
-            } else if crate::components::workspace_picker::is_workspace_picker_open() {
-                crate::components::workspace_picker::set_workspace_picker_open(false, wcx);
-                consumed = true;
-                restore_focus = true;
-            } else if crate::components::context_card::context_card_is_open() {
-                crate::components::context_card::set_context_card_open(false);
-                consumed = true;
-                restore_focus = true;
-            } else if crate::components::verbosity_pill::is_verbosity_menu_open() {
-                crate::components::verbosity_pill::set_verbosity_menu_open(false);
-                consumed = true;
-                restore_focus = true;
-            } else if crate::components::chat_search::active_chat_search_leaf().is_some() {
-                crate::components::chat_search::close_active_chat_search(wcx);
-                consumed = true;
-                restore_focus = true;
-            } else if crate::components::daemon_manager_panel::cancel_daemon_alias_edit() {
-                // Cancel inline daemon alias edit inside Settings without closing Settings.
-                consumed = true;
-            } else if this.settings_open {
-                this.settings_open = false;
-                consumed = true;
-                restore_focus = true;
-            } else if this.heartbeat_panel_open {
-                this.heartbeat_panel_open = false;
-                consumed = true;
-                restore_focus = true;
-            } else if this.open_dropdown.is_some()
-                || crate::components::model_selector::is_model_selector_open()
-                || crate::components::composer::MODEL_DROPDOWN_OPEN.with(|o| o.get())
-            {
-                this.open_dropdown = None;
-                crate::components::composer::close_model_dropdown_state();
-                consumed = true;
-            } else if this.sidebar_menu.is_some() {
-                this.sidebar_menu = None;
-                consumed = true;
-            } else if this.zoomed_leaf.is_some() {
-                this.zoomed_leaf = None;
-                consumed = true;
-            }
-            // 3. Clear active chat text selection if any
-            else if crate::components::chat_interaction::active_selection_text().is_some() {
-                crate::components::chat_interaction::clear_selection_public();
-                consumed = true;
-            }
-            // 4. Running agent -> interrupt (abort) on Escape when no overlay is open
-            else {
-                let idx = this.focus_agent_idx.min(this.sessions.len().saturating_sub(1));
-                let running = this.sessions.get(idx).map(|s| s.status == crate::mock::AgentStatus::Running).unwrap_or(false);
-                if running {
-                    this.abort_agent(idx, wcx);
-                    consumed = true;
-                }
-            }
-            if consumed {
+            outcome = handle_escape_global_for_app(this, wcx, ime_hint);
+            if matches!(
+                outcome,
+                EscapeOutcome::DismissedLayer { .. }
+                    | EscapeOutcome::DismissedHistoryDraft { .. }
+                    | EscapeOutcome::AbortedAgent
+            ) {
                 wcx.notify();
             }
         }, cx);
-        if consumed {
-            cx.refresh_windows();
-            if restore_focus {
-                crate::components::composer::request_composer_focus(cx);
+        match outcome {
+            EscapeOutcome::DismissedLayer { restore_focus } => {
+                cx.refresh_windows();
+                if restore_focus {
+                    crate::components::composer::request_composer_focus(cx);
+                }
             }
-        } else {
-            cx.propagate();
+            EscapeOutcome::DismissedHistoryDraft { leaf_id, draft } => {
+                // Defer window update until after the active keystroke dispatch releases the window lease.
+                cx.defer(move |cx| {
+                    if let Some(win) = cx.active_window().or_else(|| cx.windows().into_iter().next()) {
+                        let _ = win.update(cx, |_, window, cx| {
+                            let target_input = crate::components::composer::cached_leaf_input(&leaf_id).or_else(|| {
+                                MAIN_APP.with(|m| {
+                                    m.borrow()
+                                        .as_ref()
+                                        .and_then(|w| w.upgrade())
+                                        .map(|e| {
+                                            let app = e.read(cx);
+                                            app.composer_inputs
+                                                .get(&leaf_id)
+                                                .cloned()
+                                                .unwrap_or_else(|| app.composer.input.clone())
+                                        })
+                                })
+                            });
+                            if let Some(inp) = target_input {
+                                inp.update(cx, |st, cx_in| {
+                                    st.set_value(draft.clone(), window, cx_in);
+                                });
+                            }
+                        });
+                    }
+                    cx.refresh_windows();
+                });
+            }
+            EscapeOutcome::AbortedAgent => {
+                cx.refresh_windows();
+            }
+            EscapeOutcome::DeferredToIme | EscapeOutcome::Unhandled => {
+                cx.propagate();
+            }
         }
     });
     cx.on_action(|_: &OrchVerbosity, cx| {
@@ -600,6 +812,9 @@ fn compute_initial_window_bounds(cx: &App) -> gpui_kit::WindowBounds {
 }
 
 fn open_main_window(cx: &mut App) {
+    if !try_begin_main_window_open() {
+        return;
+    }
     let options = WindowOptions {
         window_bounds: Some(compute_initial_window_bounds(cx)),
         window_min_size: Some(gpui_kit::size(px(860.), px(560.))),
@@ -617,12 +832,23 @@ fn open_main_window(cx: &mut App) {
     };
     // `gpui_kit::open_window` wraps the returned view in `gpui_base::Root` automatically;
     // return `app_view` directly so we never create double `Root(Root(PrimeAgentApp))`.
-    gpui_kit::open_window(options, cx, |window, cx| {
+    let open_task = gpui_kit::open_window(options, cx, |window, cx| {
+        struct ResetOpeningGuard;
+        impl Drop for ResetOpeningGuard {
+            fn drop(&mut self) {
+                finish_main_window_open();
+            }
+        }
+        let _guard = ResetOpeningGuard;
         #[cfg(target_os = "windows")]
         apply_native_window_branding(window);
         let app_view = cx.new(|cx| state::PrimeAgentApp::new(window, cx));
         MAIN_APP.with(|m| *m.borrow_mut() = Some(app_view.downgrade()));
         app_view
+    });
+    cx.spawn(async move |_cx| {
+        let _ = open_task.await;
+        finish_main_window_open();
     })
     .detach();
 }
@@ -633,6 +859,7 @@ pub fn run_native() {
     app.on_reopen(|cx| {
         if cx.windows().is_empty() {
             state::clear_window_input_caches_for_reopen();
+            crate::components::session_manager_modal::clear_palette_bridge_for_reopen();
             open_main_window(cx);
         }
         cx.activate(true);
@@ -655,6 +882,7 @@ pub fn run_native() {
             if cx.windows().is_empty() {
                 MAIN_APP.with(|m| *m.borrow_mut() = None);
                 state::clear_window_input_caches_for_reopen();
+                crate::components::session_manager_modal::clear_palette_bridge_for_reopen();
                 #[cfg(not(target_os = "macos"))]
                 cx.quit();
             }
@@ -721,3 +949,160 @@ mod code_snapshot_fix_tests;
 #[cfg(all(test, feature = "test-support"))]
 #[path = "components/thinking_levels_tests.rs"]
 mod thinking_levels_tests;
+
+#[cfg(test)]
+mod lib_reopen_and_escape_tests {
+    use super::*;
+
+    #[test]
+    fn main_window_opening_guard_prevents_concurrent_reopen() {
+        finish_main_window_open();
+        assert!(try_begin_main_window_open(), "first reopen acquires opening guard");
+        assert!(
+            !try_begin_main_window_open(),
+            "concurrent second reopen must be skipped while first window open is in flight"
+        );
+        finish_main_window_open();
+        assert!(
+            try_begin_main_window_open(),
+            "reopen guard must release cleanly once opening finishes"
+        );
+        finish_main_window_open();
+    }
+
+    #[gpui_kit::test]
+    fn escape_global_protects_ime_overlays_composer_modes_and_toasts_on_abort(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            register_test_assets(cx);
+            gpui_kit::init(cx);
+            bind_global_keys(cx);
+        });
+
+        // Attach a live TestIpcServer so we can assert whether `agent.abort` RPC was actually sent.
+        let mut server = crate::ipc::test_server::TestIpcServer::bind_nonblocking("lib-esc-guard");
+        let endpoint = server.endpoint().to_string();
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rec_t = received.clone();
+        let stop_t = stop.clone();
+        let join = std::thread::spawn(move || {
+            let mut conn_opt = None;
+            while !stop_t.load(std::sync::atomic::Ordering::Acquire) {
+                if conn_opt.is_none() {
+                    if let Ok(Some(c)) = server.try_accept() {
+                        conn_opt = Some(c);
+                    }
+                }
+                if let Some(ref mut conn) = conn_opt {
+                    let msgs = conn.try_read_json_lines();
+                    if !msgs.is_empty() {
+                        rec_t.lock().unwrap().extend(msgs);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        });
+
+        let mut client_res = crate::bridge_client::BridgeClient::connect(&endpoint);
+        for _ in 0..40 {
+            if client_res.is_ok() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            client_res = crate::bridge_client::BridgeClient::connect(&endpoint);
+        }
+        let client = client_res.expect("connect test BridgeClient");
+        let ctrl = std::sync::Arc::new(crate::bridge_state::BridgeController::new());
+        *ctrl.client.lock().unwrap() = Some(client);
+        ctrl.set_state(crate::bridge_state::BridgeConnectionState::Connected);
+
+        let (entity, _vcx) = cx.add_window_view(|w, cx| state::PrimeAgentApp::new(w, cx));
+        let ctrl_c = ctrl.clone();
+        entity.update(cx, |app, wcx| {
+            app.bridge = Some(ctrl_c.clone());
+            app.sessions = vec![crate::mock::AgentSessionData::new_pending("esc-test", "C:/work")];
+            app.sessions[0].status = crate::mock::AgentStatus::Running;
+            app.focus_agent_idx = 0;
+            app.session_id_to_index.insert("act-esc".into(), 0);
+            app.active_session_id = Some("act-esc".into());
+            ctrl_c.session_ids.lock().unwrap().insert(0, "act-esc".into());
+
+            // 1. Active IME composition guard must never abort the running agent.
+            assert_eq!(
+                handle_escape_global_for_app(app, wcx, true),
+                EscapeOutcome::DeferredToIme
+            );
+            assert!(app.gui_toasts.is_empty());
+
+            // 2. Open Extension UI dialog (`dynamic_ui`) cancels dialog instead of aborting agent.
+            app.gui_ext_dialogs.push(crate::agent_gui::PendingExtDialog {
+                request_id: "req-ext-1".into(),
+                session_id: Some("act-esc".into()),
+                method: "confirm".into(),
+                title: "Confirm".into(),
+                message: "Proceed?".into(),
+                options: vec![],
+            });
+            assert_eq!(
+                handle_escape_global_for_app(app, wcx, false),
+                EscapeOutcome::DismissedLayer { restore_focus: true }
+            );
+            assert!(app.gui_ext_dialogs.is_empty(), "Escape must dismiss topmost extension UI dialog");
+
+            // 3. Composer Python mode exits py_mode instead of aborting running agent.
+            app.py_mode = true;
+            assert_eq!(
+                handle_escape_global_for_app(app, wcx, false),
+                EscapeOutcome::DismissedLayer { restore_focus: false }
+            );
+            assert!(!app.py_mode, "Escape must exit py_mode before aborting");
+
+            // 4. Composer slash completion menu closes instead of aborting running agent.
+            app.composer.menu_open.set(true);
+            assert_eq!(
+                handle_escape_global_for_app(app, wcx, false),
+                EscapeOutcome::DismissedLayer { restore_focus: false }
+            );
+            assert!(!app.composer.menu_open.get());
+
+            // 5. Bare Escape with no IME/overlay/menu/mode aborts running agent AND shows transparent toast.
+            assert_eq!(
+                handle_escape_global_for_app(app, wcx, false),
+                EscapeOutcome::AbortedAgent
+            );
+            assert!(
+                app.gui_toasts.iter().any(|t| t.message.contains("Stopping agent (Esc)") && t.level == "info"),
+                "Escape abort must show a brief info toast so user knows Esc triggered stop, got: {:?}",
+                app.gui_toasts.iter().map(|t| &t.message).collect::<Vec<_>>()
+            );
+        });
+
+        for _ in 0..80 {
+            let count = received
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|v| v.get("method").and_then(serde_json::Value::as_str) == Some("agent.abort"))
+                .count();
+            if count >= 1 { break; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = join.join();
+
+        let aborts = received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v.get("method").and_then(serde_json::Value::as_str) == Some("agent.abort"))
+            .count();
+        assert_eq!(aborts, 1, "only the final bare Escape must dispatch agent.abort");
+        let ext_cancels = received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v.get("method").and_then(serde_json::Value::as_str) == Some("extension_ui.respond"))
+            .count();
+        assert_eq!(ext_cancels, 1, "Escape on extension UI dialog must send extension_ui.respond cancel");
+    }
+}

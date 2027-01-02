@@ -10,52 +10,117 @@ use std::time::{Duration, Instant};
 /// hooks (`cx.on_app_quit`), updater swaps, and `BridgeController::drop` can all
 /// cleanly terminate it without leaking an orphaned `node` process.
 static GLOBAL_GUI_HOST_CHILD: Mutex<Option<Child>> = Mutex::new(None);
-/// Weak references to active `BridgeController::stop` flags so `shutdown_bridge_children`
-/// halts reconnect/respawn loops before terminating the tracked `gui-host` child.
-static ACTIVE_BRIDGE_STOPS: Mutex<Vec<Weak<AtomicBool>>> = Mutex::new(Vec::new());
-/// Weak references to active `BridgeController::spawned_children` pools so `shutdown_bridge_children`
-/// can terminate every bridge-owned child process directly without leasing `PrimeAgentApp`.
-static ACTIVE_BRIDGE_CHILDREN: Mutex<Vec<Weak<Mutex<Vec<Child>>>>> = Mutex::new(Vec::new());
+/// Paired weak references for a live `BridgeController` so single-controller release
+/// tears down only its own worker/children without disturbing a newer window's bridge,
+/// while full app shutdown (`shutdown_bridge_children`) stops and drains all active pools.
+struct ActiveBridgeEntry {
+    stop: Weak<AtomicBool>,
+    children: Weak<Mutex<Vec<Child>>>,
+}
+
+static ACTIVE_BRIDGES: Mutex<Vec<ActiveBridgeEntry>> = Mutex::new(Vec::new());
 
 const SESSION_REFRESH_THROTTLE: Duration = Duration::from_secs(2);
 const SESSION_REFRESH_LEASE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Gracefully terminate any `gui-host` child process spawned by this desktop process
-/// and signal active bridge worker threads to stop respawning.
-pub fn shutdown_bridge_children() {
-    if let Ok(mut stops) = ACTIVE_BRIDGE_STOPS.lock() {
-        stops.retain(|w| {
-            if let Some(flag) = w.upgrade() {
-                flag.store(true, Ordering::Relaxed);
-                true
-            } else {
-                false
-            }
-        });
+fn register_active_bridge(stop: &Arc<AtomicBool>, children: &Arc<Mutex<Vec<Child>>>) {
+    if let Ok(mut entries) = ACTIVE_BRIDGES.lock() {
+        entries.retain(|e| e.stop.strong_count() > 0 || e.children.strong_count() > 0);
+        let stop_ptr = Arc::as_ptr(stop);
+        if !entries.iter().any(|e| e.stop.as_ptr() == stop_ptr) {
+            entries.push(ActiveBridgeEntry {
+                stop: Arc::downgrade(stop),
+                children: Arc::downgrade(children),
+            });
+        }
     }
-    let mut tracked_children: Vec<Child> = Vec::new();
-    if let Ok(mut pools) = ACTIVE_BRIDGE_CHILDREN.lock() {
-        pools.retain(|w| {
-            if let Some(pool) = w.upgrade() {
-                if let Ok(mut children) = pool.lock() {
-                    tracked_children.extend(children.drain(..));
+}
+
+fn drain_child_pool(pool: &Mutex<Vec<Child>>) -> Vec<Child> {
+    pool.lock()
+        .map(|mut children| children.drain(..).collect())
+        .unwrap_or_default()
+}
+
+fn terminate_children(children: impl IntoIterator<Item = Child>) {
+    for mut child in children {
+        crate::platform::terminate_child_gracefully(&mut child);
+    }
+}
+
+/// Tear down a single `BridgeController`'s stop flag and `spawned_children`, and terminate
+/// `GLOBAL_GUI_HOST_CHILD` ONLY when no other registered active bridge controller remains.
+/// Returns `true` iff no other active controller remained (so global teardown was permitted).
+fn release_bridge_controller(
+    stop: &Arc<AtomicBool>,
+    spawned_children: &Arc<Mutex<Vec<Child>>>,
+) -> bool {
+    stop.store(true, Ordering::Release);
+    let mut to_terminate = drain_child_pool(spawned_children);
+    let stop_ptr = Arc::as_ptr(stop);
+    let mut any_other_active = false;
+    if let Ok(mut entries) = ACTIVE_BRIDGES.lock() {
+        entries.retain(|e| {
+            if e.stop.as_ptr() == stop_ptr {
+                return false;
+            }
+            if let Some(flag) = e.stop.upgrade() {
+                if !flag.load(Ordering::Acquire) {
+                    any_other_active = true;
                 }
                 true
             } else {
-                false
+                e.children.strong_count() > 0
             }
         });
+        // Hold ACTIVE_BRIDGES while taking GLOBAL_GUI_HOST_CHILD so a concurrent
+        // `start_worker()` cannot race between checking `any_other_active` and taking the handle.
+        if !any_other_active {
+            if let Some(global_child) = GLOBAL_GUI_HOST_CHILD
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            {
+                to_terminate.push(global_child);
+            }
+        }
     }
-    for mut child in tracked_children {
-        crate::platform::terminate_child_gracefully(&mut child);
-    }
-    let child_opt = GLOBAL_GUI_HOST_CHILD
+    terminate_children(to_terminate);
+    !any_other_active
+}
+
+/// Gracefully terminate any `gui-host` child process spawned by this desktop process
+/// and signal all active bridge worker threads to stop respawning.
+pub fn shutdown_bridge_children() {
+    let mut tracked_children: Vec<Child> = Vec::new();
+    if let Ok(mut entries) = ACTIVE_BRIDGES.lock() {
+        entries.retain(|e| {
+            let mut alive = false;
+            if let Some(flag) = e.stop.upgrade() {
+                flag.store(true, Ordering::Release);
+                alive = true;
+            }
+            if let Some(pool) = e.children.upgrade() {
+                tracked_children.extend(drain_child_pool(&pool));
+                alive = true;
+            }
+            alive
+        });
+        if let Some(global_child) = GLOBAL_GUI_HOST_CHILD
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            tracked_children.push(global_child);
+        }
+    } else if let Some(global_child) = GLOBAL_GUI_HOST_CHILD
         .lock()
         .ok()
-        .and_then(|mut slot| slot.take());
-    if let Some(mut child) = child_opt {
-        crate::platform::terminate_child_gracefully(&mut child);
+        .and_then(|mut slot| slot.take())
+    {
+        tracked_children.push(global_child);
     }
+    terminate_children(tracked_children);
 }
 
 use serde_json::{json, Value};
@@ -143,6 +208,12 @@ pub struct BridgeController {
     /// Last focused session file path preserved across daemon disconnect/reconnect so
     /// `daemon.connect` re-attaches the user's session rather than jumping to an unrelated/empty one.
     pub last_focused_session_path: Arc<Mutex<Option<String>>>,
+    /// Monotonic start timestamp of the most recently applied `sessions.list` snapshot, used to
+    /// prevent in-flight polls from clobbering fresher live streaming events or local sends.
+    pub last_sessions_list_fetched_at: Arc<Mutex<Option<Instant>>>,
+    /// Latest live execution event timestamp per canonical session ID (agent_start, deltas,
+    /// tool start/update/end, compaction_start, auto_retry_start). Cleared on terminal Idle.
+    pub last_live_event_by_sid: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 pub(crate) fn is_session_item_recovering(item: &Value) -> bool {
@@ -207,6 +278,8 @@ impl BridgeController {
             session_alias_ids: Arc::new(Mutex::new(HashMap::new())),
             persistent_session_ids: Arc::new(Mutex::new(HashMap::new())),
             last_focused_session_path: Arc::new(Mutex::new(None)),
+            last_sessions_list_fetched_at: Arc::new(Mutex::new(None)),
+            last_live_event_by_sid: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -287,18 +360,10 @@ impl BridgeController {
     }
 
 
-    /// Kill only the gui-host child processes spawned by this controller.
+    /// Stop this controller and kill only its own child processes (plus global `gui-host`
+    /// only when no other active controller remains).
     pub fn kill_spawned_children_now(&self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let drained: Vec<Child> = self
-            .spawned_children
-            .lock()
-            .map(|mut children| children.drain(..).collect())
-            .unwrap_or_default();
-        for mut c in drained {
-            crate::platform::terminate_child_gracefully(&mut c);
-        }
-        shutdown_bridge_children();
+        release_bridge_controller(&self.stop, &self.spawned_children);
     }
 
     pub fn session_id_for(&self, idx: usize) -> Option<String> {
@@ -585,14 +650,7 @@ impl BridgeController {
         if self.worker_started.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Ok(mut stops) = ACTIVE_BRIDGE_STOPS.lock() {
-            stops.retain(|w| w.strong_count() > 0);
-            stops.push(Arc::downgrade(&self.stop));
-        }
-        if let Ok(mut pools) = ACTIVE_BRIDGE_CHILDREN.lock() {
-            pools.retain(|w| w.strong_count() > 0);
-            pools.push(Arc::downgrade(&self.spawned_children));
-        }
+        register_active_bridge(&self.stop, &self.spawned_children);
         self.set_state(BridgeConnectionState::Connecting);
         let ctrl = Arc::clone(self);
         let spawned_children: Arc<Mutex<Vec<Child>>> = self.spawned_children.clone();
@@ -610,18 +668,11 @@ impl BridgeController {
             .spawn(move || {
                 loop {
                     std::thread::sleep(Duration::from_millis(500));
-                    let stopped = ctrl.stop.load(Ordering::Relaxed);
+                    let stopped = ctrl.stop.load(Ordering::Acquire);
                     // Reap exited child handles so zombies are cleaned promptly.
                     let _ = has_live_gui_host_child(&spawned_children);
                     if stopped {
-                        let drained: Vec<Child> = spawned_children
-                            .lock()
-                            .map(|mut children| children.drain(..).collect())
-                            .unwrap_or_default();
-                        for mut c in drained {
-                            crate::platform::terminate_child_gracefully(&mut c);
-                        }
-                        shutdown_bridge_children();
+                        release_bridge_controller(&ctrl.stop, &spawned_children);
                         break;
                     }
                 }
@@ -632,17 +683,11 @@ impl BridgeController {
 
 impl Drop for BridgeController {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let drained: Vec<Child> = self
-            .spawned_children
-            .lock()
-            .map(|mut children| children.drain(..).collect())
-            .unwrap_or_default();
-        for mut c in drained {
-            crate::platform::terminate_child_gracefully(&mut c);
-        }
-        if self.worker_started.load(Ordering::Relaxed) {
-            shutdown_bridge_children();
+        self.stop.store(true, Ordering::Release);
+        if self.worker_started.load(Ordering::Acquire) {
+            release_bridge_controller(&self.stop, &self.spawned_children);
+        } else {
+            terminate_children(drain_child_pool(&self.spawned_children));
         }
     }
 }
@@ -885,7 +930,7 @@ fn spawn_gui_host_child() -> Result<(), String> {
 fn run_connection_loop(ctrl: &Arc<BridgeController>, children: &Arc<Mutex<Vec<Child>>>) {
     let mut respawn_backoff = RespawnBackoff::new();
     let mut last_spawn_error: Option<String> = None;
-    while !ctrl.stop.load(Ordering::Relaxed) {
+    while !ctrl.stop.load(Ordering::Acquire) {
         if let Some(client) = ctrl.get_client() {
             if ctrl.current_state().is_connected() {
                 std::thread::sleep(Duration::from_millis(1000));
@@ -970,6 +1015,7 @@ fn run_connection_loop(ctrl: &Arc<BridgeController>, children: &Arc<Mutex<Vec<Ch
                             log_bridge("sessions.list empty; calling session.new");
                             let _ = client.call_blocking("session.new", json!({ "cwd": cwd }), Duration::from_secs(60));
                         }
+                        let init_list_started = Instant::now();
                         if let Ok(list) = client.call_blocking("sessions.list", json!({}), Duration::from_secs(20)) {
                             if let Some(arr) = list.get("sessions").and_then(Value::as_array) {
                                 if let Ok(mut cache) = ctrl.session_list_cache.lock() {
@@ -979,6 +1025,9 @@ fn run_connection_loop(ctrl: &Arc<BridgeController>, children: &Arc<Mutex<Vec<Ch
                                             cache.insert(sid.to_string(), item.clone());
                                         }
                                     }
+                                }
+                                if let Ok(mut fetched) = ctrl.last_sessions_list_fetched_at.lock() {
+                                    *fetched = Some(fetched.map(|p| p.max(init_list_started)).unwrap_or(init_list_started));
                                 }
                             }
                         }
@@ -1005,7 +1054,7 @@ fn run_connection_loop(ctrl: &Arc<BridgeController>, children: &Arc<Mutex<Vec<Ch
 
                         // Stay here monitoring connection liveness until UI clears client.
                         loop {
-                            if ctrl.stop.load(Ordering::Relaxed) { return; }
+                            if ctrl.stop.load(Ordering::Acquire) { return; }
                             if ctrl.get_client().is_none() {
                                 ctrl.set_state(BridgeConnectionState::OfflineMock);
                                 break;
@@ -1241,6 +1290,183 @@ thread_local! {
     /// Starting block index in `session.blocks` for the currently streaming assistant message,
     /// used by `ReconcileAssistantMessage` so reconciliation never touches earlier turns.
     static STREAM_TURN_START_IDX: std::cell::RefCell<HashMap<String, usize>> = std::cell::RefCell::new(HashMap::new());
+    /// Block indices created by non-persisted `user_python` runs per canonical session key,
+    /// excluded from agent-cell positional reconciliation against `session.history`.
+    static USER_PYTHON_CELL_INDICES: std::cell::RefCell<HashMap<String, std::collections::HashSet<usize>>> = std::cell::RefCell::new(HashMap::new());
+    /// Canonical/alias session keys whose mid-turn `session.resynced` fired while `blocks` was empty,
+    /// requiring prior history hydration even if live streaming deltas arrive before `resync_history:` returns.
+    static RESYNC_NEEDS_HISTORY_HYDRATION: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(std::collections::HashSet::new());
+    /// Recent `(socket_key, active_session_id, timestamp)` for deduplicating rapid double-trigger
+    /// between `daemon.switched` notification and the `daemons.connect` RPC response.
+    static LAST_DAEMON_SWITCH_RESYNC: std::cell::RefCell<Option<(String, String, Instant)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn note_user_python_cell_index(session_key: &str, ix: usize) {
+    if session_key.is_empty() { return; }
+    USER_PYTHON_CELL_INDICES.with(|m| {
+        let mut map = m.borrow_mut();
+        if map.len() > 256 && !map.contains_key(session_key) {
+            map.clear();
+        }
+        map.entry(session_key.to_string()).or_default().insert(ix);
+    });
+}
+
+fn mark_resync_needs_history_hydration(keys: &[&str]) {
+    RESYNC_NEEDS_HISTORY_HYDRATION.with(|s| {
+        let mut set = s.borrow_mut();
+        for &k in keys {
+            if !k.trim().is_empty() {
+                set.insert(k.to_string());
+            }
+        }
+    });
+}
+
+fn take_resync_needs_history_hydration(keys: &[String]) -> bool {
+    RESYNC_NEEDS_HISTORY_HYDRATION.with(|s| {
+        let mut set = s.borrow_mut();
+        let mut found = false;
+        for k in keys {
+            if set.remove(k) {
+                found = true;
+            }
+        }
+        found
+    })
+}
+
+fn shift_session_live_tracking(keys: &[String], delta: usize) {
+    if delta == 0 || keys.is_empty() {
+        return;
+    }
+    let key_set: std::collections::HashSet<&str> = keys.iter().map(String::as_str).collect();
+    STREAM_OPEN_BLOCKS.with(|m| {
+        let mut map = m.borrow_mut();
+        for (k, st) in map.iter_mut() {
+            if key_set.contains(k.as_str()) {
+                st.block_idx = st.block_idx.saturating_add(delta);
+            }
+        }
+    });
+    STREAM_TURN_START_IDX.with(|m| {
+        let mut map = m.borrow_mut();
+        for (k, start) in map.iter_mut() {
+            if key_set.contains(k.as_str()) {
+                *start = start.saturating_add(delta);
+            }
+        }
+    });
+    LIVE_TOOL_CELL_MAP.with(|m| {
+        let mut map = m.borrow_mut();
+        for ((k, _), ix) in map.iter_mut() {
+            if key_set.contains(k.as_str()) {
+                *ix = ix.saturating_add(delta);
+            }
+        }
+    });
+    LIVE_TOOL_CARD_MAP.with(|m| {
+        let mut map = m.borrow_mut();
+        for ((k, _), (ix, _)) in map.iter_mut() {
+            if key_set.contains(k.as_str()) {
+                *ix = ix.saturating_add(delta);
+            }
+        }
+    });
+    USER_PYTHON_RUN_CELL.with(|m| {
+        let mut map = m.borrow_mut();
+        for ((k, _), ix) in map.iter_mut() {
+            if key_set.contains(k.as_str()) {
+                *ix = ix.saturating_add(delta);
+            }
+        }
+    });
+    USER_PYTHON_CELL_INDICES.with(|m| {
+        let mut map = m.borrow_mut();
+        for (k, set) in map.iter_mut() {
+            if key_set.contains(k.as_str()) {
+                let shifted: std::collections::HashSet<usize> =
+                    set.iter().map(|&ix| ix.saturating_add(delta)).collect();
+                *set = shifted;
+            }
+        }
+    });
+}
+
+fn record_live_event_for_session(app: &PrimeAgentApp, idx_opt: Option<usize>, sid_opt: Option<&str>) {
+    let Some(ctrl) = app.bridge.as_ref() else { return; };
+    let now = Instant::now();
+    let mut keys: Vec<String> = Vec::new();
+    if let Some(s) = sid_opt.filter(|s| !s.trim().is_empty()) {
+        keys.push(s.to_string());
+        let canon = canonical_session_id(app, s);
+        if !keys.contains(&canon) {
+            keys.push(canon);
+        }
+    }
+    if let Some(idx) = idx_opt {
+        for k in slot_known_ids(app, idx) {
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+    }
+    if keys.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = ctrl.last_live_event_by_sid.lock() {
+        if map.len() > 512 {
+            map.retain(|_, ts| ts.elapsed() < Duration::from_secs(3600));
+        }
+        for k in keys {
+            map.insert(k, now);
+        }
+    }
+}
+
+fn clear_live_event_for_session(app: &PrimeAgentApp, idx_opt: Option<usize>, sid_opt: Option<&str>) {
+    let Some(ctrl) = app.bridge.as_ref() else { return; };
+    let mut keys: Vec<String> = Vec::new();
+    if let Some(s) = sid_opt.filter(|s| !s.trim().is_empty()) {
+        keys.push(s.to_string());
+        let canon = canonical_session_id(app, s);
+        if !keys.contains(&canon) {
+            keys.push(canon);
+        }
+    }
+    if let Some(idx) = idx_opt {
+        for k in slot_known_ids(app, idx) {
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+    }
+    if keys.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = ctrl.last_live_event_by_sid.lock() {
+        for k in &keys {
+            map.remove(k);
+        }
+    }
+}
+
+fn latest_live_event_for_sids(app: &PrimeAgentApp, sids: &[&str], idx_opt: Option<usize>) -> Option<Instant> {
+    let mut latest = idx_opt.and_then(crate::components::activity_status::latest_live_activity_instant);
+    if let Some(ctrl) = app.bridge.as_ref() {
+        if let Ok(map) = ctrl.last_live_event_by_sid.lock() {
+            for &sid in sids {
+                if sid.is_empty() { continue; }
+                if let Some(&ts) = map.get(sid) {
+                    latest = Some(match latest {
+                        Some(prev) => prev.max(ts),
+                        None => ts,
+                    });
+                }
+            }
+        }
+    }
+    latest
 }
 
 /// Tracks which trailing block the live stream is currently appending to, keyed by
@@ -1291,6 +1517,8 @@ fn clear_session_live_tracking(session_key: &str) {
     LIVE_TOOL_CELL_MAP.with(|m| m.borrow_mut().retain(|(k, _), _| k != session_key));
     LIVE_TOOL_CARD_MAP.with(|m| m.borrow_mut().retain(|(k, _), _| k != session_key));
     USER_PYTHON_RUN_CELL.with(|m| m.borrow_mut().retain(|(k, _), _| k != session_key));
+    USER_PYTHON_CELL_INDICES.with(|m| { m.borrow_mut().remove(session_key); });
+    RESYNC_NEEDS_HISTORY_HYDRATION.with(|s| { s.borrow_mut().remove(session_key); });
     crate::protocol::clear_session_protocol_state(session_key);
 }
 
@@ -1668,6 +1896,14 @@ pub fn convert_history_blocks(result: &Value) -> Vec<Block> {
 }
 
 fn convert_history_blocks_with_lookup(result: &Value, lookup: Option<&SessionLookup>, slot_key: Option<&str>) -> Vec<Block> {
+    convert_history_blocks_with_cell_ids(result, lookup, slot_key).0
+}
+
+fn convert_history_blocks_with_cell_ids(
+    result: &Value,
+    lookup: Option<&SessionLookup>,
+    slot_key: Option<&str>,
+) -> (Vec<Block>, HashMap<String, usize>) {
     let msgs: Vec<&Value> = if let Some(arr) = result.as_array() {
         arr.iter().collect()
     } else if let Some(arr) = result.get("messages").and_then(Value::as_array) {
@@ -1720,6 +1956,7 @@ fn convert_history_blocks_with_lookup(result: &Value, lookup: Option<&SessionLoo
     backfill_history_tool_codes(&msgs, slot_key);
     let mut consumed_tool_results: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut open_cell_by_tool_id: HashMap<String, usize> = HashMap::new();
+    let mut hist_cell_by_tool_id: HashMap<String, usize> = HashMap::new();
     for m in &msgs {
         let inner = unwrap_inner(m);
         if is_hidden_custom(inner) { continue; }
@@ -1780,8 +2017,12 @@ fn convert_history_blocks_with_lookup(result: &Value, lookup: Option<&SessionLoo
                                     tmp.push(seed);
                                     convert_history_message_into(tr, &mut tmp, lookup, slot_key);
                                     consumed_tool_results.insert(tc_id.clone());
+                                    let cell_pos = all_blocks.len();
                                     for b in tmp {
                                         all_blocks.push(b);
+                                    }
+                                    if !tc_id.is_empty() && matches!(all_blocks.get(cell_pos), Some(Block::CodeCell { .. })) {
+                                        hist_cell_by_tool_id.insert(tc_id.clone(), cell_pos);
                                     }
                                 } else {
                                     let pos = all_blocks.len();
@@ -1790,7 +2031,10 @@ fn convert_history_blocks_with_lookup(result: &Value, lookup: Option<&SessionLoo
                                         stdout: String::new(), result: String::new(), stderr: String::new(),
                                         internal_tools: Vec::new(), persistent_vars: pv,
                                     });
-                                    if !tc_id.is_empty() { open_cell_by_tool_id.insert(tc_id, pos); }
+                                    if !tc_id.is_empty() {
+                                        open_cell_by_tool_id.insert(tc_id.clone(), pos);
+                                        hist_cell_by_tool_id.insert(tc_id, pos);
+                                    }
                                 }
                             } else {
                                 let summary = if args.is_null() { String::new() } else {
@@ -1866,7 +2110,13 @@ fn convert_history_blocks_with_lookup(result: &Value, lookup: Option<&SessionLoo
                     }
                 }
             }
+            let before_len = all_blocks.len();
             convert_history_message_into(inner, &mut all_blocks, lookup, slot_key);
+            if !tc_id.is_empty() {
+                if let Some(rel_ix) = all_blocks[before_len..].iter().position(|b| matches!(b, Block::CodeCell { .. })) {
+                    hist_cell_by_tool_id.entry(tc_id).or_insert(before_len + rel_ix);
+                }
+            }
             continue;
         }
 
@@ -1874,7 +2124,7 @@ fn convert_history_blocks_with_lookup(result: &Value, lookup: Option<&SessionLoo
         convert_history_message_into(inner, &mut tmp, lookup, slot_key);
         all_blocks.extend(tmp);
     }
-    all_blocks
+    (all_blocks, hist_cell_by_tool_id)
 }
 
 /// Merge incoming CodeCell stdout/result into existing values without losing non-empty
@@ -3417,30 +3667,65 @@ fn drain_pending_histories_for_app(app: &mut PrimeAgentApp) {
     }
 }
 
-fn request_history_for_sid(app: &PrimeAgentApp, sid: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryRequestKind {
+    /// Normal background history fetch (throttled 900ms, skipped while Running if already loaded).
+    Standard,
+    /// Authoritative completion/resync-idle fetch (`agent_end`, failed `auto_retry_end`,
+    /// inactive `session.resynced`): bypasses the 900ms throttle so final turn output is never dropped.
+    Authoritative,
+    /// Non-destructive mid-stream resync fetch (`resync_history:`): bypasses the shared
+    /// `last_history_refresh` cooldown (deduped only against an already in-flight `resync_history:` RPC)
+    /// and never stamps `last_history_refresh` so a turn finishing <900ms later is never throttled.
+    MidstreamResync,
+}
+
+fn send_history_rpc(app: &PrimeAgentApp, sid: &str, kind: HistoryRequestKind) {
     let Some(ctrl) = app.bridge.as_ref() else { return; };
     if sid.trim().is_empty() { return; }
-    // If history already loaded for this canonical session and session is NOT idle (or no reload needed),
-    // skip redundant mid-turn history pulls that race with streaming.
     let canonical = canonical_session_id(app, sid);
     let slot_idx = session_index_by_sid(app, sid);
-    if let Some(idx) = slot_idx {
-        let is_running = app.sessions.get(idx).map(|s| s.status == AgentStatus::Running).unwrap_or(false)
-            || crate::components::activity_status::activity_for_agent(idx).is_some();
-        if is_running && app.history_loaded_sids.contains(&canonical) {
-            return;
-        }
-    }
-    let now = Instant::now();
-    let throttle_keys = [sid.to_string(), canonical.clone()];
-    if let Ok(mut map) = ctrl.last_history_refresh.lock() {
-        for k in &throttle_keys {
-            if let Some(prev) = map.get(k) {
-                if now.duration_since(*prev) < Duration::from_millis(900) { return; }
+    if kind == HistoryRequestKind::Standard {
+        if let Some(idx) = slot_idx {
+            let is_running = app.sessions.get(idx).map(|s| s.status == AgentStatus::Running).unwrap_or(false)
+                || crate::components::activity_status::activity_for_agent(idx).is_some();
+            if is_running && app.history_loaded_sids.contains(&canonical) {
+                return;
             }
         }
-        for k in &throttle_keys {
-            map.insert(k.clone(), now);
+    }
+    let tag = match kind {
+        HistoryRequestKind::MidstreamResync => format!("resync_history:{}", sid),
+        HistoryRequestKind::Standard | HistoryRequestKind::Authoritative => format!("history:{}", sid),
+    };
+    if kind == HistoryRequestKind::MidstreamResync {
+        // Avoid stacking duplicate concurrent resync_history RPCs for the same session,
+        // without sharing the 900ms drop-on-throttle `last_history_refresh` window.
+        let canonical_tag = format!("resync_history:{}", canonical);
+        let already_in_flight = ctrl
+            .pending_ops
+            .lock()
+            .map(|ops| ops.values().any(|t| t == &tag || t == &canonical_tag))
+            .unwrap_or(false);
+        if already_in_flight {
+            return;
+        }
+    } else {
+        let now = Instant::now();
+        let throttle_keys = [sid.to_string(), canonical.clone()];
+        if let Ok(mut map) = ctrl.last_history_refresh.lock() {
+            if kind == HistoryRequestKind::Standard {
+                for k in &throttle_keys {
+                    if let Some(prev) = map.get(k) {
+                        if now.duration_since(*prev) < Duration::from_millis(900) {
+                            return;
+                        }
+                    }
+                }
+            }
+            for k in &throttle_keys {
+                map.insert(k.clone(), now);
+            }
         }
     }
     let mut params = json!({ "sessionId": sid });
@@ -3449,36 +3734,24 @@ fn request_history_for_sid(app: &PrimeAgentApp, sid: &str) {
     } else if let Some(asid) = slot_idx.and_then(|i| active_session_id_for_slot(app, i)) {
         params["activeSessionId"] = json!(asid);
     }
-    ctrl.send_rpc_tracked("session.history", params, Some(format!("history:{}", sid)));
+    ctrl.send_rpc_tracked("session.history", params, Some(tag));
+}
+
+fn request_history_for_sid(app: &PrimeAgentApp, sid: &str) {
+    send_history_rpc(app, sid, HistoryRequestKind::Standard);
+}
+
+/// Authoritative history refresh used on turn completion (`agent_end`, failed `auto_retry_end`,
+/// or `session.resynced` reporting inactive) that must never be dropped by the 900ms cooldown.
+fn request_history_for_sid_authoritative(app: &PrimeAgentApp, sid: &str) {
+    send_history_rpc(app, sid, HistoryRequestKind::Authoritative);
 }
 
 /// Request a non-destructive mid-stream history snapshot after `session.resynced` so any
 /// dropped `tool_execution_end` cell or empty block list can be reconciled in-place without
 /// clearing existing conversation history or disturbing live streaming text.
 fn request_resync_history_for_sid(app: &PrimeAgentApp, sid: &str) {
-    let Some(ctrl) = app.bridge.as_ref() else { return; };
-    if sid.trim().is_empty() { return; }
-    let canonical = canonical_session_id(app, sid);
-    let slot_idx = session_index_by_sid(app, sid);
-    let now = Instant::now();
-    let throttle_keys = [sid.to_string(), canonical.clone()];
-    if let Ok(mut map) = ctrl.last_history_refresh.lock() {
-        for k in &throttle_keys {
-            if let Some(prev) = map.get(k) {
-                if now.duration_since(*prev) < Duration::from_millis(900) { return; }
-            }
-        }
-        for k in &throttle_keys {
-            map.insert(k.clone(), now);
-        }
-    }
-    let mut params = json!({ "sessionId": sid });
-    if canonical != sid {
-        params["activeSessionId"] = json!(canonical);
-    } else if let Some(asid) = slot_idx.and_then(|i| active_session_id_for_slot(app, i)) {
-        params["activeSessionId"] = json!(asid);
-    }
-    ctrl.send_rpc_tracked("session.history", params, Some(format!("resync_history:{}", sid)));
+    send_history_rpc(app, sid, HistoryRequestKind::MidstreamResync);
 }
 
 fn finalize_running_cells_in_blocks(blocks: &mut Vec<Block>) {
@@ -3494,18 +3767,292 @@ fn finalize_running_cells_in_blocks(blocks: &mut Vec<Block>) {
     }
 }
 
-pub(crate) fn apply_history_payload_to_slot(app: &mut PrimeAgentApp, idx: usize, result: &Value) {
-    apply_history_payload_to_slot_inner(app, idx, result, false);
+/// Prepend hydrated prior history blocks in front of live streaming tail blocks that arrived
+/// before `resync_history:` returned, deduplicating a shared seam block if present.
+/// Returns `(merged_blocks, prepended_count)` where `prepended_count` is the index delta by
+/// which live tail block indices shifted forward.
+fn merge_history_with_live_tail(mut hist_blocks: Vec<Block>, mut live_blocks: Vec<Block>) -> (Vec<Block>, usize) {
+    if hist_blocks.is_empty() {
+        return (live_blocks, 0);
+    }
+    if live_blocks.is_empty() {
+        return (hist_blocks, 0);
+    }
+    let seam_overlaps = match (hist_blocks.last(), live_blocks.first()) {
+        (Some(Block::AssistantText { text: ht }), Some(Block::AssistantText { text: lt })) => {
+            !ht.is_empty() && !lt.is_empty() && (lt.starts_with(ht.as_str()) || ht.starts_with(lt.as_str()))
+        }
+        (Some(Block::Thinking { text: ht }), Some(Block::Thinking { text: lt })) => {
+            !ht.is_empty() && !lt.is_empty() && (lt.starts_with(ht.as_str()) || ht.starts_with(lt.as_str()))
+        }
+        (Some(Block::UserText { text: ht, .. }), Some(Block::UserText { text: lt, .. })) => ht == lt,
+        (Some(Block::CodeCell { code: hc, .. }), Some(Block::CodeCell { code: lc, .. })) => {
+            !hc.trim().is_empty() && hc.trim() == lc.trim()
+        }
+        _ => false,
+    };
+    if seam_overlaps {
+        if let Some(last_hist) = hist_blocks.pop() {
+            match (&last_hist, live_blocks.first_mut()) {
+                (Block::AssistantText { text: ht }, Some(Block::AssistantText { text: lt }))
+                | (Block::Thinking { text: ht }, Some(Block::Thinking { text: lt })) => {
+                    if ht.len() > lt.len() {
+                        *lt = ht.clone();
+                    }
+                }
+                (Block::CodeCell { .. }, Some(live_cell @ Block::CodeCell { .. })) => {
+                    let _ = apply_code_cell_reconcile(live_cell, &last_hist);
+                }
+                _ => {}
+            }
+        }
+    }
+    let prepended = hist_blocks.len();
+    hist_blocks.extend(live_blocks);
+    (hist_blocks, prepended)
 }
 
+fn apply_code_cell_reconcile(live_block: &mut Block, hist_block: &Block) -> bool {
+    let (
+        Block::CodeCell {
+            code,
+            status,
+            duration,
+            result: res_out,
+            stdout,
+            stderr,
+            persistent_vars,
+            ..
+        },
+        Block::CodeCell {
+            code: hc,
+            status: hst,
+            duration: hdur,
+            result: hres,
+            stdout: hso,
+            stderr: hse,
+            persistent_vars: hpv,
+            ..
+        },
+    ) = (live_block, hist_block)
+    else {
+        return false;
+    };
+    if status != "running" || hst == "running" {
+        return false;
+    }
+    *status = hst.clone();
+    if code.trim().is_empty() && !hc.trim().is_empty() {
+        *code = hc.clone();
+    }
+    if !hso.is_empty() && hso.len() >= stdout.len() {
+        *stdout = hso.clone();
+    }
+    if !hse.is_empty() && hse.len() >= stderr.len() {
+        *stderr = hse.clone();
+    }
+    if !hres.is_empty() {
+        *res_out = hres.clone();
+    }
+    if !hdur.is_empty() && hdur != "..." && hdur != "--" {
+        *duration = hdur.clone();
+    }
+    if !hpv.is_empty() {
+        *persistent_vars = hpv.clone();
+    } else if persistent_vars.is_empty() && !code.trim().is_empty() {
+        *persistent_vars = resolve_cell_persistent_vars(&[], code);
+    }
+    true
+}
+
+/// Safely reconcile stuck `"running"` agent `CodeCell`s against a mid-turn `resync_history:` snapshot:
+/// 1. Exact `toolCallId` identity via `LIVE_TOOL_CELL_MAP` -> `hist_cell_by_tool_id` (immune to shifts).
+/// 2. Safe positional fallback ONLY when non-`user_python` live cell count == history cell count.
+/// 3. Unambiguous non-empty exact-code 1-to-1 fallback (after pairing already-completed live cells)
+///    when counts diverge (e.g., non-persisted `user_python` cells), refusing empty code or ambiguous
+///    dropped-start histories where an earlier completed cell could overwrite a still-running cell.
+fn reconcile_running_cells_safely(
+    live_blocks: &mut [Block],
+    hist_blocks: &[Block],
+    hist_cell_by_tool_id: &HashMap<String, usize>,
+    slot_keys: &[String],
+) {
+    let key_set: std::collections::HashSet<&str> = slot_keys.iter().map(String::as_str).collect();
+    let mut user_python_indices: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    USER_PYTHON_CELL_INDICES.with(|m| {
+        for (k, set) in m.borrow().iter() {
+            if key_set.contains(k.as_str()) {
+                user_python_indices.extend(set.iter().copied());
+            }
+        }
+    });
+    USER_PYTHON_RUN_CELL.with(|m| {
+        for ((k, _), &ix) in m.borrow().iter() {
+            if key_set.contains(k.as_str()) {
+                user_python_indices.insert(ix);
+            }
+        }
+    });
+    let mut live_tool_id_by_block_idx: HashMap<usize, String> = HashMap::new();
+    LIVE_TOOL_CELL_MAP.with(|m| {
+        for ((k, tid), &ix) in m.borrow().iter() {
+            if key_set.contains(k.as_str()) && ix < live_blocks.len() && !tid.is_empty() {
+                live_tool_id_by_block_idx.entry(ix).or_insert_with(|| tid.clone());
+            }
+        }
+    });
+
+    let live_agent_cells: Vec<usize> = live_blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, b)| {
+            (matches!(b, Block::CodeCell { .. }) && !user_python_indices.contains(&ix)).then_some(ix)
+        })
+        .collect();
+    let hist_cells: Vec<usize> = hist_blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, b)| matches!(b, Block::CodeCell { .. }).then_some(ix))
+        .collect();
+
+    let mut used_hist: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut matched_live: std::collections::HashSet<usize> = std::collections::HashSet::new();
+
+    // Tier 1: Exact toolCallId identity match.
+    for &live_ix in &live_agent_cells {
+        if let Some(tid) = live_tool_id_by_block_idx.get(&live_ix) {
+            if let Some(&h_ix) = hist_cell_by_tool_id.get(tid) {
+                used_hist.insert(h_ix);
+                matched_live.insert(live_ix);
+                let _ = apply_code_cell_reconcile(&mut live_blocks[live_ix], &hist_blocks[h_ix]);
+            }
+        }
+    }
+
+    // Tier 2: Safe positional fallback ONLY when non-user_python live and history cell counts match.
+    if live_agent_cells.len() == hist_cells.len() {
+        for (pos, &live_ix) in live_agent_cells.iter().enumerate() {
+            if matched_live.contains(&live_ix) || live_tool_id_by_block_idx.contains_key(&live_ix) {
+                continue;
+            }
+            let h_ix = hist_cells[pos];
+            if used_hist.contains(&h_ix) {
+                continue;
+            }
+            let code_compatible = match (&live_blocks[live_ix], &hist_blocks[h_ix]) {
+                (Block::CodeCell { code, status, .. }, Block::CodeCell { code: hc, status: hst, .. })
+                    if status == "running" && hst != "running" =>
+                {
+                    code.trim().is_empty() || hc.trim().is_empty() || code.trim() == hc.trim()
+                }
+                _ => false,
+            };
+            if code_compatible && apply_code_cell_reconcile(&mut live_blocks[live_ix], &hist_blocks[h_ix]) {
+                used_hist.insert(h_ix);
+                matched_live.insert(live_ix);
+            }
+        }
+        return;
+    }
+
+    // Tier 3: Divergent counts (e.g. unpersisted user_python cells or dropped earlier starts).
+    // First consume already-completed live cells against earliest matching completed history cells.
+    for &live_ix in &live_agent_cells {
+        if matched_live.contains(&live_ix) {
+            continue;
+        }
+        let live_done_code = match &live_blocks[live_ix] {
+            Block::CodeCell { code, status, .. } if status != "running" && !code.trim().is_empty() => {
+                code.trim().to_string()
+            }
+            _ => continue,
+        };
+        if let Some(&h_ix) = hist_cells.iter().find(|&&h| {
+            !used_hist.contains(&h)
+                && matches!(
+                    &hist_blocks[h],
+                    Block::CodeCell { code: hc, status: hst, .. }
+                        if hst != "running" && hc.trim() == live_done_code
+                )
+        }) {
+            used_hist.insert(h_ix);
+            matched_live.insert(live_ix);
+        }
+    }
+
+    // Group remaining unmatched running live cells with non-empty code and no toolCallId map.
+    let mut running_by_code: HashMap<String, Vec<usize>> = HashMap::new();
+    for &live_ix in &live_agent_cells {
+        if matched_live.contains(&live_ix) || live_tool_id_by_block_idx.contains_key(&live_ix) {
+            continue;
+        }
+        if let Block::CodeCell { code, status, .. } = &live_blocks[live_ix] {
+            let trimmed = code.trim();
+            if status == "running" && !trimmed.is_empty() {
+                running_by_code.entry(trimmed.to_string()).or_default().push(live_ix);
+            }
+        }
+    }
+
+    let hist_has_more = hist_cells.len() > live_agent_cells.len();
+    for (code_key, live_indices) in running_by_code {
+        let hist_matches: Vec<usize> = hist_cells
+            .iter()
+            .copied()
+            .filter(|&h| {
+                !used_hist.contains(&h)
+                    && matches!(&hist_blocks[h], Block::CodeCell { code: hc, .. } if hc.trim() == code_key)
+            })
+            .collect();
+        if hist_matches.len() != live_indices.len() {
+            continue;
+        }
+        if hist_matches.iter().any(|&h| {
+            matches!(&hist_blocks[h], Block::CodeCell { status: hst, .. } if hst == "running")
+        }) {
+            continue;
+        }
+        if hist_has_more {
+            let last_h = *hist_matches.last().unwrap_or(&0);
+            let later_running_hist = hist_cells.iter().any(|&h| {
+                h > last_h
+                    && !used_hist.contains(&h)
+                    && matches!(&hist_blocks[h], Block::CodeCell { status: hst, .. } if hst == "running")
+            });
+            if later_running_hist {
+                continue;
+            }
+        }
+        for (live_ix, h_ix) in live_indices.into_iter().zip(hist_matches.into_iter()) {
+            if apply_code_cell_reconcile(&mut live_blocks[live_ix], &hist_blocks[h_ix]) {
+                used_hist.insert(h_ix);
+                matched_live.insert(live_ix);
+            }
+        }
+    }
+}
+
+pub(crate) fn apply_history_payload_to_slot(app: &mut PrimeAgentApp, idx: usize, result: &Value) {
+    let _ = apply_history_payload_to_slot_inner(app, idx, result, false);
+}
+
+/// Apply a `session.history` payload to `app.sessions[idx]`.
+/// Returns `true` when prior conversation history was hydrated (full replace or empty-blocks
+/// mid-turn prepend) so callers only mark `history_loaded_sids` when history actually landed.
 fn apply_history_payload_to_slot_inner(
     app: &mut PrimeAgentApp,
     idx: usize,
     result: &Value,
     reconcile_running_cells: bool,
-) {
-    if idx >= app.sessions.len() { return; }
+) -> bool {
+    if idx >= app.sessions.len() { return false; }
     let slot_key = session_id_of_slot(app, idx).map(|s| canonical_session_id(app, &s));
+    let mut slot_keys: Vec<String> = slot_known_ids(app, idx);
+    if let Some(sk) = slot_key.as_ref() {
+        if !slot_keys.contains(sk) {
+            slot_keys.push(sk.clone());
+        }
+    }
     // Seed caches with toolCallId -> code from history BEFORE converting so toolResult cells resolve code.
     if let Some(sk) = slot_key.as_deref() {
         let raw_msgs: Vec<&Value> = result.as_array().map(|a| a.iter().collect())
@@ -3528,10 +4075,19 @@ fn apply_history_payload_to_slot_inner(
             }
         }
     }
-    let mut blocks = convert_history_blocks_with_lookup(result, Some(&SessionLookup::from_app(app)), slot_key.as_deref());
+    let (mut blocks, hist_cell_by_tool_id) =
+        convert_history_blocks_with_cell_ids(result, Some(&SessionLookup::from_app(app)), slot_key.as_deref());
+    let payload_active = crate::mock::summary_is_active(result) == Some(true);
     let was_streaming = app.sessions[idx].status == AgentStatus::Running
-        || crate::components::activity_status::activity_for_agent(idx).is_some();
+        || crate::components::activity_status::activity_for_agent(idx).is_some()
+        || payload_active;
     let already_has_live_blocks = !app.sessions[idx].blocks.is_empty();
+    let resync_requested_hydration = take_resync_needs_history_hydration(&slot_keys);
+    let history_unloaded = slot_key
+        .as_deref()
+        .map(|sk| !app.history_loaded_sids.contains(sk))
+        .unwrap_or(false)
+        && !slot_keys.iter().any(|k| app.history_loaded_sids.contains(k));
 
     // Never regress an already-known non-empty code on a live cell back to empty placeholder.
     let old_codes: Vec<String> = app.sessions[idx].blocks.iter().filter_map(|b| match b {
@@ -3543,7 +4099,9 @@ fn apply_history_payload_to_slot_inner(
         _ => None,
     }).collect();
 
+    let mut hydrated = false;
     if !(was_streaming && already_has_live_blocks) {
+        hydrated = true;
         if !old_codes.is_empty() {
             let mut n = 0usize;
             for b in blocks.iter_mut() {
@@ -3561,15 +4119,21 @@ fn apply_history_payload_to_slot_inner(
             // A non-streaming history snapshot should never leave orphaned Running cells behind.
             finalize_running_cells_in_blocks(&mut app.sessions[idx].blocks);
         }
-        let asid = session_id_of_slot(app, idx);
-        let mut keys: Vec<String> = slot_known_ids(app, idx);
-        if let Some(a) = asid { keys.push(a); }
-        keys.dedup();
-        for key in keys {
-            reset_stream_open_block(&key);
-            LIVE_TOOL_CELL_MAP.with(|m| m.borrow_mut().retain(|(k, _), _| k != &key));
-            LIVE_TOOL_CARD_MAP.with(|m| m.borrow_mut().retain(|(k, _), _| k != &key));
+        for key in &slot_keys {
+            reset_stream_open_block(key);
+            LIVE_TOOL_CELL_MAP.with(|m| m.borrow_mut().retain(|(k, _), _| k != key));
+            LIVE_TOOL_CARD_MAP.with(|m| m.borrow_mut().retain(|(k, _), _| k != key));
+            USER_PYTHON_CELL_INDICES.with(|m| { m.borrow_mut().remove(key); });
         }
+    } else if reconcile_running_cells && (resync_requested_hydration || history_unloaded) && !blocks.is_empty() {
+        hydrated = true;
+        // Empty-blocks mid-turn `session.resynced` raced with incoming live deltas:
+        // prepend the missing historical turns while preserving the live streaming tail
+        // and shifting all live block trackers so subsequent deltas continue cleanly.
+        let live_tail = std::mem::take(&mut app.sessions[idx].blocks);
+        let (merged, prepended) = merge_history_with_live_tail(blocks, live_tail);
+        app.sessions[idx].blocks = merged;
+        shift_session_live_tracking(&slot_keys, prepended);
     } else {
         // Mid-stream history refresh: merge missing code from history into live cells without disturbing live output/status.
         let sk_str = slot_key.clone().unwrap_or_default();
@@ -3613,70 +4177,14 @@ fn apply_history_payload_to_slot_inner(
             }
         }
         // 3) After a same-session `session.resynced` mid-turn, reconcile any `running` CodeCell
-        //    whose `tool_execution_end` was dropped under backpressure, without clearing history
-        //    or disturbing live streaming Thinking/AssistantText blocks.
+        //    whose `tool_execution_end` was dropped under backpressure, matching by identity first.
         if reconcile_running_cells {
-            let hist_cells: Vec<&Block> = blocks
-                .iter()
-                .filter(|b| matches!(b, Block::CodeCell { .. }))
-                .collect();
-            let live_blocks = &mut app.sessions[idx].blocks;
-            let mut pos = 0usize;
-            for b in live_blocks.iter_mut() {
-                if let Block::CodeCell {
-                    code,
-                    status,
-                    duration,
-                    result: res_out,
-                    stdout,
-                    stderr,
-                    persistent_vars,
-                    ..
-                } = b
-                {
-                    if status == "running" {
-                        if let Some(Block::CodeCell {
-                            code: hc,
-                            status: hst,
-                            duration: hdur,
-                            result: hres,
-                            stdout: hso,
-                            stderr: hse,
-                            persistent_vars: hpv,
-                            ..
-                        }) = hist_cells.get(pos).copied()
-                        {
-                            let code_compatible = code.trim().is_empty()
-                                || hc.trim().is_empty()
-                                || code.trim() == hc.trim();
-                            if hst != "running" && code_compatible {
-                                *status = hst.clone();
-                                if code.trim().is_empty() && !hc.trim().is_empty() {
-                                    *code = hc.clone();
-                                }
-                                if !hso.is_empty() && hso.len() >= stdout.len() {
-                                    *stdout = hso.clone();
-                                }
-                                if !hse.is_empty() && hse.len() >= stderr.len() {
-                                    *stderr = hse.clone();
-                                }
-                                if !hres.is_empty() {
-                                    *res_out = hres.clone();
-                                }
-                                if !hdur.is_empty() && hdur != "..." && hdur != "--" {
-                                    *duration = hdur.clone();
-                                }
-                                if !hpv.is_empty() {
-                                    *persistent_vars = hpv.clone();
-                                } else if persistent_vars.is_empty() && !code.trim().is_empty() {
-                                    *persistent_vars = resolve_cell_persistent_vars(&[], code);
-                                }
-                            }
-                        }
-                    }
-                    pos += 1;
-                }
-            }
+            reconcile_running_cells_safely(
+                &mut app.sessions[idx].blocks,
+                &blocks,
+                &hist_cell_by_tool_id,
+                &slot_keys,
+            );
         }
     }
     if !was_streaming {
@@ -3685,9 +4193,8 @@ fn apply_history_payload_to_slot_inner(
     if was_streaming {
         app.sessions[idx].status = AgentStatus::Running;
     }
+    hydrated
 }
-
-
 thread_local! {
     static STATS_REQ_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static STATS_APPLIED_GEN: std::cell::RefCell<HashMap<String, u64>> = std::cell::RefCell::new(HashMap::new());
@@ -3778,13 +4285,21 @@ pub(crate) fn apply_session_stats_payload(
         if let Some(w) = win {
             app.sessions[idx].ctx_window = Some(w);
         }
-        if let Some(st) = result.get("isStreaming").and_then(Value::as_bool) {
-            if st {
+        let active_opt = crate::mock::summary_is_active(result)
+            .or_else(|| result.get("stats").and_then(crate::mock::summary_is_active));
+        if let Some(active) = active_opt {
+            if active {
                 app.sessions[idx].status = AgentStatus::Running;
-            } else if !crate::components::activity_status::is_send_grace_active(idx, 4000)
-                && crate::components::activity_status::activity_for_agent(idx).is_none()
-            {
-                app.sessions[idx].status = AgentStatus::Idle;
+            } else {
+                let live_recent = latest_live_event_for_sids(app, &[&effective_sid, &raw_sid], Some(idx))
+                    .map(|ts| ts.elapsed() < Duration::from_secs(4))
+                    .unwrap_or(false);
+                if !live_recent
+                    && !crate::components::activity_status::is_send_grace_active(idx, 4000)
+                    && crate::components::activity_status::activity_for_agent(idx).is_none()
+                {
+                    app.sessions[idx].status = AgentStatus::Idle;
+                }
             }
         }
         let pending_guard = app.is_model_change_pending_for(Some(idx), Some(&effective_sid));
@@ -3889,7 +4404,12 @@ fn handle_bridge_disconnect(app: &mut PrimeAgentApp, reason: Option<&str>) {
         // by ghost entries across disconnect/reconnect.
         if let Ok(mut cache) = ctrl.session_list_cache.lock() { cache.clear(); }
         if let Ok(mut pmap) = ctrl.persistent_session_ids.lock() { pmap.clear(); }
+        if let Ok(mut live) = ctrl.last_live_event_by_sid.lock() { live.clear(); }
+        if let Ok(mut fetched) = ctrl.last_sessions_list_fetched_at.lock() { *fetched = None; }
     }
+    USER_PYTHON_CELL_INDICES.with(|m| m.borrow_mut().clear());
+    RESYNC_NEEDS_HISTORY_HYDRATION.with(|s| s.borrow_mut().clear());
+    LAST_DAEMON_SWITCH_RESYNC.with(|r| *r.borrow_mut() = None);
     crate::components::sidebar::invalidate_saved_sessions_cache();
     crate::components::queue_panel::clear_in_flight_queue_requests();
     crate::components::inspect::clear_all_inspect_in_flight_and_backoff();
@@ -4036,6 +4556,8 @@ fn is_realtime_stream_event(ev: &BridgeEvent) -> bool {
                 "message_start" | "message_end" | "agent_start" | "agent_end" | "agent_settled"
                     | "turn_start" | "turn_end"
                     | "tool_execution_start" | "tool_execution_end"
+                    | "auto_retry_start" | "auto_retry_end"
+                    | "compaction_start" | "compaction_end"
                     | "user_python_start" | "user_python_output" | "user_python_end"
                     | "session_action_update" | "session_info_changed"
             )
@@ -4275,7 +4797,14 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                             continue;
                         }
                         // Activity strip must still see every non-duplicate delta so phase updates Thinking -> Writing immediately.
-                        crate::components::activity_status::on_session_activity_event(d_idx, "message_update", inner_ref);
+                        app.sessions[d_idx].status = AgentStatus::Running;
+                        record_live_event_for_session(app, Some(d_idx), Some(&conv_key));
+                        crate::components::activity_status::on_session_activity_event_with_running(
+                            d_idx,
+                            "message_update",
+                            inner_ref,
+                            true,
+                        );
                         coalescer.push(d_idx, conv_key, d_ci, d_think, d_txt);
                         stats.deltas_coalesced += 1;
                         stats.processed += 1;
@@ -4401,7 +4930,7 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                     } else if tag == "daemons.list" || tag == "daemons.connect" || tag.starts_with("daemons.connect:") {
                         crate::components::settings_real::on_settings_rpc_response(&tag, ok, &result, error.clone());
                         if ok && (tag == "daemons.connect" || tag.starts_with("daemons.connect:")) {
-                            trigger_daemon_switch_resync(app, Some(&result));
+                            trigger_daemon_switch_resync(app, Some(&result), true);
                         }
                         __ev_changed = true;
                     } else if tag.starts_with("inspect.detail.sid:") || tag.starts_with("inspect.detail:") {
@@ -4639,15 +5168,17 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                         if ok {
                         let fallback_mismatch = matches!((tag_idx, resp_idx), (Some(t), Some(r)) if t != r);
                             if let Some(idx) = target_idx {
-                                apply_history_payload_to_slot_inner(app, idx, &result, is_resync_history);
-                                let asid = session_id_of_slot(app, idx);
-                                if !fallback_mismatch {
-                                    app.history_loaded_sids.insert(tag_sid.clone());
-                                }
-                                app.history_loaded_sids.insert(resp_sid.clone());
-                                if let Some(a) = asid { app.history_loaded_sids.insert(a); }
-                                if let Some(asid_str) = active_session_id_for_slot(app, idx) {
-                                    app.history_loaded_sids.insert(asid_str);
+                                let hydrated = apply_history_payload_to_slot_inner(app, idx, &result, is_resync_history);
+                                if hydrated {
+                                    let asid = session_id_of_slot(app, idx);
+                                    if !fallback_mismatch {
+                                        app.history_loaded_sids.insert(tag_sid.clone());
+                                    }
+                                    app.history_loaded_sids.insert(resp_sid.clone());
+                                    if let Some(a) = asid { app.history_loaded_sids.insert(a); }
+                                    if let Some(asid_str) = active_session_id_for_slot(app, idx) {
+                                        app.history_loaded_sids.insert(asid_str);
+                                    }
                                 }
                                 if !fallback_mismatch {
                                     app.clear_session_loading_for_agent(idx);
@@ -4716,16 +5247,16 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                         }
                     } else if tag == "sessions.list.refresh" {
                         app.session_refresh_in_flight = false;
-                        if let Some(ctrl) = app.bridge.as_ref() {
-                            if let Ok(mut started) = ctrl.session_refresh_started_at.lock() {
-                                *started = None;
-                            }
-                        }
+                        let fetched_at = app
+                            .bridge
+                            .as_ref()
+                            .and_then(|ctrl| ctrl.session_refresh_started_at.lock().ok().and_then(|mut s| s.take()))
+                            .unwrap_or_else(Instant::now);
                         if ok {
                             if let Some(ctrl) = app.bridge.as_ref() {
                                 if let Ok(mut t) = ctrl.last_list_refresh.lock() { *t = Instant::now(); }
                             }
-                            apply_sessions_list_result(app, &result, cx);
+                            apply_sessions_list_result_at(app, &result, fetched_at, cx);
                             __ev_changed = true;
                         }
                         // If a `roster.update` arrived while this refresh was in flight,
@@ -4963,12 +5494,31 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                     }
                     let activity_idx = resolve_slot_index_for_event(app, &data, session_id.as_deref())
                         .or_else(|| event_session_id(session_id.as_deref(), &data).and_then(|s| session_index_by_sid(app, &s)));
+                    let will_retry_on_end = raw_inner.get("willRetry").and_then(Value::as_bool) == Some(true);
+                    let retry_end_failed = raw_t == "auto_retry_end"
+                        && raw_inner.get("success").and_then(Value::as_bool) == Some(false);
                     if let Some(agi) = activity_idx {
-                        crate::components::activity_status::on_session_activity_event(agi, &raw_t, &raw_inner);
+                        let slot_is_running = app
+                            .sessions
+                            .get(agi)
+                            .map(|s| s.status == AgentStatus::Running)
+                            .unwrap_or(false);
+                        crate::components::activity_status::on_session_activity_event_with_running(
+                            agi,
+                            &raw_t,
+                            &raw_inner,
+                            slot_is_running,
+                        );
                         // agent_message / custom inbound messages do NOT mean turn end; leave status to agent_end/agent_settled.
-                        if matches!(raw_t.as_str(), "agent_start" | "turn_start" | "auto_retry_start") {
+                        if matches!(
+                            raw_t.as_str(),
+                            "agent_start" | "turn_start" | "auto_retry_start" | "compaction_start"
+                        ) || (raw_t == "auto_retry_end" && !retry_end_failed)
+                        {
                             if let Some(s) = app.sessions.get_mut(agi) { s.status = AgentStatus::Running; }
-                        } else if matches!(raw_t.as_str(), "agent_end" | "agent_settled") {
+                        } else if (matches!(raw_t.as_str(), "agent_end" | "agent_settled") && !will_retry_on_end)
+                            || retry_end_failed
+                        {
                             crate::components::activity_status::clear_activity_by_sid(app.sessions.len(), agi);
                         } else if raw_t == "thinking_level_changed" {
                             let tl = crate::thinking_levels::parse_thinking_level_value(
@@ -4984,8 +5534,30 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
 
                     let (any_applied, sid_opt, ev_type) = apply_session_stream_event_inner(app, &data, session_id.as_deref());
                     let canonical_sid = sid_opt.as_deref().map(|s| canonical_session_id(app, s));
-                    let finished_turn = matches!(ev_type.as_str(), "agent_end" | "agent_settled");
+                    let finished_turn = (matches!(ev_type.as_str(), "agent_end" | "agent_settled") && !will_retry_on_end)
+                        || retry_end_failed;
                     let target_idx = activity_idx.or_else(|| canonical_sid.as_deref().and_then(|s| session_index_by_sid(app, s)));
+
+                    if matches!(
+                        ev_type.as_str(),
+                        "agent_start"
+                            | "turn_start"
+                            | "message_start"
+                            | "message_update"
+                            | "tool_execution_start"
+                            | "tool_execution_update"
+                            | "tool_execution_end"
+                            | "bash_start"
+                            | "bash_end"
+                            | "compaction_start"
+                            | "auto_retry_start"
+                            | "user_python_start"
+                            | "user_python_output"
+                    ) || (ev_type == "auto_retry_end" && !retry_end_failed)
+                        || (matches!(ev_type.as_str(), "agent_end" | "agent_settled") && will_retry_on_end)
+                    {
+                        record_live_event_for_session(app, target_idx, canonical_sid.as_deref());
+                    }
 
                     if canonical_sid.is_some() || target_idx.is_some() || any_applied {
                         __ev_changed = true;
@@ -5004,9 +5576,10 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                             }
                             crate::components::activity_status::clear_activity_by_sid(app.sessions.len(), idx);
                         }
+                        clear_live_event_for_session(app, known_idx, canonical_sid.as_deref());
                         if let Some(sid) = &canonical_sid {
                             crate::components::inspect::reset_inspect_backoff(sid);
-                            request_history_for_sid(app, sid);
+                            request_history_for_sid_authoritative(app, sid);
                             if let Some(ctrl) = app.bridge.as_ref() {
                                 if !crate::components::inspect::is_inspect_in_flight_for_sid(sid) {
                                     ctrl.request_inspect_refresh_for(sid);
@@ -5147,12 +5720,12 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                             });
                             let resync_avail = replaced_state
                                 .and_then(crate::thinking_levels::extract_available_levels_from_payload);
-                            let is_streaming = replaced_state
-                                .and_then(|st| st.get("isStreaming"))
-                                .and_then(Value::as_bool)
-                                .or_else(|| data.get("isStreaming").and_then(Value::as_bool));
+                            let resync_active = replaced_state
+                                .and_then(crate::mock::summary_is_active)
+                                .or_else(|| crate::mock::summary_is_active(&data));
 
                             let mut needs_midstream_reconcile = false;
+                            let mut needs_empty_hydration = false;
                             if let Some(si) = slot_opt {
                                 if let Some(ps) = new_psid {
                                     if let Some(ctrl) = app.bridge.as_ref() {
@@ -5166,20 +5739,22 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                                     if let Some(ref m) = resync_model {
                                         s.model = m.clone();
                                     }
-                                    match is_streaming {
+                                    match resync_active {
                                         Some(false) => {
                                             s.status = AgentStatus::Idle;
                                             finalize_running_cells_in_blocks(&mut s.blocks);
                                         }
                                         Some(true) => {
                                             s.status = AgentStatus::Running;
-                                            needs_midstream_reconcile = s.blocks.is_empty()
+                                            needs_empty_hydration = s.blocks.is_empty();
+                                            needs_midstream_reconcile = needs_empty_hydration
                                                 || s.blocks.iter().any(|b| {
                                                     matches!(b, Block::CodeCell { status, .. } if status == "running")
                                                 });
                                         }
                                         None => {
-                                            needs_midstream_reconcile = s.blocks.is_empty()
+                                            needs_empty_hydration = s.blocks.is_empty();
+                                            needs_midstream_reconcile = needs_empty_hydration
                                                 || (s.status == AgentStatus::Running
                                                     && s.blocks.iter().any(|b| {
                                                         matches!(b, Block::CodeCell { status, .. } if status == "running")
@@ -5195,19 +5770,35 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                                 if resync_tl.is_some() || resync_avail.is_some() {
                                     app.apply_session_thinking_state(si, resync_tl, resync_avail);
                                 }
-                                if is_streaming == Some(false) {
+                                if resync_active == Some(false) {
                                     crate::components::activity_status::clear_activity_by_sid(app.sessions.len(), si);
+                                    clear_live_event_for_session(app, Some(si), Some(&canonical_rs));
+                                } else if resync_active == Some(true) {
+                                    record_live_event_for_session(app, Some(si), Some(&canonical_rs));
                                 }
                             } else {
+                                needs_empty_hydration = true;
                                 needs_midstream_reconcile = true;
                             }
 
-                            if is_streaming == Some(false) {
+                            if resync_active == Some(false) {
                                 crate::components::inspect::clear_kernel_status_for(&rs);
                                 crate::components::inspect::clear_kernel_status_for(&canonical_rs);
-                                request_history_for_sid(app, &canonical_rs);
+                                request_history_for_sid_authoritative(app, &canonical_rs);
                                 request_stats_for_sid(app, &canonical_rs);
                             } else if needs_midstream_reconcile {
+                                if needs_empty_hydration {
+                                    app.history_loaded_sids.remove(&rs);
+                                    app.history_loaded_sids.remove(&canonical_rs);
+                                    if let Some(ps) = new_psid {
+                                        app.history_loaded_sids.remove(ps);
+                                    }
+                                    mark_resync_needs_history_hydration(&[
+                                        rs.as_str(),
+                                        canonical_rs.as_str(),
+                                        new_psid.unwrap_or(""),
+                                    ]);
+                                }
                                 request_resync_history_for_sid(app, &canonical_rs);
                             }
                             __ev_changed = true;
@@ -5330,7 +5921,7 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                     }
                     __ev_changed = true;
                 } else if event == "daemon.switched" {
-                    trigger_daemon_switch_resync(app, Some(&data));
+                    trigger_daemon_switch_resync(app, Some(&data), false);
                     __ev_changed = true;
                 } else if event == "roster.update" {
                     request_sessions_refresh(app, false);
@@ -5429,21 +6020,72 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
     (changed, stats)
 }
 
-fn trigger_daemon_switch_resync(app: &mut PrimeAgentApp, payload: Option<&Value>) {
-    app.session_refresh_in_flight = false;
-    if let Some(sid) = payload
+fn extract_daemon_switch_dedup_key(payload: Option<&Value>) -> (String, String) {
+    let sock = payload
+        .and_then(|v| {
+            v.get("socketPath")
+                .or_else(|| v.get("daemonSocket"))
+                .or_else(|| v.get("targetSocket"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let sid = payload
         .and_then(|v| {
             v.get("activeSessionId")
                 .and_then(Value::as_str)
                 .or_else(|| v.get("state").and_then(|s| s.get("activeSessionId")).and_then(Value::as_str))
         })
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string())
-    {
-        app.active_session_id = Some(sid.clone());
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    (sock, sid)
+}
+
+fn daemon_switch_keys_match(prev_sock: &str, prev_sid: &str, sock: &str, sid: &str) -> bool {
+    if !sock.is_empty() && !prev_sock.is_empty() {
+        if sock != prev_sock {
+            return false;
+        }
+        if !sid.is_empty() && !prev_sid.is_empty() {
+            return sid == prev_sid;
+        }
+        return true;
+    }
+    if !sid.is_empty() && !prev_sid.is_empty() {
+        return sid == prev_sid;
+    }
+    prev_sock == sock && prev_sid == sid
+}
+
+fn trigger_daemon_switch_resync(app: &mut PrimeAgentApp, payload: Option<&Value>, from_rpc_response: bool) {
+    let (sock_key, sid_key) = extract_daemon_switch_dedup_key(payload);
+    let now = Instant::now();
+    if from_rpc_response {
+        let is_duplicate = LAST_DAEMON_SWITCH_RESYNC.with(|r| {
+            r.borrow()
+                .as_ref()
+                .map(|(ps, pid, ts)| {
+                    now.duration_since(*ts) < Duration::from_secs(1)
+                        && daemon_switch_keys_match(ps, pid, &sock_key, &sid_key)
+                })
+                .unwrap_or(false)
+        });
+        if is_duplicate {
+            return;
+        }
+    }
+    LAST_DAEMON_SWITCH_RESYNC.with(|r| *r.borrow_mut() = Some((sock_key, sid_key.clone(), now)));
+
+    app.session_refresh_in_flight = false;
+    app.history_loaded_sids.clear();
+    app.last_models_catalog_request = None;
+    if !sid_key.is_empty() {
+        app.active_session_id = Some(sid_key.clone());
         if let Some(ctrl) = app.bridge.as_ref() {
             if let Ok(mut g) = ctrl.active_session_id.lock() {
-                *g = Some(sid);
+                *g = Some(sid_key);
             }
         }
     }
@@ -5456,15 +6098,54 @@ fn trigger_daemon_switch_resync(app: &mut PrimeAgentApp, payload: Option<&Value>
             *started = None;
         }
         if let Ok(mut t) = ctrl.last_list_refresh.lock() {
-            *t = Instant::now() - Duration::from_secs(60);
+            *t = now - Duration::from_secs(60);
         }
         if let Ok(mut ns) = ctrl.needs_full_sync.lock() {
             *ns = true;
+        }
+        if let Ok(mut map) = ctrl.last_history_refresh.lock() {
+            map.clear();
+        }
+        if let Ok(mut pmap) = ctrl.persistent_session_ids.lock() {
+            pmap.clear();
+        }
+        if let Ok(mut cache) = ctrl.session_list_cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut aliases) = ctrl.session_alias_ids.lock() {
+            aliases.clear();
+        }
+        if let Ok(mut pending) = ctrl.inspect_attach_pending.lock() {
+            pending.clear();
+        }
+        if let Ok(mut live) = ctrl.last_live_event_by_sid.lock() {
+            live.clear();
+        }
+        if let Ok(mut fetched) = ctrl.last_sessions_list_fetched_at.lock() {
+            *fetched = None;
+        }
+        if let Ok(mut ops) = ctrl.pending_ops.lock() {
+            ops.retain(|_, tag| {
+                !tag.starts_with("history:")
+                    && !tag.starts_with("resync_history:")
+                    && !tag.starts_with("stats:")
+                    && !tag.starts_with("stats_fallback:")
+                    && tag != "sessions.list.refresh"
+            });
         }
         if let Some(client) = ctrl.get_client() {
             let _ = client.send_request("daemon.roster", json!({ "action": "subscribe" }));
         }
     }
+    PENDING_HISTORY_BY_SID.with(|m| m.borrow_mut().clear());
+    RESYNC_NEEDS_HISTORY_HYDRATION.with(|s| s.borrow_mut().clear());
+    USER_PYTHON_CELL_INDICES.with(|m| m.borrow_mut().clear());
+    crate::ui_orchestrator::invalidate_context_stats_cache();
+    crate::components::sidebar::clear_for_daemon_switch();
+    crate::components::activity_status::clear_all_activities();
+    crate::components::inspect::clear_all_inspect_in_flight_and_backoff();
+    crate::components::queue_panel::clear_in_flight_queue_requests();
+    clear_deferred_events();
     request_sessions_refresh(app, true);
 }
 
@@ -5869,6 +6550,15 @@ fn extract_valid_session_items(arr: &[Value]) -> Vec<(&Value, String)> {
 
 /// Map `sessions.list` result into `app.sessions`, preserving blocks/vars already fetched by activeSessionId.
 pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &mut gpui_kit::Context<PrimeAgentApp>) {
+    apply_sessions_list_result_at(app, result, Instant::now(), cx);
+}
+
+fn apply_sessions_list_result_at(
+    app: &mut PrimeAgentApp,
+    result: &Value,
+    fetched_at: Instant,
+    cx: &mut gpui_kit::Context<PrimeAgentApp>,
+) {
     let Some(arr) = result.get("sessions").and_then(Value::as_array) else { return; };
     let valid_items = extract_valid_session_items(arr);
     let old_idx_to_sid_map: HashMap<usize, String> = (0..app.sessions.len())
@@ -5886,12 +6576,15 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
         .filter(|s| !s.is_empty()).collect();
 
     let mut old_by_sid: HashMap<String, AgentSessionData> = HashMap::new();
+    let mut old_idx_by_sid: HashMap<String, usize> = HashMap::new();
     let mut old_psid_by_sid: HashMap<String, String> = HashMap::new();
     for (i, s) in app.sessions.iter().enumerate() {
         if let Some(sid) = app.session_id_for_agent(i) {
             if let Some(psid) = app.bridge.as_ref().and_then(|c| c.persistent_session_id_for(i)) {
+                old_idx_by_sid.entry(psid.clone()).or_insert(i);
                 old_psid_by_sid.insert(sid.clone(), psid);
             }
+            old_idx_by_sid.insert(sid.clone(), i);
             old_by_sid.insert(sid, s.clone());
         }
     }
@@ -5909,6 +6602,8 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
     let mut new_ids: HashMap<usize, String> = HashMap::new();
     let mut sid_to_idx: HashMap<String, usize> = HashMap::new();
     let mut replaced_sids: Vec<String> = Vec::new();
+    let mut slot_remap: Vec<(usize, usize)> = Vec::new();
+    let mut settled_idle_slots: Vec<(usize, String)> = Vec::new();
 
     for &(item, ref sid) in &valid_items {
         let slot_idx = new_sessions.len();
@@ -5942,11 +6637,40 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
             app.clear_session_thinking_tracking(&[sid]);
             app.mark_vars_dirty(sid.clone());
         } else {
+            let prev_idx_opt = old_idx_by_sid.get(sid).copied().or_else(|| {
+                new_psid.and_then(|psid| old_idx_by_sid.get(psid).copied())
+            });
+            if let Some(prev_idx) = prev_idx_opt {
+                slot_remap.push((prev_idx, slot_idx));
+            }
             let prev_opt = old_by_sid.get(sid).or_else(|| {
                 new_psid.and_then(|psid| old_by_sid.get(psid))
             });
             if let Some(prev) = prev_opt {
                 if !prev.blocks.is_empty() { s.blocks = prev.blocks.clone(); }
+                // Preserve Running status against stale in-flight sessions.list polls, missing activity
+                // fields, or optimistic send grace; only flip Running -> Idle when the summary explicitly
+                // reports inactive AND was fetched strictly after the latest live event + grace window.
+                if prev.status == AgentStatus::Running && s.status != AgentStatus::Running {
+                    let summary_active = crate::mock::summary_is_active(item);
+                    let send_grace = prev_idx_opt
+                        .map(|i| crate::components::activity_status::is_send_grace_active(i, 4000))
+                        .unwrap_or(false);
+                    let latest_live = latest_live_event_for_sids(
+                        app,
+                        &[sid.as_str(), new_psid.unwrap_or("")],
+                        prev_idx_opt,
+                    );
+                    let summary_fresh_after_live = match latest_live {
+                        Some(live_t) => fetched_at >= live_t + Duration::from_secs(4),
+                        None => true,
+                    };
+                    if summary_active != Some(false) || send_grace || !summary_fresh_after_live {
+                        s.status = AgentStatus::Running;
+                    } else {
+                        settled_idle_slots.push((slot_idx, sid.clone()));
+                    }
+                }
                 // Trust incoming contextUsage/contextPercent from sessions.list (including post-compaction null);
                 // only carry forward prev.ctx_percent when the summary omitted context usage entirely.
                 if !has_incoming_ctx && prev.ctx_percent.is_some() {
@@ -6077,7 +6801,9 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
             if let Ok(mut pmap) = ctrl.persistent_session_ids.lock() { pmap.clear(); }
             // Clear stale session_list_cache even on empty list so saved sessions are never hidden.
             if let Ok(mut cache) = ctrl.session_list_cache.lock() { cache.clear(); }
+            if let Ok(mut ts) = ctrl.last_sessions_list_fetched_at.lock() { *ts = Some(fetched_at); }
         }
+        crate::components::activity_status::clear_all_activities();
         app.focus_agent_idx = 0;
         app.thinking_level = "--".into();
         app.thinking_level_prev_by_sid.clear();
@@ -6145,6 +6871,9 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
                 cache.insert(sid.clone(), item.clone());
             }
         }
+        if let Ok(mut ts) = ctrl.last_sessions_list_fetched_at.lock() {
+            *ts = Some(ts.map(|prev| prev.max(fetched_at)).unwrap_or(fetched_at));
+        }
         if let Ok(mut aliases) = ctrl.session_alias_ids.lock() {
             let active_sids: std::collections::HashSet<&str> = valid_items.iter().map(|(_, s)| s.as_str()).collect();
             let mut claimed_keys: std::collections::HashSet<&str> = active_sids.clone();
@@ -6179,8 +6908,13 @@ pub fn apply_sessions_list_result(app: &mut PrimeAgentApp, result: &Value, cx: &
         }
     }
     crate::components::queue_panel::sync_slot_session_ids(&new_ids);
+    crate::components::activity_status::remap_agent_indices(&slot_remap);
 
     app.sessions = new_sessions;
+    for (slot_idx, sid) in settled_idle_slots {
+        crate::components::activity_status::clear_activity(slot_idx);
+        clear_live_event_for_session(app, Some(slot_idx), Some(&sid));
+    }
     app.focus_agent_idx = focus_idx;
     app.context_window = app.sessions.get(focus_idx).and_then(|s| s.ctx_window);
     app.context_card_data = crate::ui_orchestrator::build_context_card_data_for_app(app);
@@ -6547,6 +7281,7 @@ fn apply_user_python_start(blocks: &mut Vec<Block>, session_key: &str, code: &st
         });
         blocks.len() - 1
     });
+    note_user_python_cell_index(session_key, ix);
     if !run_id.is_empty() {
         USER_PYTHON_RUN_CELL.with(|m| m.borrow_mut().insert((session_key.to_string(), run_id.to_string()), ix));
     }
@@ -6643,6 +7378,7 @@ fn finalize_user_python_cell(blocks: &mut Vec<Block>, session_key: &str, result:
             *persistent_vars = crate::state::extract_code_assigned_vars(code);
         }
     }
+    note_user_python_cell_index(session_key, ix);
     if !run_id.is_empty() {
         USER_PYTHON_RUN_CELL.with(|m| m.borrow_mut().remove(&(session_key.to_string(), run_id.to_string())));
     }
@@ -6960,11 +7696,22 @@ fn apply_session_stream_event_inner(app: &mut PrimeAgentApp, data: &Value, sessi
             let _ = backfill_existing_cells_from_cache(app, idx, conv_key, only_tid);
         }
         match ev_type.as_str() {
-            "agent_start" | "turn_start" => {
+            "agent_start" | "turn_start" | "auto_retry_start" | "compaction_start" => {
                 app.sessions[idx].status = AgentStatus::Running;
             }
+            "auto_retry_end" => {
+                if inner_ev.get("success").and_then(Value::as_bool) == Some(false) {
+                    app.sessions[idx].status = AgentStatus::Idle;
+                } else {
+                    app.sessions[idx].status = AgentStatus::Running;
+                }
+            }
             "agent_end" | "agent_settled" => {
-                app.sessions[idx].status = AgentStatus::Idle;
+                if inner_ev.get("willRetry").and_then(Value::as_bool) == Some(true) {
+                    app.sessions[idx].status = AgentStatus::Running;
+                } else {
+                    app.sessions[idx].status = AgentStatus::Idle;
+                }
             }
             _ => {}
         }
@@ -7934,7 +8681,7 @@ pub fn start_for_app(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<PrimeAg
                 }
             };
             if alive.is_err() {
-                ctrl.stop.store(true, Ordering::Relaxed);
+                ctrl.stop.store(true, Ordering::Release);
                 break;
             }
         }
@@ -8896,7 +9643,7 @@ mod regression_gpui_tests {
 
             // 4. Daemon switch resync resets stale flags and marks needs_full_sync.
             app.session_refresh_in_flight = true;
-            trigger_daemon_switch_resync(app, Some(&json!({ "activeSessionId": "act-switched" })));
+            trigger_daemon_switch_resync(app, Some(&json!({ "activeSessionId": "act-switched" })), false);
             assert!(!app.session_refresh_in_flight);
             assert_eq!(app.active_session_id.as_deref(), Some("act-switched"));
             assert!(*ctrl.needs_full_sync.lock().unwrap());
@@ -8988,12 +9735,11 @@ mod regression_unit_tests {
         let _ = child.wait();
         pool.lock().unwrap().push(child);
 
-        ACTIVE_BRIDGE_STOPS.lock().unwrap().push(Arc::downgrade(&stop));
-        ACTIVE_BRIDGE_CHILDREN.lock().unwrap().push(Arc::downgrade(&pool));
+        register_active_bridge(&stop, &pool);
 
         shutdown_bridge_children();
 
-        assert!(stop.load(Ordering::Relaxed), "shutdown must flip registered bridge stop flags");
+        assert!(stop.load(Ordering::Acquire), "shutdown must flip registered bridge stop flags");
         assert!(pool.lock().unwrap().is_empty(), "shutdown must drain registered spawned_children pools");
     }
 
@@ -10244,6 +10990,634 @@ print(ans)".to_string(), "print('direct-py')".to_string()]);
             assert!(pump_bridge_events(app, cx));
             assert!(app.sessions[0].blocks.is_empty(), "genuine session.replaced must clear old session blocks");
             assert_eq!(app.sessions[0].status, AgentStatus::Idle);
+        });
+    }
+
+    #[test]
+    fn release_bridge_controller_isolates_closed_window_from_reopened_controller() {
+        let ctrl1_stop = Arc::new(AtomicBool::new(false));
+        let ctrl1_pool = Arc::new(Mutex::new(Vec::<Child>::new()));
+        let ctrl2_stop = Arc::new(AtomicBool::new(false));
+        let ctrl2_pool = Arc::new(Mutex::new(Vec::<Child>::new()));
+
+        register_active_bridge(&ctrl1_stop, &ctrl1_pool);
+        register_active_bridge(&ctrl2_stop, &ctrl2_pool);
+
+        // Window 1's controller releases after Window 2's controller is already active (macOS Dock reopen).
+        let global_teardown_allowed = release_bridge_controller(&ctrl1_stop, &ctrl1_pool);
+        assert!(
+            !global_teardown_allowed,
+            "releasing Window 1 controller must NOT trigger global gui-host teardown while Window 2 controller is active"
+        );
+        assert!(ctrl1_stop.load(Ordering::Acquire), "Window 1 controller stop flag must flip true");
+        assert!(
+            !ctrl2_stop.load(Ordering::Acquire),
+            "Window 2 controller stop flag must remain false when Window 1 closes"
+        );
+
+        // Full app quit (`shutdown_bridge_children`) still stops every remaining active controller.
+        shutdown_bridge_children();
+        assert!(
+            ctrl2_stop.load(Ordering::Acquire),
+            "full shutdown_bridge_children must stop remaining Window 2 controller"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn daemon_switch_resync_resets_caches_and_deduplicates_double_trigger(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        setup_gpui(cx);
+        let mut server = crate::ipc::test_server::TestIpcServer::bind_nonblocking("bs-dsw-dedup");
+        let endpoint = server.endpoint().to_string();
+        let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let rec_t = received.clone();
+        let stop_t = stop.clone();
+        let join = std::thread::spawn(move || {
+            let mut conn_opt = None;
+            while !stop_t.load(Ordering::Acquire) {
+                if conn_opt.is_none() {
+                    if let Ok(Some(c)) = server.try_accept() {
+                        conn_opt = Some(c);
+                    }
+                }
+                if let Some(ref mut conn) = conn_opt {
+                    let msgs = conn.try_read_json_lines();
+                    if !msgs.is_empty() {
+                        rec_t.lock().unwrap().extend(msgs);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        let mut client_res = BridgeClient::connect(&endpoint);
+        for _ in 0..40 {
+            if client_res.is_ok() { break; }
+            std::thread::sleep(Duration::from_millis(10));
+            client_res = BridgeClient::connect(&endpoint);
+        }
+        let client = client_res.expect("connect test BridgeClient");
+        let ctrl = Arc::new(BridgeController::new());
+        *ctrl.client.lock().unwrap() = Some(client);
+        ctrl.set_state(BridgeConnectionState::Connected);
+
+        let (entity, _vcx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        let ctrl_c = ctrl.clone();
+        entity.update(cx, |app, _cx| {
+            app.bridge = Some(ctrl_c.clone());
+            app.history_loaded_sids.insert("act-old".into());
+            app.last_models_catalog_request = Some(Instant::now());
+            ctrl_c.last_history_refresh.lock().unwrap().insert("act-old".into(), Instant::now());
+            ctrl_c.persistent_session_ids.lock().unwrap().insert(0, "ps-old".into());
+            ctrl_c.session_list_cache.lock().unwrap().insert("act-old".into(), json!({"activeSessionId": "act-old"}));
+            ctrl_c.last_live_event_by_sid.lock().unwrap().insert("act-old".into(), Instant::now());
+            PENDING_HISTORY_BY_SID.with(|m| {
+                m.borrow_mut().insert(
+                    "act-old".into(),
+                    ("act-old".into(), "act-old".into(), json!({}), Instant::now()),
+                );
+            });
+            crate::components::activity_status::on_session_activity_event(0, "agent_start", &json!({}));
+
+            let switch_payload = json!({
+                "socketPath": "/tmp/daemon-b.sock",
+                "activeSessionId": "act-b1"
+            });
+            // 1. `daemon.switched` notification fires full cache reset + single `sessions.list`.
+            trigger_daemon_switch_resync(app, Some(&switch_payload), false);
+            assert!(app.history_loaded_sids.is_empty(), "history_loaded_sids must reset on daemon switch");
+            assert!(app.last_models_catalog_request.is_none(), "last_models_catalog_request must reset");
+            assert!(ctrl_c.last_history_refresh.lock().unwrap().is_empty(), "last_history_refresh must reset");
+            assert!(ctrl_c.persistent_session_ids.lock().unwrap().is_empty(), "persistent_session_ids must reset");
+            assert!(ctrl_c.session_list_cache.lock().unwrap().is_empty(), "session_list_cache must reset");
+            assert!(ctrl_c.last_live_event_by_sid.lock().unwrap().is_empty(), "last_live_event_by_sid must reset");
+            assert!(PENDING_HISTORY_BY_SID.with(|m| m.borrow().is_empty()), "PENDING_HISTORY_BY_SID must reset");
+            assert!(crate::components::activity_status::activity_for_agent(0).is_none(), "activities must clear");
+
+            // Simulate first sessions.list finishing so a duplicate trigger WOULD fire if not deduplicated.
+            app.session_refresh_in_flight = false;
+
+            // 2. Immediate `daemons.connect` RPC response for the same target is deduplicated.
+            trigger_daemon_switch_resync(app, Some(&switch_payload), true);
+
+            // 3. Standalone `daemons.connect` RPC response for a DIFFERENT daemon socket still triggers.
+            let other_payload = json!({
+                "socketPath": "/tmp/daemon-c.sock",
+                "activeSessionId": "act-c1"
+            });
+            app.session_refresh_in_flight = false;
+            trigger_daemon_switch_resync(app, Some(&other_payload), true);
+        });
+
+        // Wait briefly for socket writes to flush to recorder.
+        for _ in 0..80 {
+            let count = received
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|v| v.get("method").and_then(Value::as_str) == Some("sessions.list"))
+                .count();
+            if count >= 2 { break; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::Release);
+        let _ = join.join();
+
+        let list_calls = received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v.get("method").and_then(Value::as_str) == Some("sessions.list"))
+            .count();
+        assert_eq!(
+            list_calls, 2,
+            "expected exactly 2 sessions.list calls (1 for daemon-b + 1 for daemon-c, deduping rapid RPC echo)"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn reconcile_running_cells_handles_user_python_and_dropped_starts_safely(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        setup_gpui(cx);
+        let (entity, _vcx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        entity.update(cx, |app, _cx| {
+            let sid = "act-bug5";
+            app.sessions = vec![AgentSessionData::new_pending("bug5", "C:/work")];
+            app.sessions[0].status = AgentStatus::Running;
+            app.session_id_to_index.insert(sid.into(), 0);
+            app.history_loaded_sids.insert(sid.into());
+            app.active_session_id = Some(sid.into());
+
+            // Case 1: Live slot has a non-persisted `user_python` cell at index 0 BEFORE two agent cells
+            // (cell 1 has toolCallId "tc-a" whose end event was dropped; cell 2 "tc-b" is still running).
+            apply_user_python_start(&mut app.sessions[0].blocks, sid, "user_x = 1", "run-u1");
+            finalize_user_python_cell(
+                &mut app.sessions[0].blocks,
+                sid,
+                &json!({ "stdout": "user-out
+", "status": "ok", "durationMs": 5 }),
+                "run-u1",
+            );
+            apply_session_stream_event(
+                app,
+                &json!({
+                    "activeSessionId": sid,
+                    "type": "tool_execution_start",
+                    "toolCallId": "tc-a",
+                    "toolName": "ipython",
+                    "args": { "code": "print('agent-a')" }
+                }),
+                Some(sid),
+            );
+            apply_session_stream_event(
+                app,
+                &json!({
+                    "activeSessionId": sid,
+                    "type": "tool_execution_start",
+                    "toolCallId": "tc-b",
+                    "toolName": "ipython",
+                    "args": { "code": "print('agent-b-still-running')" }
+                }),
+                Some(sid),
+            );
+            assert_eq!(app.sessions[0].blocks.len(), 3);
+
+            // History only persists agent cells (tc-a finished, tc-b still has no toolResult).
+            let hist_case1 = json!({
+                "activeSessionId": sid,
+                "messages": [
+                    { "role": "assistant", "content": [{ "type": "toolCall", "id": "tc-a", "name": "ipython", "arguments": { "code": "print('agent-a')" } }] },
+                    { "role": "toolResult", "toolCallId": "tc-a", "toolName": "ipython", "content": [{ "type": "text", "text": "agent-a
+" }], "details": { "stdout": "agent-a
+", "durationMs": 22 } },
+                    { "role": "assistant", "content": [{ "type": "toolCall", "id": "tc-b", "name": "ipython", "arguments": { "code": "print('agent-b-still-running')" } }] }
+                ]
+            });
+            apply_history_payload_to_slot_inner(app, 0, &hist_case1, true);
+
+            // Block 0 (user_python) must remain untouched; Block 1 (tc-a) reconciled to ok; Block 2 (tc-b) stays running!
+            match &app.sessions[0].blocks[0] {
+                Block::CodeCell { code, stdout, status, .. } => {
+                    assert_eq!(code, "user_x = 1");
+                    assert_eq!(status, "ok");
+                    assert!(stdout.contains("user-out"));
+                }
+                other => panic!("expected user_python cell at 0, got {other:?}"),
+            }
+            match &app.sessions[0].blocks[1] {
+                Block::CodeCell { code, stdout, status, .. } => {
+                    assert_eq!(code, "print('agent-a')");
+                    assert_eq!(status, "ok", "tc-a must reconcile via toolCallId identity despite user_python shift");
+                    assert!(stdout.contains("agent-a"));
+                }
+                other => panic!("expected tc-a at 1, got {other:?}"),
+            }
+            match &app.sessions[0].blocks[2] {
+                Block::CodeCell { code, status, stdout, .. } => {
+                    assert_eq!(code, "print('agent-b-still-running')");
+                    assert_eq!(status, "running", "still-running tc-b must NOT be corrupted by tc-a");
+                    assert!(stdout.is_empty());
+                }
+                other => panic!("expected tc-b at 2, got {other:?}"),
+            }
+
+            // Case 2: Dropped earlier `tool_execution_start`: history has 2 cells (earlier completed cell A,
+            // later still-running cell B), live only observed 1 unmapped running cell B with empty code.
+            clear_session_live_tracking(sid);
+            app.sessions[0].blocks = vec![Block::CodeCell {
+                code: String::new(),
+                status: "running".into(),
+                duration: "...".into(),
+                result: String::new(),
+                stdout: String::new(),
+                stderr: String::new(),
+                persistent_vars: vec![],
+                internal_tools: vec![],
+            }];
+            apply_history_payload_to_slot_inner(app, 0, &hist_case1, true);
+            match &app.sessions[0].blocks[0] {
+                Block::CodeCell { status, stdout, .. } => {
+                    assert_eq!(
+                        status, "running",
+                        "divergent cell counts with unmapped empty running cell must NOT steal earlier completed cell A"
+                    );
+                    assert!(stdout.is_empty());
+                }
+                other => panic!("expected still-running cell, got {other:?}"),
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn resync_and_agent_end_history_fetches_bypass_900ms_cooldown(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        setup_gpui(cx);
+        let mut server = crate::ipc::test_server::TestIpcServer::bind_nonblocking("bs-bug6-hist");
+        let endpoint = server.endpoint().to_string();
+        let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let rec_t = received.clone();
+        let stop_t = stop.clone();
+        let join = std::thread::spawn(move || {
+            let mut conn_opt = None;
+            while !stop_t.load(Ordering::Acquire) {
+                if conn_opt.is_none() {
+                    if let Ok(Some(c)) = server.try_accept() {
+                        conn_opt = Some(c);
+                    }
+                }
+                if let Some(ref mut conn) = conn_opt {
+                    let msgs = conn.try_read_json_lines();
+                    if !msgs.is_empty() {
+                        rec_t.lock().unwrap().extend(msgs);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        let mut client_res = BridgeClient::connect(&endpoint);
+        for _ in 0..40 {
+            if client_res.is_ok() { break; }
+            std::thread::sleep(Duration::from_millis(10));
+            client_res = BridgeClient::connect(&endpoint);
+        }
+        let client = client_res.expect("connect test BridgeClient");
+        let ctrl = Arc::new(BridgeController::new());
+        *ctrl.client.lock().unwrap() = Some(client);
+        ctrl.set_state(BridgeConnectionState::Connected);
+
+        let (entity, _vcx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        let ctrl_c = ctrl.clone();
+        entity.update(cx, |app, _cx| {
+            let sid = "act-bug6";
+            app.bridge = Some(ctrl_c.clone());
+            app.sessions = vec![AgentSessionData::new_pending("bug6", "C:/work")];
+            app.session_id_to_index.insert(sid.into(), 0);
+            app.active_session_id = Some(sid.into());
+
+            // Pre-fill `last_history_refresh` to "just now" (inside the 900ms Standard cooldown).
+            ctrl_c.last_history_refresh.lock().unwrap().insert(sid.into(), Instant::now());
+
+            // 1. Standard fetch is throttled, whereas MidstreamResync (`resync_history:`) bypasses cooldown.
+            request_history_for_sid(app, sid);
+            assert!(
+                ctrl_c.pending_ops.lock().unwrap().is_empty(),
+                "standard background history fetch respects 900ms throttle"
+            );
+
+            request_resync_history_for_sid(app, sid);
+            assert!(
+                ctrl_c.pending_ops.lock().unwrap().values().any(|t| t == "resync_history:act-bug6"),
+                "resync_history must bypass 900ms throttle"
+            );
+
+            // Duplicate concurrent resync_history is still deduped while in-flight.
+            let ops_len_before = ctrl_c.pending_ops.lock().unwrap().len();
+            request_resync_history_for_sid(app, sid);
+            assert_eq!(ctrl_c.pending_ops.lock().unwrap().len(), ops_len_before);
+
+            // 2. Authoritative completion fetch (`agent_end` / `session.resynced` idle) also bypasses 900ms cooldown.
+            request_history_for_sid_authoritative(app, sid);
+            assert!(
+                ctrl_c.pending_ops.lock().unwrap().values().any(|t| t == "history:act-bug6"),
+                "authoritative post-turn history fetch must never be dropped by 900ms throttle"
+            );
+        });
+
+        for _ in 0..80 {
+            let count = received
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|v| v.get("method").and_then(Value::as_str) == Some("session.history"))
+                .count();
+            if count >= 2 { break; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::Release);
+        let _ = join.join();
+
+        let hist_calls = received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v.get("method").and_then(Value::as_str) == Some("session.history"))
+            .count();
+        assert_eq!(hist_calls, 2, "expected both resync_history and authoritative history RPCs to send");
+    }
+
+    #[gpui_kit::test]
+    fn empty_blocks_midturn_resync_hydrates_prior_history_across_live_delta_race(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        setup_gpui(cx);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = Arc::new(BridgeClient::new_for_channel_test(rx));
+        let ctrl = Arc::new(BridgeController::new());
+        *ctrl.client.lock().unwrap() = Some(client);
+        ctrl.set_state(BridgeConnectionState::Connected);
+
+        let (entity, _vcx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        let ctrl_c = ctrl.clone();
+        entity.update(cx, |app, cx| {
+            let sid = "act-bug7";
+            app.bridge = Some(ctrl_c.clone());
+            app.sessions = vec![AgentSessionData::new_pending("bug7", "C:/work")];
+            app.sessions[0].blocks.clear();
+            app.sessions[0].status = AgentStatus::Running;
+            app.session_id_to_index.insert(sid.into(), 0);
+            app.active_session_id = Some(sid.into());
+            ctrl_c.session_ids.lock().unwrap().insert(0, sid.into());
+
+            // 1. Mid-turn `session.resynced` arrives while blocks are still empty -> marks hydration needed.
+            tx.send(BridgeEvent::Notification {
+                event: "session.resynced".into(),
+                session_id: Some(sid.into()),
+                data: json!({
+                    "activeSessionId": sid,
+                    "type": "session_resynced",
+                    "state": { "activeSessionId": sid, "sessionId": "ps-bug7", "isStreaming": true }
+                }),
+            })
+            .unwrap();
+            assert!(pump_bridge_events(app, cx));
+
+            // 2. Live streaming delta arrives BEFORE `resync_history:` returns -> occupies block 0.
+            tx.send(BridgeEvent::Notification {
+                event: "session.event".into(),
+                session_id: Some(sid.into()),
+                data: json!({
+                    "activeSessionId": sid,
+                    "type": "message_update",
+                    "assistantMessageEvent": { "type": "text_delta", "contentIndex": 0, "delta": "Live partial" }
+                }),
+            })
+            .unwrap();
+            assert!(pump_bridge_events(app, cx));
+            assert_eq!(app.sessions[0].blocks.len(), 1);
+
+            // 3. `resync_history:` returns with earlier turn messages -> must prepend prior history AND shift open tracker!
+            ctrl_c
+                .pending_ops
+                .lock()
+                .unwrap()
+                .insert("rpc-bug7-hist".into(), format!("resync_history:{}", sid));
+            tx.send(BridgeEvent::Response {
+                id: "rpc-bug7-hist".into(),
+                ok: true,
+                result: json!({
+                    "activeSessionId": sid,
+                    "messages": [
+                        { "role": "user", "content": [{ "type": "text", "text": "Earlier user prompt" }] },
+                        { "role": "assistant", "content": [{ "type": "text", "text": "Earlier assistant reply" }] }
+                    ]
+                }),
+                error: None,
+            })
+            .unwrap();
+            assert!(pump_bridge_events(app, cx));
+            assert!(app.history_loaded_sids.contains(sid), "history_loaded_sids must be marked after hydration");
+            assert_eq!(app.sessions[0].blocks.len(), 3, "prior 2 turns + live streaming tail must all exist");
+
+            // 4. Subsequent streaming delta must append cleanly to the shifted live block (index 2)!
+            tx.send(BridgeEvent::Notification {
+                event: "session.event".into(),
+                session_id: Some(sid.into()),
+                data: json!({
+                    "activeSessionId": sid,
+                    "type": "message_update",
+                    "assistantMessageEvent": { "type": "text_delta", "contentIndex": 0, "delta": " continued" }
+                }),
+            })
+            .unwrap();
+            assert!(pump_bridge_events(app, cx));
+            assert_eq!(app.sessions[0].blocks.len(), 3, "shifted live tracker must coalesce into existing tail block");
+            match &app.sessions[0].blocks[0] {
+                Block::UserText { text, .. } => assert_eq!(text, "Earlier user prompt"),
+                other => panic!("expected prior UserText at 0, got {other:?}"),
+            }
+            match &app.sessions[0].blocks[1] {
+                Block::AssistantText { text } => assert_eq!(text, "Earlier assistant reply"),
+                other => panic!("expected prior AssistantText at 1, got {other:?}"),
+            }
+            match &app.sessions[0].blocks[2] {
+                Block::AssistantText { text } => assert_eq!(text, "Live partial continued"),
+                other => panic!("expected coalesced live tail at 2, got {other:?}"),
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn auto_retry_lifecycle_keeps_running_and_transitions_on_failure(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        setup_gpui(cx);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = Arc::new(BridgeClient::new_for_channel_test(rx));
+        let ctrl = Arc::new(BridgeController::new());
+        *ctrl.client.lock().unwrap() = Some(client);
+        ctrl.set_state(BridgeConnectionState::Connected);
+
+        let (entity, _vcx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        let ctrl_c = ctrl.clone();
+        entity.update(cx, |app, cx| {
+            let sid = "act-retry";
+            app.bridge = Some(ctrl_c.clone());
+            app.sessions = vec![AgentSessionData::new_pending("retry", "C:/work")];
+            app.session_id_to_index.insert(sid.into(), 0);
+            app.active_session_id = Some(sid.into());
+            ctrl_c.session_ids.lock().unwrap().insert(0, sid.into());
+
+            tx.send(BridgeEvent::Notification {
+                event: "session.event".into(),
+                session_id: Some(sid.into()),
+                data: json!({ "activeSessionId": sid, "type": "agent_start" }),
+            })
+            .unwrap();
+            assert!(pump_bridge_events(app, cx));
+            assert_eq!(app.sessions[0].status, AgentStatus::Running);
+
+            // agent_end with willRetry: true must NOT flip to Idle or drop activity.
+            tx.send(BridgeEvent::Notification {
+                event: "session.event".into(),
+                session_id: Some(sid.into()),
+                data: json!({ "activeSessionId": sid, "type": "agent_end", "willRetry": true }),
+            })
+            .unwrap();
+            assert!(pump_bridge_events(app, cx));
+            assert_eq!(app.sessions[0].status, AgentStatus::Running);
+            assert!(crate::components::activity_status::activity_for_agent(0).is_some());
+
+            // auto_retry_start sets Retrying phase and keeps Running.
+            tx.send(BridgeEvent::Notification {
+                event: "session.event".into(),
+                session_id: Some(sid.into()),
+                data: json!({
+                    "activeSessionId": sid,
+                    "type": "auto_retry_start",
+                    "attempt": 1,
+                    "maxAttempts": 3,
+                    "errorMessage": "429 rate limit"
+                }),
+            })
+            .unwrap();
+            assert!(pump_bridge_events(app, cx));
+            assert_eq!(app.sessions[0].status, AgentStatus::Running);
+            assert!(matches!(
+                crate::components::activity_status::activity_for_agent(0).map(|a| a.phase),
+                Some(crate::components::activity_status::ActivityPhase::Retrying { attempt: 1, max_attempts: 3, .. })
+            ));
+
+            // auto_retry_end(success=true) keeps Running.
+            tx.send(BridgeEvent::Notification {
+                event: "session.event".into(),
+                session_id: Some(sid.into()),
+                data: json!({ "activeSessionId": sid, "type": "auto_retry_end", "success": true }),
+            })
+            .unwrap();
+            assert!(pump_bridge_events(app, cx));
+            assert_eq!(app.sessions[0].status, AgentStatus::Running);
+
+            // auto_retry_end(success=false) transitions to Idle and clears activity.
+            tx.send(BridgeEvent::Notification {
+                event: "session.event".into(),
+                session_id: Some(sid.into()),
+                data: json!({ "activeSessionId": sid, "type": "auto_retry_end", "success": false }),
+            })
+            .unwrap();
+            assert!(pump_bridge_events(app, cx));
+            assert_eq!(app.sessions[0].status, AgentStatus::Idle);
+            assert!(crate::components::activity_status::activity_for_agent(0).is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn sessions_list_stale_poll_preserves_running_and_fresh_authoritative_idle_settles(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        setup_gpui(cx);
+        let ctrl = Arc::new(BridgeController::new());
+        ctrl.set_state(BridgeConnectionState::Connected);
+        let (entity, _vcx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        let ctrl_c = ctrl.clone();
+        entity.update(cx, |app, cx| {
+            let sid = "act-fresh";
+            app.bridge = Some(ctrl_c.clone());
+            app.sessions = vec![AgentSessionData::new_pending("fresh", "C:/work")];
+            app.sessions[0].status = AgentStatus::Running;
+            app.session_id_to_index.insert(sid.into(), 0);
+            app.active_session_id = Some(sid.into());
+            ctrl_c.session_ids.lock().unwrap().insert(0, sid.into());
+
+            let live_t = Instant::now();
+            ctrl_c.last_live_event_by_sid.lock().unwrap().insert(sid.into(), live_t);
+            crate::components::activity_status::on_session_activity_event(0, "agent_start", &json!({}));
+
+            // 1. Stale in-flight poll fetched BEFORE live_t saying isStreaming=false must NOT flip to Idle.
+            apply_sessions_list_result_at(
+                app,
+                &json!({
+                    "activeSessionId": sid,
+                    "sessions": [{
+                        "activeSessionId": sid,
+                        "sessionId": "ps-fresh",
+                        "sessionName": "fresh",
+                        "cwd": "C:/work",
+                        "isStreaming": false,
+                        "isRunningTools": false,
+                        "isSessionActive": false
+                    }]
+                }),
+                live_t - Duration::from_secs(2),
+                cx,
+            );
+            assert_eq!(app.sessions[0].status, AgentStatus::Running, "stale poll must preserve Running");
+
+            // 2. Fresh poll with activity="working" keeps Running even when isStreaming=false.
+            apply_sessions_list_result_at(
+                app,
+                &json!({
+                    "activeSessionId": sid,
+                    "sessions": [{
+                        "activeSessionId": sid,
+                        "sessionId": "ps-fresh",
+                        "sessionName": "fresh",
+                        "cwd": "C:/work",
+                        "isStreaming": false,
+                        "activity": "working"
+                    }]
+                }),
+                live_t + Duration::from_secs(10),
+                cx,
+            );
+            assert_eq!(app.sessions[0].status, AgentStatus::Running, "activity=working must stay Running");
+
+            // 3. Fresh poll fetched >= 4s AFTER live_t explicitly reporting inactive settles Running -> Idle.
+            apply_sessions_list_result_at(
+                app,
+                &json!({
+                    "activeSessionId": sid,
+                    "sessions": [{
+                        "activeSessionId": sid,
+                        "sessionId": "ps-fresh",
+                        "sessionName": "fresh",
+                        "cwd": "C:/work",
+                        "isStreaming": false,
+                        "isRunningTools": false,
+                        "isSessionActive": false,
+                        "activity": "idle"
+                    }]
+                }),
+                live_t + Duration::from_secs(10),
+                cx,
+            );
+            assert_eq!(app.sessions[0].status, AgentStatus::Idle, "authoritative fresh inactive poll settles Idle");
+            assert!(crate::components::activity_status::activity_for_agent(0).is_none());
         });
     }
 }

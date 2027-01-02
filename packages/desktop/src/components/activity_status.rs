@@ -1,8 +1,8 @@
-//! Real-time agent activity state observation (Thinking / Writing / Executing tool / Compacting / Idle).
-//! Source of truth is daemon session events (`agent_start`, `message_start`, `thinking_delta`, `text_delta`,
-//! `tool_execution_start`, `tool_execution_end`, `message_end`, `agent_end`) plus local optimistic send timestamp.
-//! Every phase also has a silence timeout so a lost terminal event can never leave a stale "Running ... 200s"
-//! strip behind. Never blocks UI; derives elapsed time from monotonic `Instant`.
+//! Real-time agent activity state observation (Thinking / Writing / Executing tool / Compacting / Retrying / Idle).
+//! Source of truth is authoritative daemon session state and live session events (`agent_start`, `message_start`,
+//! `thinking_delta`, `text_delta`, `tool_execution_start`, `tool_execution_update`, `tool_execution_end`,
+//! `auto_retry_start`, `auto_retry_end`, `compaction_start`, `compaction_end`, `message_end`, `agent_end`)
+//! plus the local optimistic send timestamp. Never blocks UI; derives elapsed time from monotonic `Instant`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -10,17 +10,8 @@ use std::time::{Duration, Instant};
 use gpui_kit::{div, prelude::*, px, FontWeight, SharedString};
 use crate::theme::ThemePalette;
 
-/// ExecutingTool with no tool_execution_update heartbeat / stream delta for this long is stale.
-pub const TOOL_SILENCE_TIMEOUT_SECS: u64 = 45;
-/// Thinking / Writing with zero stream activity for this long is stale even if `status` stayed Running.
-pub const STREAM_SILENCE_TIMEOUT_SECS: u64 = 45;
-/// After the last tool finished or `turn_end` fired, how long to wait for the next turn before dropping the strip.
-pub const POST_TOOL_IDLE_GRACE_SECS: u64 = 15;
-/// Optimistic local send Waking timeout before assuming wake failed / event lost.
+/// Optimistic local send Waking timeout before assuming wake failed before daemon confirmation.
 pub const WAKING_TIMEOUT_SECS: u64 = 20;
-pub const COMPACTING_TIMEOUT_SECS: u64 = 90;
-pub const RETRY_EXTRA_GRACE_SECS: u64 = 30;
-pub const RETRY_MAX_DELAY_CAP_MS: u64 = 300_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ActivityPhase {
@@ -101,10 +92,35 @@ impl ActivityPhase {
                         }
                     }
                     _ => {
-                        if secs > 0 {
-                            format!("Retrying ({}/{}) in {}s...", attempt, max_attempts, secs)
+                        let base = if *max_attempts > 0 {
+                            if secs > 0 {
+                                format!("Retrying ({}/{}) in {}s...", attempt, max_attempts, secs)
+                            } else {
+                                format!("Retrying ({}/{})...", attempt, max_attempts)
+                            }
+                        } else if *attempt > 0 {
+                            if secs > 0 {
+                                format!("Retrying (attempt {}) in {}s...", attempt, secs)
+                            } else {
+                                format!("Retrying (attempt {})...", attempt)
+                            }
                         } else {
-                            format!("Retrying ({}/{})...", attempt, max_attempts)
+                            "Retrying...".to_string()
+                        };
+                        let first_line = error_message
+                            .as_deref()
+                            .and_then(|e| e.lines().next())
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if first_line.is_empty() {
+                            base
+                        } else {
+                            let brief: String = first_line.chars().take(48).collect();
+                            if first_line.chars().count() > 48 {
+                                format!("{} ({}...)", base, brief)
+                            } else {
+                                format!("{} ({})", base, brief)
+                            }
                         }
                     }
                 }
@@ -126,23 +142,29 @@ pub struct AgentActivityInfo {
 }
 
 impl AgentActivityInfo {
+    fn new(phase: ActivityPhase, now: Instant) -> Self {
+        Self {
+            phase,
+            started_at: now,
+            phase_started_at: now,
+            last_event_at: now,
+            tool_count: 0,
+            awaiting_next_turn: false,
+        }
+    }
+
     /// Pure time-based staleness check used on read and sweep.
+    /// Only unconfirmed local optimistic `Waking` expires on wall-clock silence; confirmed
+    /// daemon phases (Thinking / Writing / ExecutingTool / Compacting / Retrying) stay alive
+    /// until the daemon authoritatively reports completion/idle or the connection drops.
     pub fn is_stale_at(&self, now: Instant) -> bool {
-        let silent = now.duration_since(self.last_event_at);
         match &self.phase {
-            ActivityPhase::ExecutingTool { .. } => silent >= Duration::from_secs(TOOL_SILENCE_TIMEOUT_SECS),
-            ActivityPhase::Waking => silent >= Duration::from_secs(WAKING_TIMEOUT_SECS),
-            ActivityPhase::Compacting => silent >= Duration::from_secs(COMPACTING_TIMEOUT_SECS),
-            ActivityPhase::Retrying { delay_ms, .. } => {
-                let cap_ms = (*delay_ms).min(RETRY_MAX_DELAY_CAP_MS);
-                silent >= Duration::from_millis(cap_ms) + Duration::from_secs(RETRY_EXTRA_GRACE_SECS)
-            }
-            ActivityPhase::Thinking | ActivityPhase::Writing => {
-                if self.awaiting_next_turn && silent >= Duration::from_secs(POST_TOOL_IDLE_GRACE_SECS) {
-                    return true;
-                }
-                silent >= Duration::from_secs(STREAM_SILENCE_TIMEOUT_SECS)
-            }
+            ActivityPhase::Waking => now.duration_since(self.last_event_at) >= Duration::from_secs(WAKING_TIMEOUT_SECS),
+            ActivityPhase::Thinking
+            | ActivityPhase::Writing
+            | ActivityPhase::ExecutingTool { .. }
+            | ActivityPhase::Compacting
+            | ActivityPhase::Retrying { .. } => false,
         }
     }
 }
@@ -177,14 +199,7 @@ pub fn note_local_send(agent_idx: usize) {
         m.borrow_mut().insert(agent_idx, HashMap::new());
     });
     ACTIVITY_MAP.with(|m| {
-        m.borrow_mut().insert(agent_idx, AgentActivityInfo {
-            phase: ActivityPhase::Waking,
-            started_at: now,
-            phase_started_at: now,
-            last_event_at: now,
-            tool_count: 0,
-            awaiting_next_turn: false,
-        });
+        m.borrow_mut().insert(agent_idx, AgentActivityInfo::new(ActivityPhase::Waking, now));
     });
 }
 
@@ -192,7 +207,7 @@ pub fn clear_activity(agent_idx: usize) {
     remove_agent_entry(agent_idx);
 }
 
-/// Clear all live activity phases and local send grace timers (e.g. on daemon disconnect).
+/// Clear all live activity phases and local send grace timers (e.g. on daemon disconnect or switch).
 pub fn clear_all_activities() {
     ACTIVITY_MAP.with(|m| m.borrow_mut().clear());
     SEND_TIMES.with(|s| s.borrow_mut().clear());
@@ -227,10 +242,61 @@ pub fn is_send_grace_active(agent_idx: usize, grace_ms: u128) -> bool {
     })
 }
 
+/// Latest live monotonic timestamp observed for `agent_idx` across both live events and local sends.
+pub fn latest_live_activity_instant(agent_idx: usize) -> Option<Instant> {
+    let act_t = ACTIVITY_MAP.with(|m| m.borrow().get(&agent_idx).map(|info| info.last_event_at));
+    let send_t = SEND_TIMES.with(|s| s.borrow().get(&agent_idx).copied());
+    match (act_t, send_t) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Remap per-slot activity entries when `sessions.list` reorders or removes slots in `app.sessions`.
+pub fn remap_agent_indices(old_to_new: &[(usize, usize)]) {
+    let all_empty = ACTIVITY_MAP.with(|m| m.borrow().is_empty())
+        && SEND_TIMES.with(|s| s.borrow().is_empty())
+        && ACTIVE_TOOLS.with(|t| t.borrow().is_empty());
+    if all_empty {
+        return;
+    }
+    let mapping: HashMap<usize, usize> = old_to_new.iter().copied().collect();
+    ACTIVITY_MAP.with(|m| {
+        let prev = std::mem::take(&mut *m.borrow_mut());
+        let mut next = HashMap::with_capacity(prev.len());
+        for (old_i, info) in prev {
+            if let Some(&new_i) = mapping.get(&old_i) {
+                next.insert(new_i, info);
+            }
+        }
+        *m.borrow_mut() = next;
+    });
+    SEND_TIMES.with(|s| {
+        let prev = std::mem::take(&mut *s.borrow_mut());
+        let mut next = HashMap::with_capacity(prev.len());
+        for (old_i, ts) in prev {
+            if let Some(&new_i) = mapping.get(&old_i) {
+                next.insert(new_i, ts);
+            }
+        }
+        *s.borrow_mut() = next;
+    });
+    ACTIVE_TOOLS.with(|t| {
+        let prev = std::mem::take(&mut *t.borrow_mut());
+        let mut next = HashMap::with_capacity(prev.len());
+        for (old_i, tools) in prev {
+            if let Some(&new_i) = mapping.get(&old_i) {
+                next.insert(new_i, tools);
+            }
+        }
+        *t.borrow_mut() = next;
+    });
+}
+
 /// Sweep stale activity strips on the UI tick.
 /// `is_running_fn(agent_idx)` returns whether the slot is still reported Running by the daemon/model.
-/// Strips whose session is no longer running are removed after a short grace window (send grace or 5s silence),
-/// while hard silence timeouts apply even when a stale `Running` status is stuck on the slot.
+/// Strips whose session is no longer running are removed after a short grace window (send grace or 5s silence);
+/// while running, only an unconfirmed local `Waking` strip expires via `WAKING_TIMEOUT_SECS`.
 /// Returns the number of removed activity entries.
 pub fn sweep_stale_activities(is_running_fn: impl Fn(usize) -> bool) -> usize {
     let now = Instant::now();
@@ -262,39 +328,51 @@ pub fn sweep_stale_activities(is_running_fn: impl Fn(usize) -> bool) -> usize {
     removed.len()
 }
 
-/// Handle a session event for activity state. `ev_type` is the inner event type and `ev` the inner event payload.
+/// Handle a session event for activity state, assuming the slot is active/running when self-healing.
+#[allow(dead_code)]
 pub fn on_session_activity_event(agent_idx: usize, ev_type: &str, ev: &serde_json::Value) {
+    on_session_activity_event_with_running(agent_idx, ev_type, ev, true);
+}
+
+/// Handle a session event for activity state. `ev_type` is the inner event type and `ev` the inner
+/// event payload. When `is_running` is true (or for explicit live stream/tool/retry events),
+/// missing `ACTIVITY_MAP` entries are self-healed via upsert so a running session never goes blank mid-run.
+pub fn on_session_activity_event_with_running(
+    agent_idx: usize,
+    ev_type: &str,
+    ev: &serde_json::Value,
+    is_running: bool,
+) {
     let now = Instant::now();
-    // Self-heal any stale entry before applying the new event.
+    // Self-heal any expired Waking entry before applying the new event.
     let _ = activity_for_agent(agent_idx);
     match ev_type {
         "agent_start" => {
             clear_agent_tools(agent_idx);
             ACTIVITY_MAP.with(|m| {
-                m.borrow_mut().insert(agent_idx, AgentActivityInfo {
-                    phase: ActivityPhase::Thinking,
-                    started_at: now,
-                    phase_started_at: now,
-                    last_event_at: now,
-                    tool_count: 0,
-                    awaiting_next_turn: false,
-                });
+                m.borrow_mut().insert(agent_idx, AgentActivityInfo::new(ActivityPhase::Thinking, now));
             });
         }
         "agent_end" | "agent_settled" | "run_settled" => {
-            remove_agent_entry(agent_idx);
+            if ev.get("willRetry").and_then(|v| v.as_bool()) == Some(true) {
+                ACTIVITY_MAP.with(|m| {
+                    let mut map = m.borrow_mut();
+                    let entry = map
+                        .entry(agent_idx)
+                        .or_insert_with(|| AgentActivityInfo::new(ActivityPhase::Thinking, now));
+                    entry.last_event_at = now;
+                    entry.awaiting_next_turn = false;
+                });
+            } else {
+                remove_agent_entry(agent_idx);
+            }
         }
         "compaction_start" => {
             ACTIVITY_MAP.with(|m| {
                 let mut map = m.borrow_mut();
-                let entry = map.entry(agent_idx).or_insert_with(|| AgentActivityInfo {
-                    phase: ActivityPhase::Compacting,
-                    started_at: now,
-                    phase_started_at: now,
-                    last_event_at: now,
-                    tool_count: 0,
-                    awaiting_next_turn: false,
-                });
+                let entry = map
+                    .entry(agent_idx)
+                    .or_insert_with(|| AgentActivityInfo::new(ActivityPhase::Compacting, now));
                 entry.phase = ActivityPhase::Compacting;
                 entry.phase_started_at = now;
                 entry.last_event_at = now;
@@ -306,12 +384,21 @@ pub fn on_session_activity_event(agent_idx: usize, ev_type: &str, ev: &serde_jso
             remove_agent_entry(agent_idx);
         }
         "auto_retry_start" => {
+            clear_agent_tools(agent_idx);
             let attempt = ev.get("attempt").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-            let max_attempts = ev.get("maxAttempts").and_then(|v| v.as_u64()).unwrap_or(attempt as u64) as u32;
-            let delay_ms = ev.get("delayMs").and_then(|v| v.as_u64()).unwrap_or(0);
+            let max_attempts = ev
+                .get("maxAttempts")
+                .or_else(|| ev.get("max_attempts"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(attempt as u64) as u32;
+            let delay_ms = ev.get("delayMs").or_else(|| ev.get("delay_ms")).and_then(|v| v.as_u64()).unwrap_or(0);
             let reason = ev.get("reason").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let backup_model = ev.get("backupModel").and_then(|v| v.as_str()).map(str::to_string);
-            let error_message = ev.get("errorMessage").and_then(|v| v.as_str()).map(str::to_string);
+            let backup_model = ev.get("backupModel").or_else(|| ev.get("backup_model")).and_then(|v| v.as_str()).map(str::to_string);
+            let error_message = ev
+                .get("errorMessage")
+                .or_else(|| ev.get("error"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
             let phase = ActivityPhase::Retrying {
                 attempt,
                 max_attempts,
@@ -359,14 +446,9 @@ pub fn on_session_activity_event(agent_idx: usize, ev_type: &str, ev: &serde_jso
             });
             ACTIVITY_MAP.with(|m| {
                 let mut map = m.borrow_mut();
-                let entry = map.entry(agent_idx).or_insert_with(|| AgentActivityInfo {
-                    phase: ActivityPhase::Thinking,
-                    started_at: now,
-                    phase_started_at: now,
-                    last_event_at: now,
-                    tool_count: 0,
-                    awaiting_next_turn: false,
-                });
+                let entry = map
+                    .entry(agent_idx)
+                    .or_insert_with(|| AgentActivityInfo::new(ActivityPhase::Thinking, now));
                 if !matches!(entry.phase, ActivityPhase::Compacting) {
                     entry.phase = ActivityPhase::Thinking;
                     entry.phase_started_at = now;
@@ -380,14 +462,9 @@ pub fn on_session_activity_event(agent_idx: usize, ev_type: &str, ev: &serde_jso
             if role == "assistant" || role == "user" || role == "custom" {
                 ACTIVITY_MAP.with(|m| {
                     let mut map = m.borrow_mut();
-                    let entry = map.entry(agent_idx).or_insert_with(|| AgentActivityInfo {
-                        phase: ActivityPhase::Thinking,
-                        started_at: now,
-                        phase_started_at: now,
-                        last_event_at: now,
-                        tool_count: 0,
-                        awaiting_next_turn: false,
-                    });
+                    let entry = map
+                        .entry(agent_idx)
+                        .or_insert_with(|| AgentActivityInfo::new(ActivityPhase::Thinking, now));
                     if role == "assistant" || matches!(entry.phase, ActivityPhase::Waking) {
                         if !matches!(entry.phase, ActivityPhase::Compacting) {
                             entry.phase = ActivityPhase::Thinking;
@@ -400,13 +477,31 @@ pub fn on_session_activity_event(agent_idx: usize, ev_type: &str, ev: &serde_jso
             }
         }
         "message_update" => {
+            let ame = ev.get("assistantMessageEvent").unwrap_or(&serde_json::Value::Null);
+            let sub = ame.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let is_live_delta = matches!(
+                sub,
+                "thinking_delta" | "text_delta" | "toolcall_delta" | "toolcall_start"
+            );
             ACTIVITY_MAP.with(|m| {
                 let mut map = m.borrow_mut();
-                // Only track message_update phases for sessions that have an active turn (agent_start or local send).
-                let Some(entry) = map.get_mut(&agent_idx) else { return; };
+                let entry = if is_live_delta || is_running {
+                    let initial = match sub {
+                        "text_delta" => ActivityPhase::Writing,
+                        "toolcall_delta" | "toolcall_start" => {
+                            ActivityPhase::ExecutingTool { name: "tool".into(), summary: String::new() }
+                        }
+                        _ => ActivityPhase::Thinking,
+                    };
+                    map.entry(agent_idx)
+                        .or_insert_with(|| AgentActivityInfo::new(initial, now))
+                } else {
+                    match map.get_mut(&agent_idx) {
+                        Some(e) => e,
+                        None => return,
+                    }
+                };
                 entry.last_event_at = now;
-                let ame = ev.get("assistantMessageEvent").unwrap_or(&serde_json::Value::Null);
-                let sub = ame.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 let next_phase = match sub {
                     "thinking_delta" => Some(ActivityPhase::Thinking),
                     "text_delta" => Some(ActivityPhase::Writing),
@@ -442,14 +537,9 @@ pub fn on_session_activity_event(agent_idx: usize, ev_type: &str, ev: &serde_jso
             });
             ACTIVITY_MAP.with(|m| {
                 let mut map = m.borrow_mut();
-                let entry = map.entry(agent_idx).or_insert_with(|| AgentActivityInfo {
-                    phase: ActivityPhase::Thinking,
-                    started_at: now,
-                    phase_started_at: now,
-                    last_event_at: now,
-                    tool_count: 0,
-                    awaiting_next_turn: false,
-                });
+                let entry = map
+                    .entry(agent_idx)
+                    .or_insert_with(|| AgentActivityInfo::new(ActivityPhase::Thinking, now));
                 entry.tool_count = entry.tool_count.saturating_add(1);
                 entry.phase = ActivityPhase::ExecutingTool { name, summary };
                 entry.phase_started_at = now;
@@ -458,10 +548,29 @@ pub fn on_session_activity_event(agent_idx: usize, ev_type: &str, ev: &serde_jso
             });
         }
         "tool_execution_update" => {
-            // Heartbeat from a live tool: proves the tool is still producing output, reset silence clock only.
+            // Heartbeat from a live tool: self-heal if missing and refresh timestamp.
+            let name = ev
+                .get("toolName")
+                .or_else(|| ev.get("name"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("tool")
+                .to_string();
+            let args = ev.get("args").cloned().unwrap_or(serde_json::Value::Null);
+            let summary = summarize_tool_args(&name, &args);
             ACTIVITY_MAP.with(|m| {
-                if let Some(entry) = m.borrow_mut().get_mut(&agent_idx) {
-                    entry.last_event_at = now;
+                let mut map = m.borrow_mut();
+                let entry = map.entry(agent_idx).or_insert_with(|| {
+                    AgentActivityInfo::new(
+                        ActivityPhase::ExecutingTool { name: name.clone(), summary: summary.clone() },
+                        now,
+                    )
+                });
+                entry.last_event_at = now;
+                entry.awaiting_next_turn = false;
+                if matches!(entry.phase, ActivityPhase::Waking) {
+                    entry.phase = ActivityPhase::ExecutingTool { name, summary };
+                    entry.phase_started_at = now;
                 }
             });
         }
@@ -474,7 +583,7 @@ pub fn on_session_activity_event(agent_idx: usize, ev_type: &str, ev: &serde_jso
                     }
                 });
             }
-            finish_one_tool_phase(agent_idx, now);
+            finish_one_tool_phase(agent_idx, now, is_running);
         }
         "bash_start" => {
             let tc_id = ev.get("toolCallId").and_then(|v| v.as_str()).unwrap_or("__bash__").to_string();
@@ -483,12 +592,17 @@ pub fn on_session_activity_event(agent_idx: usize, ev_type: &str, ev: &serde_jso
                     .insert(tc_id, ("bash".to_string(), String::new()));
             });
             ACTIVITY_MAP.with(|m| {
-                if let Some(entry) = m.borrow_mut().get_mut(&agent_idx) {
-                    entry.phase = ActivityPhase::ExecutingTool { name: "bash".into(), summary: String::new() };
-                    entry.phase_started_at = now;
-                    entry.last_event_at = now;
-                    entry.awaiting_next_turn = false;
-                }
+                let mut map = m.borrow_mut();
+                let entry = map.entry(agent_idx).or_insert_with(|| {
+                    AgentActivityInfo::new(
+                        ActivityPhase::ExecutingTool { name: "bash".into(), summary: String::new() },
+                        now,
+                    )
+                });
+                entry.phase = ActivityPhase::ExecutingTool { name: "bash".into(), summary: String::new() };
+                entry.phase_started_at = now;
+                entry.last_event_at = now;
+                entry.awaiting_next_turn = false;
             });
         }
         "bash_end" => {
@@ -497,7 +611,7 @@ pub fn on_session_activity_event(agent_idx: usize, ev_type: &str, ev: &serde_jso
                     tools.remove("__bash__");
                 }
             });
-            finish_one_tool_phase(agent_idx, now);
+            finish_one_tool_phase(agent_idx, now, is_running);
         }
         "message_end" => {
             let msg = ev.get("message").unwrap_or(&serde_json::Value::Null);
@@ -512,7 +626,7 @@ pub fn on_session_activity_event(agent_idx: usize, ev_type: &str, ev: &serde_jso
                         }
                     });
                 }
-                finish_one_tool_phase(agent_idx, now);
+                finish_one_tool_phase(agent_idx, now, is_running);
             } else if role == "assistant" {
                 ACTIVITY_MAP.with(|m| {
                     if let Some(entry) = m.borrow_mut().get_mut(&agent_idx) {
@@ -535,26 +649,29 @@ pub fn on_session_activity_event(agent_idx: usize, ev_type: &str, ev: &serde_jso
             }
         }
         "turn_end" => {
-            // Keep the strip alive briefly so `turn_end` between turns does not flicker, but mark it awaiting_next_turn
-            // and exit ExecutingTool so a missed `agent_end` cannot show "Running tool..." forever.
-            if active_tool_count(agent_idx) == 0 {
-                ACTIVITY_MAP.with(|m| {
-                    if let Some(entry) = m.borrow_mut().get_mut(&agent_idx) {
-                        if !matches!(entry.phase, ActivityPhase::Compacting) {
-                            entry.phase = ActivityPhase::Thinking;
-                            entry.phase_started_at = now;
-                        }
-                        entry.last_event_at = now;
-                        entry.awaiting_next_turn = true;
+            // Keep the strip alive between turns (and self-heal if missing while running),
+            // leaving ExecutingTool only when no tracked tools remain active.
+            let has_tools = active_tool_count(agent_idx) > 0;
+            ACTIVITY_MAP.with(|m| {
+                let mut map = m.borrow_mut();
+                let entry = if is_running {
+                    map.entry(agent_idx)
+                        .or_insert_with(|| AgentActivityInfo::new(ActivityPhase::Thinking, now))
+                } else {
+                    match map.get_mut(&agent_idx) {
+                        Some(e) => e,
+                        None => return,
                     }
-                });
-            } else {
-                ACTIVITY_MAP.with(|m| {
-                    if let Some(entry) = m.borrow_mut().get_mut(&agent_idx) {
-                        entry.last_event_at = now;
+                };
+                if !has_tools {
+                    if !matches!(entry.phase, ActivityPhase::Compacting | ActivityPhase::Retrying { .. }) {
+                        entry.phase = ActivityPhase::Thinking;
+                        entry.phase_started_at = now;
                     }
-                });
-            }
+                    entry.awaiting_next_turn = true;
+                }
+                entry.last_event_at = now;
+            });
         }
         "agent_message" | "ipython_sent_agent_message" => {
             // Message delivery proves the cell/session is still alive; refresh heartbeat without killing a live cell.
@@ -572,22 +689,30 @@ pub fn on_session_activity_event(agent_idx: usize, ev_type: &str, ev: &serde_jso
     }
 }
 
-fn finish_one_tool_phase(agent_idx: usize, now: Instant) {
+fn finish_one_tool_phase(agent_idx: usize, now: Instant, is_running: bool) {
     let remaining = ACTIVE_TOOLS.with(|m| {
         m.borrow().get(&agent_idx).and_then(|tools| tools.values().next().cloned())
     });
     ACTIVITY_MAP.with(|m| {
-        if let Some(entry) = m.borrow_mut().get_mut(&agent_idx) {
-            entry.last_event_at = now;
-            match remaining {
-                Some((name, summary)) => {
-                    entry.phase = ActivityPhase::ExecutingTool { name, summary };
-                }
-                None => {
-                    entry.phase = ActivityPhase::Thinking;
-                    entry.phase_started_at = now;
-                    entry.awaiting_next_turn = true;
-                }
+        let mut map = m.borrow_mut();
+        let entry = if is_running {
+            map.entry(agent_idx)
+                .or_insert_with(|| AgentActivityInfo::new(ActivityPhase::Thinking, now))
+        } else {
+            match map.get_mut(&agent_idx) {
+                Some(e) => e,
+                None => return,
+            }
+        };
+        entry.last_event_at = now;
+        match remaining {
+            Some((name, summary)) => {
+                entry.phase = ActivityPhase::ExecutingTool { name, summary };
+            }
+            None => {
+                entry.phase = ActivityPhase::Thinking;
+                entry.phase_started_at = now;
+                entry.awaiting_next_turn = true;
             }
         }
     });
@@ -748,5 +873,100 @@ mod tests {
         let removed = sweep_stale_activities(|_| false);
         assert_eq!(removed, 1);
         assert!(activity_for_agent(idx).is_none());
+    }
+
+    #[test]
+    fn long_silent_tool_and_thinking_never_expire_while_running() {
+        let idx = 987657usize;
+        clear_activity(idx);
+        on_session_activity_event(idx, "agent_start", &serde_json::json!({}));
+        on_session_activity_event(
+            idx,
+            "tool_execution_start",
+            &serde_json::json!({"toolCallId": "tc-long", "toolName": "ipython", "args": {"code": "time.sleep(180)"}}),
+        );
+        // Backdate last_event_at by 180 seconds — silent long-running tool MUST remain active.
+        ACTIVITY_MAP.with(|m| {
+            if let Some(info) = m.borrow_mut().get_mut(&idx) {
+                info.last_event_at = Instant::now() - Duration::from_secs(180);
+            }
+        });
+        assert!(activity_for_agent(idx).is_some(), "silent tool >180s must not self-expire");
+        assert_eq!(sweep_stale_activities(|i| i == idx), 0, "running tool strip must survive sweep");
+
+        // Post-tool wait >60s (xhigh thinking TTFT) MUST also remain active while running.
+        on_session_activity_event(idx, "tool_execution_end", &serde_json::json!({"toolCallId": "tc-long"}));
+        ACTIVITY_MAP.with(|m| {
+            if let Some(info) = m.borrow_mut().get_mut(&idx) {
+                info.last_event_at = Instant::now() - Duration::from_secs(75);
+            }
+        });
+        assert!(activity_for_agent(idx).is_some(), "post-tool thinking wait >60s must not self-expire");
+        assert_eq!(sweep_stale_activities(|i| i == idx), 0);
+
+        // Unconfirmed local Waking DOES expire after WAKING_TIMEOUT_SECS.
+        note_local_send(idx);
+        ACTIVITY_MAP.with(|m| {
+            if let Some(info) = m.borrow_mut().get_mut(&idx) {
+                info.last_event_at = Instant::now() - Duration::from_secs(WAKING_TIMEOUT_SECS + 1);
+            }
+        });
+        assert!(activity_for_agent(idx).is_none(), "unconfirmed Waking must expire after WAKING_TIMEOUT_SECS");
+    }
+
+    #[test]
+    fn self_heals_missing_entries_and_handles_auto_retry_lifecycle() {
+        let idx = 987658usize;
+        clear_activity(idx);
+
+        // Missing entry self-heals on live delta / tool update / tool end / turn_end.
+        on_session_activity_event_with_running(
+            idx,
+            "tool_execution_update",
+            &serde_json::json!({"toolName": "ipython"}),
+            true,
+        );
+        assert!(matches!(
+            activity_for_agent(idx).map(|a| a.phase),
+            Some(ActivityPhase::ExecutingTool { ref name, .. }) if name == "ipython"
+        ));
+
+        clear_activity(idx);
+        on_session_activity_event_with_running(
+            idx,
+            "message_update",
+            &serde_json::json!({"assistantMessageEvent": {"type": "text_delta", "delta": "hi"}}),
+            true,
+        );
+        assert_eq!(activity_for_agent(idx).map(|a| a.phase), Some(ActivityPhase::Writing));
+
+        clear_activity(idx);
+        on_session_activity_event_with_running(idx, "turn_end", &serde_json::json!({}), true);
+        assert_eq!(activity_for_agent(idx).map(|a| a.phase), Some(ActivityPhase::Thinking));
+
+        // auto_retry_start -> Retrying phase; auto_retry_end(success=false) -> cleared.
+        on_session_activity_event(
+            idx,
+            "auto_retry_start",
+            &serde_json::json!({"attempt": 2, "maxAttempts": 5, "errorMessage": "429 rate limit"}),
+        );
+        let retry_info = activity_for_agent(idx).expect("Retrying phase active");
+        assert!(matches!(
+            retry_info.phase,
+            ActivityPhase::Retrying { attempt: 2, max_attempts: 5, .. }
+        ));
+        assert!(retry_info.phase.label().contains("Retrying (2/5)"));
+        assert!(retry_info.phase.label().contains("429 rate limit"));
+
+        on_session_activity_event(idx, "auto_retry_end", &serde_json::json!({"success": true}));
+        assert_eq!(activity_for_agent(idx).map(|a| a.phase), Some(ActivityPhase::Thinking));
+
+        on_session_activity_event(
+            idx,
+            "auto_retry_start",
+            &serde_json::json!({"attempt": 3, "maxAttempts": 3, "errorMessage": "503"}),
+        );
+        on_session_activity_event(idx, "auto_retry_end", &serde_json::json!({"success": false}));
+        assert!(activity_for_agent(idx).is_none(), "failed auto_retry_end clears activity");
     }
 }

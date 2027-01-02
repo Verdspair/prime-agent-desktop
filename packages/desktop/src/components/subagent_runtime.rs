@@ -29,9 +29,8 @@ use crate::state::PrimeAgentApp;
 
 use super::activity_status;
 
-const TOOL_SILENCE_SECS: u64 = 45;
 const IDLE_SUMMARY_GRACE_SECS: u64 = 4;
-const NO_SUMMARY_SILENCE_SECS: u64 = 45;
+const MISSING_SUMMARY_REFRESH_SECS: u64 = 15;
 const WAKE_RETRY_SECS: &[u64] = &[2, 6, 11];
 
 /// Normalize a Windows/Unix path for comparison (slashes unified, duplicate internal slashes collapsed, lowercase).
@@ -291,21 +290,63 @@ fn cached_summary_for_slot(app: &PrimeAgentApp, slot_ids: &[String]) -> Option<V
     None
 }
 
-/// Returns `Some(true)` if cached daemon summary says streaming/working, `Some(false)` if it explicitly says
-/// not streaming and not running tools, or `None` when no cached summary exists for this slot.
+/// Returns `Some(true)` if cached daemon summary says active (`isStreaming`, `isRunningTools`,
+/// `isCompacting`, `isBashRunning`, `isSessionActive`, `isRetrying`, `retryAttempt > 0`, or
+/// `activity` in `["working", "busy"]`), `Some(false)` if it explicitly reports inactive,
+/// or `None` when no cached summary exists for this slot.
 pub fn daemon_summary_streaming_state(app: &PrimeAgentApp, idx: usize) -> Option<bool> {
     let slot_ids = slot_known_ids(app, idx);
     let item = cached_summary_for_slot(app, &slot_ids)?;
-    let is_streaming = item.get("isStreaming").and_then(Value::as_bool);
-    let running_tools = item.get("isRunningTools").and_then(Value::as_bool);
-    let activity_busy = matches!(item.get("activity").and_then(Value::as_str), Some("busy") | Some("working"));
-    if is_streaming == Some(true) || running_tools == Some(true) || activity_busy {
-        return Some(true);
+    crate::mock::summary_is_active(&item)
+}
+
+fn latest_live_event_for_slot(app: &PrimeAgentApp, idx: usize, slot_ids: &[String]) -> Option<Instant> {
+    let mut latest = activity_status::latest_live_activity_instant(idx);
+    if let Some(ctrl) = app.bridge.as_ref() {
+        if let Ok(map) = ctrl.last_live_event_by_sid.lock() {
+            for (k, &ts) in map.iter() {
+                if slot_ids.iter().any(|sid| session_keys_equal(k, sid)) {
+                    latest = Some(match latest {
+                        Some(prev) => prev.max(ts),
+                        None => ts,
+                    });
+                }
+            }
+        }
     }
-    if is_streaming == Some(false) || is_streaming.is_some() {
-        return Some(false);
+    latest
+}
+
+/// Returns `true` iff a cached daemon summary explicitly confirms this slot is inactive
+/// (`summary_is_active == Some(false)`) AND was fetched strictly after the latest live event /
+/// local send for this slot (plus `IDLE_SUMMARY_GRACE_SECS` grace when live activity was recorded).
+pub(crate) fn daemon_summary_authoritatively_inactive(
+    app: &PrimeAgentApp,
+    idx: usize,
+    slot_ids: &[String],
+) -> bool {
+    let Some(item) = cached_summary_for_slot(app, slot_ids) else {
+        return false;
+    };
+    if crate::mock::summary_is_active(&item) != Some(false) {
+        return false;
     }
-    None
+    if activity_status::is_send_grace_active(idx, IDLE_SUMMARY_GRACE_SECS as u128 * 1000) {
+        return false;
+    }
+    let latest_live = latest_live_event_for_slot(app, idx, slot_ids);
+    if let Some(live_t) = latest_live {
+        let fetched_at = app
+            .bridge
+            .as_ref()
+            .and_then(|c| c.last_sessions_list_fetched_at.lock().ok().and_then(|g| *g));
+        match fetched_at {
+            Some(fetch_t) => fetch_t >= live_t + Duration::from_secs(IDLE_SUMMARY_GRACE_SECS),
+            None => false,
+        }
+    } else {
+        true
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -349,17 +390,12 @@ fn slot_progress_fingerprint(s: &AgentSessionData) -> u64 {
     hasher.finish()
 }
 
-/// Correct stuck `AgentStatus::Running` on `app.sessions` so Graph blue dots and `running` labels match reality.
+/// Correct stuck `AgentStatus::Running` on `app.sessions` strictly from authoritative daemon state.
 ///
-/// Graph nodes (`layout.rs` `render_graph_node_card` and `agent_graph_canvas.rs`) read `s.status` directly.
-/// `bridge_state::apply_sessions_list_result` preserves `prev.status == Running` across `sessions.list` polls,
-/// and only `agent_end` / `agent_settled` sets it back to Idle. When `agent_end` is missed or misrouted, the dot
-/// stays blue forever. Here we clear Running only when either:
-/// 1. The daemon's own cached `sessions.list` summary explicitly says not streaming (`isStreaming: false`) AND the
-///    slot's rendered blocks have not progressed for `IDLE_SUMMARY_GRACE_SECS` (or have no active tool/stream
-///    strip for 4s), OR
-/// 2. No summary claims streaming, no live activity strip exists, and blocks have been completely static for
-///    `NO_SUMMARY_SILENCE_SECS` (45s).
+/// Never flips `Running -> Idle` based on local wall-clock silence when a summary is missing or
+/// stale; a silent multi-minute tool call or extended thinking pause is normal execution.
+/// Transitions to `Idle` ONLY when a `sessions.list` summary fetched AFTER the slot's latest
+/// live event / local send explicitly reports `summary_is_active == Some(false)`.
 pub fn reconcile_graph_statuses(app: &mut PrimeAgentApp) -> bool {
     let now = Instant::now();
     let n = app.sessions.len();
@@ -387,6 +423,7 @@ pub fn reconcile_graph_statuses(app: &mut PrimeAgentApp) -> bool {
     }
 
     let mut changed = false;
+    let mut needs_summary_refresh = false;
     for i in 0..n {
         let fp = slot_progress_fingerprint(&app.sessions[i]);
         let prev = matched_old_for_idx.get(&i);
@@ -404,21 +441,29 @@ pub fn reconcile_graph_statuses(app: &mut PrimeAgentApp) -> bool {
             continue;
         }
         let silent_secs = now.duration_since(last_progress_at).as_secs();
-        let has_activity_strip = activity_status::activity_for_agent(i).is_some();
-        let summary_streaming = daemon_summary_streaming_state(app, i);
+        let summary_state = cached_summary_for_slot(app, &slot_ids_all[i])
+            .and_then(|item| crate::mock::summary_is_active(&item));
 
-        let should_idle = match summary_streaming {
-            Some(false) if !has_activity_strip && silent_secs >= IDLE_SUMMARY_GRACE_SECS => true,
-            Some(false) if silent_secs >= IDLE_SUMMARY_GRACE_SECS * 3 => true,
-            None if !has_activity_strip && silent_secs >= NO_SUMMARY_SILENCE_SECS => true,
-            _ => false,
-        };
-        if should_idle {
-            app.sessions[i].status = AgentStatus::Idle;
-            changed = true;
+        match summary_state {
+            Some(false)
+                if silent_secs >= IDLE_SUMMARY_GRACE_SECS
+                    && daemon_summary_authoritatively_inactive(app, i, &slot_ids_all[i]) =>
+            {
+                app.sessions[i].status = AgentStatus::Idle;
+                activity_status::clear_activity(i);
+                changed = true;
+            }
+            None if silent_secs >= MISSING_SUMMARY_REFRESH_SECS => {
+                // Never guess Idle from silence; request a lightweight throttled refresh instead.
+                needs_summary_refresh = true;
+            }
+            _ => {}
         }
     }
     SLOT_TRACKERS.with(|m| *m.borrow_mut() = new_trackers);
+    if needs_summary_refresh {
+        crate::bridge_state::request_sessions_refresh(app, false);
+    }
     changed
 }
 
@@ -452,6 +497,14 @@ pub fn reconcile_stale_running_cells(app: &mut PrimeAgentApp) -> usize {
             continue;
         }
         if activity_status::activity_for_agent(i).is_some() {
+            continue;
+        }
+        let slot_ids = slot_known_ids(app, i);
+        if cached_summary_for_slot(app, &slot_ids).is_some() {
+            if !daemon_summary_authoritatively_inactive(app, i, &slot_ids) {
+                continue;
+            }
+        } else if latest_live_event_for_slot(app, i, &slot_ids).is_some() {
             continue;
         }
         total += sweep_running_cells_for_slot(&mut app.sessions[i]);
@@ -657,5 +710,87 @@ mod tests {
             "//server/share/dir/file.jsonl"
         );
         assert_eq!(normalize_session_path_key("/"), "/");
+    }
+
+    #[gpui_kit::test]
+    fn silent_running_session_and_cell_survive_long_silence_until_authoritative_idle(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+            crate::bind_global_keys(cx);
+        });
+        let ctrl = std::sync::Arc::new(crate::bridge_state::BridgeController::new());
+        ctrl.set_state(crate::bridge_state::BridgeConnectionState::Connected);
+        let (entity, _vcx) = cx.add_window_view(|w, cx| PrimeAgentApp::new(w, cx));
+        let ctrl_c = ctrl.clone();
+        entity.update(cx, |app, _cx| {
+            let sid = "act-silent-long";
+            app.bridge = Some(ctrl_c.clone());
+            app.sessions = vec![AgentSessionData::new_pending("silent-long", "C:/work")];
+            app.sessions[0].status = AgentStatus::Running;
+            app.sessions[0].blocks.push(Block::CodeCell {
+                code: "import time; time.sleep(120)".into(),
+                status: "running".into(),
+                duration: "...".into(),
+                result: String::new(),
+                stdout: String::new(),
+                stderr: String::new(),
+                persistent_vars: vec![],
+                internal_tools: vec![],
+            });
+            app.session_id_to_index.insert(sid.into(), 0);
+            app.active_session_id = Some(sid.into());
+            ctrl_c.session_ids.lock().unwrap().insert(0, sid.into());
+
+            let live_t = Instant::now() - Duration::from_secs(120);
+            ctrl_c.last_live_event_by_sid.lock().unwrap().insert(sid.into(), live_t);
+            activity_status::clear_all_activities();
+
+            // Prime tracker, then age `last_progress_at` well past legacy 45s NO_SUMMARY_SILENCE_SECS.
+            let _ = reconcile_graph_statuses(app);
+            SLOT_TRACKERS.with(|m| {
+                if let Some(tr) = m.borrow_mut().get_mut(&0) {
+                    tr.last_progress_at = Instant::now() - Duration::from_secs(120);
+                }
+            });
+
+            // 1. Missing summary + 120s silence must NEVER flip Running -> Idle or finalize the running cell.
+            assert!(!reconcile_graph_statuses(app));
+            assert_eq!(app.sessions[0].status, AgentStatus::Running);
+            assert_eq!(reconcile_stale_running_cells(app), 0);
+            assert!(matches!(&app.sessions[0].blocks[0], Block::CodeCell { status, .. } if status == "running"));
+
+            // 2. Summary reporting `isStreaming: false` + `isRunningTools: true` (or `activity: "working"`) stays Running.
+            ctrl_c.session_list_cache.lock().unwrap().insert(
+                sid.into(),
+                json!({ "activeSessionId": sid, "isStreaming": false, "isRunningTools": true }),
+            );
+            *ctrl_c.last_sessions_list_fetched_at.lock().unwrap() = Some(Instant::now());
+            assert!(!reconcile_graph_statuses(app));
+            assert_eq!(app.sessions[0].status, AgentStatus::Running);
+
+            // 3. Stale inactive summary fetched BEFORE `live_t` must NOT flip Running -> Idle.
+            ctrl_c.session_list_cache.lock().unwrap().insert(
+                sid.into(),
+                json!({
+                    "activeSessionId": sid,
+                    "isStreaming": false,
+                    "isRunningTools": false,
+                    "isSessionActive": false
+                }),
+            );
+            *ctrl_c.last_sessions_list_fetched_at.lock().unwrap() = Some(live_t - Duration::from_secs(2));
+            assert!(!reconcile_graph_statuses(app));
+            assert_eq!(app.sessions[0].status, AgentStatus::Running);
+
+            // 4. Authoritative inactive summary fetched AFTER `live_t + grace` settles Running -> Idle and sweeps stuck cell.
+            *ctrl_c.last_sessions_list_fetched_at.lock().unwrap() = Some(Instant::now());
+            assert!(reconcile_graph_statuses(app));
+            assert_eq!(app.sessions[0].status, AgentStatus::Idle);
+            assert_eq!(reconcile_stale_running_cells(app), 1);
+            assert!(matches!(&app.sessions[0].blocks[0], Block::CodeCell { status, .. } if status == "ok"));
+        });
     }
 }

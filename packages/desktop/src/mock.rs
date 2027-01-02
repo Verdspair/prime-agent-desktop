@@ -131,9 +131,7 @@ impl AgentSessionData {
         let model = extract_model_label(item.get("model")).unwrap_or_else(|| fallback_model.to_string());
         let thinking_level = crate::thinking_levels::parse_thinking_level_value(item.get("thinkingLevel"));
         let available_thinking_levels = crate::thinking_levels::extract_available_levels_from_payload(item);
-        let streaming = item.get("isStreaming").and_then(|v| v.as_bool()).unwrap_or(false)
-            || item.get("isRunningTools").and_then(|v| v.as_bool()).unwrap_or(false)
-            || item.get("activity").and_then(|v| v.as_str()) == Some("busy");
+        let streaming = summary_is_active(item).unwrap_or(false);
         let parent_id = item.get("parentActiveSessionId").and_then(|v| v.as_str())
             .or_else(|| item.get("parentSessionId").and_then(|v| v.as_str()));
         let runtime_kind = item.get("runtimeKind").and_then(|v| v.as_str()).unwrap_or("");
@@ -182,6 +180,51 @@ impl AgentSessionData {
             }
         }
     }
+}
+
+/// Single authoritative run-state predicate for daemon `sessions.list` summaries,
+/// `session.stats` payloads, and `session.resynced` / connection state snapshots.
+///
+/// - Returns `Some(true)` if ANY active execution field indicates live work:
+///   `isStreaming`, `isRunningTools`, `isCompacting`, `isBashRunning`,
+///   `isSessionActive`, `isRetrying`, `retryAttempt > 0`, or `activity` in
+///   `["working", "busy"]` (case-insensitive).
+/// - Returns `Some(false)` only when at least one explicit run-state field is
+///   present and none indicates active work.
+/// - Returns `None` when the payload carries no run-state fields at all.
+pub(crate) fn summary_is_active(val: &serde_json::Value) -> Option<bool> {
+    let mut saw_field = false;
+    for key in [
+        "isStreaming",
+        "isRunningTools",
+        "isCompacting",
+        "isBashRunning",
+        "isSessionActive",
+        "isRetrying",
+    ] {
+        if let Some(b) = val.get(key).and_then(serde_json::Value::as_bool) {
+            saw_field = true;
+            if b {
+                return Some(true);
+            }
+        }
+    }
+    if let Some(attempt) = val.get("retryAttempt").and_then(serde_json::Value::as_u64) {
+        saw_field = true;
+        if attempt > 0 {
+            return Some(true);
+        }
+    }
+    if let Some(act) = val.get("activity").and_then(serde_json::Value::as_str) {
+        let norm = act.trim();
+        if !norm.is_empty() {
+            saw_field = true;
+            if norm.eq_ignore_ascii_case("working") || norm.eq_ignore_ascii_case("busy") {
+                return Some(true);
+            }
+        }
+    }
+    if saw_field { Some(false) } else { None }
 }
 
 /// Extract context occupancy `(has_context_field, percent, context_window)` from a
@@ -361,5 +404,35 @@ mod tests {
         assert_eq!(s.status, AgentStatus::Running);
         assert_eq!(s.model, "google/gemini-3");
         assert_eq!(s.summary, "hello world");
+    }
+
+    #[test]
+    fn summary_is_active_covers_all_daemon_active_fields() {
+        assert_eq!(summary_is_active(&json!({})), None);
+        assert_eq!(summary_is_active(&json!({ "isStreaming": false, "activity": "idle" })), Some(false));
+        assert_eq!(summary_is_active(&json!({ "isStreaming": false, "activity": "working" })), Some(true));
+        assert_eq!(summary_is_active(&json!({ "activity": "busy" })), Some(true));
+        assert_eq!(summary_is_active(&json!({ "isStreaming": false, "isSessionActive": true })), Some(true));
+        assert_eq!(summary_is_active(&json!({ "isStreaming": false, "isCompacting": true })), Some(true));
+        assert_eq!(summary_is_active(&json!({ "isStreaming": false, "isBashRunning": true })), Some(true));
+        assert_eq!(summary_is_active(&json!({ "isStreaming": false, "isRetrying": true })), Some(true));
+        assert_eq!(summary_is_active(&json!({ "isStreaming": false, "retryAttempt": 2 })), Some(true));
+        assert_eq!(summary_is_active(&json!({ "isStreaming": false, "retryAttempt": 0 })), Some(false));
+
+        let working = AgentSessionData::from_session_summary(
+            &json!({ "sessionName": "w", "isStreaming": false, "activity": "working" }),
+            "m",
+        );
+        assert_eq!(working.status, AgentStatus::Running);
+        let compacting = AgentSessionData::from_session_summary(
+            &json!({ "sessionName": "c", "isStreaming": false, "isCompacting": true }),
+            "m",
+        );
+        assert_eq!(compacting.status, AgentStatus::Running);
+        let retrying = AgentSessionData::from_session_summary(
+            &json!({ "sessionName": "r", "isStreaming": false, "retryAttempt": 1 }),
+            "m",
+        );
+        assert_eq!(retrying.status, AgentStatus::Running);
     }
 }
