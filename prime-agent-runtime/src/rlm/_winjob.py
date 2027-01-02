@@ -197,7 +197,7 @@ class JobProcess:
             return True
 
     def close(self) -> None:
-        """Release the process handle (idempotent); owned by BashHandle after reap."""
+        """Release the process and primary thread handles (idempotent); owned by BashHandle after reap."""
         with self._lock:
             self._close_requested = True
             self._close_hprocess_locked()
@@ -217,9 +217,13 @@ class JobProcess:
 
     def _close_hprocess_locked(self) -> None:
         # Closing a handle mid-WaitForSingleObject is UB: the last returning waiter closes it.
-        if self._close_requested and self._waiters == 0 and self._hprocess is not None:
-            _kernel32().CloseHandle(self._hprocess)
-            self._hprocess = None
+        if self._close_requested and self._waiters == 0:
+            if self._hprocess is not None:
+                _kernel32().CloseHandle(self._hprocess)
+                self._hprocess = None
+            if self._hthread is not None:
+                _kernel32().CloseHandle(self._hthread)
+                self._hthread = None
 
     def poll(self) -> int | None:
         # WaitForSingleObject(0) never blocks, so it may run under the lock.

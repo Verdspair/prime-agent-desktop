@@ -298,6 +298,8 @@ export class ReplKernelManager {
 	private pendingRebootstrap = false;
 	/** Restore the saved namespace on that fresh start too (false when the snapshot itself is the declared culprit). */
 	private pendingRestore = false;
+	/** True while a restore is in flight or failed/unrestored, so dispose must never clobber the on-disk snapshot. */
+	private preserveOnDiskSnapshot = false;
 	private completedExecutions = 0;
 	/** Tri-state: undefined = no non-repair restore attempted yet, null = manifest was missing at that attempt. */
 	private restoredManifestStat?: { mtimeMs: number; size: number } | null;
@@ -485,15 +487,18 @@ export class ReplKernelManager {
 		// A poisoned child's residue must not grow the buffer again before the
 		// protocol repair kills it.
 		let poisoned = false;
+		const poison = (reason: string) => {
+			poisoned = true;
+			pending = [];
+			pendingLength = 0;
+			this.failProtocolFrame(child, reason);
+		};
 		child.stdout?.on("data", (buf: Buffer) => {
 			if (this.child !== child || poisoned) return;
 			const text = unparsed + decoder.write(buf);
 			unparsed = "";
 			if (pendingLength + text.length > MAX_PROTOCOL_LINE_CHARS) {
-				poisoned = true;
-				pending = [];
-				pendingLength = 0;
-				this.failProtocolFrame(child, `oversized protocol line: exceeds ${MAX_PROTOCOL_LINE_CHARS} chars`);
+				poison(`oversized protocol line: exceeds ${MAX_PROTOCOL_LINE_CHARS} chars`);
 				return;
 			}
 			let start = 0;
@@ -511,17 +516,17 @@ export class ReplKernelManager {
 				try {
 					event = JSON.parse(line);
 				} catch {
-					this.failProtocolFrame(child, `unparseable protocol line: ${line.slice(0, 200)}`);
-					break;
+					poison(`unparseable protocol line: ${line.slice(0, 200)}`);
+					return;
 				}
 				if (!isRecord(event)) {
-					this.failProtocolFrame(child, `non-object protocol line: ${line.slice(0, 200)}`);
-					break;
+					poison(`non-object protocol line: ${line.slice(0, 200)}`);
+					return;
 				}
 				const invalidReason = invalidProtocolFrameReason(event);
 				if (invalidReason) {
-					this.failProtocolFrame(child, `${invalidReason}: ${line.slice(0, 200)}`);
-					break;
+					poison(`${invalidReason}: ${line.slice(0, 200)}`);
+					return;
 				}
 				this.handleEvent(event);
 			}
@@ -702,7 +707,7 @@ export class ReplKernelManager {
 		// Restore revives only the user namespace; live handles (rlm, bash, skills)
 		// come from the runtime bootstrap, so a repaired kernel must re-run it.
 		if (!this.options.bootstrapCode) return;
-		const bootstrapped = await this.bootstrapRepairedKernel(this.options.bootstrapCode);
+		const bootstrapped = await this.runBoundedBootstrap(this.options.bootstrapCode, "protocol repair bootstrap");
 		if (this.startStale(generation) || (this.state as string) !== "running") {
 			this.finishFailedProtocolRepair(owner);
 			return;
@@ -714,26 +719,42 @@ export class ReplKernelManager {
 		}
 	}
 
-	/** Bounded bootstrap of a repaired kernel; false when it failed. Never throws. */
-	private async bootstrapRepairedKernel(code: string): Promise<boolean> {
+	/** Bounded bootstrap execute (queued, or direct on a held queue slot). Never throws. */
+	private async runBoundedBootstrap(code: string, label: string, directOnHeldSlot = false): Promise<boolean> {
+		let timeout: ReturnType<typeof globalThis.setTimeout> | undefined;
 		try {
-			const r = await this.enqueueRequest(
-				{ type: "execute", code },
-				code,
-				{ internal: true, protocolRepair: true },
-				REPAIR_STEP_TIMEOUT_MS,
-			);
+			let r: InternalExecuteResult;
+			if (directOnHeldSlot) {
+				const controller = new AbortController();
+				timeout = globalThis.setTimeout(() => controller.abort(), REPAIR_STEP_TIMEOUT_MS);
+				timeout.unref?.();
+				r = await this.executeInner(
+					{ type: "execute", code },
+					code,
+					{ internal: true, protocolRepair: true, signal: controller.signal },
+					Date.now(),
+				);
+			} else {
+				r = await this.enqueueRequest(
+					{ type: "execute", code },
+					code,
+					{ internal: true, protocolRepair: true },
+					REPAIR_STEP_TIMEOUT_MS,
+				);
+			}
 			if (r.status !== "ok") {
 				this.appendKernelDiagnostic(
-					`protocol repair bootstrap ${r.status === "aborted" ? "timed out" : "failed"}: ${r.error?.evalue ?? r.stderr}`,
+					`${label} ${r.status === "aborted" ? "timed out" : "failed"}: ${r.error?.evalue ?? r.stderr}`,
 				);
 				return false;
 			}
 			this.pendingRebootstrap = false;
 			return true;
 		} catch (error) {
-			this.appendKernelDiagnostic(`protocol repair bootstrap error: ${errorMessage(error)}`);
+			this.appendKernelDiagnostic(`${label} error: ${errorMessage(error)}`);
 			return false;
+		} finally {
+			if (timeout) globalThis.clearTimeout(timeout);
 		}
 	}
 
@@ -785,7 +806,12 @@ export class ReplKernelManager {
 			if (signal.aborted) return;
 		}
 		const ok = await task; // bounded by REPAIR_STEP_TIMEOUT_MS
-		if (!ok) throw new Error("Kernel bootstrap failed after protocol repair");
+		if (!ok) {
+			if ((this.state as string) === "shutdown" || this.teardownInFlight > 0) {
+				throw new Error("Kernel has been shut down");
+			}
+			throw new Error("Kernel bootstrap failed after protocol repair");
+		}
 	}
 
 	/** Restore (one-shot, best-effort) then bootstrap the lazily started fresh kernel. */
@@ -799,8 +825,8 @@ export class ReplKernelManager {
 			this.pendingRestore = false;
 		}
 		if (!code || !this.pendingRebootstrap) return true;
-		const ok = await this.bootstrapRepairedKernel(code);
-		if (!ok && this.state === "running") this.killChildToIdle();
+		const ok = await this.runBoundedBootstrap(code, "protocol repair bootstrap");
+		if (!ok && this.state === "running" && !this.protocolRepairPromise) this.killChildToIdle();
 		return ok;
 	}
 
@@ -810,6 +836,7 @@ export class ReplKernelManager {
 		// restored namespace; a lazily started replacement must reprovision both.
 		this.pendingRebootstrap = true;
 		this.pendingRestore = true;
+		this.preserveOnDiskSnapshot = true;
 		this.state = "shutdown";
 		liveKernels.delete(this);
 		this.cleanupResources("SIGKILL");
@@ -1274,7 +1301,9 @@ export class ReplKernelManager {
 				}
 			} catch (error) {
 				if (this.activeExecution === execution) {
+					this.clearOverflowStreamTimer(execution);
 					this.activeExecution = undefined;
+					this.notifyActiveExecutionIdle();
 				}
 				throw error instanceof Error ? error : new Error(String(error));
 			}
@@ -1759,6 +1788,9 @@ export class ReplKernelManager {
 				this.child?.stdin &&
 				!this.child.stdin.destroyed
 			) {
+				if (this.activeExecution) {
+					void this.interrupt().catch(() => undefined);
+				}
 				const requestId = uuid();
 				doneWaiterId = requestId;
 				const doneReply = new Promise<void>((resolve) => {
@@ -1803,21 +1835,60 @@ export class ReplKernelManager {
 		if (this.flushingSnapshotForDispose) {
 			throw new Error("Kernel is shutting down");
 		}
+		if (this.gracefulShutdownPromise) {
+			await this.gracefulShutdownPromise;
+			return;
+		}
 		const prev = this.executionQueue;
 		let resolveNext: () => void = () => {};
+		let released = false;
+		const release = () => {
+			if (!released) {
+				released = true;
+				resolveNext();
+			}
+		};
 		this.executionQueue = new Promise<void>((r) => {
 			resolveNext = r;
 		});
 		await prev;
 
 		try {
+			// A concurrent shutdown (e.g. dispose with snapshot: true) may have started
+			// while we waited on `prev` and captured `executionQueue` including our slot.
+			// Release our slot BEFORE joining that shutdown so its snapshot flush cannot deadlock.
+			const inFlightShutdown = this.gracefulShutdownPromise;
+			if (this.flushingSnapshotForDispose || inFlightShutdown) {
+				release();
+				if (inFlightShutdown) {
+					await inFlightShutdown;
+				}
+				return;
+			}
 			const performedCleanup = await this.shutdown();
 			if (!performedCleanup) return;
+			if (this.options.bootstrapCode) {
+				this.pendingRebootstrap = true;
+			}
 			this.state = "idle";
 			this.kernelStderr = "";
 			await this.start();
+			if (
+				this.options.bootstrapCode &&
+				(this.state as string) === "running" &&
+				!this.gracefulShutdownPromise &&
+				!this.flushingSnapshotForDispose
+			) {
+				const bootstrapped = await this.runBoundedBootstrap(this.options.bootstrapCode, "restart bootstrap", true);
+				if (!bootstrapped) {
+					if ((this.state as string) === "running" && !this.protocolRepairPromise) {
+						this.killChildToIdle();
+					}
+					throw new Error("Kernel bootstrap failed after restart");
+				}
+			}
 		} finally {
-			resolveNext();
+			release();
 		}
 	}
 
@@ -1866,6 +1937,7 @@ export class ReplKernelManager {
 				);
 				return null;
 			}
+			this.preserveOnDiskSnapshot = false;
 			const pruned = asStringArray(r.doneFields.pruned);
 			return {
 				saved: asStringArray(r.doneFields.saved),
@@ -1885,14 +1957,17 @@ export class ReplKernelManager {
 	 * start() and before the runtime bootstrap, which then refreshes live handles
 	 * (rlm, skills) over anything restored. Never throws.
 	 */
-	async restoreState(): Promise<RestoreResult | null> {
-		return this.performRestore(false);
+	async restoreState(signal?: AbortSignal): Promise<RestoreResult | null> {
+		return this.performRestore(false, signal);
 	}
 
 	/** Repair restores bypass the repair gate and are bounded so a stalled kernel cannot wedge it. */
-	private async performRestore(protocolRepair: boolean): Promise<RestoreResult | null> {
+	private async performRestore(protocolRepair: boolean, signal?: AbortSignal): Promise<RestoreResult | null> {
 		const cfg = this.options.snapshot;
 		if (!cfg) return null;
+		// Arm before enqueueing so a mid-restore abort/dispose never overwrites
+		// the healthy on-disk snapshot before this restore has actually succeeded.
+		this.preserveOnDiskSnapshot = true;
 		// Before the attempt, so a failed or timed-out restore still arms the skip;
 		// repair retries (reprovision after a failed first restore) keep the non-repair stat.
 		if (!protocolRepair) this.restoredManifestStat = manifestStatOf(cfg.manifestPath);
@@ -1900,18 +1975,20 @@ export class ReplKernelManager {
 			const r = await this.enqueueRequest(
 				{ type: "restore", path: cfg.path },
 				"",
-				{ internal: true, protocolRepair },
+				{ internal: true, protocolRepair, signal },
 				protocolRepair ? REPAIR_STEP_TIMEOUT_MS : RESTORE_EXECUTION_TIMEOUT_MS,
 			);
 			if (r.status !== "ok" || !r.doneFields) {
 				this.appendKernelDiagnostic(
 					`state restore ${r.status === "aborted" ? "timed out" : "failed"}: ${r.error?.evalue ?? r.stderr}`,
 				);
-				// The namespace never got the saved state, so the on-disk payload must stay the fresher copy.
-				if (!protocolRepair) this.pendingRestore = true;
+				// Keep preserveOnDiskSnapshot armed without setting pendingRestore on a
+				// non-repair failure (setting pendingRestore would trigger a redundant
+				// repair restore on the very next bootstrap execute and then clear it).
 				return null;
 			}
 			this.pendingRestore = false;
+			this.preserveOnDiskSnapshot = false;
 			return {
 				restored: asStringArray(r.doneFields.restored),
 				failed: asReasonArray(r.doneFields.failed),
@@ -1919,7 +1996,6 @@ export class ReplKernelManager {
 			};
 		} catch (error) {
 			this.appendKernelDiagnostic(`state restore error: ${errorMessage(error)}`);
-			if (!protocolRepair) this.pendingRestore = true;
 			return null;
 		}
 	}
@@ -1998,9 +2074,9 @@ export class ReplKernelManager {
 
 	private async runSnapshotFlushForDispose(): Promise<void> {
 		if (!this.options.snapshot || !this.isRunning) return;
-		// A kernel that never restored the saved namespace must not overwrite it:
-		// the on-disk snapshot is strictly fresher than this namespace.
-		if (this.pendingRestore) return;
+		// A kernel that never restored the saved namespace (or still has a restore
+		// in flight) must not overwrite it: the on-disk snapshot is strictly fresher.
+		if (this.pendingRestore || this.preserveOnDiskSnapshot) return;
 		// Block new external executions so none can splice ahead of the final snapshot and stall dispose.
 		this.flushingSnapshotForDispose = true;
 		try {
@@ -2016,6 +2092,9 @@ export class ReplKernelManager {
 			]);
 			if (timeout) globalThis.clearTimeout(timeout);
 			if (!queueSettled) return;
+			// Re-check after pending executions settle: an in-flight restore or
+			// failed repair may have armed the guard while we waited.
+			if (this.pendingRestore || this.preserveOnDiskSnapshot) return;
 			await this.captureSnapshot({ executionTimeoutMs: SNAPSHOT_EXECUTION_TIMEOUT_MS });
 		} finally {
 			// Reset: a superseding start() can revive this kernel for new work.

@@ -326,6 +326,31 @@ function setEditPreview(
 	return changed;
 }
 
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) return promise;
+	if (signal.aborted) {
+		promise.catch(() => {});
+		return Promise.reject(new Error("Operation aborted"));
+	}
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => {
+			promise.catch(() => {});
+			reject(new Error("Operation aborted"));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		promise.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(error) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(error);
+			},
+		);
+	});
+}
+
 export function createEditToolDefinition(
 	cwd: string,
 	options?: EditToolOptions,
@@ -345,101 +370,61 @@ export function createEditToolDefinition(
 			const { path, edits } = validateEditInput(input);
 			const absolutePath = resolveToCwd(path, cwd);
 
-			return withFileMutationQueue(
-				absolutePath,
-				() =>
-					new Promise<{
-						content: Array<{ type: "text"; text: string }>;
-						details: EditToolDetails | undefined;
-					}>((resolve, reject) => {
-						if (signal?.aborted) {
-							reject(new Error("Operation aborted"));
-							return;
-						}
+			if (signal?.aborted) {
+				throw new Error("Operation aborted");
+			}
 
-						let aborted = false;
+			return withFileMutationQueue(absolutePath, async () => {
+				const throwIfAborted = () => {
+					if (signal?.aborted) {
+						throw new Error("Operation aborted");
+					}
+				};
 
-						const onAbort = () => {
-							aborted = true;
-							reject(new Error("Operation aborted"));
-						};
+				throwIfAborted();
+				try {
+					try {
+						await raceWithAbort(ops.access(absolutePath), signal);
+					} catch (error: unknown) {
+						throwIfAborted();
+						const errorMessage =
+							error instanceof Error && "code" in error ? `Error code: ${error.code}` : String(error);
+						throw new Error(`Could not edit file: ${path}. ${errorMessage}.`);
+					}
 
-						if (signal) {
-							signal.addEventListener("abort", onAbort, { once: true });
-						}
+					throwIfAborted();
+					const buffer = await raceWithAbort(ops.readFile(absolutePath), signal);
+					throwIfAborted();
 
-						void (async () => {
-							try {
-								try {
-									await ops.access(absolutePath);
-								} catch (error: unknown) {
-									const errorMessage =
-										error instanceof Error && "code" in error ? `Error code: ${error.code}` : String(error);
-									if (signal) {
-										signal.removeEventListener("abort", onAbort);
-									}
-									reject(new Error(`Could not edit file: ${path}. ${errorMessage}.`));
-									return;
-								}
+					const rawContent = buffer.toString("utf-8");
+					// Strip BOM before matching. The model will not include an invisible BOM in oldText.
+					const { bom, text: content } = stripBom(rawContent);
+					const originalEnding = detectLineEnding(content);
+					const normalizedContent = normalizeToLF(content);
+					const { baseContent, newContent } = applyEditsToNormalizedContent(normalizedContent, edits, path);
 
-								if (aborted) {
-									return;
-								}
+					throwIfAborted();
+					const finalContent = bom + restoreLineEndings(newContent, originalEnding);
+					// Once writeFile starts, hold the per-file mutation queue lock until the write
+					// settles so an abort cannot unblock a concurrent edit while writeFile is in flight.
+					await ops.writeFile(absolutePath, finalContent);
+					throwIfAborted();
 
-								const buffer = await ops.readFile(absolutePath);
-								const rawContent = buffer.toString("utf-8");
-
-								if (aborted) {
-									return;
-								}
-
-								// Strip BOM before matching. The model will not include an invisible BOM in oldText.
-								const { bom, text: content } = stripBom(rawContent);
-								const originalEnding = detectLineEnding(content);
-								const normalizedContent = normalizeToLF(content);
-								const { baseContent, newContent } = applyEditsToNormalizedContent(
-									normalizedContent,
-									edits,
-									path,
-								);
-
-								if (aborted) {
-									return;
-								}
-
-								const finalContent = bom + restoreLineEndings(newContent, originalEnding);
-								await ops.writeFile(absolutePath, finalContent);
-
-								if (aborted) {
-									return;
-								}
-
-								if (signal) {
-									signal.removeEventListener("abort", onAbort);
-								}
-
-								const diffResult = generateDiffString(baseContent, newContent);
-								resolve({
-									content: [
-										{
-											type: "text",
-											text: `Successfully replaced ${edits.length} block(s) in ${path}.`,
-										},
-									],
-									details: { diff: diffResult.diff, firstChangedLine: diffResult.firstChangedLine },
-								});
-							} catch (error: unknown) {
-								if (signal) {
-									signal.removeEventListener("abort", onAbort);
-								}
-
-								if (!aborted) {
-									reject(error instanceof Error ? error : new Error(String(error)));
-								}
-							}
-						})();
-					}),
-			);
+					const diffResult = generateDiffString(baseContent, newContent);
+					return {
+						content: [
+							{
+								type: "text",
+								text: `Successfully replaced ${edits.length} block(s) in ${path}.`,
+							},
+						],
+						details: { diff: diffResult.diff, firstChangedLine: diffResult.firstChangedLine },
+					};
+				} catch (error: unknown) {
+					throwIfAborted();
+					throw error instanceof Error ? error : new Error(String(error));
+				}
+			});
 		},
 		renderCall(args, theme, context) {
 			const component = getEditCallRenderComponent(context.state, context.lastComponent);

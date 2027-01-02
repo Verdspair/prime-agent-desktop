@@ -308,65 +308,102 @@ class BashHandle:
             if self._job is None:
                 # Nothing spawned yet, so nothing can leak: refuse to start.
                 raise RuntimeError("bash(): Windows job containment could not be established")
-        try:
-            self._proc: subprocess.Popen[bytes] | _winjob.JobProcess
-            if _IS_POSIX:
-                self._proc = subprocess.Popen(
-                    [_shell(), "-c", script],
-                    cwd=os.getcwd(),
-                    env=_child_env(),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                    stdin=status_write,
-                )
-            else:
-                self._proc = _winjob.spawn_in_job(
-                    self._job, [_shell(), "-c", script], cwd=os.getcwd(), env=_child_env()
-                )
-        except BaseException:
-            for fd in (self._status_read, self._wake_read, self._wake_write):
-                if fd >= 0:
-                    os.close(fd)
-            if self._job is not None:
-                job, self._job = self._job, None
-                _winjob.close(job)
-            raise
-        finally:
-            if status_write >= 0:
-                os.close(status_write)
-        self._pid: int = self._proc.pid
+        proc: subprocess.Popen[bytes] | _winjob.JobProcess | None = None
+        self._proc: subprocess.Popen[bytes] | _winjob.JobProcess
         self._released = False
-        with _live_lock:
-            _live_handles.add(self)
-        enrolled = _record_journal(self._pid, active=True)
-        if not enrolled:
-            # Fail closed: a configured journal that cannot enroll the pid must
-            # not let the command run (the host reaper would never see it).
-            self._abort_spawn()
-            raise RuntimeError(
-                "bash(): orphan-journal enrollment failed (journal configured but the "
-                "pid could not be recorded); the spawned process was killed"
-            )
-        if _IS_POSIX:
-            # Journal first, then open the gate: the child does not run the user
-            # command until this byte arrives. A failed write means the child
-            # already died; the status/EOF paths report that normally.
+        resumed = False
+        pump_started = False
+        report_started = False
+        watch_started = False
+        try:
             try:
-                os.write(self._status_read, b"\n")
-            except OSError:
-                pass
-        else:
-            # The child is already job-contained and journaled; resume is the
-            # last step. A failed resume would strand a permanently suspended
-            # child: fail closed via the assigned job.
-            if not cast("_winjob.JobProcess", self._proc).resume():
-                self._abort_spawn()
-                raise RuntimeError("bash(): Windows job containment could not be established")
-        threading.Thread(target=self._pump, daemon=True).start()
-        threading.Thread(target=self._report, daemon=True).start()
-        threading.Thread(target=self._watch, daemon=True).start()
-        self._schedule_background_completion_notice()
+                if _IS_POSIX:
+                    proc = subprocess.Popen(
+                        [_shell(), "-c", script],
+                        cwd=os.getcwd(),
+                        env=_child_env(),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                        stdin=status_write,
+                    )
+                else:
+                    proc = _winjob.spawn_in_job(
+                        self._job, [_shell(), "-c", script], cwd=os.getcwd(), env=_child_env()
+                    )
+            finally:
+                if status_write >= 0:
+                    fd, status_write = status_write, -1
+                    os.close(fd)
+            self._proc = proc
+            self._pid: int = self._proc.pid
+            with _live_lock:
+                _live_handles.add(self)
+            enrolled = _record_journal(self._pid, active=True)
+            if not enrolled:
+                # Fail closed: a configured journal that cannot enroll the pid must
+                # not let the command run (the host reaper would never see it).
+                raise RuntimeError(
+                    "bash(): orphan-journal enrollment failed (journal configured but the "
+                    "pid could not be recorded); the spawned process was killed"
+                )
+            if _IS_POSIX:
+                # Journal first, then open the gate: the child does not run the user
+                # command until this byte arrives. A failed write means the child
+                # already died; the status/EOF paths report that normally.
+                try:
+                    os.write(self._status_read, b"\n")
+                except OSError:
+                    pass
+                resumed = True
+            else:
+                # The child is already job-contained and journaled; resume is the
+                # last step. A failed resume would strand a permanently suspended
+                # child: fail closed via the assigned job.
+                if not cast("_winjob.JobProcess", self._proc).resume():
+                    raise RuntimeError("bash(): Windows job containment could not be established")
+                resumed = True
+            pump_thread = threading.Thread(target=self._pump, daemon=True)
+            report_thread = threading.Thread(target=self._report, daemon=True)
+            watch_thread = threading.Thread(target=self._watch, daemon=True)
+            pump_thread.start()
+            pump_started = True
+            report_thread.start()
+            report_started = True
+            watch_thread.start()
+            watch_started = True
+            self._schedule_background_completion_notice()
+        except BaseException:
+            if status_write >= 0:
+                fd, status_write = status_write, -1
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if proc is None:
+                for fd in (self._status_read, self._wake_read, self._wake_write):
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                self._status_read = self._wake_read = self._wake_write = -1
+                if self._job is not None:
+                    job, self._job = self._job, None
+                    _winjob.close(job)
+            else:
+                self._proc = proc
+                self._pid = proc.pid
+                if watch_started:
+                    # All three threads own their FDs, reaping, and handle cleanup.
+                    self.kill(signal.SIGKILL if _IS_POSIX else signal.SIGTERM)
+                else:
+                    self._abort_spawn(
+                        pump_started=pump_started,
+                        report_started=report_started,
+                        resumed=resumed,
+                    )
+            raise
 
     @property
     def pid(self) -> int:
@@ -693,15 +730,20 @@ class BashHandle:
         import secrets
 
         activity = {"id": secrets.token_hex(16), "pid": self._pid, "active": True}
-        # Publish synchronously before bash() returns and the creating cell can end.
-        repl.emit({"application/vnd.prime-agent.bash-activity+json": activity})
-        notice = self._notify_background_completion(cell_finished, activity)
+        notice = None
         try:
+            # Publish synchronously before bash() returns and the creating cell can end.
+            repl.emit({"application/vnd.prime-agent.bash-activity+json": activity})
+            notice = self._notify_background_completion(cell_finished, activity)
             task = loop.create_task(notice)
         except BaseException:
             self.kill(signal.SIGKILL if _IS_POSIX else signal.SIGTERM)
-            notice.close()
-            repl.emit({"application/vnd.prime-agent.bash-activity+json": {**activity, "active": False}})
+            if notice is not None:
+                notice.close()
+            try:
+                repl.emit({"application/vnd.prime-agent.bash-activity+json": {**activity, "active": False}})
+            except BaseException:
+                pass
             raise
         task.add_done_callback(_consume_notice_task)
 
@@ -874,18 +916,35 @@ class BashHandle:
             await asyncio.sleep(0.02)
         return True
 
-    def _abort_spawn(self) -> None:
-        # Enrollment or containment failed before the gate opened (POSIX) or
-        # while the child is still suspended, before resume (Windows): kill
-        # the child and unwind the handle before threads start.
+    def _abort_spawn(
+        self,
+        *,
+        pump_started: bool = False,
+        report_started: bool = False,
+        resumed: bool = False,
+    ) -> None:
+        # Enrollment, containment, or post-spawn init failed before _watch started:
+        # kill the child and unwind without double-closing FDs owned by _pump/_report.
         if _IS_POSIX:
-            for fd in (self._status_read, self._wake_read, self._wake_write):
-                if fd >= 0:
+            if not report_started:
+                for fd in (self._status_read, self._wake_read):
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                self._status_read = self._wake_read = -1
+            if self._wake_write >= 0:
+                wake_write, self._wake_write = self._wake_write, -1
+                if report_started:
                     try:
-                        os.close(fd)
+                        os.write(wake_write, b"x")
                     except OSError:
                         pass
-            self._status_read = self._wake_read = self._wake_write = -1
+                try:
+                    os.close(wake_write)
+                except OSError:
+                    pass
             delivered = _signal_group(self._pid, signal.SIGKILL)
         else:
             with self._kill_lock:
@@ -894,15 +953,18 @@ class BashHandle:
                     delivered = _winjob.terminate(self._job)
                     job, self._job = self._job, None
                     _winjob.close(job)
+                if not delivered and resumed:
+                    delivered = _taskkill_tree(self._pid)
                 if not delivered:
                     # Pre-resume abort: the never-run leader has no descendants, so a
                     # delivered kill retires the journal record.
                     try:
                         self._proc.kill()
-                        delivered = True
+                        if not resumed:
+                            delivered = True
                     except OSError:
                         pass
-        if self._proc.stdout is not None:
+        if not pump_started and self._proc.stdout is not None:
             self._proc.stdout.close()
         # The blocking wait stays outside the lock: hProcess is still open, so a
         # concurrent raw-pid fallback stays pinned to the right process.

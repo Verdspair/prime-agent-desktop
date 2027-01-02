@@ -115,6 +115,9 @@ _handoff_interrupted = False
 # Windows fallback async-exception injection can never land in REPL plumbing.
 _in_sync_user_code_rid: str | None = None
 _sigint_shielded = 0
+_protocol_send_depth = 0
+_send_interrupted = False
+_shutdown_requested = False
 
 # Per-cell stream coalescing / burst-window coordination shared by writers and pumps.
 _stream_state_lock = threading.Lock()
@@ -145,14 +148,63 @@ def _flush_tagged_writers() -> None:
 
 def _send(event: dict[str, Any]) -> None:
     """Write one protocol frame; the locked single write keeps frames atomic."""
+    global _protocol_send_depth, _send_interrupted, _sigint_shielded
     data = (json.dumps(event, separators=(",", ":")) + "\n").encode()
+    on_main = threading.current_thread() is threading.main_thread()
+    replay_sigint = False
+    parked_custom: list[int] = []
+    previous_handler: Any = None
+    installed_custom_park = False
+    shielded = False
+    depth_entered = False
     with _write_lock:
-        view = memoryview(data)
         try:
-            while view:
-                view = view[os.write(_protocol_fd, view) :]
-        except OSError:
-            pass
+            if on_main:
+                # Enter send-depth first (and exit last) so SIGINT cannot land mid-setup/teardown.
+                _protocol_send_depth += 1
+                depth_entered = True
+                with _interrupt_lock:
+                    _sigint_shielded += 1
+                    shielded = True
+                current_handler = signal.getsignal(signal.SIGINT)
+                if current_handler is not _sigint_handler and current_handler != signal.SIG_IGN:
+                    try:
+                        previous_handler = signal.signal(
+                            signal.SIGINT, lambda signum, frame: parked_custom.append(signum)
+                        )
+                        installed_custom_park = True
+                    except (OSError, ValueError):
+                        pass
+            view = memoryview(data)
+            try:
+                while view:
+                    written = os.write(_protocol_fd, view)
+                    if written <= 0:
+                        break
+                    view = view[written:]
+            except OSError:
+                pass
+        finally:
+            if installed_custom_park:
+                try:
+                    signal.signal(signal.SIGINT, previous_handler)
+                except (OSError, ValueError):
+                    pass
+            if shielded:
+                with _interrupt_lock:
+                    _sigint_shielded = max(0, _sigint_shielded - 1)
+            if depth_entered:
+                _protocol_send_depth -= 1
+                if _protocol_send_depth == 0 and _send_interrupted:
+                    _send_interrupted = False
+                    replay_sigint = True
+    if replay_sigint:
+        _sigint_handler(signal.SIGINT, None)
+    if parked_custom:
+        if callable(previous_handler):
+            previous_handler(parked_custom[0], None)
+        elif previous_handler == signal.SIG_DFL:
+            signal.raise_signal(signal.SIGINT)
 
 
 def _check_payload(event: str, data: dict[str, Any]) -> None:
@@ -221,14 +273,52 @@ async def host_request(data: dict[str, Any]) -> dict[str, Any]:
         _pending_host.pop(rid, None)
 
 
-def _fail_pending_host_requests() -> None:
+def _fail_pending_host_requests() -> bool:
     """Loop-thread half of teardown: no host reply can arrive anymore, so every
     awaiting cell must unblock or the queued shutdown would never be served."""
     global _host_closed
     _host_closed = True
+    had_pending = False
     for future in _pending_host.values():
         if not future.done():
+            had_pending = True
             future.set_exception(RuntimeError("host connection closed; host_request cannot be answered"))
+    return had_pending
+
+
+def _preempt_for_shutdown() -> None:
+    """Fail pending host requests and interrupt any active cell so shutdown runs promptly."""
+    global _shutdown_requested
+    assert _loop is not None
+    with _interrupt_lock:
+        if _shutdown_requested:
+            return
+        _shutdown_requested = True
+    done = threading.Event()
+    had_pending = [False]
+
+    def fail_on_loop() -> None:
+        had_pending[0] = _fail_pending_host_requests()
+        done.set()
+
+    try:
+        _loop.call_soon_threadsafe(fail_on_loop)
+    except RuntimeError:
+        return
+    # Let awaiting host_request cells unwind with RuntimeError first; if the loop is
+    # blocked in sync code (wait times out) or no host request was pending, interrupt now.
+    if not done.wait(0.05) or not had_pending[0]:
+        _request_interrupt(None)
+    else:
+        def delayed_interrupt() -> None:
+            with _interrupt_lock:
+                still_active = _active["rid"] is not None or _finishing_rid is not None
+            if still_active:
+                _request_interrupt(None)
+
+        timer = threading.Timer(0.05, delayed_interrupt)
+        timer.daemon = True
+        timer.start()
 
 
 def _resolve_host_reply(rid: str, data: dict[str, Any]) -> None:
@@ -477,7 +567,7 @@ class _Pump:
         self._coalescer = _StreamCoalescer(stream)
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._lock = threading.Lock()
-        self._watch: tuple[bytes, threading.Event] | None = None
+        self._watches: deque[tuple[bytes, threading.Event]] = deque()
         self._buf = b""
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -486,10 +576,19 @@ class _Pump:
         """Block until every byte written to the fd so far has been shipped."""
         token = b"\xff<drain:" + uuid.uuid4().hex.encode() + b">\xff"
         seen = threading.Event()
+        entry = (token, seen)
         with self._lock:
-            self._watch = (token, seen)
+            self._watches.append(entry)
+        view = memoryview(token)
         try:
-            os.write(self._token_fd, token)
+            while view:
+                n = os.write(self._token_fd, view)
+                if n <= 0:
+                    break
+                view = view[n:]
+            if view:
+                self._coalescer.flush(force=True)
+                return
             # Backstop only: a dead pump (read end closed under it) can never set seen.
             while not seen.wait(0.1):
                 if not self._thread.is_alive():
@@ -499,8 +598,15 @@ class _Pump:
             self._coalescer.flush(force=True)
             return
         finally:
-            with self._lock:
-                self._watch = None
+            # Keep the watch registered if the full token is still in transit in the pipe
+            # (e.g. if drain() was interrupted before the pump thread consumed it),
+            # so _feed() strips the sentinel instead of leaking it as user output.
+            if view or seen.is_set() or not self._thread.is_alive():
+                with self._lock:
+                    try:
+                        self._watches.remove(entry)
+                    except ValueError:
+                        pass
 
     def _run(self) -> None:
         while True:
@@ -516,30 +622,34 @@ class _Pump:
     def _feed(self, chunk: bytes) -> None:
         data = self._buf + chunk
         self._buf = b""
-        with self._lock:
-            watch = self._watch
-        if watch is None:
+        while True:
+            with self._lock:
+                watch = self._watches[0] if self._watches else None
+            if watch is None:
+                self._emit(data)
+                return
+            token, seen = watch
+            i = data.find(token)
+            if i != -1:
+                self._emit(data[:i])
+                self._finish_decode()
+                with self._lock:
+                    if self._watches and self._watches[0] is watch:
+                        self._watches.popleft()
+                seen.set()
+                data = data[i + len(token) :]
+                continue
+            # Hold back a tail that could be the start of a token split across reads.
+            hold = 0
+            for k in range(min(len(data), len(token) - 1), 0, -1):
+                if data.endswith(token[:k]):
+                    hold = k
+                    break
+            if hold:
+                self._buf = data[len(data) - hold :]
+                data = data[: len(data) - hold]
             self._emit(data)
             return
-        token, seen = watch
-        while True:
-            i = data.find(token)
-            if i == -1:
-                break
-            self._emit(data[:i])
-            self._finish_decode()
-            seen.set()
-            data = data[i + len(token) :]
-        # Hold back a tail that could be the start of a token split across reads.
-        hold = 0
-        for k in range(min(len(data), len(token) - 1), 0, -1):
-            if data.endswith(token[:k]):
-                hold = k
-                break
-        if hold:
-            self._buf = data[len(data) - hold :]
-            data = data[: len(data) - hold]
-        self._emit(data)
 
     def _emit(self, data: bytes) -> None:
         if not data:
@@ -648,7 +758,12 @@ def _sigint_handler(signum: int, frame: types.FrameType | None) -> None:
     # this is a cached sys.modules hit even inside the signal handler.
     import asyncio
 
-    global _handoff_interrupted
+    global _handoff_interrupted, _send_interrupted
+    if _protocol_send_depth > 0:
+        # Defer raising KeyboardInterrupt until _send() finishes writing the active
+        # protocol frame so a torn JSON line can never corrupt the IPC pipe.
+        _send_interrupted = True
+        return
     task = _active["task"]
     # No lock (the main thread may hold it): the rid equality revalidates the
     # target so a SIGINT delayed past its request's finish cannot hit a later cell.
@@ -997,11 +1112,11 @@ async def _handle_execute(req: dict[str, Any], ns: dict[str, Any]) -> None:
                             _in_sync_user_code_rid = None
             if result_text is not None:
                 result_text = _cap_text(result_text)
-            _drain_output()
         finally:
-            # Close the interrupt window before the protocol sends so a
-            # handler-raised KeyboardInterrupt can never tear a frame mid-_send.
+            # Close the interrupt window before draining output and sending protocol
+            # frames so a late SIGINT cannot abort drain, leak sentinels, or drop results.
             _finish_request(cell_id)
+        _drain_output()
         if result_text is not None:
             _send({"event": "result", "id": cell_id, "text": result_text})
         if error is not None:
@@ -1218,7 +1333,7 @@ def _snapshot_state(
                 # cap up front, so a completed record can never overflow it (no prefix re-dump).
                 total = fh.write(_SNAPSHOT_MAGIC)
                 for name in list(ns.keys()):
-                    if name.startswith("_") or name in _ALWAYS_SKIP:
+                    if not isinstance(name, str) or name.startswith("_") or name in _ALWAYS_SKIP:
                         continue
                     value = ns.get(name, missing)
                     if value is missing:
@@ -1384,8 +1499,8 @@ def _revive_with_live_globals(
     memo[id(value)] = rebound
     if backfill is not None:
         for name, dep in value.__globals__.items():
-            # Snapshots never save _-prefixed or skip-listed names; backfill must not smuggle them past that policy.
-            if name in ns or name.startswith("_") or name in _ALWAYS_SKIP or name in _RESTORE_SKIP:
+            # Snapshots never save non-string, _-prefixed, or skip-listed names; backfill must not smuggle them past that policy.
+            if not isinstance(name, str) or name in ns or name.startswith("_") or name in _ALWAYS_SKIP or name in _RESTORE_SKIP:
                 continue
             backfill.append((name, revive(dep)))
     if value.__defaults__:
@@ -1439,7 +1554,7 @@ def _restore_state(
     staged: dict[str, Any] = {}
     failed: list[dict[str, str]] = []
     for name, blob in payload.items():
-        if name in _RESTORE_SKIP:
+        if not isinstance(name, str) or name in _RESTORE_SKIP:
             continue
         try:
             staged[name] = dill.loads(blob)
@@ -1590,6 +1705,8 @@ async def _handle_request(
 
 
 async def _serve(queue: asyncio.Queue[dict[str, Any]], ns: dict[str, Any]) -> None:
+    global _shutdown_requested
+    _shutdown_requested = False
     while True:
         req = await queue.get()
         # A cell (or a snapshot-restored prior handler) may have rebound SIGINT; the
@@ -1611,6 +1728,12 @@ async def _serve(queue: asyncio.Queue[dict[str, Any]], ns: dict[str, Any]) -> No
             if isinstance(rid, str):
                 _send({"event": "done", "id": rid, "status": "ok"})
             return
+        if _shutdown_requested:
+            rid = req.get("id")
+            if isinstance(rid, str):
+                _finish_request(rid)
+                _send({"event": "done", "id": rid, "status": "error", "reason": "shutting down"})
+            continue
         if rtype == "execute":
             await _handle_request(_handle_execute, req, ns)
         elif rtype in ("snapshot", "restore"):
@@ -1672,9 +1795,9 @@ def _handle_request_line(raw: bytes, queue: asyncio.Queue[dict[str, Any]]) -> No
             _protocol_error(f"duplicate in-flight request id: {req['id']!r}")
             return
     if rtype == "shutdown":
-        # No host reply follows a shutdown; a cell awaiting host_request
-        # must fail now or it would block _serve from ever consuming this.
-        _loop.call_soon_threadsafe(_fail_pending_host_requests)
+        # Preempt any active cell (whether awaiting host_request, sleeping, or running
+        # sync/async work) so _serve reaches shutdown promptly and cleans up MCP/bash.
+        _preempt_for_shutdown()
     _loop.call_soon_threadsafe(queue.put_nowait, req)
 
 
@@ -1692,8 +1815,8 @@ def _read_requests(stdin_fd: int, queue: asyncio.Queue[dict[str, Any]]) -> None:
                 _handle_request_line(raw, queue)
             except BaseException as err:  # noqa: BLE001
                 _protocol_error(f"{type(err).__name__}: {_safe_str(err)}")
-    # Host closed stdin: shut the runtime down.
-    _loop.call_soon_threadsafe(_fail_pending_host_requests)
+    # Host closed stdin: preempt active work and shut the runtime down.
+    _preempt_for_shutdown()
     _loop.call_soon_threadsafe(queue.put_nowait, {"type": "shutdown"})
 
 
