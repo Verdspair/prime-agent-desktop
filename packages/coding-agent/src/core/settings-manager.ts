@@ -1,10 +1,10 @@
 import type { ServiceTier, Transport } from "@earendil-works/pi-ai";
-import { existsSync, mkdirSync, readFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "fs";
 import { homedir } from "os";
-import { dirname, join } from "path";
+import { basename, dirname, join, resolve } from "path";
 import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.js";
-import { writeFileAtomicSync } from "../utils/atomic-file.js";
+import { realpathIfPresentSync, writeFileAtomicSync } from "../utils/atomic-file.js";
 import { MAX_PROVIDER_PAUSE_MS, type ProviderWaitPolicy } from "./provider-retry.js";
 
 const RECENT_MODELS_LIMIT = 20;
@@ -276,32 +276,82 @@ export interface TelemetrySettings {
 	noticeShown?: boolean;
 }
 
-/** Deep merge settings: project/overrides take precedence, nested objects merge recursively */
-function deepMergeSettings(base: Settings, overrides: Settings): Settings {
-	const result: Settings = { ...base };
+const UNSAFE_MERGE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const SYNC_LOCK_MAX_ATTEMPTS = 25;
+const SYNC_LOCK_INITIAL_DELAY_MS = 10;
+const SYNC_LOCK_MAX_DELAY_MS = 50;
+const SYNC_LOCK_SLEEP_STATE = new Int32Array(new SharedArrayBuffer(4));
 
-	for (const key of Object.keys(overrides) as (keyof Settings)[]) {
+function sleepSync(ms: number): void {
+	Atomics.wait(SYNC_LOCK_SLEEP_STATE, 0, 0, ms);
+}
+
+function resolveCanonicalPathSync(filePath: string): string {
+	const resolved = realpathIfPresentSync(filePath);
+	try {
+		return realpathSync(resolved);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+			throw error;
+		}
+	}
+	const parent = dirname(resolved);
+	try {
+		return join(realpathSync(parent), basename(resolved));
+	} catch {
+		return resolve(resolved);
+	}
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		return false;
+	}
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+
+function cloneMergeValue(value: unknown): unknown {
+	if (Array.isArray(value)) {
+		return value.map((item) => cloneMergeValue(item));
+	}
+	if (isPlainObject(value)) {
+		return deepMergePlainObjects({}, value);
+	}
+	return value;
+}
+
+function deepMergePlainObjects(
+	base: Record<string, unknown>,
+	overrides: Record<string, unknown>,
+): Record<string, unknown> {
+	const result: Record<string, unknown> = {};
+
+	for (const key of Object.keys(base)) {
+		if (UNSAFE_MERGE_KEYS.has(key)) continue;
+		result[key] = cloneMergeValue(base[key]);
+	}
+
+	for (const key of Object.keys(overrides)) {
+		if (UNSAFE_MERGE_KEYS.has(key)) continue;
 		const overrideValue = overrides[key];
-		const baseValue = base[key];
-
 		if (overrideValue === undefined) {
 			continue;
 		}
-		if (
-			typeof overrideValue === "object" &&
-			overrideValue !== null &&
-			!Array.isArray(overrideValue) &&
-			typeof baseValue === "object" &&
-			baseValue !== null &&
-			!Array.isArray(baseValue)
-		) {
-			(result as Record<string, unknown>)[key] = { ...baseValue, ...overrideValue };
+		const baseValue = result[key];
+		if (isPlainObject(baseValue) && isPlainObject(overrideValue)) {
+			result[key] = deepMergePlainObjects(baseValue, overrideValue);
 		} else {
-			(result as Record<string, unknown>)[key] = overrideValue;
+			result[key] = cloneMergeValue(overrideValue);
 		}
 	}
 
 	return result;
+}
+
+/** Deep merge settings: project/overrides take precedence, nested plain objects merge recursively. */
+function deepMergeSettings(base: Settings, overrides: Settings): Settings {
+	return deepMergePlainObjects(base as Record<string, unknown>, overrides as Record<string, unknown>) as Settings;
 }
 
 export type SettingsScope = "global" | "project";
@@ -324,15 +374,13 @@ export class FileSettingsStorage implements SettingsStorage {
 		this.projectSettingsPath = join(cwd, CONFIG_DIR_NAME, "settings.json");
 	}
 
-	private acquireLockSyncWithRetry(path: string): () => void {
-		const maxAttempts = 10;
-		const delayMs = 20;
+	private acquireLockSyncWithRetry(canonicalPath: string): () => void {
 		let lastError: unknown;
 		let compromisedError: Error | undefined;
 
-		for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+		for (let attempt = 1; attempt <= SYNC_LOCK_MAX_ATTEMPTS; attempt++) {
 			try {
-				const release = lockfile.lockSync(path, {
+				const release = lockfile.lockSync(canonicalPath, {
 					realpath: false,
 					onCompromised: (error) => {
 						compromisedError ??= error;
@@ -349,14 +397,11 @@ export class FileSettingsStorage implements SettingsStorage {
 					typeof error === "object" && error !== null && "code" in error
 						? String((error as { code?: unknown }).code)
 						: undefined;
-				if (code !== "ELOCKED" || attempt === maxAttempts) {
+				if (code !== "ELOCKED" || attempt === SYNC_LOCK_MAX_ATTEMPTS) {
 					throw error;
 				}
 				lastError = error;
-				const start = Date.now();
-				while (Date.now() - start < delayMs) {
-					// Sleep synchronously to avoid changing callers to async.
-				}
+				sleepSync(Math.min(SYNC_LOCK_MAX_DELAY_MS, SYNC_LOCK_INITIAL_DELAY_MS * attempt));
 			}
 		}
 
@@ -365,29 +410,31 @@ export class FileSettingsStorage implements SettingsStorage {
 
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void {
 		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
-		const dir = dirname(path);
+		let targetPath = resolveCanonicalPathSync(path);
 
 		let release: (() => void) | undefined;
 		try {
-			const fileExists = existsSync(path);
+			const fileExists = existsSync(targetPath);
 			if (fileExists) {
-				release = this.acquireLockSyncWithRetry(path);
+				release = this.acquireLockSyncWithRetry(targetPath);
 			}
-			const current = fileExists ? readFileSync(path, "utf-8") : undefined;
+			const current = fileExists && existsSync(targetPath) ? readFileSync(targetPath, "utf-8") : undefined;
 			let next = fn(current);
 			if (next !== undefined) {
+				const dir = dirname(targetPath);
 				if (!existsSync(dir)) {
 					mkdirSync(dir, { recursive: true });
 				}
 				if (!release) {
-					release = this.acquireLockSyncWithRetry(path);
+					targetPath = resolveCanonicalPathSync(path);
+					release = this.acquireLockSyncWithRetry(targetPath);
 					// The first-write read ran unlocked; a racing first writer may have landed since.
-					if (existsSync(path)) {
-						next = fn(readFileSync(path, "utf-8"));
+					if (existsSync(targetPath)) {
+						next = fn(readFileSync(targetPath, "utf-8"));
 					}
 				}
 				if (next !== undefined) {
-					writeFileAtomicSync(path, next, { mode: 0o600 });
+					writeFileAtomicSync(targetPath, next, { mode: 0o600 });
 				}
 			}
 		} finally {
@@ -415,16 +462,29 @@ export class InMemorySettingsStorage implements SettingsStorage {
 	}
 }
 
+interface ScopeDirtyState {
+	wholeFields: Map<keyof Settings, number>;
+	nestedFields: Map<keyof Settings, Map<string, number>>;
+}
+
+function createScopeDirtyState(): ScopeDirtyState {
+	return {
+		wholeFields: new Map(),
+		nestedFields: new Map(),
+	};
+}
+
 export class SettingsManager {
 	private storage: SettingsStorage;
 	private globalSettings: Settings;
 	private projectSettings: Settings;
-	private settings: Settings;
+	private settings: Settings = {};
 	private runtimeOverrides: Settings = {};
-	private modifiedFields = new Set<keyof Settings>(); // Track global fields modified during session
-	private modifiedNestedFields = new Map<keyof Settings, Set<string>>(); // Track global nested field modifications
-	private modifiedProjectFields = new Set<keyof Settings>(); // Track project fields modified during session
-	private modifiedProjectNestedFields = new Map<keyof Settings, Set<string>>(); // Track project nested field modifications
+	private nextMutationVersion = 0;
+	private dirtyByScope: Record<SettingsScope, ScopeDirtyState> = {
+		global: createScopeDirtyState(),
+		project: createScopeDirtyState(),
+	};
 	private globalSettingsLoadError: Error | null = null; // Track if global settings file had parse errors
 	private projectSettingsLoadError: Error | null = null; // Track if project settings file had parse errors
 	private writeQueue: Promise<void> = Promise.resolve();
@@ -444,7 +504,7 @@ export class SettingsManager {
 		this.globalSettingsLoadError = globalLoadError;
 		this.projectSettingsLoadError = projectLoadError;
 		this.errors = [...initialErrors];
-		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.recomputeEffectiveSettings();
 	}
 
 	/** Create a SettingsManager that loads from files */
@@ -587,60 +647,78 @@ export class SettingsManager {
 		return structuredClone(this.projectSettings);
 	}
 
+	private recomputeEffectiveSettings(): void {
+		this.settings = deepMergeSettings(
+			deepMergeSettings(this.globalSettings, this.projectSettings),
+			this.runtimeOverrides,
+		);
+	}
+
 	async reload(): Promise<void> {
-		await this.writeQueue;
+		while (true) {
+			const pending = this.writeQueue;
+			await pending;
+			if (this.writeQueue === pending) {
+				break;
+			}
+		}
 		const globalLoad = SettingsManager.tryLoadFromStorage(this.storage, "global");
 		if (!globalLoad.error) {
 			this.globalSettings = globalLoad.settings;
 			this.globalSettingsLoadError = null;
+			this.clearAllDirtyScope("global");
 		} else {
 			this.globalSettingsLoadError = globalLoad.error;
 			this.recordError("global", globalLoad.error);
 		}
 
-		this.modifiedFields.clear();
-		this.modifiedNestedFields.clear();
-		this.modifiedProjectFields.clear();
-		this.modifiedProjectNestedFields.clear();
-
 		const projectLoad = SettingsManager.tryLoadFromStorage(this.storage, "project");
 		if (!projectLoad.error) {
 			this.projectSettings = projectLoad.settings;
 			this.projectSettingsLoadError = null;
+			this.clearAllDirtyScope("project");
 		} else {
 			this.projectSettingsLoadError = projectLoad.error;
 			this.recordError("project", projectLoad.error);
 		}
 
-		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.recomputeEffectiveSettings();
 	}
 
 	/** Apply additional overrides on top of current settings */
 	applyOverrides(overrides: Partial<Settings>): void {
 		this.runtimeOverrides = deepMergeSettings(this.runtimeOverrides, overrides);
-		this.settings = deepMergeSettings(this.settings, overrides);
+		this.recomputeEffectiveSettings();
+	}
+
+	private markScopeModified(scope: SettingsScope, field: keyof Settings, nestedKey?: string): void {
+		const state = this.dirtyByScope[scope];
+		const version = ++this.nextMutationVersion;
+		if (!nestedKey) {
+			state.wholeFields.set(field, version);
+			state.nestedFields.delete(field);
+			return;
+		}
+		if (state.wholeFields.has(field)) {
+			state.wholeFields.set(field, version);
+			return;
+		}
+		let nestedMap = state.nestedFields.get(field);
+		if (!nestedMap) {
+			nestedMap = new Map();
+			state.nestedFields.set(field, nestedMap);
+		}
+		nestedMap.set(nestedKey, version);
 	}
 
 	/** Mark a global field as modified during this session */
 	private markModified(field: keyof Settings, nestedKey?: string): void {
-		this.modifiedFields.add(field);
-		if (nestedKey) {
-			if (!this.modifiedNestedFields.has(field)) {
-				this.modifiedNestedFields.set(field, new Set());
-			}
-			this.modifiedNestedFields.get(field)!.add(nestedKey);
-		}
+		this.markScopeModified("global", field, nestedKey);
 	}
 
 	/** Mark a project field as modified during this session */
 	private markProjectModified(field: keyof Settings, nestedKey?: string): void {
-		this.modifiedProjectFields.add(field);
-		if (nestedKey) {
-			if (!this.modifiedProjectNestedFields.has(field)) {
-				this.modifiedProjectNestedFields.set(field, new Set());
-			}
-			this.modifiedProjectNestedFields.get(field)!.add(nestedKey);
-		}
+		this.markScopeModified("project", field, nestedKey);
 	}
 
 	private recordError(scope: SettingsScope, error: unknown): void {
@@ -648,56 +726,119 @@ export class SettingsManager {
 		this.errors.push({ scope, error: normalizedError });
 	}
 
-	private clearModifiedScope(scope: SettingsScope): void {
-		if (scope === "global") {
-			this.modifiedFields.clear();
-			this.modifiedNestedFields.clear();
-			return;
-		}
+	private clearAllDirtyScope(scope: SettingsScope): void {
+		const state = this.dirtyByScope[scope];
+		state.wholeFields.clear();
+		state.nestedFields.clear();
+	}
 
-		this.modifiedProjectFields.clear();
-		this.modifiedProjectNestedFields.clear();
+	private cloneScopeDirtyState(scope: SettingsScope): ScopeDirtyState {
+		const state = this.dirtyByScope[scope];
+		const nestedFields = new Map<keyof Settings, Map<string, number>>();
+		for (const [field, entries] of state.nestedFields.entries()) {
+			nestedFields.set(field, new Map(entries));
+		}
+		return {
+			wholeFields: new Map(state.wholeFields),
+			nestedFields,
+		};
+	}
+
+	/**
+	 * Retain only fields from a queued write snapshot that are still unpersisted in live state.
+	 * Prevents an already-persisted field from clobbering a later external disk edit, while
+	 * automatically retrying fields whose earlier queued write failed.
+	 */
+	private selectPendingDirtyState(scope: SettingsScope, snapshot: ScopeDirtyState): ScopeDirtyState {
+		const live = this.dirtyByScope[scope];
+		const wholeFields = new Map<keyof Settings, number>();
+		for (const [field, version] of snapshot.wholeFields.entries()) {
+			if (live.wholeFields.has(field)) {
+				wholeFields.set(field, version);
+			}
+		}
+		const nestedFields = new Map<keyof Settings, Map<string, number>>();
+		for (const [field, entries] of snapshot.nestedFields.entries()) {
+			if (wholeFields.has(field)) continue;
+			const liveNested = live.nestedFields.get(field);
+			const fieldIsWholeDirty = live.wholeFields.has(field);
+			if (!liveNested && !fieldIsWholeDirty) continue;
+			const selected = new Map<string, number>();
+			for (const [nestedKey, version] of entries.entries()) {
+				if (fieldIsWholeDirty || liveNested?.has(nestedKey)) {
+					selected.set(nestedKey, version);
+				}
+			}
+			if (selected.size > 0) {
+				nestedFields.set(field, selected);
+			}
+		}
+		return { wholeFields, nestedFields };
+	}
+
+	/**
+	 * Clear only the exact field versions persisted by a completed write.
+	 * Later mutations (higher version) or other queued fields remain dirty until their own write succeeds.
+	 */
+	private clearPersistedDirtyState(scope: SettingsScope, persisted: ScopeDirtyState): void {
+		const live = this.dirtyByScope[scope];
+		for (const [field, persistedVersion] of persisted.wholeFields.entries()) {
+			if (live.wholeFields.get(field) === persistedVersion) {
+				live.wholeFields.delete(field);
+			}
+		}
+		for (const [field, entries] of persisted.nestedFields.entries()) {
+			const liveNested = live.nestedFields.get(field);
+			if (!liveNested) continue;
+			for (const [nestedKey, persistedVersion] of entries.entries()) {
+				if (liveNested.get(nestedKey) === persistedVersion) {
+					liveNested.delete(nestedKey);
+				}
+			}
+			if (liveNested.size === 0) {
+				live.nestedFields.delete(field);
+			}
+		}
 	}
 
 	private enqueueWrite(scope: SettingsScope, task: () => void): void {
 		this.writeQueue = this.writeQueue
 			.then(() => {
 				task();
-				this.clearModifiedScope(scope);
 			})
 			.catch((error) => {
 				this.recordError(scope, error);
 			});
 	}
 
-	private cloneModifiedNestedFields(source: Map<keyof Settings, Set<string>>): Map<keyof Settings, Set<string>> {
-		const snapshot = new Map<keyof Settings, Set<string>>();
-		for (const [key, value] of source.entries()) {
-			snapshot.set(key, new Set(value));
+	private persistScopedSettings(scope: SettingsScope, snapshotSettings: Settings, dirty: ScopeDirtyState): void {
+		if (dirty.wholeFields.size === 0 && dirty.nestedFields.size === 0) {
+			return;
 		}
-		return snapshot;
-	}
-
-	private persistScopedSettings(
-		scope: SettingsScope,
-		snapshotSettings: Settings,
-		modifiedFields: Set<keyof Settings>,
-		modifiedNestedFields: Map<keyof Settings, Set<string>>,
-	): void {
 		this.storage.withLock(scope, (current) => {
 			const currentFileSettings = current
 				? SettingsManager.migrateSettings(JSON.parse(current) as Record<string, unknown>)
 				: {};
 			const mergedSettings: Settings = { ...currentFileSettings };
-			for (const field of modifiedFields) {
+
+			for (const field of dirty.wholeFields.keys()) {
+				(mergedSettings as Record<string, unknown>)[field] = snapshotSettings[field];
+			}
+
+			for (const [field, nestedKeys] of dirty.nestedFields.entries()) {
+				if (dirty.wholeFields.has(field)) continue;
 				const value = snapshotSettings[field];
-				if (modifiedNestedFields.has(field) && typeof value === "object" && value !== null) {
-					const nestedModified = modifiedNestedFields.get(field)!;
-					const baseNested = (currentFileSettings[field] as Record<string, unknown>) ?? {};
-					const inMemoryNested = value as Record<string, unknown>;
-					const mergedNested = { ...baseNested };
-					for (const nestedKey of nestedModified) {
-						mergedNested[nestedKey] = inMemoryNested[nestedKey];
+				if (isPlainObject(value)) {
+					const baseNested = isPlainObject(currentFileSettings[field])
+						? (currentFileSettings[field] as Record<string, unknown>)
+						: {};
+					const mergedNested: Record<string, unknown> = { ...baseNested };
+					for (const nestedKey of nestedKeys.keys()) {
+						if (nestedKey in value && value[nestedKey] !== undefined) {
+							mergedNested[nestedKey] = value[nestedKey];
+						} else {
+							delete mergedNested[nestedKey];
+						}
 					}
 					(mergedSettings as Record<string, unknown>)[field] = mergedNested;
 				} else {
@@ -709,8 +850,19 @@ export class SettingsManager {
 		});
 	}
 
+	private enqueueScopedSave(scope: SettingsScope, settings: Settings): void {
+		const snapshotSettings = structuredClone(settings);
+		const dirtySnapshot = this.cloneScopeDirtyState(scope);
+
+		this.enqueueWrite(scope, () => {
+			const pendingDirty = this.selectPendingDirtyState(scope, dirtySnapshot);
+			this.persistScopedSettings(scope, snapshotSettings, pendingDirty);
+			this.clearPersistedDirtyState(scope, pendingDirty);
+		});
+	}
+
 	private save(): void {
-		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.recomputeEffectiveSettings();
 
 		if (this.globalSettingsLoadError) {
 			this.recordError(
@@ -722,18 +874,12 @@ export class SettingsManager {
 			return;
 		}
 
-		const snapshotGlobalSettings = structuredClone(this.globalSettings);
-		const modifiedFields = new Set(this.modifiedFields);
-		const modifiedNestedFields = this.cloneModifiedNestedFields(this.modifiedNestedFields);
-
-		this.enqueueWrite("global", () => {
-			this.persistScopedSettings("global", snapshotGlobalSettings, modifiedFields, modifiedNestedFields);
-		});
+		this.enqueueScopedSave("global", this.globalSettings);
 	}
 
 	private saveProjectSettings(settings: Settings): void {
 		this.projectSettings = structuredClone(settings);
-		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.recomputeEffectiveSettings();
 
 		if (this.projectSettingsLoadError) {
 			this.recordError(
@@ -745,12 +891,7 @@ export class SettingsManager {
 			return;
 		}
 
-		const snapshotProjectSettings = structuredClone(this.projectSettings);
-		const modifiedFields = new Set(this.modifiedProjectFields);
-		const modifiedNestedFields = this.cloneModifiedNestedFields(this.modifiedProjectNestedFields);
-		this.enqueueWrite("project", () => {
-			this.persistScopedSettings("project", snapshotProjectSettings, modifiedFields, modifiedNestedFields);
-		});
+		this.enqueueScopedSave("project", this.projectSettings);
 	}
 
 	async flush(): Promise<void> {

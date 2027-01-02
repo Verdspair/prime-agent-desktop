@@ -635,30 +635,47 @@ export class TUI extends Container {
 	stop(options: TuiStopOptions = {}): void {
 		const preserveAltScreen = options.preserveAltScreen === true && this.terminal.altScreenActive;
 		const flushFullscreen = options.flushFullscreen ?? !preserveAltScreen;
-		this.exitFullscreen({ flush: flushFullscreen, leaveAltScreen: !preserveAltScreen });
-		this.stopped = true;
-		if (this.renderTimer) {
-			clearTimeout(this.renderTimer);
-			this.renderTimer = undefined;
-		}
-		// Move cursor to the end of the content to prevent overwriting/artifacts on exit
-		if (!preserveAltScreen && this.previousLines.length > 0) {
-			const targetRow = this.previousLines.length; // Line after the last content
-			const lineDiff = targetRow - this.hardwareCursorRow;
-			if (lineDiff > 0) {
-				this.terminal.write(`\x1b[${lineDiff}B`);
-			} else if (lineDiff < 0) {
-				this.terminal.write(`\x1b[${-lineDiff}A`);
+		let stopError: unknown;
+		try {
+			this.exitFullscreen({ flush: flushFullscreen, leaveAltScreen: !preserveAltScreen });
+		} catch (error) {
+			stopError = error;
+		} finally {
+			this.stopped = true;
+			if (this.renderTimer) {
+				clearTimeout(this.renderTimer);
+				this.renderTimer = undefined;
 			}
-			this.terminal.write("\r\n");
+			try {
+				if (!preserveAltScreen && this.terminal.altScreenActive) {
+					this.terminal.leaveAltScreen();
+				}
+				// Move cursor to the end of the content to prevent overwriting/artifacts on exit
+				if (!preserveAltScreen && this.previousLines.length > 0) {
+					const targetRow = this.previousLines.length; // Line after the last content
+					const lineDiff = targetRow - this.hardwareCursorRow;
+					if (lineDiff > 0) {
+						this.terminal.write(`\x1b[${lineDiff}B`);
+					} else if (lineDiff < 0) {
+						this.terminal.write(`\x1b[${-lineDiff}A`);
+					}
+					this.terminal.write("\r\n");
+				}
+			} finally {
+				try {
+					if (preserveAltScreen) {
+						this.terminal.hideCursor();
+					} else {
+						this.terminal.showCursor();
+					}
+				} finally {
+					this.terminal.stop({ preserveAltScreen });
+				}
+			}
 		}
-
-		if (preserveAltScreen) {
-			this.terminal.hideCursor();
-		} else {
-			this.terminal.showCursor();
+		if (stopError !== undefined) {
+			throw stopError;
 		}
-		this.terminal.stop({ preserveAltScreen });
 	}
 
 	requestRender(force = false): void {
@@ -760,9 +777,11 @@ export class TUI extends Container {
 		this.hardwareCursorRow = inlineState.hardwareCursorRow;
 		this.maxLinesRendered = inlineState.maxLinesRendered;
 		this.previousViewportTop = inlineState.previousViewportTop;
-		// synchronous so the flush also happens on shutdown, where a scheduled render never fires
+		// synchronous so the flush also happens on shutdown, where a scheduled render never fires.
+		// Clamp overwide lines to match fullscreen paint() so content accepted while fullscreen
+		// never turns exiting fullscreen or shutting down into a width-overflow crash.
 		if (options.flush !== false && !this.stopped) {
-			this.doRender();
+			this.doRender({ clampOverwideLines: true });
 		}
 	}
 
@@ -1656,7 +1675,7 @@ export class TUI extends Container {
 		}
 	}
 
-	private doRender(): void {
+	private doRender(options: { clampOverwideLines?: boolean } = {}): void {
 		if (this.stopped) return;
 		if (this.fullscreen) {
 			this.preserveViewportOnNextRender = false;
@@ -1691,6 +1710,12 @@ export class TUI extends Container {
 
 		// Extract cursor position before applying line resets (marker must be found first)
 		const cursorPos = this.extractCursorPosition(newLines, height);
+
+		if (options.clampOverwideLines) {
+			newLines = newLines.map((line) =>
+				!isImageLine(line) && visibleWidth(line) > width ? sliceByColumn(line, 0, width, true) : line,
+			);
+		}
 
 		newLines = this.applyLineResets(newLines);
 
@@ -1975,19 +2000,25 @@ export class TUI extends Container {
 			const line = newLines[i];
 			const isImage = isImageLine(line);
 			if (!isImage && visibleWidth(line) > width) {
-				// Log all lines to crash file for debugging
+				// Best-effort crash diagnostics: never let unwritable log paths skip terminal cleanup.
 				const crashLogPath = path.join(os.homedir(), ".prime", "agent", "pi-crash.log");
-				const crashData = [
-					`Crash at ${new Date().toISOString()}`,
-					`Terminal width: ${width}`,
-					`Line ${i} visible width: ${visibleWidth(line)}`,
-					"",
-					"=== All rendered lines ===",
-					...newLines.map((l, idx) => `[${idx}] (w=${visibleWidth(l)}) ${l}`),
-					"",
-				].join("\n");
-				fs.mkdirSync(path.dirname(crashLogPath), { recursive: true });
-				fs.writeFileSync(crashLogPath, crashData);
+				let crashLogWritten = false;
+				try {
+					const crashData = [
+						`Crash at ${new Date().toISOString()}`,
+						`Terminal width: ${width}`,
+						`Line ${i} visible width: ${visibleWidth(line)}`,
+						"",
+						"=== All rendered lines ===",
+						...newLines.map((l, idx) => `[${idx}] (w=${visibleWidth(l)}) ${l}`),
+						"",
+					].join("\n");
+					fs.mkdirSync(path.dirname(crashLogPath), { recursive: true });
+					fs.writeFileSync(crashLogPath, crashData);
+					crashLogWritten = true;
+				} catch {
+					// Ignore diagnostics write failure so terminal restoration still runs.
+				}
 
 				// Clean up terminal state before throwing
 				this.stop();
@@ -1997,8 +2028,7 @@ export class TUI extends Container {
 					"",
 					"This is likely caused by a custom TUI component not truncating its output.",
 					"Use visibleWidth() to measure and truncateToWidth() to truncate lines.",
-					"",
-					`Debug log written to: ${crashLogPath}`,
+					...(crashLogWritten ? ["", `Debug log written to: ${crashLogPath}`] : []),
 				].join("\n");
 				throw new Error(errorMsg);
 			}

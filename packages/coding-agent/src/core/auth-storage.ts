@@ -15,8 +15,8 @@ import {
 	type OAuthProviderId,
 } from "@earendil-works/pi-ai";
 import { getOAuthApiKey, getOAuthProvider, getOAuthProviders } from "@earendil-works/pi-ai/oauth";
-import { closeSync, existsSync, fchmodSync, mkdirSync, openSync, readFileSync, writeSync } from "fs";
-import { dirname, join } from "path";
+import { closeSync, existsSync, fchmodSync, mkdirSync, openSync, readFileSync, realpathSync, writeSync } from "fs";
+import { basename, dirname, join, resolve } from "path";
 import lockfile from "proper-lockfile";
 import { getAgentDir } from "../config.js";
 import { realpathIfPresentSync, writeFileAtomicSync } from "../utils/atomic-file.js";
@@ -114,26 +114,68 @@ type AuthApiKeyResult = {
 	credentialType?: AuthCredential["type"];
 };
 
+const AUTH_LOCK_STALE_MS = 30_000;
+const SYNC_LOCK_MAX_ATTEMPTS = 25;
+const SYNC_LOCK_INITIAL_DELAY_MS = 10;
+const SYNC_LOCK_MAX_DELAY_MS = 50;
+const SYNC_LOCK_SLEEP_STATE = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms: number): void {
+	Atomics.wait(SYNC_LOCK_SLEEP_STATE, 0, 0, ms);
+}
+
+/**
+ * Resolve symlink aliases (including dangling symlink targets and symlinked parent
+ * directories) to one canonical path so sync locks, async locks, and atomic writes
+ * always target the exact same lock directory and file.
+ */
+function resolveCanonicalPathSync(filePath: string): string {
+	const resolved = realpathIfPresentSync(filePath);
+	try {
+		return realpathSync(resolved);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+			throw error;
+		}
+	}
+	const parent = dirname(resolved);
+	try {
+		return join(realpathSync(parent), basename(resolved));
+	} catch {
+		return resolve(resolved);
+	}
+}
+
+function oauthRefreshLockPathFor(canonicalAuthPath: string, providerId: string): string {
+	const digest = createHash("sha256").update(providerId).digest("hex").slice(0, 16);
+	return `${canonicalAuthPath}.oauth-${digest}`;
+}
+
 export interface AuthStorageBackend {
 	withLock<T>(fn: (current: string | undefined) => LockResult<T>): T;
 	withLockAsync<T>(fn: (current: string | undefined) => Promise<LockResult<T>>): Promise<T>;
+	withOAuthRefreshLockAsync?<T>(providerId: string, fn: (assertLockValid: () => void) => Promise<T>): Promise<T>;
 }
 
 export class FileAuthStorageBackend implements AuthStorageBackend {
 	constructor(private authPath: string = join(getAgentDir(), "auth.json")) {}
 
-	private ensureParentDir(): void {
-		const dir = dirname(this.authPath);
+	private resolveTargetPath(): string {
+		return resolveCanonicalPathSync(this.authPath);
+	}
+
+	private ensureParentDir(targetPath: string = this.resolveTargetPath()): void {
+		const dir = dirname(targetPath);
 		if (!existsSync(dir)) {
 			mkdirSync(dir, { recursive: true, mode: 0o700 });
 		}
 	}
 
-	private ensureFileExists(): void {
+	private ensureFileExists(targetPath: string = this.resolveTargetPath()): void {
 		let descriptor: number;
 		try {
 			// Exclusive create: a racing initializer must never replace saved credentials.
-			descriptor = openSync(this.authPath, "wx", 0o600);
+			descriptor = openSync(targetPath, "wx", 0o600);
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
 				throw error;
@@ -145,7 +187,7 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 			let offset = 0;
 			while (offset < bytes.length) {
 				const written = writeSync(descriptor, bytes, offset, bytes.length - offset);
-				if (written <= 0) throw new Error(`Short write initializing ${this.authPath}`);
+				if (written <= 0) throw new Error(`Short write initializing ${targetPath}`);
 				offset += written;
 			}
 			fchmodSync(descriptor, 0o600); // Exact bits despite the umask.
@@ -154,16 +196,23 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 		}
 	}
 
-	private acquireLockSyncWithRetry(path: string): () => void {
-		const maxAttempts = 10;
-		const delayMs = 20;
+	private prepareTargetPath(): string {
+		const initialTarget = this.resolveTargetPath();
+		this.ensureParentDir(initialTarget);
+		const canonicalTarget = this.resolveTargetPath();
+		this.ensureFileExists(canonicalTarget);
+		return canonicalTarget;
+	}
+
+	private acquireLockSyncWithRetry(canonicalPath: string): () => void {
 		let lastError: unknown;
 		let compromisedError: Error | undefined;
 
-		for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+		for (let attempt = 1; attempt <= SYNC_LOCK_MAX_ATTEMPTS; attempt++) {
 			try {
-				const release = lockfile.lockSync(path, {
+				const release = lockfile.lockSync(canonicalPath, {
 					realpath: false,
+					stale: AUTH_LOCK_STALE_MS,
 					onCompromised: (error) => {
 						compromisedError ??= error;
 					},
@@ -179,31 +228,69 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 					typeof error === "object" && error !== null && "code" in error
 						? String((error as { code?: unknown }).code)
 						: undefined;
-				if (code !== "ELOCKED" || attempt === maxAttempts) {
+				if (code !== "ELOCKED" || attempt === SYNC_LOCK_MAX_ATTEMPTS) {
 					throw error;
 				}
 				lastError = error;
-				const start = Date.now();
-				while (Date.now() - start < delayMs) {
-					// Sleep synchronously to avoid changing callers to async.
-				}
+				sleepSync(Math.min(SYNC_LOCK_MAX_DELAY_MS, SYNC_LOCK_INITIAL_DELAY_MS * attempt));
 			}
 		}
 
 		throw (lastError as Error) ?? new Error("Failed to acquire auth storage lock");
 	}
 
+	private async acquireAsyncLock<T>(
+		canonicalLockPath: string,
+		fn: (assertLockValid: () => void) => Promise<T>,
+	): Promise<T> {
+		let release: (() => Promise<void>) | undefined;
+		let lockCompromised = false;
+		let lockCompromisedError: Error | undefined;
+		const assertLockValid = () => {
+			if (lockCompromised) {
+				throw lockCompromisedError ?? new Error("Auth storage lock was compromised");
+			}
+		};
+
+		try {
+			release = await lockfile.lock(canonicalLockPath, {
+				realpath: false,
+				retries: {
+					retries: 10,
+					factor: 2,
+					minTimeout: 100,
+					maxTimeout: 10000,
+					randomize: true,
+				},
+				stale: AUTH_LOCK_STALE_MS,
+				onCompromised: (err) => {
+					lockCompromised = true;
+					lockCompromisedError = err;
+				},
+			});
+
+			assertLockValid();
+			const result = await fn(assertLockValid);
+			assertLockValid();
+			return result;
+		} finally {
+			if (release) {
+				if (lockCompromised) await release().catch(() => undefined);
+				else await release();
+			}
+		}
+	}
+
 	withLock<T>(fn: (current: string | undefined) => LockResult<T>): T {
-		this.ensureParentDir();
-		this.ensureFileExists();
+		const targetPath = this.prepareTargetPath();
 
 		let release: (() => void) | undefined;
 		try {
-			release = this.acquireLockSyncWithRetry(this.authPath);
-			const current = existsSync(this.authPath) ? readFileSync(this.authPath, "utf-8") : undefined;
+			release = this.acquireLockSyncWithRetry(targetPath);
+			const current = existsSync(targetPath) ? readFileSync(targetPath, "utf-8") : undefined;
 			const { result, next } = fn(current);
 			if (next !== undefined) {
-				writeFileAtomicSync(realpathIfPresentSync(this.authPath), next, { mode: 0o600 });
+				writeFileAtomicSync(targetPath, next, { mode: 0o600 });
 			}
 			return result;
 		} finally {
@@ -214,49 +301,21 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 	}
 
 	async withLockAsync<T>(fn: (current: string | undefined) => Promise<LockResult<T>>): Promise<T> {
-		this.ensureParentDir();
-		this.ensureFileExists();
-
-		let release: (() => Promise<void>) | undefined;
-		let lockCompromised = false;
-		let lockCompromisedError: Error | undefined;
-		const throwIfCompromised = () => {
-			if (lockCompromised) {
-				throw lockCompromisedError ?? new Error("Auth storage lock was compromised");
-			}
-		};
-
-		try {
-			release = await lockfile.lock(this.authPath, {
-				retries: {
-					retries: 10,
-					factor: 2,
-					minTimeout: 100,
-					maxTimeout: 10000,
-					randomize: true,
-				},
-				stale: 30000,
-				onCompromised: (err) => {
-					lockCompromised = true;
-					lockCompromisedError = err;
-				},
-			});
-
-			throwIfCompromised();
-			const current = existsSync(this.authPath) ? readFileSync(this.authPath, "utf-8") : undefined;
+		const targetPath = this.prepareTargetPath();
+		return await this.acquireAsyncLock(targetPath, async (assertLockValid) => {
+			const current = existsSync(targetPath) ? readFileSync(targetPath, "utf-8") : undefined;
 			const { result, next } = await fn(current);
-			throwIfCompromised();
+			assertLockValid();
 			if (next !== undefined) {
-				writeFileAtomicSync(realpathIfPresentSync(this.authPath), next, { mode: 0o600 });
+				writeFileAtomicSync(targetPath, next, { mode: 0o600 });
 			}
-			throwIfCompromised();
 			return result;
-		} finally {
-			if (release) {
-				if (lockCompromised) await release().catch(() => undefined);
-				else await release();
-			}
-		}
+		});
+	}
+
+	async withOAuthRefreshLockAsync<T>(providerId: string, fn: (assertLockValid: () => void) => Promise<T>): Promise<T> {
+		const targetPath = this.prepareTargetPath();
+		return await this.acquireAsyncLock(oauthRefreshLockPathFor(targetPath, providerId), fn);
 	}
 }
 
@@ -288,9 +347,9 @@ export class AuthStorage {
 	private runtimeOverrides: Map<string, string> = new Map();
 	private staleAuthSources: Map<string, AuthSourceToken[]> = new Map();
 	private fallbackResolver?: (provider: string) => string | undefined;
-	private loadError: Error | null = null;
 	private errors: Error[] = [];
 	private changeListeners = new Set<() => void>();
+	private oauthRefreshQueues = new Map<string, Promise<void>>();
 
 	private constructor(
 		private storage: AuthStorageBackend,
@@ -679,29 +738,26 @@ export class AuthStorage {
 				return { result: undefined };
 			});
 			this.data = this.parseStorageData(content);
-			this.loadError = null;
 		} catch (error) {
-			this.loadError = error as Error;
 			this.recordError(error);
 		}
 	}
 
 	private persistProviderChange(provider: string, credential: AuthCredential | undefined): void {
-		if (this.loadError) {
-			return;
-		}
-
 		try {
-			this.storage.withLock((current) => {
+			const merged = this.storage.withLock((current) => {
+				// Re-validate disk content under the lock so malformed files are never overwritten,
+				// while transient load errors (e.g. ELOCKED) or repaired files recover cleanly.
 				const currentData = this.parseStorageData(current);
-				const merged: AuthStorageData = { ...currentData };
+				const nextData: AuthStorageData = { ...currentData };
 				if (credential) {
-					merged[provider] = credential;
+					nextData[provider] = credential;
 				} else {
-					delete merged[provider];
+					delete nextData[provider];
 				}
-				return { result: undefined, next: JSON.stringify(merged, null, 2) };
+				return { result: nextData, next: JSON.stringify(nextData, null, 2) };
 			});
+			this.data = merged;
 		} catch (error) {
 			this.recordError(error);
 		}
@@ -997,9 +1053,27 @@ export class AuthStorage {
 		this.remove(provider);
 	}
 
+	private async withInProcessOAuthRefreshQueue<T>(providerId: string, fn: () => Promise<T>): Promise<T> {
+		const previous = this.oauthRefreshQueues.get(providerId) ?? Promise.resolve();
+		const run = previous.then(fn, fn);
+		const tail = run.then(
+			() => undefined,
+			() => undefined,
+		);
+		this.oauthRefreshQueues.set(providerId, tail);
+		try {
+			return await run;
+		} finally {
+			if (this.oauthRefreshQueues.get(providerId) === tail) {
+				this.oauthRefreshQueues.delete(providerId);
+			}
+		}
+	}
+
 	/**
-	 * Refresh OAuth token with backend locking to prevent race conditions.
-	 * Multiple pi instances may try to refresh simultaneously when tokens expire.
+	 * Refresh OAuth token with per-provider refresh locking so multiple instances
+	 * never race on single-use refresh tokens, while keeping auth.json.lock free
+	 * during network I/O so concurrent credential writes/reads do not stall or time out.
 	 */
 	private async refreshOAuthTokenWithLock(
 		providerId: OAuthProviderId,
@@ -1009,42 +1083,99 @@ export class AuthStorage {
 			return null;
 		}
 
-		const result = await this.storage.withLockAsync(async (current) => {
-			const currentData = this.parseStorageData(current);
-			this.data = currentData;
-			this.loadError = null;
+		const runRefresh = async (
+			assertLockValid?: () => void,
+		): Promise<{ apiKey: string; newCredentials: OAuthCredentials } | null> => {
+			assertLockValid?.();
 
-			const cred = currentData[providerId];
-			if (cred?.type !== "oauth") {
-				return { result: null };
-			}
+			type RefreshReadState =
+				| { kind: "none" }
+				| { kind: "fresh"; refreshed: { apiKey: string; newCredentials: OAuthCredentials } }
+				| { kind: "refresh"; oauthCreds: Record<string, OAuthCredentials>; observedCredentialJson: string };
 
-			if (Date.now() < cred.expires) {
-				return { result: { apiKey: provider.getApiKey(cred), newCredentials: cred } };
-			}
+			// Phase 1: short storage lock to read latest disk state and check whether a peer already refreshed.
+			const readState = await this.storage.withLockAsync<RefreshReadState>(async (current) => {
+				assertLockValid?.();
+				const currentData = this.parseStorageData(current);
+				this.data = currentData;
 
-			const oauthCreds: Record<string, OAuthCredentials> = {};
-			for (const [key, value] of Object.entries(currentData)) {
-				if (value.type === "oauth") {
-					oauthCreds[key] = value;
+				const cred = currentData[providerId];
+				if (cred?.type !== "oauth") {
+					return { result: { kind: "none" } };
 				}
+
+				if (Date.now() < cred.expires) {
+					return {
+						result: {
+							kind: "fresh",
+							refreshed: { apiKey: provider.getApiKey(cred), newCredentials: cred },
+						},
+					};
+				}
+
+				const oauthCreds: Record<string, OAuthCredentials> = {};
+				for (const [key, value] of Object.entries(currentData)) {
+					if (value.type === "oauth") {
+						oauthCreds[key] = value;
+					}
+				}
+				return {
+					result: {
+						kind: "refresh",
+						oauthCreds,
+						observedCredentialJson: JSON.stringify(cred),
+					},
+				};
+			});
+
+			if (readState.kind === "none") {
+				return null;
+			}
+			if (readState.kind === "fresh") {
+				return readState.refreshed;
 			}
 
-			const refreshed = await getOAuthApiKey(providerId, oauthCreds);
+			// Phase 2: perform network OAuth refresh without holding auth.json.lock.
+			assertLockValid?.();
+			const refreshed = await getOAuthApiKey(providerId, readState.oauthCreds);
+			assertLockValid?.();
 			if (!refreshed) {
-				return { result: null };
+				return null;
 			}
 
-			const merged: AuthStorageData = {
-				...currentData,
-				[providerId]: { type: "oauth", ...refreshed.newCredentials },
-			};
-			this.data = merged;
-			this.loadError = null;
-			return { result: refreshed, next: JSON.stringify(merged, null, 2) };
-		});
+			// Phase 3: short storage lock to merge the refreshed token onto the latest auth.json.
+			return await this.storage.withLockAsync(async (current) => {
+				assertLockValid?.();
+				const latestData = this.parseStorageData(current);
+				const latestCred = latestData[providerId];
 
-		return result;
+				// Do not resurrect a credential that was logged out or replaced with another auth type during refresh.
+				if (latestCred?.type !== "oauth") {
+					this.data = latestData;
+					return { result: null };
+				}
+
+				// Preserve a newer unexpired OAuth login written while this refresh was in flight.
+				if (JSON.stringify(latestCred) !== readState.observedCredentialJson && Date.now() < latestCred.expires) {
+					this.data = latestData;
+					return { result: { apiKey: provider.getApiKey(latestCred), newCredentials: latestCred } };
+				}
+
+				const merged: AuthStorageData = {
+					...latestData,
+					[providerId]: { type: "oauth", ...refreshed.newCredentials },
+				};
+				this.data = merged;
+				return { result: refreshed, next: JSON.stringify(merged, null, 2) };
+			});
+		};
+
+		return await this.withInProcessOAuthRefreshQueue(providerId, async () => {
+			if (this.storage.withOAuthRefreshLockAsync) {
+				return await this.storage.withOAuthRefreshLockAsync(providerId, runRefresh);
+			}
+			return await runRefresh();
+		});
 	}
 
 	/**
@@ -1208,7 +1339,6 @@ export class AuthStorage {
 				return { result: data, next: JSON.stringify(data, null, 2) };
 			});
 			this.data = data;
-			this.loadError = null;
 		} catch (error) {
 			this.recordError(error);
 			throw error;
