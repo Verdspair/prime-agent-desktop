@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { setLogSink } from "../src/log.js";
 import { streamOpenAICompletions } from "../src/providers/openai-completions.js";
 import type { AssistantMessage, Context, Model } from "../src/types.js";
+import { isContextOverflow } from "../src/utils/overflow.js";
 import {
 	classifyStreamFailure,
 	extractStreamFailureInfo,
@@ -47,7 +48,14 @@ describe("classifyStreamFailure", () => {
 		[undefined, 529, "overloaded"],
 		["rate_limit_error", undefined, "rate_limit"],
 		["usage_limit_reached", undefined, "rate_limit"],
-		["usage_not_included", 403, "rate_limit"],
+		["usage_not_included", 403, "permission"],
+		["ValidationException", 400, "invalid_request"],
+		["ResourceNotFoundException", 404, "invalid_request"],
+		["ExpiredTokenException", 400, "auth"],
+		["UnrecognizedClientException", 403, "auth"],
+		[undefined, 402, "permission"],
+		[undefined, 413, "invalid_request"],
+		[undefined, 422, "invalid_request"],
 		[undefined, 429, "rate_limit"],
 		["refusal", undefined, "refusal"],
 		["sensitive", undefined, "safety"],
@@ -250,5 +258,91 @@ describe("provider retry ownership", () => {
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 		expect(failed?.stopReason).toBe("error");
 		expect(failed?.diagnostics?.[0]).toMatchObject({ type: "provider_stream_failure", details: expectedDetails });
+	});
+});
+
+describe("formatStreamFailureMessage and AWS/$metadata extraction (#1 & #7)", () => {
+	test("preserves @google/genai ApiError JSON message so context-overflow detection still triggers", () => {
+		const rawJson = JSON.stringify({
+			error: {
+				code: 400,
+				message: "The input token count (1500000) exceeds the maximum number of tokens allowed (1048576).",
+				status: "INVALID_ARGUMENT",
+			},
+		});
+		const apiError = Object.assign(new Error(rawJson), { name: "ApiError", status: 400 });
+
+		const info = extractStreamFailureInfo(apiError);
+		expect(info).toMatchObject({ kind: "invalid_request", status: 400, providerErrorType: "INVALID_ARGUMENT" });
+
+		const formatted = formatStreamFailureMessage(apiError);
+		expect(formatted).toContain("exceeds the maximum number of tokens allowed");
+
+		const assistantMessage = makeOutput({
+			api: "google-generative-ai",
+			provider: "google",
+			model: "gemini-2.5-pro",
+			stopReason: "error",
+			errorMessage: formatted,
+		});
+		expect(isContextOverflow(assistantMessage)).toBe(true);
+	});
+
+	test("preserves plain error.message detail when status is present without err.error", () => {
+		const err = Object.assign(new Error("prompt is too long: 210000 tokens > 200000 maximum"), { status: 400 });
+		const formatted = formatStreamFailureMessage(err);
+		expect(formatted).toContain("prompt is too long: 210000 tokens > 200000 maximum");
+	});
+
+	test("extracts prefixed JSON error bodies and avoids leaking raw JSON when no message field exists", () => {
+		const prefixed = Object.assign(
+			new Error('API error 400: {"error":{"type":"invalid_request_error","message":"context window exceeded"}}'),
+			{ status: 400 },
+		);
+		expect(formatStreamFailureMessage(prefixed)).toContain("context window exceeded");
+		expect(formatStreamFailureMessage(prefixed)).not.toContain('{"error"');
+
+		const noMessage = Object.assign(new Error('400 {"error":{"type":"invalid_request_error"}}'), { status: 400 });
+		expect(formatStreamFailureMessage(noMessage)).not.toContain('{"error"');
+		expect(extractStreamFailureInfo(noMessage)).toMatchObject({
+			kind: "invalid_request",
+			providerErrorType: "invalid_request_error",
+			status: 400,
+		});
+	});
+
+	test("extracts HTTP status from AWS SDK $metadata.httpStatusCode and classifies Bedrock exceptions", () => {
+		const validationErr = Object.assign(new Error("Malformed input request"), {
+			name: "ValidationException",
+			$metadata: { httpStatusCode: 400, requestId: "aws-req-1" },
+		});
+		expect(extractStreamFailureInfo(validationErr)).toMatchObject({
+			kind: "invalid_request",
+			providerErrorType: "ValidationException",
+			status: 400,
+			requestId: "aws-req-1",
+		});
+
+		const expiredErr = Object.assign(new Error("The security token included in the request is expired"), {
+			name: "ExpiredTokenException",
+			$metadata: { httpStatusCode: 400, requestId: "aws-req-2" },
+		});
+		expect(extractStreamFailureInfo(expiredErr)).toMatchObject({
+			kind: "auth",
+			providerErrorType: "ExpiredTokenException",
+			status: 400,
+			requestId: "aws-req-2",
+		});
+
+		const notFoundErr = Object.assign(new Error("Could not resolve model"), {
+			name: "ResourceNotFoundException",
+			$metadata: { httpStatusCode: 404, requestId: "aws-req-3" },
+		});
+		expect(extractStreamFailureInfo(notFoundErr)).toMatchObject({
+			kind: "invalid_request",
+			providerErrorType: "ResourceNotFoundException",
+			status: 404,
+			requestId: "aws-req-3",
+		});
 	});
 });

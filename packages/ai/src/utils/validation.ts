@@ -290,6 +290,10 @@ export function validateToolCall(tools: Tool[], toolCall: ToolCall): any {
  * @throws Error with formatted message if validation fails
  */
 export function validateToolArguments(tool: Tool, toolCall: ToolCall): any {
+	if (toolCall.argumentsError) {
+		throw new Error(`Validation failed for tool "${toolCall.name}": ${toolCall.argumentsError}`);
+	}
+
 	const args = structuredClone(toolCall.arguments);
 	Value.Convert(tool.parameters, args);
 

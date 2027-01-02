@@ -111,8 +111,23 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 	};
 
 	const transformedMessages = transformMessages(context.messages, model, normalizeToolCallId);
+	// Defer separate image turns on Gemini < 3 until all consecutive toolResult messages
+	// have been merged into one functionResponse user turn (otherwise parallel tool results split).
+	let pendingToolResultImages: Part[] = [];
+	const flushPendingToolResultImages = () => {
+		if (pendingToolResultImages.length > 0) {
+			contents.push({
+				role: "user",
+				parts: [{ text: "Tool result image:" }, ...pendingToolResultImages],
+			});
+			pendingToolResultImages = [];
+		}
+	};
 
 	for (const msg of transformedMessages) {
+		if (msg.role !== "toolResult") {
+			flushPendingToolResultImages();
+		}
 		if (msg.role === "user") {
 			if (typeof msg.content === "string") {
 				contents.push({
@@ -232,16 +247,15 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 				});
 			}
 
-			// For Gemini < 3, add images in a separate user message
+			// For Gemini < 3, buffer images and emit them after all consecutive toolResult turns
+			// so parallel functionResponse parts stay grouped in a single user turn.
 			if (hasImages && !modelSupportsMultimodalFunctionResponse) {
-				contents.push({
-					role: "user",
-					parts: [{ text: "Tool result image:" }, ...imageParts],
-				});
+				pendingToolResultImages.push(...imageParts);
 			}
 		}
 	}
 
+	flushPendingToolResultImages();
 	return contents;
 }
 

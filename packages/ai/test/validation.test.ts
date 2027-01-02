@@ -1,6 +1,7 @@
 import { Type } from "typebox";
 import { describe, expect, it } from "vitest";
 import type { Tool, ToolCall } from "../src/types.js";
+import { applyParsedToolCallArguments, parseToolCallArguments } from "../src/utils/json-parse.js";
 import { validateToolArguments } from "../src/utils/validation.js";
 
 function createToolCallWithPlainSchema(
@@ -112,5 +113,34 @@ describe("validateToolArguments", () => {
 			const { tool, toolCall } = createToolCallWithPlainSchema(testCase.schema, testCase.input);
 			expect(() => validateToolArguments(tool, toolCall)).toThrow("Validation failed");
 		}
+	});
+
+	it("rejects tool calls carrying argumentsError from truncated/malformed JSON", () => {
+		const tool: Tool = {
+			name: "write_file",
+			description: "Write file",
+			parameters: Type.Object({
+				path: Type.Optional(Type.String()),
+				content: Type.Optional(Type.String()),
+			}),
+		};
+		const toolCall: ToolCall = {
+			type: "toolCall",
+			id: "call_truncated",
+			name: "write_file",
+			arguments: {},
+		};
+		applyParsedToolCallArguments(toolCall, '{"path":"README.md","content":"unterminated');
+
+		expect(toolCall.arguments).toEqual({});
+		expect(toolCall.argumentsError).toMatch(/Incomplete or invalid tool call JSON/);
+		expect(() => validateToolArguments(tool, toolCall)).toThrow(/Incomplete or invalid tool call JSON/);
+
+		applyParsedToolCallArguments(toolCall, '{"path":"README.md"}');
+		expect(toolCall.argumentsError).toBeUndefined();
+		expect(validateToolArguments(tool, toolCall)).toEqual({ path: "README.md" });
+
+		expect(parseToolCallArguments("")).toEqual({ arguments: {} });
+		expect(parseToolCallArguments("[1,2]").error).toContain("JSON object");
 	});
 });

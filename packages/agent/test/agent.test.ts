@@ -465,20 +465,20 @@ describe("Agent", () => {
 			getSteeringMessages,
 		};
 
-		const stream = agentLoop(
-			[{ role: "user", content: [{ type: "text", text: "hello" }], timestamp: Date.now() }],
-			context,
-			config,
-			controller.signal,
-		);
+		const promptMessage: AgentMessage = {
+			role: "user",
+			content: [{ type: "text", text: "hello" }],
+			timestamp: Date.now(),
+		};
+		const stream = agentLoop([promptMessage], context, config, controller.signal);
 		for await (const _event of stream) {
 		}
 
-		expect(await stream.result()).toEqual([]);
+		expect(await stream.result()).toEqual([promptMessage]);
 		expect(getSteeringMessages).not.toHaveBeenCalled();
 	});
 
-	it("should end the event stream when abort rejects the loop", async () => {
+	it("should emit agent_end cleanly without dropping messages when aborted at loop boundary", async () => {
 		const controller = new AbortController();
 		controller.abort();
 		const context: AgentContext = { systemPrompt: "", messages: [], tools: [] };
@@ -487,12 +487,36 @@ describe("Agent", () => {
 			convertToLlm: () => [],
 		};
 
+		const promptMessage: AgentMessage = {
+			role: "user",
+			content: [{ type: "text", text: "hello" }],
+			timestamp: Date.now(),
+		};
+		const events: unknown[] = [];
+		const stream = agentLoop([promptMessage], context, config, controller.signal);
+		for await (const event of stream) {
+			events.push(event);
+		}
+
+		await expect(stream.result()).resolves.toEqual([promptMessage]);
+		expect(events.filter((event) => (event as { type?: string }).type === "agent_end")).toHaveLength(1);
+	});
+
+	it("should end the event stream cleanly when the loop rejects with an error", async () => {
+		const context: AgentContext = { systemPrompt: "", messages: [], tools: [] };
+		const config: AgentLoopConfig = {
+			model: getModel("openai", "gpt-4"),
+			convertToLlm: () => [],
+			getSteeringMessages: async () => {
+				throw new Error("steering poll failed");
+			},
+		};
+
 		const events: unknown[] = [];
 		const stream = agentLoop(
 			[{ role: "user", content: [{ type: "text", text: "hello" }], timestamp: Date.now() }],
 			context,
 			config,
-			controller.signal,
 		);
 		for await (const event of stream) {
 			events.push(event);
@@ -500,6 +524,30 @@ describe("Agent", () => {
 
 		await expect(stream.result()).resolves.toEqual([]);
 		expect(events.some((event) => (event as { type?: string }).type === "agent_end")).toBe(false);
+	});
+
+	it("should not append a bogus empty aborted assistant message when Agent aborts during message_end", async () => {
+		const streamFn = vi.fn(() => new MockAssistantStream());
+		const agent = new Agent({ streamFn });
+		const agentEndMessages: AgentMessage[][] = [];
+
+		agent.subscribe((event) => {
+			if (event.type === "message_end" && event.message.role === "user") {
+				agent.abort();
+			}
+			if (event.type === "agent_end") {
+				agentEndMessages.push(event.messages);
+			}
+		});
+
+		await agent.prompt("hello");
+
+		expect(streamFn).not.toHaveBeenCalled();
+		expect(agent.state.messages).toHaveLength(1);
+		expect(agent.state.messages[0]?.role).toBe("user");
+		expect(agentEndMessages).toHaveLength(1);
+		expect(agentEndMessages[0]).toHaveLength(1);
+		expect(agentEndMessages[0]?.[0]?.role).toBe("user");
 	});
 
 	it("should throw when prompt() called while streaming", async () => {

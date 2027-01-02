@@ -18,6 +18,7 @@ import {
 	recordStreamFailure,
 	streamFailureFromStopReason,
 } from "../utils/stream-failure.js";
+import { createTimeoutAbortController, iterateWithSignal } from "../utils/timeout.js";
 import { convertResponsesMessages, convertResponsesTools, processResponsesStream } from "./openai-responses-shared.js";
 import { buildBaseOptions } from "./simple-options.js";
 
@@ -82,6 +83,7 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 			timestamp: Date.now(),
 		};
 
+		const timeout = createTimeoutAbortController(options?.signal, options?.timeoutMs);
 		try {
 			const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
 			const client = createClient(model, apiKey, options);
@@ -91,15 +93,21 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 				params = nextParams as ResponseCreateParamsStreaming;
 			}
 			const requestOptions = {
-				...(options?.signal ? { signal: options.signal } : {}),
+				...(timeout.signal ? { signal: timeout.signal } : {}),
 				...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
 			};
 			const { data: openaiStream, response } = await client.responses.create(params, requestOptions).withResponse();
+			timeout.reset();
 			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
 			const requestId = response.headers.get("x-request-id") ?? undefined;
 			stream.push({ type: "start", partial: output });
 
-			await processResponsesStream(openaiStream, output, stream, model);
+			await processResponsesStream(
+				iterateWithSignal(openaiStream, timeout.signal, () => timeout.reset()),
+				output,
+				stream,
+				model,
+			);
 
 			if (options?.signal?.aborted) {
 				throw new Error("Request was aborted");
@@ -112,16 +120,19 @@ export const streamAzureOpenAIResponses: StreamFunction<"azure-openai-responses"
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();
 		} catch (error) {
+			const effectiveError = timeout.didTimeout() ? timeout.timeoutError() : error;
 			for (const block of output.content) {
 				delete (block as { index?: number }).index;
 				// partialJson is only a streaming scratch buffer; never persist it.
 				delete (block as { partialJson?: string }).partialJson;
 			}
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-			output.errorMessage = formatStreamFailureMessage(error);
-			recordStreamFailure(model, output, error);
+			output.errorMessage = formatStreamFailureMessage(effectiveError);
+			recordStreamFailure(model, output, effectiveError);
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
+		} finally {
+			timeout.clear();
 		}
 	})();
 

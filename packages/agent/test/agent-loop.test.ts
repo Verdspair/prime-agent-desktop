@@ -2092,4 +2092,115 @@ describe("agentLoopContinue with AgentMessage", () => {
 		expect(messages.length).toBe(1);
 		expect(messages[0].role).toBe("assistant");
 	});
+
+	it("does not execute tool calls when assistant message stopped with stopReason length (#2)", async () => {
+		const execute = vi.fn(async () => ({
+			content: [{ type: "text" as const, text: "should not execute" }],
+			details: {},
+		}));
+		const tool: AgentTool = {
+			name: "write_file",
+			label: "Write File",
+			description: "Write a file",
+			parameters: Type.Object({ path: Type.Optional(Type.String()) }),
+			execute,
+		};
+		const context: AgentContext = {
+			systemPrompt: "Helpful",
+			messages: [],
+			tools: [tool],
+		};
+		const config: AgentLoopConfig = {
+			model: createModel(),
+			convertToLlm: identityConverter,
+		};
+
+		let calls = 0;
+		const streamFn = () => {
+			calls++;
+			const stream = new MockAssistantStream();
+			queueMicrotask(() => {
+				const truncatedMessage = createAssistantMessage(
+					[{ type: "toolCall", id: "call_trunc", name: "write_file", arguments: { path: "a.ts" } }],
+					"length",
+				);
+				stream.push({ type: "done", reason: "length", message: truncatedMessage });
+			});
+			return stream;
+		};
+
+		const stream = agentLoop([createUserMessage("Write file")], context, config, undefined, streamFn);
+		for await (const _event of stream) {
+		}
+		const messages = await stream.result();
+
+		expect(calls).toBe(1);
+		expect(execute).not.toHaveBeenCalled();
+		expect(messages.filter((m) => m.role === "toolResult")).toHaveLength(0);
+	});
+
+	it("returns a validation error tool result instead of executing tool calls with argumentsError (#2)", async () => {
+		const execute = vi.fn(async () => ({
+			content: [{ type: "text" as const, text: "should not execute" }],
+			details: {},
+		}));
+		const tool: AgentTool = {
+			name: "write_file",
+			label: "Write File",
+			description: "Write a file",
+			parameters: Type.Object({ path: Type.Optional(Type.String()) }),
+			execute,
+		};
+		const context: AgentContext = {
+			systemPrompt: "Helpful",
+			messages: [],
+			tools: [tool],
+		};
+		const config: AgentLoopConfig = {
+			model: createModel(),
+			convertToLlm: identityConverter,
+		};
+
+		let calls = 0;
+		const streamFn = () => {
+			calls++;
+			const stream = new MockAssistantStream();
+			queueMicrotask(() => {
+				if (calls === 1) {
+					const msg = createAssistantMessage(
+						[
+							{
+								type: "toolCall",
+								id: "call_bad_json",
+								name: "write_file",
+								arguments: {},
+								argumentsError: "Incomplete or invalid tool call JSON: Unexpected end of JSON input",
+							},
+						],
+						"toolUse",
+					);
+					stream.push({ type: "done", reason: "toolUse", message: msg });
+				} else {
+					const msg = createAssistantMessage([{ type: "text", text: "Retried cleanly" }], "stop");
+					stream.push({ type: "done", reason: "stop", message: msg });
+				}
+			});
+			return stream;
+		};
+
+		const stream = agentLoop([createUserMessage("Write file")], context, config, undefined, streamFn);
+		for await (const _event of stream) {
+		}
+		const messages = await stream.result();
+
+		expect(calls).toBe(2);
+		expect(execute).not.toHaveBeenCalled();
+		const toolResult = messages.find((m) => m.role === "toolResult");
+		expect(toolResult?.role).toBe("toolResult");
+		if (toolResult?.role === "toolResult") {
+			expect(toolResult.isError).toBe(true);
+			const text = toolResult.content.find((c) => c.type === "text");
+			expect(text?.type === "text" ? text.text : "").toContain("Incomplete or invalid tool call JSON");
+		}
+	});
 });

@@ -353,14 +353,30 @@ describe("google-shared image tool result routing", () => {
 		} as Context;
 	}
 
-	it("keeps a separate synthetic image turn for Gemini 2.x models", () => {
+	it("keeps a separate synthetic image turn after grouped parallel tool results for Gemini 2.x models", () => {
 		const model = makeGoogleModel("google-generative-ai", "google", "gemini-2.5-flash");
 		const contents = convertMessages(model, imageToolResultContext(model));
 
+		// All 3 parallel function responses stay in one user turn; the synthetic image turn follows them.
+		expect(contents).toHaveLength(4);
+		expect(contents[2].parts).toHaveLength(3);
+		expect(contents[2].parts?.every((part) => part.functionResponse)).toBe(true);
+		expect(contents[3].parts?.[0]?.text).toBe("Tool result image:");
+		expect(contents[3].parts?.[1]?.inlineData).toBeTruthy();
+	});
+
+	it("flushes deferred Gemini 2.x tool result images before a subsequent user message", () => {
+		const model = makeGoogleModel("google-generative-ai", "google", "gemini-2.5-flash");
+		const base = imageToolResultContext(model);
+		const contents = convertMessages(model, {
+			messages: [...base.messages, { role: "user", content: "now summarize", timestamp: 4 }],
+		});
+
 		expect(contents).toHaveLength(5);
+		expect(contents[2].parts).toHaveLength(3);
 		expect(contents[2].parts?.every((part) => part.functionResponse)).toBe(true);
 		expect(contents[3].parts?.[1]?.inlineData).toBeTruthy();
-		expect(contents[4].parts?.[0]?.functionResponse).toBeTruthy();
+		expect(contents[4].parts?.[0]?.text).toBe("now summarize");
 	});
 
 	it("nests image tool results for Gemini 3 models", () => {

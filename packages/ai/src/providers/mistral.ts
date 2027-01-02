@@ -24,9 +24,10 @@ import type {
 } from "../types.js";
 import { AssistantMessageEventStream } from "../utils/event-stream.js";
 import { shortHash } from "../utils/hash.js";
-import { parseStreamingJson } from "../utils/json-parse.js";
+import { applyParsedToolCallArguments, parseStreamingJson } from "../utils/json-parse.js";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.js";
-import { recordStreamFailure, streamFailureFromStopReason } from "../utils/stream-failure.js";
+import { recordStreamFailure, StreamFailureError, streamFailureFromStopReason } from "../utils/stream-failure.js";
+import { createTimeoutAbortController, iterateWithSignal } from "../utils/timeout.js";
 import { buildBaseOptions } from "./simple-options.js";
 import { transformMessages } from "./transform-messages.js";
 
@@ -54,6 +55,7 @@ export const streamMistral: StreamFunction<"mistral-conversations", MistralOptio
 	(async () => {
 		const output = createOutput(model);
 
+		const timeout = createTimeoutAbortController(options?.signal, options?.timeoutMs);
 		try {
 			const apiKey = options?.apiKey || getEnvApiKey(model.provider);
 			if (!apiKey) {
@@ -74,9 +76,16 @@ export const streamMistral: StreamFunction<"mistral-conversations", MistralOptio
 			if (nextPayload !== undefined) {
 				payload = nextPayload as ChatCompletionStreamRequest;
 			}
-			const mistralStream = await mistral.chat.stream(payload, buildRequestOptions(model, options));
+			const mistralStream = await mistral.chat.stream(payload, buildRequestOptions(model, options, timeout.signal));
+			timeout.reset();
 			stream.push({ type: "start", partial: output });
-			await consumeChatStream(model, output, stream, mistralStream);
+			await consumeChatStream(
+				model,
+				output,
+				stream,
+				iterateWithSignal(mistralStream, timeout.signal, () => timeout.reset()),
+				options?.signal,
+			);
 
 			if (options?.signal?.aborted) {
 				throw new Error("Request was aborted");
@@ -89,15 +98,18 @@ export const streamMistral: StreamFunction<"mistral-conversations", MistralOptio
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();
 		} catch (error) {
+			const effectiveError = timeout.didTimeout() ? timeout.timeoutError() : error;
 			for (const block of output.content) {
 				// partialArgs is only a streaming scratch buffer; never persist it.
 				delete (block as { partialArgs?: string }).partialArgs;
 			}
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-			output.errorMessage = formatMistralError(error);
-			recordStreamFailure(model, output, error);
+			output.errorMessage = formatMistralError(effectiveError);
+			recordStreamFailure(model, output, effectiveError);
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
+		} finally {
+			timeout.clear();
 		}
 	})();
 
@@ -208,7 +220,7 @@ function safeJsonStringify(value: unknown): string {
 	}
 }
 
-function buildRequestOptions(model: Model<"mistral-conversations">, options?: MistralOptions) {
+function buildRequestOptions(model: Model<"mistral-conversations">, options?: MistralOptions, signal?: AbortSignal) {
 	const requestOptions: {
 		signal?: AbortSignal;
 		retries: { strategy: "none" };
@@ -216,7 +228,8 @@ function buildRequestOptions(model: Model<"mistral-conversations">, options?: Mi
 	} = {
 		retries: { strategy: "none" },
 	};
-	if (options?.signal) requestOptions.signal = options.signal;
+	const effectiveSignal = signal ?? options?.signal;
+	if (effectiveSignal) requestOptions.signal = effectiveSignal;
 
 	const headers: Record<string, string> = {};
 	if (model.headers) Object.assign(headers, model.headers);
@@ -269,8 +282,10 @@ async function consumeChatStream(
 	output: AssistantMessage,
 	stream: AssistantMessageEventStream,
 	mistralStream: AsyncIterable<CompletionEvent>,
+	callerSignal?: AbortSignal,
 ): Promise<void> {
 	let currentBlock: TextContent | ThinkingContent | null = null;
+	let sawFinishReason = false;
 	const blocks = output.content;
 	const blockIndex = () => blocks.length - 1;
 	const toolBlocksByKey = new Map<string, number>();
@@ -315,6 +330,7 @@ async function consumeChatStream(
 		if (!choice) continue;
 
 		if (choice.finishReason) {
+			sawFinishReason = true;
 			output.stopReason = mapChatStopReason(choice.finishReason);
 			if (output.stopReason === "error") {
 				output.stopReasonRaw = choice.finishReason;
@@ -434,12 +450,19 @@ async function consumeChatStream(
 		}
 	}
 
+	if (callerSignal?.aborted) {
+		throw new Error("Request was aborted");
+	}
+	if (!sawFinishReason) {
+		throw new StreamFailureError("Mistral stream ended before a finishReason", { kind: "unknown" });
+	}
+
 	finishCurrentBlock(currentBlock);
 	for (const index of toolBlocksByKey.values()) {
 		const block = output.content[index];
 		if (block.type !== "toolCall") continue;
 		const toolBlock = block as ToolCall & { partialArgs?: string };
-		toolBlock.arguments = parseStreamingJson<Record<string, unknown>>(toolBlock.partialArgs);
+		applyParsedToolCallArguments(toolBlock, toolBlock.partialArgs);
 		// Finalize in-place and strip the scratch buffer so replay only
 		// carries parsed arguments.
 		delete toolBlock.partialArgs;

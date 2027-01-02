@@ -311,16 +311,30 @@ async function runLoop(
 ): Promise<void> {
 	let firstTurn = true;
 	let lastTurn: Parameters<NonNullable<AgentLoopConfig["getContinuationMessages"]>>[0] | undefined;
-	let pendingMessages: AgentMessage[] = await pollMessagesUnlessAborted(config.getSteeringMessages, signal);
+	const initialSteeringResult = await settlePostTurn(
+		pollMessagesUnlessAborted(config.getSteeringMessages, signal),
+		signal,
+	);
+	if (initialSteeringResult.status === "aborted") {
+		await emit({ type: "agent_end", messages: newMessages });
+		return;
+	}
+	let pendingMessages: AgentMessage[] = initialSteeringResult.value;
 
 	const shouldStopBeforeTurn = (): boolean => !firstTurn && (config.shouldStopBeforeTurn?.() ?? false);
 
 	while (true) {
-		throwIfAborted(signal);
+		if (signal?.aborted) {
+			await emit({ type: "agent_end", messages: newMessages });
+			return;
+		}
 		let hasMoreToolCalls = true;
 
 		while (hasMoreToolCalls || pendingMessages.length > 0) {
-			throwIfAborted(signal);
+			if (signal?.aborted) {
+				await emit({ type: "agent_end", messages: newMessages });
+				return;
+			}
 			if (!firstTurn) {
 				await emit({ type: "turn_start" });
 			} else {
@@ -350,7 +364,9 @@ async function runLoop(
 
 			const toolResults: ToolResultMessage[] = [];
 			hasMoreToolCalls = false;
-			if (toolCalls.length > 0) {
+			// Do not execute tool calls from a max-tokens-truncated response ("length"):
+			// tool call arguments may be truncated mid-stream and unsafe to run.
+			if (toolCalls.length > 0 && message.stopReason !== "length") {
 				const executedToolBatch = await executeToolCalls(currentContext, message, config, signal, emit);
 				toolResults.push(...executedToolBatch.messages);
 				hasMoreToolCalls = !executedToolBatch.terminate;

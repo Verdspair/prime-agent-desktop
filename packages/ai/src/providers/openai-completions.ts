@@ -33,9 +33,10 @@ import type {
 } from "../types.js";
 import { AssistantMessageEventStream } from "../utils/event-stream.js";
 import { headersToRecord } from "../utils/headers.js";
-import { parseStreamingJson } from "../utils/json-parse.js";
+import { applyParsedToolCallArguments, parseStreamingJson } from "../utils/json-parse.js";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.js";
-import { recordStreamFailure } from "../utils/stream-failure.js";
+import { recordStreamFailure, StreamFailureError } from "../utils/stream-failure.js";
+import { createTimeoutAbortController, iterateWithSignal } from "../utils/timeout.js";
 import { isCloudflareProvider, resolveCloudflareBaseUrl } from "./cloudflare.js";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.js";
 import { withOpenCodeHeaders } from "./opencode-headers.js";
@@ -165,6 +166,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 			timestamp: Date.now(),
 		};
 
+		const timeout = createTimeoutAbortController(options?.signal, options?.timeoutMs);
 		try {
 			const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
 			const compat = getCompat(model);
@@ -190,12 +192,13 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 				params = nextParams as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming;
 			}
 			const requestOptions = {
-				...(options?.signal ? { signal: options.signal } : {}),
+				...(timeout.signal ? { signal: timeout.signal } : {}),
 				...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
 			};
 			const { data: openaiStream, response } = await client.chat.completions
 				.create(params, requestOptions)
 				.withResponse();
+			timeout.reset();
 			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
 			stream.push({ type: "start", partial: output });
 
@@ -235,7 +238,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 						partial: output,
 					});
 				} else if (block.type === "toolCall") {
-					block.arguments = parseStreamingJson(block.partialArgs);
+					applyParsedToolCallArguments(block, block.partialArgs);
 					// Finalize in-place and strip the scratch buffers so replay only
 					// carries parsed arguments.
 					delete block.partialArgs;
@@ -270,9 +273,22 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 			};
 			const ensureToolCallBlock = (toolCall: StreamingToolCallDelta) => {
 				const streamIndex = typeof toolCall.index === "number" ? toolCall.index : undefined;
-				let block = streamIndex !== undefined ? toolCallBlocksByIndex.get(streamIndex) : undefined;
-				if (!block && toolCall.id) {
-					block = toolCallBlocksById.get(toolCall.id);
+				let block = toolCall.id ? toolCallBlocksById.get(toolCall.id) : undefined;
+				if (!block && streamIndex !== undefined) {
+					const indexedBlock = toolCallBlocksByIndex.get(streamIndex);
+					// Some OpenAI-compatible gateways reuse index 0 across distinct parallel tool calls
+					// (each carrying a new id and function.name). Split those into distinct blocks instead
+					// of merging them, while still allowing argument-only continuation chunks with a
+					// mutated id (and no function.name) to attach to the existing block at that index.
+					const isDistinctToolCallAtSameIndex =
+						indexedBlock !== undefined &&
+						Boolean(toolCall.id) &&
+						Boolean(indexedBlock.id) &&
+						toolCall.id !== indexedBlock.id &&
+						Boolean(toolCall.function?.name);
+					if (!isDistinctToolCallAtSameIndex) {
+						block = indexedBlock;
+					}
 				}
 				if (!block) {
 					block = {
@@ -300,14 +316,15 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 					block.streamIndex = streamIndex;
 					toolCallBlocksByIndex.set(streamIndex, block);
 				}
-				if (toolCall.id) {
+				if (toolCall.id && (!block.id || block.id === toolCall.id)) {
 					toolCallBlocksById.set(toolCall.id, block);
 				}
 				return block;
 			};
 
 			let responseServiceTier: ChatCompletionChunk["service_tier"] | undefined;
-			for await (const chunk of openaiStream) {
+			let sawFinishReason = false;
+			for await (const chunk of iterateWithSignal(openaiStream, timeout.signal, () => timeout.reset())) {
 				if (!chunk || typeof chunk !== "object") continue;
 
 				// OpenAI documents ChatCompletionChunk.id as the unique chat completion identifier,
@@ -333,6 +350,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 				}
 
 				if (choice.finish_reason) {
+					sawFinishReason = true;
 					const finishReasonResult = mapStopReason(choice.finish_reason);
 					output.stopReason = finishReasonResult.stopReason;
 					if (finishReasonResult.errorMessage) {
@@ -468,11 +486,18 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 				applyServiceTierPricing(output.usage, responseServiceTier, model.id);
 			}
 
-			for (const block of blocks) {
-				finishBlock(block);
-			}
 			if (options?.signal?.aborted) {
 				throw new Error("Request was aborted");
+			}
+
+			if (!sawFinishReason) {
+				throw new StreamFailureError("OpenAI Completions stream ended before a finish_reason", {
+					kind: "unknown",
+				});
+			}
+
+			for (const block of blocks) {
+				finishBlock(block);
 			}
 
 			if (output.stopReason === "aborted") {
@@ -485,6 +510,7 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();
 		} catch (error) {
+			const effectiveError = timeout.didTimeout() ? timeout.timeoutError() : error;
 			for (const block of output.content) {
 				delete (block as { index?: number }).index;
 				// Streaming scratch buffers are only used during parsing; never persist them.
@@ -492,13 +518,16 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 				delete (block as { streamIndex?: number }).streamIndex;
 			}
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-			output.errorMessage = error instanceof Error ? error.message : JSON.stringify(error);
+			output.errorMessage =
+				effectiveError instanceof Error ? effectiveError.message : JSON.stringify(effectiveError);
 			// Some providers via OpenRouter give additional information in this field.
-			const rawMetadata = (error as any)?.error?.metadata?.raw;
+			const rawMetadata = (effectiveError as any)?.error?.metadata?.raw;
 			if (rawMetadata) output.errorMessage += `\n${rawMetadata}`;
-			recordStreamFailure(model, output, error);
+			recordStreamFailure(model, output, effectiveError);
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
+		} finally {
+			timeout.clear();
 		}
 	})();
 

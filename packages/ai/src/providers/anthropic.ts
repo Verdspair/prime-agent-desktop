@@ -34,8 +34,9 @@ import type {
 } from "../types.js";
 import { AssistantMessageEventStream } from "../utils/event-stream.js";
 import { headersToRecord } from "../utils/headers.js";
-import { parseJsonWithRepair, parseStreamingJson } from "../utils/json-parse.js";
+import { applyParsedToolCallArguments, parseJsonWithRepair, parseStreamingJson } from "../utils/json-parse.js";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.js";
+import { consumeSseLine } from "../utils/sse.js";
 import {
 	classifyStreamFailure,
 	formatStreamFailureMessage,
@@ -45,6 +46,7 @@ import {
 	streamFailureMessage,
 	truncateRawPayload,
 } from "../utils/stream-failure.js";
+import { abortErrorFromSignal, createTimeoutAbortController, readStreamChunkWithSignal } from "../utils/timeout.js";
 
 import { resolveCloudflareBaseUrl } from "./cloudflare.js";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.js";
@@ -302,76 +304,51 @@ function decodeSseLine(line: string, state: SseDecoderState): ServerSentEvent | 
 	return null;
 }
 
-function nextLineBreakIndex(text: string): number {
-	const carriageReturnIndex = text.indexOf("\r");
-	const newlineIndex = text.indexOf("\n");
-	if (carriageReturnIndex === -1) {
-		return newlineIndex;
-	}
-	if (newlineIndex === -1) {
-		return carriageReturnIndex;
-	}
-	return Math.min(carriageReturnIndex, newlineIndex);
-}
-
-function consumeLine(text: string): { line: string; rest: string } | null {
-	const lineBreakIndex = nextLineBreakIndex(text);
-	if (lineBreakIndex === -1) {
-		return null;
-	}
-
-	let nextIndex = lineBreakIndex + 1;
-	if (text[lineBreakIndex] === "\r" && text[nextIndex] === "\n") {
-		nextIndex += 1;
-	}
-
-	return {
-		line: text.slice(0, lineBreakIndex),
-		rest: text.slice(nextIndex),
-	};
-}
-
 async function* iterateSseMessages(
 	body: ReadableStream<Uint8Array>,
 	signal?: AbortSignal,
+	onChunk?: () => void,
 ): AsyncGenerator<ServerSentEvent> {
 	const reader = body.getReader();
 	const decoder = new TextDecoder();
 	const state: SseDecoderState = { event: null, data: [], raw: [] };
 	let buffer = "";
+	let streamDone = false;
 
 	try {
 		while (true) {
 			if (signal?.aborted) {
-				throw new Error("Request was aborted");
+				throw abortErrorFromSignal(signal);
 			}
 
-			const { value, done } = await reader.read();
+			const { value, done } = await readStreamChunkWithSignal(reader, signal);
 			if (done) {
+				streamDone = true;
 				break;
 			}
+			onChunk?.();
 
 			buffer += decoder.decode(value, { stream: true });
-			let consumed = consumeLine(buffer);
+			let consumed = consumeSseLine(buffer);
 			while (consumed) {
 				buffer = consumed.rest;
 				const event = decodeSseLine(consumed.line, state);
 				if (event) {
 					yield event;
 				}
-				consumed = consumeLine(buffer);
+				consumed = consumeSseLine(buffer);
 			}
 		}
 
 		buffer += decoder.decode();
-		let consumed = consumeLine(buffer);
+		let consumed = consumeSseLine(buffer, true);
 		while (consumed) {
 			buffer = consumed.rest;
 			const event = decodeSseLine(consumed.line, state);
 			if (event) {
 				yield event;
 			}
-			consumed = consumeLine(buffer);
+			consumed = consumeSseLine(buffer, true);
 		}
 
 		if (buffer.length > 0) {
@@ -386,7 +363,18 @@ async function* iterateSseMessages(
 			yield trailingEvent;
 		}
 	} finally {
-		reader.releaseLock();
+		if (!streamDone) {
+			try {
+				void reader.cancel().catch(() => undefined);
+			} catch {
+				// Reader may already be closed.
+			}
+		}
+		try {
+			reader.releaseLock();
+		} catch {
+			// Reader lock may already be released.
+		}
 	}
 }
 
@@ -416,6 +404,7 @@ async function* iterateAnthropicEvents(
 	response: Response,
 	signal?: AbortSignal,
 	requestId?: string,
+	onChunk?: () => void,
 ): AsyncGenerator<RawMessageStreamEvent> {
 	if (!response.body) {
 		throw new Error("Attempted to iterate over an Anthropic response with no body");
@@ -424,7 +413,7 @@ async function* iterateAnthropicEvents(
 	let sawMessageStart = false;
 	let sawMessageEnd = false;
 
-	for await (const sse of iterateSseMessages(response.body, signal)) {
+	for await (const sse of iterateSseMessages(response.body, signal, onChunk)) {
 		if (sse.event === "error") {
 			throw anthropicSseError(sse.data, requestId);
 		}
@@ -450,11 +439,14 @@ async function* iterateAnthropicEvents(
 		}
 	}
 
-	if (sawMessageStart && !sawMessageEnd) {
-		throw new StreamFailureError("Anthropic stream ended before message_stop", {
-			kind: "malformed_response",
-			requestId,
-		});
+	if (!sawMessageStart || !sawMessageEnd) {
+		throw new StreamFailureError(
+			sawMessageStart ? "Anthropic stream ended before message_stop" : "Anthropic stream ended before message_start",
+			{
+				kind: "malformed_response",
+				requestId,
+			},
+		);
 	}
 }
 
@@ -484,6 +476,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 			timestamp: Date.now(),
 		};
 
+		const timeout = createTimeoutAbortController(options?.signal, options?.timeoutMs);
 		try {
 			let client: Anthropic;
 			let isOAuth: boolean;
@@ -527,10 +520,11 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 				params = nextParams as MessageCreateParamsStreaming;
 			}
 			const requestOptions = {
-				...(options?.signal ? { signal: options.signal } : {}),
+				...(timeout.signal ? { signal: timeout.signal } : {}),
 				...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
 			};
 			const response = await client.messages.create({ ...params, stream: true }, requestOptions).asResponse();
+			timeout.reset();
 			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
 			const requestId = response.headers.get("request-id") ?? undefined;
 			stream.push({ type: "start", partial: output });
@@ -538,7 +532,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 			type Block = (ThinkingContent | TextContent | (ToolCall & { partialJson: string })) & { index: number };
 			const blocks = output.content as Block[];
 
-			for await (const event of iterateAnthropicEvents(response, options?.signal, requestId)) {
+			for await (const event of iterateAnthropicEvents(response, timeout.signal, requestId, () => timeout.reset())) {
 				if (event.type === "message_start") {
 					output.responseId = event.message.id;
 					// Capture initial token usage from message_start event
@@ -669,7 +663,17 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 								partial: output,
 							});
 						} else if (block.type === "toolCall") {
-							block.arguments = parseStreamingJson(block.partialJson);
+							// Preserve pre-populated event.content_block.input from content_block_start
+							// when proxies deliver full tool input without emitting input_json_delta chunks.
+							if (block.partialJson.trim().length > 0) {
+								applyParsedToolCallArguments(block, block.partialJson);
+							} else if (
+								!block.arguments ||
+								typeof block.arguments !== "object" ||
+								Array.isArray(block.arguments)
+							) {
+								block.arguments = {};
+							}
 							// Finalize in-place and strip the scratch buffer so replay only
 							// carries parsed arguments.
 							delete (block as { partialJson?: string }).partialJson;
@@ -733,16 +737,19 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();
 		} catch (error) {
+			const effectiveError = timeout.didTimeout() ? timeout.timeoutError() : error;
 			for (const block of output.content) {
 				delete (block as { index?: number }).index;
 				// partialJson is only a streaming scratch buffer; never persist it.
 				delete (block as { partialJson?: string }).partialJson;
 			}
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-			output.errorMessage = formatStreamFailureMessage(error);
-			recordStreamFailure(model, output, error);
+			output.errorMessage = formatStreamFailureMessage(effectiveError);
+			recordStreamFailure(model, output, effectiveError);
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
+		} finally {
+			timeout.clear();
 		}
 	})();
 
@@ -1149,9 +1156,21 @@ function convertMessages(
 				} else if (block.type === "thinking") {
 					// Redacted thinking: pass the opaque payload back as redacted_thinking
 					if (block.redacted) {
+						if (block.thinkingSignature && block.thinkingSignature.trim().length > 0) {
+							blocks.push({
+								type: "redacted_thinking",
+								data: block.thinkingSignature,
+							});
+						}
+						continue;
+					}
+					// Preserve signed thinking blocks even when thinking text is empty
+					// (e.g., thinkingDisplay: "omitted"), as Anthropic requires them on multi-turn tool use.
+					if (block.thinkingSignature && block.thinkingSignature.trim().length > 0) {
 						blocks.push({
-							type: "redacted_thinking",
-							data: block.thinkingSignature!,
+							type: "thinking",
+							thinking: sanitizeSurrogates(block.thinking),
+							signature: block.thinkingSignature,
 						});
 						continue;
 					}
@@ -1159,18 +1178,10 @@ function convertMessages(
 					// If thinking signature is missing/empty (e.g., from aborted stream),
 					// convert to plain text block without <thinking> tags to avoid API rejection
 					// and prevent Claude from mimicking the tags in responses
-					if (!block.thinkingSignature || block.thinkingSignature.trim().length === 0) {
-						blocks.push({
-							type: "text",
-							text: sanitizeSurrogates(block.thinking),
-						});
-					} else {
-						blocks.push({
-							type: "thinking",
-							thinking: sanitizeSurrogates(block.thinking),
-							signature: block.thinkingSignature,
-						});
-					}
+					blocks.push({
+						type: "text",
+						text: sanitizeSurrogates(block.thinking),
+					});
 				} else if (block.type === "toolCall") {
 					blocks.push({
 						type: "tool_use",

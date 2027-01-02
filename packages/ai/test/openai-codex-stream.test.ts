@@ -1544,6 +1544,10 @@ describe("openai-responses shared conversions", () => {
 				type: "response.output_item.done",
 				item: { ...item, arguments: argumentsJson },
 			} as ResponseStreamEvent;
+			yield {
+				type: "response.completed",
+				response: { status: "completed", usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } },
+			} as ResponseStreamEvent;
 		}
 
 		const output: AssistantMessage = {

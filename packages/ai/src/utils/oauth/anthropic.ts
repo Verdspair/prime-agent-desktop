@@ -6,15 +6,18 @@
  */
 
 import type { Server } from "node:http";
+import { createTimeoutAbortController, racePromiseWithSignal } from "../timeout.js";
 import { oauthErrorHtml, oauthSuccessHtml } from "./oauth-page.js";
 import { generatePKCE } from "./pkce.js";
 import type { OAuthCredentials, OAuthLoginCallbacks, OAuthPrompt, OAuthProviderInterface } from "./types.js";
+
+type CallbackWaitResult = { code: string; state: string } | { error: string } | null;
 
 type CallbackServerInfo = {
 	server: Server;
 	redirectUri: string;
 	cancelWait: () => void;
-	waitForCode: () => Promise<{ code: string; state: string } | null>;
+	waitForCode: () => Promise<CallbackWaitResult>;
 };
 
 type NodeApis = {
@@ -99,8 +102,8 @@ async function startCallbackServer(expectedState: string): Promise<CallbackServe
 	const { createServer } = await getNodeApis();
 
 	return new Promise((resolve, reject) => {
-		let settleWait: ((value: { code: string; state: string } | null) => void) | undefined;
-		const waitForCodePromise = new Promise<{ code: string; state: string } | null>((resolveWait) => {
+		let settleWait: ((value: CallbackWaitResult) => void) | undefined;
+		const waitForCodePromise = new Promise<CallbackWaitResult>((resolveWait) => {
 			let settled = false;
 			settleWait = (value) => {
 				if (settled) return;
@@ -125,18 +128,21 @@ async function startCallbackServer(expectedState: string): Promise<CallbackServe
 				if (error) {
 					res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
 					res.end(oauthErrorHtml("Anthropic authentication did not complete.", `Error: ${error}`));
+					settleWait?.({ error: `Anthropic authentication failed: ${error}` });
 					return;
 				}
 
 				if (!code || !state) {
 					res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
 					res.end(oauthErrorHtml("Missing code or state parameter."));
+					settleWait?.({ error: "Missing code or state parameter" });
 					return;
 				}
 
 				if (state !== expectedState) {
 					res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
 					res.end(oauthErrorHtml("State mismatch."));
+					settleWait?.({ error: "OAuth state mismatch" });
 					return;
 				}
 
@@ -166,24 +172,29 @@ async function startCallbackServer(expectedState: string): Promise<CallbackServe
 	});
 }
 
-async function postJson(url: string, body: Record<string, string | number>): Promise<string> {
-	const response = await fetch(url, {
-		method: "POST",
-		headers: {
-			"Content-Type": "application/json",
-			Accept: "application/json",
-		},
-		body: JSON.stringify(body),
-		signal: AbortSignal.timeout(30_000),
-	});
+async function postJson(url: string, body: Record<string, string | number>, signal?: AbortSignal): Promise<string> {
+	const timeout = createTimeoutAbortController(signal, 30_000);
+	try {
+		const response = await fetch(url, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				Accept: "application/json",
+			},
+			body: JSON.stringify(body),
+			signal: timeout.signal,
+		});
 
-	const responseBody = await response.text();
+		const responseBody = await response.text();
 
-	if (!response.ok) {
-		throw new Error(`HTTP request failed. status=${response.status}; url=${url}; body=${responseBody}`);
+		if (!response.ok) {
+			throw new Error(`HTTP request failed. status=${response.status}; url=${url}; body=${responseBody}`);
+		}
+
+		return responseBody;
+	} finally {
+		timeout.clear();
 	}
-
-	return responseBody;
 }
 
 async function exchangeAuthorizationCode(
@@ -191,17 +202,22 @@ async function exchangeAuthorizationCode(
 	state: string,
 	verifier: string,
 	redirectUri: string,
+	signal?: AbortSignal,
 ): Promise<OAuthCredentials> {
 	let responseBody: string;
 	try {
-		responseBody = await postJson(TOKEN_URL, {
-			grant_type: "authorization_code",
-			client_id: CLIENT_ID,
-			code,
-			state,
-			redirect_uri: redirectUri,
-			code_verifier: verifier,
-		});
+		responseBody = await postJson(
+			TOKEN_URL,
+			{
+				grant_type: "authorization_code",
+				client_id: CLIENT_ID,
+				code,
+				state,
+				redirect_uri: redirectUri,
+				code_verifier: verifier,
+			},
+			signal,
+		);
 	} catch (error) {
 		throw new Error(
 			`Token exchange request failed. url=${TOKEN_URL}; redirect_uri=${redirectUri}; response_type=authorization_code; details=${formatErrorDetails(error)}`,
@@ -224,6 +240,20 @@ async function exchangeAuthorizationCode(
 	};
 }
 
+async function awaitWithOAuthAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) {
+		return promise;
+	}
+	try {
+		return await racePromiseWithSignal(promise, signal);
+	} catch (error) {
+		if (signal.aborted) {
+			throw new Error("OAuth login aborted");
+		}
+		throw error;
+	}
+}
+
 /**
  * Login with Anthropic OAuth (authorization code + PKCE)
  */
@@ -232,15 +262,26 @@ export async function loginAnthropic(options: {
 	onPrompt: (prompt: OAuthPrompt) => Promise<string>;
 	onProgress?: (message: string) => void;
 	onManualCodeInput?: () => Promise<string>;
+	signal?: AbortSignal;
 }): Promise<OAuthCredentials> {
+	if (options.signal?.aborted) {
+		throw new Error("OAuth login aborted");
+	}
+
 	const { verifier, challenge } = await generatePKCE();
 	const server = await startCallbackServer(verifier);
+	const onAbort = () => server.cancelWait();
+	options.signal?.addEventListener("abort", onAbort, { once: true });
 
 	let code: string | undefined;
 	let state: string | undefined;
 	let redirectUriForExchange = REDIRECT_URI;
 
 	try {
+		if (options.signal?.aborted) {
+			throw new Error("OAuth login aborted");
+		}
+
 		const authParams = new URLSearchParams({
 			code: "true",
 			client_id: CLIENT_ID,
@@ -274,8 +315,16 @@ export async function loginAnthropic(options: {
 
 			const result = await server.waitForCode();
 
+			if (options.signal?.aborted) {
+				throw new Error("OAuth login aborted");
+			}
+
 			if (manualError) {
 				throw manualError;
+			}
+
+			if (result && "error" in result) {
+				throw new Error(result.error);
 			}
 
 			if (result?.code) {
@@ -292,7 +341,10 @@ export async function loginAnthropic(options: {
 			}
 
 			if (!code) {
-				await manualPromise;
+				await awaitWithOAuthAbort(manualPromise, options.signal);
+				if (options.signal?.aborted) {
+					throw new Error("OAuth login aborted");
+				}
 				if (manualError) {
 					throw manualError;
 				}
@@ -307,6 +359,12 @@ export async function loginAnthropic(options: {
 			}
 		} else {
 			const result = await server.waitForCode();
+			if (options.signal?.aborted) {
+				throw new Error("OAuth login aborted");
+			}
+			if (result && "error" in result) {
+				throw new Error(result.error);
+			}
 			if (result?.code) {
 				code = result.code;
 				state = result.state;
@@ -315,10 +373,19 @@ export async function loginAnthropic(options: {
 		}
 
 		if (!code) {
-			const input = await options.onPrompt({
-				message: "Paste the authorization code or full redirect URL:",
-				placeholder: REDIRECT_URI,
-			});
+			if (options.signal?.aborted) {
+				throw new Error("OAuth login aborted");
+			}
+			const input = await awaitWithOAuthAbort(
+				options.onPrompt({
+					message: "Paste the authorization code or full redirect URL:",
+					placeholder: REDIRECT_URI,
+				}),
+				options.signal,
+			);
+			if (options.signal?.aborted) {
+				throw new Error("OAuth login aborted");
+			}
 			const parsed = parseAuthorizationInput(input);
 			if (parsed.state && parsed.state !== verifier) {
 				throw new Error("OAuth state mismatch");
@@ -336,9 +403,11 @@ export async function loginAnthropic(options: {
 		}
 
 		options.onProgress?.("Exchanging authorization code for tokens...");
-		return exchangeAuthorizationCode(code, state, verifier, redirectUriForExchange);
+		return await exchangeAuthorizationCode(code, state, verifier, redirectUriForExchange, options.signal);
 	} finally {
+		options.signal?.removeEventListener("abort", onAbort);
 		server.server.close();
+		(server.server as { closeAllConnections?: () => void }).closeAllConnections?.();
 	}
 }
 
@@ -389,6 +458,7 @@ export const anthropicOAuthProvider: OAuthProviderInterface = {
 			onPrompt: callbacks.onPrompt,
 			onProgress: callbacks.onProgress,
 			onManualCodeInput: callbacks.onManualCodeInput,
+			signal: callbacks.signal,
 		});
 	},
 

@@ -26,8 +26,10 @@ import { sanitizeSurrogates } from "../utils/sanitize-unicode.js";
 import {
 	formatStreamFailureMessage,
 	recordStreamFailure,
+	StreamFailureError,
 	streamFailureFromStopReason,
 } from "../utils/stream-failure.js";
+import { createTimeoutAbortController, iterateWithSignal } from "../utils/timeout.js";
 import type { GoogleThinkingLevel } from "./google-shared.js";
 import {
 	convertMessages,
@@ -90,23 +92,26 @@ export const streamGoogleVertex: StreamFunction<"google-vertex", GoogleVertexOpt
 			timestamp: Date.now(),
 		};
 
+		const timeout = createTimeoutAbortController(options?.signal, options?.timeoutMs);
 		try {
 			const apiKey = resolveApiKey(options);
 			const client = apiKey
 				? createClientWithApiKey(model, apiKey, options?.headers)
 				: createClient(model, resolveProject(options), resolveLocation(options), options?.headers);
-			let params = buildParams(model, context, options);
+			let params = buildParams(model, context, options, timeout.signal);
 			const nextParams = await options?.onPayload?.(params, model);
 			if (nextParams !== undefined) {
 				params = nextParams as GenerateContentParameters;
 			}
 			const googleStream = await client.models.generateContentStream(params);
+			timeout.reset();
 
 			stream.push({ type: "start", partial: output });
 			let currentBlock: TextContent | ThinkingContent | null = null;
+			let sawFinishReason = false;
 			const blocks = output.content;
 			const blockIndex = () => blocks.length - 1;
-			for await (const chunk of googleStream) {
+			for await (const chunk of iterateWithSignal(googleStream, timeout.signal, () => timeout.reset())) {
 				// Vertex uses the same @google/genai GenerateContentResponse type as Gemini.
 				// responseId is documented there as an output-only identifier for each response.
 				output.responseId ||= chunk.responseId;
@@ -223,8 +228,9 @@ export const streamGoogleVertex: StreamFunction<"google-vertex", GoogleVertexOpt
 				}
 
 				if (candidate?.finishReason) {
+					sawFinishReason = true;
 					output.stopReason = mapStopReason(candidate.finishReason);
-					if (output.content.some((b) => b.type === "toolCall")) {
+					if (output.stopReason === "stop" && output.content.some((b) => b.type === "toolCall")) {
 						output.stopReason = "toolUse";
 					}
 					if (output.stopReason === "error") {
@@ -275,6 +281,10 @@ export const streamGoogleVertex: StreamFunction<"google-vertex", GoogleVertexOpt
 				throw new Error("Request was aborted");
 			}
 
+			if (!sawFinishReason) {
+				throw new StreamFailureError("Google Vertex stream ended before a finishReason", { kind: "unknown" });
+			}
+
 			if (output.stopReason === "aborted" || output.stopReason === "error") {
 				throw streamFailureFromStopReason(output.stopReasonRaw);
 			}
@@ -282,6 +292,7 @@ export const streamGoogleVertex: StreamFunction<"google-vertex", GoogleVertexOpt
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();
 		} catch (error) {
+			const effectiveError = timeout.didTimeout() ? timeout.timeoutError() : error;
 			// Remove internal index property used during streaming
 			for (const block of output.content) {
 				if ("index" in block) {
@@ -289,10 +300,12 @@ export const streamGoogleVertex: StreamFunction<"google-vertex", GoogleVertexOpt
 				}
 			}
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-			output.errorMessage = formatStreamFailureMessage(error);
-			recordStreamFailure(model, output, error);
+			output.errorMessage = formatStreamFailureMessage(effectiveError);
+			recordStreamFailure(model, output, effectiveError);
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
+		} finally {
+			timeout.clear();
 		}
 	})();
 
@@ -435,6 +448,7 @@ function buildParams(
 	model: Model<"google-vertex">,
 	context: Context,
 	options: GoogleVertexOptions = {},
+	signal?: AbortSignal,
 ): GenerateContentParameters {
 	const contents = convertMessages(model, context);
 
@@ -474,11 +488,12 @@ function buildParams(
 		config.thinkingConfig = getDisabledThinkingConfig(model);
 	}
 
-	if (options.signal) {
-		if (options.signal.aborted) {
+	const effectiveSignal = signal ?? options.signal;
+	if (effectiveSignal) {
+		if (effectiveSignal.aborted) {
 			throw new Error("Request aborted");
 		}
-		config.abortSignal = options.signal;
+		config.abortSignal = effectiveSignal;
 	}
 
 	const params: GenerateContentParameters = {

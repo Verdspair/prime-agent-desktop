@@ -1,7 +1,29 @@
+import http from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { loginAnthropic, refreshAnthropicToken } from "../src/utils/oauth/anthropic.js";
+import { anthropicOAuthProvider, loginAnthropic, refreshAnthropicToken } from "../src/utils/oauth/anthropic.js";
 import { loginGitHubCopilot } from "../src/utils/oauth/github-copilot.js";
-import { refreshOpenAICodexToken } from "../src/utils/oauth/openai-codex.js";
+import {
+	loginOpenAICodex,
+	openaiCodexOAuthProvider,
+	refreshOpenAICodexToken,
+} from "../src/utils/oauth/openai-codex.js";
+
+function httpGet(url: string): Promise<{ statusCode: number; body: string }> {
+	return new Promise((resolve, reject) => {
+		http
+			.get(url, (res) => {
+				let body = "";
+				res.setEncoding("utf8");
+				res.on("data", (chunk) => {
+					body += chunk;
+				});
+				res.on("end", () => {
+					resolve({ statusCode: res.statusCode ?? 0, body });
+				});
+			})
+			.on("error", reject);
+	});
+}
 
 function jsonResponse(body: unknown, status: number = 200): Response {
 	return new Response(JSON.stringify(body), {
@@ -270,6 +292,51 @@ describe.sequential("Anthropic OAuth", () => {
 		expect(credentials.access).toBe("new-access-token");
 		expect(credentials.refresh).toBe("new-refresh-token");
 	});
+
+	it("settles immediately instead of hanging when the callback receives ?error=access_denied", async () => {
+		const loginPromise = loginAnthropic({
+			onAuth: (info) => {
+				const redirectUri = new URL(info.url).searchParams.get("redirect_uri")!;
+				const callbackUrl = redirectUri.replace("localhost", "127.0.0.1");
+				void httpGet(`${callbackUrl}?error=access_denied`);
+			},
+			onPrompt: async () => {
+				throw new Error("should not prompt after explicit OAuth callback error");
+			},
+		});
+
+		await expect(loginPromise).rejects.toThrow(/Anthropic authentication failed: access_denied/);
+	});
+
+	it("honors callbacks.signal through anthropicOAuthProvider.login while awaiting callback", async () => {
+		const controller = new AbortController();
+		const loginPromise = anthropicOAuthProvider.login({
+			onAuth: () => {
+				controller.abort();
+			},
+			onPrompt: async () => {
+				throw new Error("should not prompt after abort");
+			},
+			signal: controller.signal,
+		});
+
+		await expect(loginPromise).rejects.toThrow(/OAuth login aborted/);
+	});
+
+	it("honors signal when aborted while waiting on manual code input", async () => {
+		const controller = new AbortController();
+		const loginPromise = loginAnthropic({
+			onAuth: () => {},
+			onPrompt: async () => "",
+			onManualCodeInput: () => {
+				queueMicrotask(() => controller.abort());
+				return new Promise<string>(() => {});
+			},
+			signal: controller.signal,
+		});
+
+		await expect(loginPromise).rejects.toThrow(/OAuth login aborted/);
+	});
 });
 
 describe("OpenAI Codex OAuth", () => {
@@ -300,5 +367,63 @@ describe("OpenAI Codex OAuth", () => {
 			/OpenAI Codex token refresh failed \(401\).*Could not validate your token/,
 		);
 		expect(consoleError).not.toHaveBeenCalled();
+	});
+
+	it("decodes Base64URL JWT payloads containing - and _ without padding during refresh", async () => {
+		const payloadObj = {
+			"https://api.openai.com/auth": { chatgpt_account_id: "acct_base64url_ok" },
+			note: "subjects?_d=1>>???>",
+		};
+		const payload = Buffer.from(JSON.stringify(payloadObj), "utf8").toString("base64url");
+		expect(payload.includes("-") || payload.includes("_")).toBe(true);
+		const jwt = `eyJhbGciOiJSUzI1NiJ9.${payload}.sig_part-1`;
+
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(
+				async (): Promise<Response> =>
+					jsonResponse({
+						access_token: jwt,
+						refresh_token: "new-refresh",
+						expires_in: 3600,
+					}),
+			),
+		);
+
+		const credentials = await refreshOpenAICodexToken("old-refresh");
+		expect(credentials.accountId).toBe("acct_base64url_ok");
+		expect(credentials.access).toBe(jwt);
+	});
+
+	it("settles immediately when Codex callback receives ?error=access_denied", async () => {
+		const loginPromise = loginOpenAICodex({
+			onAuth: (info) => {
+				const redirectUri = new URL(info.url).searchParams.get("redirect_uri")!;
+				const callbackUrl = redirectUri.replace("localhost", "127.0.0.1");
+				void httpGet(`${callbackUrl}?error=access_denied`);
+			},
+			onPrompt: async () => {
+				throw new Error("should not prompt after explicit OAuth callback error");
+			},
+		});
+
+		await expect(loginPromise).rejects.toThrow(/OpenAI authentication failed: access_denied/);
+	});
+
+	it("honors callbacks.signal through openaiCodexOAuthProvider.login while awaiting callback or manual input", async () => {
+		const controller = new AbortController();
+		const loginPromise = openaiCodexOAuthProvider.login({
+			onAuth: () => {},
+			onPrompt: async () => {
+				throw new Error("should not prompt after abort");
+			},
+			onManualCodeInput: () => {
+				queueMicrotask(() => controller.abort());
+				return new Promise<string>(() => {});
+			},
+			signal: controller.signal,
+		});
+
+		await expect(loginPromise).rejects.toThrow(/OAuth login aborted/);
 	});
 });
