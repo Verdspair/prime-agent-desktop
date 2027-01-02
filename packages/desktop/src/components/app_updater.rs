@@ -227,12 +227,66 @@ static CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static DOWNLOAD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static PUMP_INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// RAII guard so background updater worker panics never wedge in-flight flags permanently.
-struct AtomicFlagResetGuard(&'static AtomicBool);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InFlightKind {
+    Check,
+    Download,
+}
+
+/// RAII guard so background updater worker panics never wedge in-flight flags
+/// or leave `UpdateStatus` permanently stuck in `Checking` / `Downloading`.
+struct AtomicFlagResetGuard {
+    flag: Option<&'static AtomicBool>,
+    kind: InFlightKind,
+    armed: bool,
+}
+
+impl AtomicFlagResetGuard {
+    fn new(flag: Option<&'static AtomicBool>, kind: InFlightKind) -> Self {
+        Self {
+            flag,
+            kind,
+            armed: true,
+        }
+    }
+
+    /// Mark the guarded operation as completed normally and clear its atomic flag.
+    /// Call while holding `shared()` lock when synchronizing final status with flag release.
+    fn complete(&mut self) {
+        self.armed = false;
+        if let Some(flag) = self.flag {
+            flag.store(false, Ordering::SeqCst);
+        }
+    }
+}
 
 impl Drop for AtomicFlagResetGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        if !self.armed {
+            return;
+        }
+        let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flag) = self.flag {
+            flag.store(false, Ordering::SeqCst);
+        }
+        match self.kind {
+            InFlightKind::Check => {
+                if matches!(g.status, UpdateStatus::Checking) && !CHECK_IN_FLIGHT.load(Ordering::SeqCst) {
+                    g.status = UpdateStatus::Error(
+                        "Update check stopped unexpectedly. Please try again.".to_string(),
+                    );
+                }
+            }
+            InFlightKind::Download => {
+                if matches!(g.status, UpdateStatus::Downloading { .. })
+                    && !DOWNLOAD_IN_FLIGHT.load(Ordering::SeqCst)
+                {
+                    g.status = UpdateStatus::Error(
+                        "Update download stopped unexpectedly. Please try again.".to_string(),
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -258,9 +312,20 @@ pub fn current_update_status() -> UpdateStatus {
 
 fn set_status(status: UpdateStatus) {
     let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
-    // Never let a background check clobber an active download or install.
-    if matches!(g.status, UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. })
-        && matches!(status, UpdateStatus::Checking | UpdateStatus::Available { .. } | UpdateStatus::Idle)
+    // Never let any background state transition clobber an active install.
+    // Explicit install failures use `set_install_error`.
+    if matches!(g.status, UpdateStatus::Installing { .. }) {
+        return;
+    }
+    // Never let a background check (`Checking`, `Available`, `UpToDate`, `Error`, `Idle`)
+    // clobber an active download. Explicit download/install failures use `set_install_error`.
+    if (matches!(g.status, UpdateStatus::Downloading { .. }) || DOWNLOAD_IN_FLIGHT.load(Ordering::SeqCst))
+        && !matches!(
+            status,
+            UpdateStatus::Downloading { .. }
+                | UpdateStatus::DownloadedReady { .. }
+                | UpdateStatus::Installing { .. }
+        )
     {
         return;
     }
@@ -268,7 +333,10 @@ fn set_status(status: UpdateStatus) {
     if matches!(g.status, UpdateStatus::DownloadedReady { .. })
         && !matches!(
             status,
-            UpdateStatus::Installing { .. } | UpdateStatus::DownloadedReady { .. } | UpdateStatus::Downloading { .. } | UpdateStatus::UpToDate
+            UpdateStatus::Installing { .. }
+                | UpdateStatus::DownloadedReady { .. }
+                | UpdateStatus::Downloading { .. }
+                | UpdateStatus::UpToDate
         )
     {
         return;
@@ -445,6 +513,15 @@ fn probe_dir_writable(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn linux_appimage_path_from_env(appimage_env: Option<&str>) -> Option<PathBuf> {
+    let raw = appimage_env?.trim();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(raw))
+    }
+}
+
 fn check_install_dir_writable(install_dir: &Path) -> Result<(), String> {
     if is_macos_app_dir_path(install_dir) {
         // Replacing a macOS `.app` bundle requires write permission in its parent folder
@@ -483,22 +560,40 @@ fn check_install_dir_writable(install_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Directory (or macOS `.app` / Linux AppDir root) to overwrite during update;
-/// refuses dev `target` build folders and non-writable locations.
-pub fn install_dir_for_update() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe()
-        .map_err(|_| "Cannot locate current executable path".to_string())?;
+fn resolve_install_dir_with_appimage(exe: &Path, appimage_env: Option<&str>) -> Result<PathBuf, String> {
     if let Some(exe_dir) = exe.parent() {
         if is_dev_build_dir(exe_dir) {
             return Err("This is a development build directory. Install a packaged release to use in-app auto-update.".to_string());
         }
     }
-    let root = resolve_linux_appdir_root(&exe).unwrap_or_else(|| crate::platform::app_bundle_root(&exe));
+    // Inside a running Linux AppImage, `current_exe()` points inside the read-only FUSE mount
+    // (`/tmp/.mount_...`), while Linux releases ship `.tar.gz` directory bundles rather than
+    // `.AppImage` files. Fail fast with accurate AppImage guidance instead of probing `/tmp/.mount_...`
+    // or attempting to `cp -a` a directory onto the single-file `$APPIMAGE`.
+    if let Some(appimage_path) = linux_appimage_path_from_env(appimage_env) {
+        return Err(format!(
+            "Running from a Linux AppImage (`{}`). In-app auto-update only supports extracted Linux `.tar.gz` / AppDir installations; download the latest release manually from GitHub Releases.",
+            appimage_path.display()
+        ));
+    }
+    let root = resolve_linux_appdir_root(exe).unwrap_or_else(|| crate::platform::app_bundle_root(exe));
     if is_dev_build_dir(&root) {
         return Err("This is a development build directory. Install a packaged release to use in-app auto-update.".to_string());
     }
     check_install_dir_writable(&root)?;
     Ok(root)
+}
+
+/// Directory (or macOS `.app` / Linux AppDir root / Linux `$APPIMAGE` path) to overwrite
+/// during update; refuses dev `target` build folders and non-writable locations.
+pub fn install_dir_for_update() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe()
+        .map_err(|_| "Cannot locate current executable path".to_string())?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let appimage_env = std::env::var("APPIMAGE").ok();
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    let appimage_env: Option<String> = None;
+    resolve_install_dir_with_appimage(&exe, appimage_env.as_deref())
 }
 
 // ---------------------------------------------------------------------------
@@ -1594,6 +1689,65 @@ fn parse_tar_listing_line(line: &str) -> Result<(char, &str), String> {
     Err(format!("Unrecognized tar listing line: `{line}`"))
 }
 
+/// Decode BSD/GNU `tar -tvzf` octal byte escapes (`\OOO`, bytes `>= 0x80`) for non-ASCII UTF-8
+/// filenames while refusing literal backslashes (`\\` or bare `\`), ASCII/control octal escapes
+/// (`\000..=\177`), and invalid UTF-8 sequences.
+fn unescape_tar_listing_path(raw: &str) -> Result<String, String> {
+    if !raw.contains('\\') {
+        return Ok(raw.to_string());
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        if i + 1 >= bytes.len() {
+            return Err(format!("Refusing backslash in tar archive entry `{raw}`"));
+        }
+        // Tar escapes a literal backslash in an entry name as `\\`; decode back to `\`
+        // so `validate_tar_entry_path` / `validate_symlink_within_root` rejects it.
+        if bytes[i + 1] == b'\\' {
+            out.push(b'\\');
+            i += 2;
+            continue;
+        }
+        // 3-digit octal byte escape (`\OOO`), emitted by BSD/GNU tar when C locale is active.
+        if i + 3 < bytes.len()
+            && (b'0'..=b'7').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let val = ((bytes[i + 1] - b'0') as u16) * 64
+                + ((bytes[i + 2] - b'0') as u16) * 8
+                + ((bytes[i + 3] - b'0') as u16);
+            if val > 0xFF {
+                return Err(format!("Refusing invalid octal escape in tar archive entry `{raw}`"));
+            }
+            let b = val as u8;
+            // Only accept non-ASCII UTF-8 bytes (>= 0x80). Reject ASCII/control octal escapes
+            // (`\056`='.', `\057`='/', `\134`='\', `\012`='\n', etc.) to block obfuscation.
+            if b < 0x80 {
+                return Err(format!(
+                    "Refusing ASCII/control escape `\\{}{}{}` in tar archive entry `{raw}`",
+                    bytes[i + 1] as char,
+                    bytes[i + 2] as char,
+                    bytes[i + 3] as char
+                ));
+            }
+            out.push(b);
+            i += 4;
+            continue;
+        }
+        return Err(format!("Refusing backslash in tar archive entry `{raw}`"));
+    }
+    String::from_utf8(out)
+        .map_err(|_| format!("Refusing non-UTF-8 byte sequence in tar archive entry `{raw}`"))
+}
+
 /// Validate `tar -tvzf` listing lines against path traversal, absolute paths,
 /// hardlinks, device/FIFO nodes, and escaping symlinks.
 pub fn validate_tar_listing_lines(listing: &str) -> Result<usize, String> {
@@ -1605,13 +1759,16 @@ pub fn validate_tar_listing_lines(listing: &str) -> Result<usize, String> {
         }
         let (mode_ch, path_field) = parse_tar_listing_line(line)?;
         if mode_ch == 'l' {
-            let (link_path, target) = path_field.split_once(" -> ").ok_or_else(|| {
+            let (raw_link_path, raw_target) = path_field.split_once(" -> ").ok_or_else(|| {
                 format!("Malformed symlink entry in tar listing: `{line}`")
             })?;
-            validate_tar_entry_path(link_path)?;
-            validate_symlink_within_root(link_path, target)?;
+            let link_path = unescape_tar_listing_path(raw_link_path)?;
+            let target = unescape_tar_listing_path(raw_target)?;
+            validate_tar_entry_path(&link_path)?;
+            validate_symlink_within_root(&link_path, &target)?;
         } else {
-            validate_tar_entry_path(path_field)?;
+            let decoded_path = unescape_tar_listing_path(path_field)?;
+            validate_tar_entry_path(&decoded_path)?;
         }
         count += 1;
     }
@@ -1623,7 +1780,9 @@ pub fn validate_tar_listing_lines(listing: &str) -> Result<usize, String> {
 
 fn validate_targz_archive_entries(archive: &Path) -> Result<usize, String> {
     let mut cmd = std::process::Command::new(tar_bin_path());
-    cmd.env("LC_ALL", "C")
+    // Use `C.UTF-8` so dates stay POSIX/English while UTF-8 filenames are not mangled into
+    // octal escapes; `unescape_tar_listing_path` also handles fallback C-locale octal escapes.
+    cmd.env("LC_ALL", "C.UTF-8")
         .arg("-tvzf")
         .arg(archive)
         .stdin(std::process::Stdio::null())
@@ -1650,7 +1809,7 @@ fn expand_targz(archive: &Path, dest: &Path) -> Result<(), String> {
     fs::create_dir_all(dest).map_err(|e| format!("Could not create extraction folder: {e}"))?;
 
     let mut cmd = std::process::Command::new(tar_bin_path());
-    cmd.env("LC_ALL", "C")
+    cmd.env("LC_ALL", "C.UTF-8")
         .arg("-xzf")
         .arg(archive)
         .arg("-C")
@@ -1833,20 +1992,65 @@ fn sanitize_version_for_path(v: &str) -> String {
 // Apply-update swap script generation & detached launch (Windows / macOS / Linux)
 // ---------------------------------------------------------------------------
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn normalize_cmd_path(p: &Path) -> String {
     let s = p.to_string_lossy().replace('/', "\\");
-    let s = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
-    // Remove embedded double quotes and newlines so paths cannot break out of quoted commands.
-    s.replace(['"', '\r', '\n'], "").trim_end_matches('\\').to_string()
+    // Strip verbatim UNC prefix (`\\?\UNC\...`) BEFORE plain verbatim prefix (`\\?\...`)
+    // so UNC shares become `\\server\share` instead of invalid `UNC\server\share`.
+    let stripped = if s
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        format!(r"\\{}", &s[8..])
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s
+    };
+    // Remove embedded double quotes, NULs, and newlines so paths cannot break out of quoted commands.
+    let cleaned = stripped.replace(['"', '\0', '\r', '\n'], "");
+    if cleaned.len() > 3 {
+        cleaned.trim_end_matches('\\').to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Escape literal `%` characters as `%%` for safe interpolation into Windows `.cmd` batch lines.
+#[cfg(any(windows, test))]
+fn escape_cmd_batch_value(s: &str) -> String {
+    s.replace('%', "%%")
+}
+
+/// Encode text as UTF-16LE with BOM (`0xFF 0xFE`), the native Unicode encoding recognized by
+/// Windows Script Host (`wscript.exe`) for `.vbs` files regardless of system ANSI code page.
+#[cfg(any(windows, test))]
+fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + text.len() * 2);
+    out.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+/// Build the UTF-16LE-with-BOM `.launch.vbs` helper that spawns the `.cmd` script hidden.
+#[cfg(any(windows, test))]
+fn build_windows_launcher_vbs_bytes(script_path: &Path) -> Vec<u8> {
+    let script_str = normalize_cmd_path(script_path);
+    let vbs_body = format!(
+        "CreateObject(\"WScript.Shell\").Run \"cmd.exe /d /c \"\"\" & \"{}\" & \"\"\"\", 0, False\r\n",
+        script_str
+    );
+    encode_utf16le_with_bom(&vbs_body)
 }
 
 /// Generate the external Windows batch script that performs the swap after GUI exit.
 ///
-/// Uses `tasklist /FI "PID eq ..."` + `find " <pid> "` to detect process exit
-/// (works with localized Windows `INFO:` messages too), `robocopy /E` (exit 0..=7
-/// success) and `(goto) 2>nul & del /f /q "%~f0"` self-deletion (avoids cmd.exe
-/// "The batch file cannot be found" exit-code-1 quirk).
+/// Uses `chcp 65001 >nul` so UTF-8 paths work under any OEM code page, `tasklist /FI "PID eq ..."`
+/// + `find " <pid> "` to detect process exit (works with localized Windows `INFO:` messages too),
+/// `robocopy /E` (exit 0..=7 success) and `(goto) 2>nul & del /f /q "%~f0"` self-deletion (avoids
+/// cmd.exe "The batch file cannot be found" exit-code-1 quirk).
 /// Locate the enclosing `extracted-<version>` staging directory for a staged bundle root,
 /// bounded to 3 ancestor hops so cleanup never removes anything outside updater staging.
 fn staging_extracted_ancestor(staged_dir: &Path) -> Option<PathBuf> {
@@ -1860,18 +2064,21 @@ fn staging_extracted_ancestor(staged_dir: &Path) -> Option<PathBuf> {
     None
 }
 
-#[cfg(windows)]
-pub fn build_apply_update_script(gui_pid: u32, staged_dir: &Path, install_dir: &Path) -> String {
-    let src = normalize_cmd_path(staged_dir);
-    let dst = normalize_cmd_path(install_dir);
+#[cfg(any(windows, test))]
+fn build_windows_apply_update_script(gui_pid: u32, staged_dir: &Path, install_dir: &Path) -> String {
+    let src = escape_cmd_batch_value(&normalize_cmd_path(staged_dir));
+    let dst_raw = normalize_cmd_path(install_dir);
+    let dst_trimmed = dst_raw.trim_end_matches('\\');
+    let dst = escape_cmd_batch_value(&dst_raw);
     let stage_dir = staging_extracted_ancestor(staged_dir)
-        .map(|p| normalize_cmd_path(&p))
+        .map(|p| escape_cmd_batch_value(&normalize_cmd_path(&p)))
         .unwrap_or_default();
-    let vbs = format!(r"{dst}\Prime Agent Desktop.vbs");
-    let exe = format!(r"{dst}\prime-agent-desktop.exe");
+    let vbs = escape_cmd_batch_value(&format!(r"{dst_trimmed}\Prime Agent Desktop.vbs"));
+    let exe = escape_cmd_batch_value(&format!(r"{dst_trimmed}\prime-agent-desktop.exe"));
 
     let tmpl = r#"@echo off
 setlocal
+chcp 65001 >nul
 title Prime Agent Desktop Update
 set "GUI_PID=__PID__"
 set "SRC=__SRC__"
@@ -1932,17 +2139,18 @@ exit /b 1
     script_lf.replace('\n', "\r\n")
 }
 
+#[cfg(windows)]
+pub fn build_apply_update_script(gui_pid: u32, staged_dir: &Path, install_dir: &Path) -> String {
+    build_windows_apply_update_script(gui_pid, staged_dir, install_dir)
+}
+
 /// Spawn the Windows batch script detached with no console window using a tiny temporary
-/// WScript helper (`Run("cmd /d /c ""...cmd""", 0, False)`).
+/// UTF-16LE-with-BOM WScript helper (`Run("cmd /d /c ""...cmd""", 0, False)`).
 #[cfg(windows)]
 fn launch_script_detached_hidden(script_path: &Path) -> Result<(), String> {
     let vbs_launcher = script_path.with_extension("launch.vbs");
-    let script_str = normalize_cmd_path(script_path);
-    let vbs_body = format!(
-        "CreateObject(\"WScript.Shell\").Run \"cmd.exe /d /c \"\"\" & \"{}\" & \"\"\"\", 0, False\r\n",
-        script_str
-    );
-    fs::write(&vbs_launcher, vbs_body.as_bytes())
+    let vbs_bytes = build_windows_launcher_vbs_bytes(script_path);
+    fs::write(&vbs_launcher, &vbs_bytes)
         .map_err(|e| format!("Could not write launcher helper: {e}"))?;
     let mut cmd = std::process::Command::new("wscript.exe");
     cmd.arg(&vbs_launcher);
@@ -2221,7 +2429,27 @@ fn launch_script_detached_hidden(_script_path: &Path) -> Result<(), String> {
 
 /// Launch the staged update and exit the GUI so files are replaced cleanly.
 /// Only called from the explicit `Restart & Update` button.
+/// Atomically claim the `Installing` state if not already installing, returning
+/// `(prepared_dir, version)`. Returns `None` if an install is already in progress so
+/// rapid double-clicks (e.g. banner + Settings) never launch concurrent swap scripts.
+fn try_begin_install() -> Option<(Option<PathBuf>, String)> {
+    let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(g.status, UpdateStatus::Installing { .. }) {
+        return None;
+    }
+    let version = g.status_version_for_install();
+    let prepared = g.prepared_dir.clone();
+    g.status = UpdateStatus::Installing {
+        version: version.clone(),
+    };
+    Some((prepared, version))
+}
+
 pub fn apply_prepared_update_and_restart(cx: &mut App) {
+    let Some((prepared, version)) = try_begin_install() else {
+        cx.refresh_windows();
+        return;
+    };
     let target = match current_update_target() {
         Ok(t) => t,
         Err(e) => {
@@ -2229,10 +2457,6 @@ pub fn apply_prepared_update_and_restart(cx: &mut App) {
             cx.refresh_windows();
             return;
         }
-    };
-    let (prepared, version) = {
-        let g = shared().lock().unwrap_or_else(|e| e.into_inner());
-        (g.prepared_dir.clone(), g.status_version_for_install())
     };
 
     let Some(staged_dir) = prepared.filter(|d| is_valid_staged_bundle(d, target)) else {
@@ -2262,8 +2486,6 @@ pub fn apply_prepared_update_and_restart(cx: &mut App) {
         cx.refresh_windows();
         return;
     }
-
-    set_status(UpdateStatus::Installing { version: version.clone() });
 
     // Stop all active bridge reconnect loops and terminate bridge-spawned gui-host children
     // without touching MAIN_APP (calling MAIN_APP.update here would double-lease PrimeAgentApp
@@ -2386,9 +2608,11 @@ fn curl_effective_url(url: &str, max_time_secs: u64) -> Result<String, String> {
 
 fn apply_check_result(info: LatestReleaseInfo, auto_download: bool) -> Option<LatestReleaseInfo> {
     let cur = current_version_string().to_string();
+    let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+    // Read `DOWNLOAD_IN_FLIGHT` *inside* `shared()` lock to eliminate TOCTOU races with
+    // `run_download_worker_claimed` clearing the flag while updating final status under this lock.
     let dl_in_flight = DOWNLOAD_IN_FLIGHT.load(Ordering::SeqCst);
     if is_newer_version(&cur, &info.version) {
-        let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
         g.current_release = Some(info.clone());
         // Keep already-downloaded or actively downloading/installing build intact.
         let keep_existing_staged = dl_in_flight
@@ -2397,12 +2621,19 @@ fn apply_check_result(info: LatestReleaseInfo, auto_download: bool) -> Option<La
                 UpdateStatus::DownloadedReady { version: ready_ver } => !is_newer_version(ready_ver, &info.version),
                 _ => false,
             };
-        if dl_in_flight && !matches!(g.status, UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }) {
-            // Reconcile status back to Downloading so the banner never gets stuck showing a
-            // dead "Download Now" button while a background download is already running.
-            g.status = UpdateStatus::Downloading {
-                version: info.version.clone(),
-            };
+        if dl_in_flight {
+            if !matches!(
+                g.status,
+                UpdateStatus::Downloading { .. }
+                    | UpdateStatus::DownloadedReady { .. }
+                    | UpdateStatus::Installing { .. }
+            ) {
+                // Reconcile status back to Downloading so the banner never gets stuck showing a
+                // dead "Download Now" button while a background download is actively running.
+                g.status = UpdateStatus::Downloading {
+                    version: info.version.clone(),
+                };
+            }
         } else if !keep_existing_staged {
             g.status = UpdateStatus::Available {
                 version: info.version.clone(),
@@ -2413,15 +2644,26 @@ fn apply_check_result(info: LatestReleaseInfo, auto_download: bool) -> Option<La
         if start_dl {
             return Some(info);
         }
+    } else if dl_in_flight {
+        if !matches!(
+            g.status,
+            UpdateStatus::Downloading { .. }
+                | UpdateStatus::DownloadedReady { .. }
+                | UpdateStatus::Installing { .. }
+        ) {
+            let ver = g
+                .current_release
+                .as_ref()
+                .map(|r| r.version.clone())
+                .unwrap_or_else(|| info.version.clone());
+            g.status = UpdateStatus::Downloading { version: ver };
+        }
     } else {
-        let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
         // Only mark UpToDate if there is no active download/install or staged update still pending.
-        if !dl_in_flight
-            && !matches!(
-                g.status,
-                UpdateStatus::DownloadedReady { .. } | UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }
-            )
-        {
+        if !matches!(
+            g.status,
+            UpdateStatus::DownloadedReady { .. } | UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }
+        ) {
             g.status = UpdateStatus::UpToDate;
             g.current_release = None;
             g.prepared_dir = None;
@@ -2463,38 +2705,50 @@ pub fn check_for_updates_now(manual: bool, _cx: &mut App) {
     if let Err(e) = std::thread::Builder::new()
         .name("pa-updater-check".into())
         .spawn(move || {
-            let res = {
-                let _check_guard = AtomicFlagResetGuard(&CHECK_IN_FLIGHT);
-                fetch_release_metadata()
-            };
-            match res {
+            let mut check_guard = AtomicFlagResetGuard::new(Some(&CHECK_IN_FLIGHT), InFlightKind::Check);
+            let res = fetch_release_metadata();
+            let next_download = match res {
                 Ok(info) => {
                     let auto_dl = auto_download_updates_enabled();
-                    if let Some(to_download) = apply_check_result(info, auto_dl) {
-                        // Automatically start background download to stage the update.
-                        run_download_worker(to_download);
-                    }
+                    let to_dl = apply_check_result(info, auto_dl);
+                    check_guard.complete();
+                    to_dl
                 }
                 Err(e) => {
                     set_status(UpdateStatus::Error(e));
+                    check_guard.complete();
+                    None
                 }
+            };
+            if let Some(to_download) = next_download {
+                // Automatically start background download to stage the update.
+                run_download_worker(to_download);
             }
         })
     {
+        let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
         CHECK_IN_FLIGHT.store(false, Ordering::SeqCst);
-        set_status(UpdateStatus::Error(format!("Could not start update check thread: {e}")));
+        if !matches!(
+            g.status,
+            UpdateStatus::Downloading { .. }
+                | UpdateStatus::DownloadedReady { .. }
+                | UpdateStatus::Installing { .. }
+        ) {
+            g.status = UpdateStatus::Error(format!("Could not start update check thread: {e}"));
+        }
     }
 }
 
 fn run_download_worker(release: LatestReleaseInfo) {
     if DOWNLOAD_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        reconcile_in_flight_download_status(Some(&release.version));
         return;
     }
     run_download_worker_claimed(release);
 }
 
 fn run_download_worker_claimed(release: LatestReleaseInfo) {
-    let _dl_guard = AtomicFlagResetGuard(&DOWNLOAD_IN_FLIGHT);
+    let mut dl_guard = AtomicFlagResetGuard::new(Some(&DOWNLOAD_IN_FLIGHT), InFlightKind::Download);
     set_status(UpdateStatus::Downloading {
         version: release.version.clone(),
     });
@@ -2538,21 +2792,33 @@ fn run_download_worker_claimed(release: LatestReleaseInfo) {
         Ok(bundle_root)
     })();
 
-    drop(_dl_guard);
+    // Update final status BEFORE releasing `DOWNLOAD_IN_FLIGHT`, all while holding `shared()`,
+    // so neither `reconcile_in_flight_download_status` nor `apply_check_result` nor a second
+    // download worker can observe a stale flag/status pair.
+    let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
     match res {
         Ok(bundle_root) => {
-            let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
             g.prepared_dir = Some(bundle_root);
-            g.status = UpdateStatus::DownloadedReady { version: ver };
+            if !matches!(g.status, UpdateStatus::Installing { .. }) {
+                g.status = UpdateStatus::DownloadedReady { version: ver };
+            }
         }
         Err(e) => {
-            set_install_error(e);
+            if !matches!(g.status, UpdateStatus::Installing { .. }) {
+                g.status = UpdateStatus::Error(e);
+            }
         }
     }
+    dl_guard.complete();
 }
 
 fn reconcile_in_flight_download_status(fallback_version: Option<&str>) {
     let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+    // Re-check `DOWNLOAD_IN_FLIGHT` inside `shared()` lock so we never overwrite a freshly
+    // completed `Error` or `DownloadedReady` status back into `Downloading` after the worker exits.
+    if !DOWNLOAD_IN_FLIGHT.load(Ordering::SeqCst) {
+        return;
+    }
     if matches!(
         g.status,
         UpdateStatus::Downloading { .. } | UpdateStatus::DownloadedReady { .. } | UpdateStatus::Installing { .. }
@@ -2580,6 +2846,10 @@ fn start_download_for_release(release: LatestReleaseInfo) {
     // "Download Now" / "Download update" update the UI immediately on the next frame.
     {
         let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(g.status, UpdateStatus::Installing { .. }) {
+            DOWNLOAD_IN_FLIGHT.store(false, Ordering::SeqCst);
+            return;
+        }
         g.current_release = Some(release.clone());
         g.status = UpdateStatus::Downloading {
             version: release.version.clone(),
@@ -2589,8 +2859,9 @@ fn start_download_for_release(release: LatestReleaseInfo) {
         .name("pa-updater-download".into())
         .spawn(move || run_download_worker_claimed(release))
     {
+        let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
         DOWNLOAD_IN_FLIGHT.store(false, Ordering::SeqCst);
-        set_install_error(format!("Could not start update download thread: {e}"));
+        g.status = UpdateStatus::Error(format!("Could not start update download thread: {e}"));
     }
 }
 
@@ -2603,10 +2874,17 @@ pub fn download_and_install_update(version: String, cx: &mut gpui_kit::App) {
         cx.refresh_windows();
         return;
     }
-    let cached = {
+    let (status, cached) = {
         let g = shared().lock().unwrap_or_else(|e| e.into_inner());
-        g.current_release.clone().filter(|r| r.version == version || version.is_empty())
+        (
+            g.status.clone(),
+            g.current_release.clone().filter(|r| r.version == version || version.is_empty()),
+        )
     };
+    if matches!(status, UpdateStatus::Installing { .. }) {
+        cx.refresh_windows();
+        return;
+    }
     if let Some(release) = cached {
         start_download_for_release(release);
         cx.refresh_windows();
@@ -2619,15 +2897,26 @@ pub fn download_and_install_update(version: String, cx: &mut gpui_kit::App) {
     if let Err(e) = std::thread::Builder::new()
         .name("pa-updater-fetch-then-dl".into())
         .spawn(move || {
+            let mut fetch_guard = AtomicFlagResetGuard::new(None, InFlightKind::Check);
             match fetch_release_metadata() {
                 Ok(info) => {
                     {
                         let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
                         g.current_release = Some(info.clone());
+                        fetch_guard.complete();
                     }
                     run_download_worker(info);
                 }
-                Err(e) => set_install_error(e),
+                Err(e) => {
+                    let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+                    if !matches!(
+                        g.status,
+                        UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }
+                    ) {
+                        g.status = UpdateStatus::Error(e);
+                    }
+                    fetch_guard.complete();
+                }
             }
         })
     {
@@ -4268,6 +4557,295 @@ drwxr-xr-x  0 staff  staff      0 Dec 30 12:00 ./Prime Agent Desktop.app/
             current_update_status(),
             UpdateStatus::Error("staged dir missing".to_string())
         );
+    }
+
+    #[test]
+    fn updater_bug1_and_bug2_state_machine_races_and_panic_recovery() {
+        let _guard = TEST_UPDATER_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = TestUpdaterStateReset;
+
+        let rel = LatestReleaseInfo {
+            version: "99.9.9-desktop-9".to_string(),
+            tag: "99.9.9-desktop-9".to_string(),
+            url: "https://github.com/nkanf-dev/prime-agent-desktop/releases/download/99.9.9-desktop-9/prime-agent-desktop-99.9.9-desktop-9-win-x64.zip".to_string(),
+            sha256: None,
+            published_at: None,
+            notes: "test".to_string(),
+        };
+
+        // BUG-1(a): apply_check_result must never clobber DownloadedReady back into Downloading,
+        // even if DOWNLOAD_IN_FLIGHT happens to be observed true concurrently.
+        DOWNLOAD_IN_FLIGHT.store(true, Ordering::SeqCst);
+        {
+            let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+            g.status = UpdateStatus::DownloadedReady {
+                version: rel.version.clone(),
+            };
+        }
+        assert!(apply_check_result(rel.clone(), true).is_none());
+        assert_eq!(
+            current_update_status(),
+            UpdateStatus::DownloadedReady {
+                version: rel.version.clone()
+            }
+        );
+
+        // BUG-1(b): reconcile_in_flight_download_status re-checks DOWNLOAD_IN_FLIGHT under lock,
+        // so once the download thread has exited with Error, reconciliation cannot wedge status back to Downloading.
+        DOWNLOAD_IN_FLIGHT.store(false, Ordering::SeqCst);
+        {
+            let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+            g.status = UpdateStatus::Error("network error".to_string());
+        }
+        reconcile_in_flight_download_status(Some(&rel.version));
+        assert_eq!(
+            current_update_status(),
+            UpdateStatus::Error("network error".to_string())
+        );
+
+        // BUG-2: Background check Error / UpToDate must never clobber Downloading or Installing.
+        DOWNLOAD_IN_FLIGHT.store(true, Ordering::SeqCst);
+        {
+            let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+            g.status = UpdateStatus::Downloading {
+                version: rel.version.clone(),
+            };
+        }
+        set_status(UpdateStatus::Error("transient check timeout".to_string()));
+        set_status(UpdateStatus::UpToDate);
+        assert_eq!(
+            current_update_status(),
+            UpdateStatus::Downloading {
+                version: rel.version.clone()
+            }
+        );
+
+        DOWNLOAD_IN_FLIGHT.store(false, Ordering::SeqCst);
+        {
+            let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+            g.status = UpdateStatus::Installing {
+                version: rel.version.clone(),
+            };
+        }
+        set_status(UpdateStatus::Error("check failed during install".to_string()));
+        set_status(UpdateStatus::Downloading {
+            version: rel.version.clone(),
+        });
+        assert_eq!(
+            current_update_status(),
+            UpdateStatus::Installing {
+                version: rel.version.clone()
+            }
+        );
+
+        // BUG-1(c): Panicking download/check workers holding AtomicFlagResetGuard reset both
+        // the atomic flag and stuck in-flight status so the UI never wedges permanently.
+        DOWNLOAD_IN_FLIGHT.store(true, Ordering::SeqCst);
+        {
+            let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+            g.status = UpdateStatus::Downloading {
+                version: rel.version.clone(),
+            };
+        }
+        let dl_panic = std::thread::spawn(|| {
+            let _g = AtomicFlagResetGuard::new(Some(&DOWNLOAD_IN_FLIGHT), InFlightKind::Download);
+            panic!("simulated download panic");
+        })
+        .join();
+        assert!(dl_panic.is_err());
+        assert!(!DOWNLOAD_IN_FLIGHT.load(Ordering::SeqCst));
+        assert!(matches!(current_update_status(), UpdateStatus::Error(_)));
+
+        CHECK_IN_FLIGHT.store(true, Ordering::SeqCst);
+        {
+            let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+            g.status = UpdateStatus::Checking;
+        }
+        let chk_panic = std::thread::spawn(|| {
+            let _g = AtomicFlagResetGuard::new(Some(&CHECK_IN_FLIGHT), InFlightKind::Check);
+            panic!("simulated check panic");
+        })
+        .join();
+        assert!(chk_panic.is_err());
+        assert!(!CHECK_IN_FLIGHT.load(Ordering::SeqCst));
+        assert!(matches!(current_update_status(), UpdateStatus::Error(_)));
+
+        // Also cover pa-updater-fetch-then-dl guard (flag = None).
+        {
+            let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+            g.status = UpdateStatus::Checking;
+        }
+        let fetch_panic = std::thread::spawn(|| {
+            let _g = AtomicFlagResetGuard::new(None, InFlightKind::Check);
+            panic!("simulated fetch-then-dl panic");
+        })
+        .join();
+        assert!(fetch_panic.is_err());
+        assert!(matches!(current_update_status(), UpdateStatus::Error(_)));
+    }
+
+    #[test]
+    fn try_begin_install_blocks_reentrant_calls() {
+        let _guard = TEST_UPDATER_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = TestUpdaterStateReset;
+
+        let staged = PathBuf::from("/tmp/staged-bundle");
+        {
+            let mut g = shared().lock().unwrap_or_else(|e| e.into_inner());
+            g.prepared_dir = Some(staged.clone());
+            g.status = UpdateStatus::DownloadedReady {
+                version: "99.9.9-desktop-9".to_string(),
+            };
+        }
+
+        let first = try_begin_install().expect("first install claim must succeed");
+        assert_eq!(first.0, Some(staged));
+        assert_eq!(first.1, "99.9.9-desktop-9");
+        assert_eq!(
+            current_update_status(),
+            UpdateStatus::Installing {
+                version: "99.9.9-desktop-9".to_string()
+            }
+        );
+
+        // Concurrent/duplicate Restart & Update clicks must be ignored while Installing.
+        assert!(try_begin_install().is_none());
+        assert_eq!(
+            current_update_status(),
+            UpdateStatus::Installing {
+                version: "99.9.9-desktop-9".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn windows_updater_handles_unicode_unc_and_percent_paths() {
+        // Verbatim UNC prefix must be stripped before plain verbatim prefix.
+        assert_eq!(
+            normalize_cmd_path(Path::new(r"\\?\UNC\fileserver\share\Prime Agent\")),
+            r"\\fileserver\share\Prime Agent"
+        );
+        assert_eq!(
+            normalize_cmd_path(Path::new(r"\\?\unc\fileserver\share\dir")),
+            r"\\fileserver\share\dir"
+        );
+        assert_eq!(
+            normalize_cmd_path(Path::new(r"\\?\C:\Users\张三\100%App\")),
+            r"C:\Users\张三\100%App"
+        );
+        assert_eq!(
+            normalize_cmd_path(Path::new("C:/Users/张三/\"bad\"\r\nApp")),
+            r"C:\Users\张三\badApp"
+        );
+
+        let staged = Path::new(r"\\?\C:\Users\张三\AppData\Local\Temp\pa-desktop-update\extracted-0.9.8-desktop-8\prime-agent-desktop-win-x64");
+        let install = Path::new(r"\\?\UNC\fileserver\100%Apps\张三\Prime Agent Desktop");
+        let script = build_windows_apply_update_script(4242, staged, install);
+        assert!(
+            script.starts_with("@echo off\r\nsetlocal\r\nchcp 65001 >nul\r\n"),
+            "Windows update .cmd must switch to UTF-8 codepage 65001: {script}"
+        );
+        assert!(
+            script.contains(r#"set "DST=\\fileserver\100%%Apps\张三\Prime Agent Desktop""#),
+            "UNC prefix and literal % must be normalized/escaped safely: {script}"
+        );
+        assert!(
+            script.contains(r#"set "SRC=C:\Users\张三\AppData\Local\Temp\pa-desktop-update\extracted-0.9.8-desktop-8\prime-agent-desktop-win-x64""#),
+            "Non-ASCII SRC path must be preserved verbatim: {script}"
+        );
+        assert!(
+            script.contains(r#"if exist "\\fileserver\100%%Apps\张三\Prime Agent Desktop\Prime Agent Desktop.vbs""#),
+            "VBS path must preserve UNC, Unicode, and %% escaping: {script}"
+        );
+        let stripped = script.replace("\r\n", "");
+        assert!(!stripped.contains('\n') && !stripped.contains('\r'), "must use CRLF only");
+
+        // .launch.vbs must be UTF-16LE with BOM so wscript.exe never suffers ANSI mojibake.
+        let cmd_path = Path::new(r"\\?\C:\Users\张三\AppData\Local\Temp\pa-desktop-update\apply-update-0.9.8.cmd");
+        let vbs_bytes = build_windows_launcher_vbs_bytes(cmd_path);
+        assert!(vbs_bytes.starts_with(&[0xFF, 0xFE]), "must start with UTF-16LE BOM");
+        assert_eq!((vbs_bytes.len() - 2) % 2, 0);
+        let utf16_units: Vec<u16> = vbs_bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let decoded = String::from_utf16(&utf16_units).expect("valid UTF-16LE");
+        assert!(
+            decoded.contains(r#"C:\Users\张三\AppData\Local\Temp\pa-desktop-update\apply-update-0.9.8.cmd"#),
+            "decoded VBS launcher must preserve Unicode path without verbatim prefix: {decoded}"
+        );
+    }
+
+    #[test]
+    fn linux_appimage_env_is_detected_and_fails_fast_with_clear_guidance() {
+        let fake_mount_exe = Path::new("/tmp/.mount_PrimeA1234/usr/bin/prime-agent-desktop");
+        let err = resolve_install_dir_with_appimage(
+            fake_mount_exe,
+            Some("/home/alice/Applications/PrimeAgentDesktop.AppImage"),
+        )
+        .expect_err("AppImage runtime must fail fast with AppImage guidance");
+        assert!(
+            err.contains("AppImage") && err.contains("PrimeAgentDesktop.AppImage"),
+            "unexpected AppImage error: {err}"
+        );
+
+        // Blank/absent APPIMAGE must continue resolving normal writable directories.
+        let tmp = std::env::temp_dir().join(format!("pa-appimage-fallback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let exe = tmp.join("prime-agent-desktop");
+        fs::write(&exe, b"bin").unwrap();
+        let resolved = resolve_install_dir_with_appimage(&exe, Some("   ")).unwrap();
+        assert_eq!(resolved, tmp);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tar_listing_accepts_non_ascii_utf8_and_c_locale_octal_escapes_while_blocking_traversal() {
+        // Direct UTF-8 listing (from LC_ALL=C.UTF-8)
+        let utf8_listing = "-rw-r--r--  0 0      0           5 Jan  1  1970 App/Resources/中文-笔记.txt\n";
+        assert_eq!(validate_tar_listing_lines(utf8_listing).unwrap(), 1);
+
+        // BSD/GNU tar C-locale octal-escaped UTF-8 (`中文` = \344\270\255\346\226\207)
+        let octal_listing = "-rw-r--r--  0 0      0           5 Jan  1  1970 App/Resources/\\344\\270\\255\\346\\226\\207.txt\n";
+        assert_eq!(validate_tar_listing_lines(octal_listing).unwrap(), 1);
+
+        // Symlink with octal-escaped UTF-8 target within archive root
+        let octal_symlink = "lrwxr-xr-x  0 0      0           0 Jan  1  1970 App/Resources/link -> \\344\\270\\255\\346\\226\\207.txt\n";
+        assert_eq!(validate_tar_listing_lines(octal_symlink).unwrap(), 1);
+
+        // Must STILL reject literal backslashes (`\\` or bare `\`), ASCII octal obfuscation (`\056` = `.`), and invalid UTF-8 (`\377`)
+        let literal_backslash = "-rw-r--r--  0 0      0           5 Jan  1  1970 App\\\\evil.txt\n";
+        assert!(validate_tar_listing_lines(literal_backslash).is_err());
+
+        let ascii_octal_traversal = "-rw-r--r--  0 0      0           5 Jan  1  1970 \\056\\056/evil.txt\n";
+        assert!(validate_tar_listing_lines(ascii_octal_traversal).is_err());
+
+        let invalid_utf8_octal = "-rw-r--r--  0 0      0           5 Jan  1  1970 App/\\377.txt\n";
+        assert!(validate_tar_listing_lines(invalid_utf8_octal).is_err());
+
+        // End-to-end check on Unix using the system `tar` binary with a real non-ASCII entry.
+        #[cfg(unix)]
+        {
+            let tmp = std::env::temp_dir().join(format!("pa-tar-utf8-test-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&tmp);
+            let src_dir = tmp.join("App").join("Resources");
+            fs::create_dir_all(&src_dir).unwrap();
+            fs::write(src_dir.join("中文-笔记.txt"), b"hello").unwrap();
+            let tgz = tmp.join("non-ascii.tar.gz");
+            let status = std::process::Command::new(tar_bin_path())
+                .arg("-czf")
+                .arg(&tgz)
+                .arg("-C")
+                .arg(&tmp)
+                .arg("App")
+                .status()
+                .expect("spawn tar");
+            assert!(status.success(), "tar create failed");
+            let count = validate_targz_archive_entries(&tgz).expect("non-ASCII tar.gz must validate cleanly");
+            assert!(count >= 3, "expected at least 3 entries, got {count}");
+            let _ = fs::remove_dir_all(&tmp);
+        }
     }
 
     #[cfg(feature = "test-support")]

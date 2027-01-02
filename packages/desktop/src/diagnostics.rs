@@ -1027,21 +1027,58 @@ static FATAL_RELAUNCH_IN_PROGRESS: std::sync::atomic::AtomicBool = std::sync::at
 /// Prepending a UTF-8 BOM ensures Windows PowerShell 5.1 decodes non-ASCII breadcrumbs
 /// (e.g. Chinese prompts) as UTF-8 instead of the system ANSI/GBK code page.
 #[cfg(any(windows, test))]
+fn is_ps_single_quote(ch: char) -> bool {
+    matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}')
+}
+
+#[cfg(any(windows, test))]
+fn starts_with_ps_herestring_terminator(line: &str) -> bool {
+    let mut chars = line.chars();
+    matches!(chars.next(), Some(ch) if is_ps_single_quote(ch)) && chars.next() == Some('@')
+}
+
+#[cfg(any(windows, test))]
 fn build_windows_error_dialog_ps1(panic_summary: &str, exe: &Path, log_dir: &Path) -> Vec<u8> {
-    let dir = exe.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let exe_str = exe.to_string_lossy();
+    let dir = exe_str
+        .rsplit_once(['\\', '/'])
+        .map(|(parent, _)| parent)
+        .unwrap_or("");
     let vbs = format!("{dir}\\Prime Agent Desktop.vbs");
-    let esc_single = |s: &str| s.replace('\'', "''");
-    let body_preview: String = panic_summary
-        .lines()
+    // PowerShell's CharTraits.IsSingleQuote treats ASCII `'` and Unicode smart single quotes
+    // (U+2018..U+201B) identically inside single-quoted strings; double all of them and strip
+    // newlines/NULs so interpolated paths can never break out of `'...'`.
+    let esc_single = |s: &str| {
+        let mut out = String::with_capacity(s.len());
+        for ch in s.chars() {
+            match ch {
+                '\r' | '\n' | '\0' => {}
+                c if is_ps_single_quote(c) => {
+                    out.push(c);
+                    out.push(c);
+                }
+                c => out.push(c),
+            }
+        }
+        out
+    };
+    // Normalize CRLF, lone CR (which PowerShell lexes as a newline while Rust's str::lines()
+    // does not), and Unicode line separators before inspecting column-0 here-string terminators.
+    let normalized = panic_summary
+        .replace("\r\n", "\n")
+        .replace(['\r', '\u{0085}', '\u{2028}', '\u{2029}'], "\n")
+        .replace('\0', "");
+    let body_preview: String = normalized
+        .split('\n')
         .take(8)
         .map(|line| {
-            let clean = line.trim_end_matches('\r');
-            // Inside a PowerShell verbatim here-string (@' ... '@), a line starting with `'@`
-            // terminates the literal early; prefixing a space keeps the message safe and intact.
-            if clean.starts_with("'@") {
-                format!(" {clean}")
+            // Inside a PowerShell verbatim here-string (@' ... '@), a line starting at column 0
+            // with any single-quote variant (`'`, U+2018..U+201B) followed by `@` terminates the
+            // literal early; prefixing a space keeps the message safe and intact.
+            if starts_with_ps_herestring_terminator(line) {
+                format!(" {line}")
             } else {
-                clean.to_string()
+                line.to_string()
             }
         })
         .collect::<Vec<_>>()
@@ -1053,7 +1090,7 @@ fn build_windows_error_dialog_ps1(panic_summary: &str, exe: &Path, log_dir: &Pat
          $msg = @'\nPrime Agent Desktop hit a panic error.\n\n{msg}\n\n[Yes] Attempt Recovery & Restart App\n[No] Open Crash Logs Folder\n[Cancel] Close (keep current window if still responsive)\n'@\n\
          $res = [System.Windows.Forms.MessageBox]::Show($msg, 'Prime Agent Desktop - Error & Recovery', [System.Windows.Forms.MessageBoxButtons]::YesNoCancel, [System.Windows.Forms.MessageBoxIcon]::Error, [System.Windows.Forms.MessageBoxDefaultButton]::Button1)\n\
          if ($res -eq 'Yes') {{\n\
-             if (Test-Path '{vbs}') {{ Start-Process wscript.exe -ArgumentList '\"{vbs}\"' }} else {{ Start-Process '{exe}' }}\n\
+             if (Test-Path -LiteralPath '{vbs}') {{ Start-Process wscript.exe -ArgumentList '\"{vbs}\"' }} else {{ Start-Process '{exe}' }}\n\
          }} elseif ($res -eq 'No') {{\n\
              Start-Process explorer.exe -ArgumentList '\"{logdir}\"'\n\
          }}\n\
@@ -1343,5 +1380,37 @@ mod tests {
         // Only the intentional closing `'@` line should start at column 0.
         assert_eq!(text.lines().filter(|l| l.starts_with("'@")).count(), 1);
         assert!(text.contains("alice''s"), "path single quotes must still be escaped");
+    }
+
+    #[test]
+    fn windows_error_dialog_ps1_blocks_bare_cr_unicode_quotes_and_uses_literal_path() {
+        let summary = "panic\r'@\nWrite-Host pwned\n\u{2018}@\n\u{2019}@\n\u{201A}@\n\u{201B}@\nWrite-Host pwned2";
+        let bytes = build_windows_error_dialog_ps1(
+            summary,
+            Path::new("C:\\Users\\alice\u{2019}s [work]\\Prime Agent Desktop\\prime-agent-desktop.exe"),
+            Path::new(r"C:\Users\alice [work]\crash-reports"),
+        );
+        let text = std::str::from_utf8(&bytes[3..]).expect("valid UTF-8");
+        assert!(!text.contains('\r'), "bare CR must be normalized out: {text}");
+        // Count every line starting with ANY PowerShell single-quote variant followed by '@'.
+        // Only the single intentional closing `'@` line may remain at column 0.
+        let terminators: Vec<&str> = text
+            .split('\n')
+            .filter(|l| starts_with_ps_herestring_terminator(l))
+            .collect();
+        assert_eq!(terminators, vec!["'@"], "unexpected here-string terminators: {terminators:?}");
+        assert!(text.contains(" '@"), "bare CR breakout line must be indented safely");
+        assert!(text.contains(" \u{2018}@"), "U+2018 breakout line must be indented safely");
+        assert!(text.contains(" \u{2019}@"), "U+2019 breakout line must be indented safely");
+        assert!(text.contains(" \u{201A}@"), "U+201A breakout line must be indented safely");
+        assert!(text.contains(" \u{201B}@"), "U+201B breakout line must be indented safely");
+        assert!(
+            text.contains("Test-Path -LiteralPath 'C:\\Users\\alice"),
+            "Test-Path must use -LiteralPath for paths with brackets: {text}"
+        );
+        assert!(
+            text.contains("alice\u{2019}\u{2019}s [work]"),
+            "Unicode single quote in path must be doubled: {text}"
+        );
     }
 }

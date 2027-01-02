@@ -52,12 +52,17 @@ pub fn open_url(url: &str) -> Result<(), String> {
     shell_execute_open(url)
 }
 
-pub fn open_file(path: &Path) -> Result<(), String> {
-    let s = path.to_string_lossy();
-    if s.trim().is_empty() {
+fn prepare_open_file_target(path: &Path) -> Result<String, String> {
+    let win_path = normalize_windows_explorer_path(path);
+    if win_path.is_empty() {
         return Err("empty file path".to_string());
     }
-    shell_execute_open(&s)
+    Ok(win_path)
+}
+
+pub fn open_file(path: &Path) -> Result<(), String> {
+    let win_path = prepare_open_file_target(path)?;
+    shell_execute_open(&win_path)
 }
 
 fn normalize_windows_explorer_path(path: &Path) -> String {
@@ -66,18 +71,21 @@ fn normalize_windows_explorer_path(path: &Path) -> String {
     if trimmed_ws.is_empty() {
         return String::new();
     }
-    let stripped = if let Some(unc) = trimmed_ws.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{}", unc)
-    } else if let Some(rest) = trimmed_ws.strip_prefix(r"\\?\") {
+    let normalized = trimmed_ws.replace('/', "\\");
+    let stripped = if normalized
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        format!(r"\\{}", &normalized[8..])
+    } else if let Some(rest) = normalized.strip_prefix(r"\\?\") {
         rest.to_string()
     } else {
-        trimmed_ws.to_string()
-    };
-    let normalized = stripped.replace('/', "\\");
-    if normalized.len() > 3 {
-        normalized.trim_end_matches('\\').to_string()
-    } else {
         normalized
+    };
+    if stripped.len() > 3 {
+        stripped.trim_end_matches('\\').to_string()
+    } else {
+        stripped
     }
 }
 
@@ -301,7 +309,38 @@ mod tests {
             normalize_windows_explorer_path(Path::new(r"\\?\UNC\server\share\dir\")),
             r"\\server\share\dir"
         );
+        assert_eq!(
+            normalize_windows_explorer_path(Path::new(r"\\?\unc\server\share\doc.md")),
+            r"\\server\share\doc.md"
+        );
+        assert_eq!(
+            normalize_windows_explorer_path(Path::new("//?/UNC/server/share/doc.md")),
+            r"\\server\share\doc.md"
+        );
+        assert_eq!(
+            normalize_windows_explorer_path(Path::new(r"\\?\中文")),
+            "中文"
+        );
         assert_eq!(normalize_windows_explorer_path(Path::new("   ")), "");
+    }
+
+    #[test]
+    fn prepare_open_file_target_strips_verbatim_prefixes_and_rejects_empty() {
+        assert_eq!(
+            prepare_open_file_target(Path::new(r"\\?\C:\Users\alice\report.pdf")).unwrap(),
+            r"C:\Users\alice\report.pdf"
+        );
+        assert_eq!(
+            prepare_open_file_target(Path::new(r"\\?\UNC\fileserver\share\notes.md")).unwrap(),
+            r"\\fileserver\share\notes.md"
+        );
+        assert_eq!(
+            prepare_open_file_target(Path::new("C:/Users/alice/中文.txt")).unwrap(),
+            r"C:\Users\alice\中文.txt"
+        );
+        assert!(prepare_open_file_target(Path::new("   ")).is_err());
+        assert!(prepare_open_file_target(Path::new(r"\\?\")).is_err());
+        assert!(open_file(Path::new("   ")).is_err());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Linux / non-macOS Unix OS actions and UI helpers (`#[cfg(all(unix, not(target_os = "macos")))]`).
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 
 pub fn apply_no_window(_cmd: &mut Command) {}
 
@@ -32,16 +32,12 @@ pub fn reveal_in_file_manager(path: &Path, is_dir: bool) -> Result<(), String> {
         return open_file(path);
     }
     let uri = super::path_to_file_uri(path);
+    let dbus_args = build_dbus_show_items_args(&uri);
     let dbus_ok = Command::new("dbus-send")
-        .args([
-            "--session",
-            "--dest=org.freedesktop.FileManager1",
-            "--type=method_call",
-            "/org/freedesktop/FileManager1",
-            "org.freedesktop.FileManager1.ShowItems",
-            &format!("array:string:{}", uri),
-            "string:",
-        ])
+        .args(&dbus_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -91,6 +87,35 @@ pub fn pick_folder_fallback() -> Option<PathBuf> {
     None
 }
 
+fn build_dbus_show_items_args(uri: &str) -> Vec<String> {
+    vec![
+        "--session".to_string(),
+        "--print-reply".to_string(),
+        "--reply-timeout=2000".to_string(),
+        "--dest=org.freedesktop.FileManager1".to_string(),
+        "--type=method_call".to_string(),
+        "/org/freedesktop/FileManager1".to_string(),
+        "org.freedesktop.FileManager1.ShowItems".to_string(),
+        format!("array:string:{}", uri),
+        "string:".to_string(),
+    ]
+}
+
+fn build_zenity_recovery_args<'a>(title: &'a str, full: &'a str) -> [&'a str; 10] {
+    [
+        "--question",
+        "--no-markup",
+        "--title",
+        title,
+        "--text",
+        full,
+        "--ok-label",
+        "Restart",
+        "--cancel-label",
+        "Close",
+    ]
+}
+
 pub fn show_fatal_error_recovery(title: &str, detail: &str, log_dir: &Path) {
     let summary: String = detail.lines().take(8).collect::<Vec<_>>().join("\n");
     let full = format!(
@@ -100,18 +125,9 @@ pub fn show_fatal_error_recovery(title: &str, detail: &str, log_dir: &Path) {
     );
     eprintln!("[Prime Agent Desktop] {}\n{}\nLogs: {}", title, summary, log_dir.display());
 
+    let zenity_args = build_zenity_recovery_args(title, &full);
     let should_restart = match Command::new("zenity")
-        .args([
-            "--question",
-            "--title",
-            title,
-            "--text",
-            &full,
-            "--ok-label",
-            "Restart",
-            "--cancel-label",
-            "Close",
-        ])
+        .args(zenity_args)
         .status()
     {
         Ok(st) => st.success(),
@@ -125,5 +141,30 @@ pub fn show_fatal_error_recovery(title: &str, detail: &str, log_dir: &Path) {
         if let Ok(exe) = std::env::current_exe() {
             let _ = Command::new(&exe).spawn();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dbus_show_items_args_include_print_reply_and_timeout() {
+        let args = build_dbus_show_items_args("file:///home/alice/my%20file.txt");
+        assert!(args.contains(&"--session".to_string()));
+        assert!(args.contains(&"--print-reply".to_string()));
+        assert!(args.contains(&"--reply-timeout=2000".to_string()));
+        assert!(args.contains(&"--dest=org.freedesktop.FileManager1".to_string()));
+        assert!(args.contains(&"array:string:file:///home/alice/my%20file.txt".to_string()));
+    }
+
+    #[test]
+    fn zenity_recovery_args_disable_pango_markup_for_rust_panic_text() {
+        let panic_body = "panicked at Option<Vec<&str>>::unwrap() -> Result<T, &str> & failed";
+        let args = build_zenity_recovery_args("Prime Agent Desktop - Error", panic_body);
+        assert!(args.contains(&"--question"));
+        assert!(args.contains(&"--no-markup"));
+        let text_pos = args.iter().position(|&a| a == "--text").expect("--text flag present");
+        assert_eq!(args[text_pos + 1], panic_body);
     }
 }
