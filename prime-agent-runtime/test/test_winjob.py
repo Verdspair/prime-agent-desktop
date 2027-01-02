@@ -123,7 +123,7 @@ class WinJobTest(unittest.TestCase):
         create = captured["create"]
         self.assertIsNone(create["app"])
         self.assertEqual(create["cmdline"], subprocess.list2cmdline(argv))
-        self.assertEqual(create["flags"], 0x00080000 | 0x4 | 0x400)
+        self.assertEqual(create["flags"], 0x00080000 | 0x4 | 0x400 | 0x08000000)
         self.assertEqual(create["env"], "A=1\0B=two\0\0")  # double-NUL terminated block
         self.assertEqual(create["cwd"], "C:/work")
         self.assertEqual(create["cb"], ctypes.sizeof(_winjob._STARTUPINFOEXW))
@@ -471,6 +471,43 @@ class WinJobTest(unittest.TestCase):
         _winjob.close(314)
         self.k32.CloseHandle.assert_called_once_with(314)
 
+    def test_process_creation_ticks_converts_filetime_to_dotnet_utc_ticks(self):
+        # Unix epoch 1970-01-01T00:00:00Z: FILETIME 116444736000000000 -> .NET ticks 621355968000000000.
+        unix_epoch_filetime = 116_444_736_000_000_000
+        self.k32.OpenProcess.return_value = 777
+
+        def fill_times(handle, creation_ptr, exit_ptr, kernel_ptr, user_ptr):
+            self.assertEqual(handle, 777)
+            creation = ctypes.cast(creation_ptr, ctypes.POINTER(_winjob._FILETIME)).contents
+            creation.dwLowDateTime = unix_epoch_filetime & 0xFFFFFFFF
+            creation.dwHighDateTime = unix_epoch_filetime >> 32
+            return 1
+
+        self.k32.GetProcessTimes.side_effect = fill_times
+        ticks = _winjob.process_creation_ticks(4242)
+        self.assertEqual(ticks, 621_355_968_000_000_000)
+        self.k32.OpenProcess.assert_called_once_with(0x1000, False, 4242)
+        self.k32.CloseHandle.assert_called_once_with(777)
+
+    def test_process_creation_ticks_failure_and_invalid_pid_paths(self):
+        for bad_pid in (0, -5, True, 0x1_0000_0000):
+            self.assertIsNone(_winjob.process_creation_ticks(bad_pid))
+        self.k32.OpenProcess.assert_not_called()
+
+        self.k32.OpenProcess.return_value = 0
+        self.assertIsNone(_winjob.process_creation_ticks(123))
+        self.k32.CloseHandle.assert_not_called()
+
+        self.k32.OpenProcess.return_value = 888
+        self.k32.GetProcessTimes.return_value = 0
+        self.assertIsNone(_winjob.process_creation_ticks(123))
+        self.k32.CloseHandle.assert_called_once_with(888)
+
+        self.k32.CloseHandle.reset_mock()
+        self.k32.GetProcessTimes.return_value = 1  # leaves zeroed FILETIME
+        self.assertIsNone(_winjob.process_creation_ticks(123))
+        self.k32.CloseHandle.assert_called_once_with(888)
+
 
 class WinJobPosixDegradationTest(unittest.TestCase):
     def test_every_function_degrades_without_kernel32(self):
@@ -480,6 +517,7 @@ class WinJobPosixDegradationTest(unittest.TestCase):
             self.skipTest("Windows host: kernel32 exists")
         self.assertIsNone(_winjob.create_job())
         self.assertIsNone(_winjob.is_empty(1))
+        self.assertIsNone(_winjob.process_creation_ticks(os.getpid()))
         with self.assertRaises(OSError):
             _winjob.spawn_in_job(1, ["sh"], "/", {})
         self.assertFalse(_winjob.terminate(1))

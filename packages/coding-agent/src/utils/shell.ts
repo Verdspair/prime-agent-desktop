@@ -168,7 +168,7 @@ export function getShellEnv(): NodeJS.ProcessEnv {
 		[pathKey]: updatedPath,
 		GIT_EDITOR: "true",
 		GIT_SEQUENCE_EDITOR: "true",
-		GIT_TERMINAL_PROMPTS: "0",
+		GIT_TERMINAL_PROMPT: "0",
 		GIT_ASKPASS: "true",
 		SSH_ASKPASS_REQUIRE: "never",
 		EDITOR: "true",

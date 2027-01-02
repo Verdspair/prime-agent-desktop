@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -113,6 +113,48 @@ describe.runIf(process.platform !== "win32")("daemon state root scoping", () => 
 		const belongsToStateRoot = createDaemonStateRootMatcher(root);
 		expect(belongsToStateRoot(join(root.socketDir, "daemon.sock"))).toBe(true);
 		expect(belongsToStateRoot(join(base, "stranger.sock"))).toBe(false);
+	});
+
+	it("matches sockets across symlinked socketDir, agentDir, and registered custom paths even before creation", async () => {
+		const base = mkdtempSync(join(tmpdir(), "state-root-symlink-"));
+		cleanupDirs.push(base);
+		const realBase = join(base, "real");
+		const linkBase = join(base, "link");
+		const realAgentDir = join(realBase, "agent");
+		const realSocketDir = join(realBase, "sockets");
+		const registryDir = join(base, "registry");
+		mkdirSync(realAgentDir, { recursive: true });
+		mkdirSync(realSocketDir, { recursive: true });
+		symlinkSync(realBase, linkBase);
+		process.env[registryDirEnv] = registryDir;
+
+		const linkRoot: DaemonStateRoot = {
+			agentDir: join(linkBase, "agent"),
+			socketDir: join(linkBase, "sockets"),
+			defaultSocketPath: join(linkBase, "sockets", "daemon.sock"),
+		};
+		const physicalBase = realpathSync.native(realBase);
+		const physicalRoot: DaemonStateRoot = {
+			agentDir: join(physicalBase, "agent"),
+			socketDir: join(physicalBase, "sockets"),
+			defaultSocketPath: join(physicalBase, "sockets", "daemon.sock"),
+		};
+
+		const customRealSocket = join(physicalBase, "custom-uncreated", "daemon.sock");
+		const customLinkSocket = join(linkBase, "custom-uncreated", "daemon.sock");
+		await registerDaemon(registryDir, linkRoot.agentDir, customRealSocket, "symlink-ours");
+
+		const fromLinkRoot = createDaemonStateRootMatcher(linkRoot);
+		expect(fromLinkRoot(join(physicalRoot.socketDir, "daemon.sock"))).toBe(true);
+		expect(fromLinkRoot(join(physicalRoot.agentDir, "uncreated", "worker.sock"))).toBe(true);
+		expect(fromLinkRoot(customLinkSocket)).toBe(true);
+		expect(fromLinkRoot(join(base, "stranger.sock"))).toBe(false);
+
+		const fromPhysicalRoot = createDaemonStateRootMatcher(physicalRoot);
+		expect(fromPhysicalRoot(join(linkRoot.socketDir, "daemon.sock"))).toBe(true);
+		expect(fromPhysicalRoot(join(linkRoot.agentDir, "uncreated", "worker.sock"))).toBe(true);
+		expect(fromPhysicalRoot(customLinkSocket)).toBe(true);
+		expect(fromPhysicalRoot(join(base, "stranger.sock"))).toBe(false);
 	});
 
 	it("follows the environment instead of a value captured at import time", () => {

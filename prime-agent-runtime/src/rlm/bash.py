@@ -1053,7 +1053,7 @@ def _child_env() -> dict[str, str]:
         "FORCE_COLOR": "0",
         "GIT_EDITOR": "true",
         "GIT_SEQUENCE_EDITOR": "true",
-        "GIT_TERMINAL_PROMPTS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
         "GIT_ASKPASS": "true",
         "SSH_ASKPASS_REQUIRE": "never",
         "EDITOR": "true",
@@ -1095,6 +1095,7 @@ def _taskkill_tree(pid: int) -> bool:
                 capture_output=True,
                 timeout=10,
                 env=_helper_env(),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             ).returncode
             == 0
         )
@@ -1104,8 +1105,12 @@ def _taskkill_tree(pid: int) -> bool:
 
 def _process_start_id(pid: int) -> str | None:
     if os.name == "nt":
-        # Mirrors getWindowsProcessStartId in session-lease.ts byte-for-byte so
-        # the host's identity comparison matches the journaled string.
+        # Prefer direct Win32 GetProcessTimes (no PowerShell spawn / console flash),
+        # matching getWindowsProcessStartId in session-lease.ts byte-for-byte.
+        ticks = _winjob.process_creation_ticks(pid)
+        if ticks is not None:
+            return f"win:{ticks}"
+        # Fallback to PowerShell (hidden) if kernel32 query fails or is unavailable.
         try:
             out = subprocess.run(
                 [
@@ -1120,6 +1125,7 @@ def _process_start_id(pid: int) -> str | None:
                 text=True,
                 timeout=5,
                 env=_helper_env(),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             ).stdout.strip()
             return f"win:{out}" if out.isdigit() else None
         except (OSError, subprocess.SubprocessError):
@@ -1135,9 +1141,15 @@ def _process_start_id(pid: int) -> str | None:
     try:
         # macOS has no /proc; /bin/ps is always present there, so use the
         # absolute path (bare `ps` stays only as the exotic-POSIX last resort).
+        # Pin TZ=UTC and C locale to match getPsProcessStartId in session-lease.ts.
         ps = "/bin/ps" if sys.platform == "darwin" else "ps"
+        ps_env = {**os.environ, "LC_ALL": "C", "LC_TIME": "C", "LANG": "C", "TZ": "UTC"}
         out = subprocess.run(
-            [ps, "-p", str(pid), "-o", "lstart="], capture_output=True, text=True, timeout=5
+            [ps, "-p", str(pid), "-o", "lstart="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=ps_env,
         ).stdout.strip()
         return f"ps:{out}" if out else None
     except (OSError, subprocess.SubprocessError):

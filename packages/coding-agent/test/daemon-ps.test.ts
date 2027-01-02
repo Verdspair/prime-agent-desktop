@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
 	type DaemonInfo,
+	enrichUptimes,
 	evaluateShutdownQuietPeriod,
 	isWorkerSocketPath,
+	parsePsElapsedTime,
+	parsePsEtimes,
 	planReap,
 	planShutdownAll,
 	planShutdownConfirmation,
@@ -142,6 +145,38 @@ describe("planShutdownConfirmation", () => {
 		expect(planShutdownConfirmation(1, false, false, false)).toBe("tty-error");
 		expect(planShutdownConfirmation(1, true, true, true)).toBe("none");
 		expect(planShutdownConfirmation(0, false, false, true)).toBe("none");
+	});
+});
+
+describe("parsePsElapsedTime and parsePsEtimes", () => {
+	it("parses POSIX etime formats (mm:ss, hh:mm:ss, dd-hh:mm:ss) and raw seconds", () => {
+		expect(parsePsElapsedTime("00:00")).toBe(0);
+		expect(parsePsElapsedTime("12:16")).toBe(12 * 60 + 16);
+		expect(parsePsElapsedTime("01:02:03")).toBe(3600 + 120 + 3);
+		expect(parsePsElapsedTime("2-03:04:05")).toBe(((2 * 24 + 3) * 60 + 4) * 60 + 5);
+		expect(parsePsElapsedTime("42")).toBe(42);
+		expect(parsePsElapsedTime("")).toBeUndefined();
+		expect(parsePsElapsedTime("1:2:3:4")).toBeUndefined();
+		expect(parsePsElapsedTime("invalid")).toBeUndefined();
+	});
+
+	it("parses multi-line ps pid/etime output across macOS/BSD and Linux", () => {
+		const parsed = parsePsEtimes("   101   05:12\n  202  01:00:05\n  303 3-00:10:01\n  404 99\n  bad line\n");
+		expect(parsed.get(101)).toBe(312);
+		expect(parsed.get(202)).toBe(3605);
+		expect(parsed.get(303)).toBe(3 * 86400 + 601);
+		expect(parsed.get(404)).toBe(99);
+		expect(parsed.size).toBe(4);
+	});
+
+	it("enriches live process uptimes via portable ps etime", () => {
+		const enriched = enrichUptimes([{ pid: process.pid, socketPath: "/tmp/test.sock" }]);
+		expect(enriched).toHaveLength(1);
+		expect(enriched[0]?.pid).toBe(process.pid);
+		if (process.platform !== "win32") {
+			expect(typeof enriched[0]?.uptimeSeconds).toBe("number");
+			expect(enriched[0]!.uptimeSeconds!).toBeGreaterThanOrEqual(0);
+		}
 	});
 });
 
