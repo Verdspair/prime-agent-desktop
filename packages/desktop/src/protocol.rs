@@ -210,6 +210,16 @@ pub enum MessageBlock {
         edits: Vec<(String, String, String)>,
         time: String,
     },
+    #[serde(rename = "error_card", rename_all = "camelCase")]
+    ErrorCard {
+        kind: String,
+        title: String,
+        message: String,
+        #[serde(default)]
+        detail: String,
+        #[serde(default)]
+        time: String,
+    },
     #[serde(rename = "tool_call", rename_all = "camelCase")]
     ToolCall {
         name: String,
@@ -1808,6 +1818,7 @@ fn convert_inner_depth(ev: &Value, session_key: &str, depth: usize) -> Vec<Proto
                     let mut texts: Vec<String> = Vec::new();
                     let mut thinkings: Vec<String> = Vec::new();
                     let mut tool_call_ids: Vec<&str> = Vec::new();
+                    let mut has_tool_calls = false;
                     if let Some(arr) = msg.get("content").and_then(Value::as_array) {
                         for part in arr {
                             match part.get("type").and_then(Value::as_str) {
@@ -1830,6 +1841,7 @@ fn convert_inner_depth(ev: &Value, session_key: &str, depth: usize) -> Vec<Proto
                                     }
                                 }
                                 Some("toolCall" | "tool_call") => {
+                                    has_tool_calls = true;
                                     if let Some(tc_id) = part.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                                         tool_call_ids.push(tc_id);
                                     }
@@ -1847,8 +1859,20 @@ fn convert_inner_depth(ev: &Value, session_key: &str, depth: usize) -> Vec<Proto
                             _ => String::new(),
                         })
                         .unwrap_or_default();
-                    let stop_part = as_str(msg, "stopReason").unwrap_or("");
-                    let err_part = as_str(msg, "errorMessage").unwrap_or("");
+                    let msg_time = msg
+                        .get("timestamp")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .map(|ms| format_time_from_ms(Some(ms)))
+                                .or_else(|| v.as_str().and_then(extract_iso_hhmm))
+                        })
+                        .unwrap_or_default();
+                    let stop_part = as_str(msg, "stopReason")
+                        .or_else(|| as_str(msg, "stop_reason"))
+                        .unwrap_or("");
+                    let err_part = as_str(msg, "errorMessage")
+                        .or_else(|| as_str(msg, "error_message"))
+                        .unwrap_or("");
                     let fingerprint = format!(
                         "ts={}\x1fstop={}\x1ferr={}\x1ftext={}\x1fthink={}\x1ftc={}",
                         ts_part,
@@ -1912,11 +1936,13 @@ fn convert_inner_depth(ev: &Value, session_key: &str, depth: usize) -> Vec<Proto
                     delta_flag_set(session_key, false);
                     thinking_delta_flag_set(session_key, false);
 
-                    if !err_part.is_empty() {
-                        out.push(ProtocolUpdate::StatusNotice {
-                            level: "error".to_string(),
-                            message: err_part.to_string(),
-                        });
+                    if let Some(err_block) = crate::components::error_card::message_block_from_assistant_message(
+                        stop_part,
+                        err_part,
+                        has_tool_calls,
+                        msg_time,
+                    ) {
+                        out.push(ProtocolUpdate::AppendBlock { block: err_block });
                     }
                     out.push(ProtocolUpdate::AssistantMessageEnd);
                     out
@@ -2133,15 +2159,128 @@ fn convert_inner_depth(ev: &Value, session_key: &str, depth: usize) -> Vec<Proto
                 reset_context_percent: true,
                 is_streaming: None,
             }];
-            if let Some(err) = as_str(ev, "errorMessage") {
-                if !err.is_empty() {
-                    out.push(ProtocolUpdate::StatusNotice {
-                        level: "warning".to_string(),
-                        message: err.to_string(),
-                    });
+            let aborted = ev.get("aborted").and_then(Value::as_bool).unwrap_or(false);
+            let reason = as_str(ev, "reason").unwrap_or("");
+            let has_result = ev.get("result").map(|v| !v.is_null()).unwrap_or(false);
+            let err_msg = as_str(ev, "errorMessage").unwrap_or("");
+            let err_severity = as_str(ev, "errorSeverity").unwrap_or("error");
+            let time = ev
+                .get("timestamp")
+                .and_then(|v| {
+                    v.as_u64()
+                        .map(|ms| format_time_from_ms(Some(ms)))
+                        .or_else(|| v.as_str().and_then(extract_iso_hhmm))
+                })
+                .unwrap_or_default();
+            if aborted {
+                if reason == "manual" {
+                    if let Some(block) = crate::components::error_card::message_block_from_notice(
+                        "error",
+                        Some("Compaction"),
+                        "Compaction cancelled",
+                        time,
+                    ) {
+                        out.push(ProtocolUpdate::AppendBlock { block });
+                    }
+                }
+            } else if !has_result && !err_msg.is_empty() && reason == "manual" {
+                let level = if err_severity == "warning" { "warning" } else { "error" };
+                if let Some(block) = crate::components::error_card::message_block_from_notice(
+                    level,
+                    Some("Compaction"),
+                    err_msg,
+                    time,
+                ) {
+                    out.push(ProtocolUpdate::AppendBlock { block });
                 }
             }
             out
+        }
+        "auto_retry_start" => {
+            // Live retry countdown/status is handled by `activity_status::on_session_activity_event`.
+            Vec::new()
+        }
+        "auto_retry_end" => {
+            let success = ev.get("success").and_then(Value::as_bool).unwrap_or(false);
+            if success {
+                return Vec::new();
+            }
+            let attempt = ev.get("attempt").and_then(Value::as_u64).unwrap_or(0);
+            let final_err = as_str(ev, "finalError")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Unknown error");
+            let msg = format!("Retry failed after {} attempts: {}", attempt, final_err);
+            let time = ev
+                .get("timestamp")
+                .and_then(|v| {
+                    v.as_u64()
+                        .map(|ms| format_time_from_ms(Some(ms)))
+                        .or_else(|| v.as_str().and_then(extract_iso_hhmm))
+                })
+                .unwrap_or_default();
+            let mut out = vec![ProtocolUpdate::UpdateStats {
+                context_percent: None,
+                reset_context_percent: false,
+                is_streaming: Some(false),
+            }];
+            if let Some(block) = crate::components::error_card::message_block_from_notice(
+                "error",
+                Some("Retry failed"),
+                &msg,
+                time,
+            ) {
+                out.push(ProtocolUpdate::AppendBlock { block });
+            }
+            out
+        }
+        "refine_failed" => {
+            let err = as_str(ev, "error")
+                .or_else(|| as_str(ev, "errorMessage"))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Unknown error");
+            let msg = format!("Refinement failed: {}", err);
+            let time = ev
+                .get("timestamp")
+                .and_then(|v| {
+                    v.as_u64()
+                        .map(|ms| format_time_from_ms(Some(ms)))
+                        .or_else(|| v.as_str().and_then(extract_iso_hhmm))
+                })
+                .unwrap_or_default();
+            if let Some(block) = crate::components::error_card::message_block_from_notice(
+                "error",
+                Some("Refinement failed"),
+                &msg,
+                time,
+            ) {
+                vec![ProtocolUpdate::AppendBlock { block }]
+            } else {
+                Vec::new()
+            }
+        }
+        "bash_end" => {
+            let err = as_str(ev, "errorMessage").unwrap_or("");
+            let transient = ev.get("transient").and_then(Value::as_bool).unwrap_or(false);
+            if !err.trim().is_empty() && !transient {
+                let msg = format!("Bash command failed: {}", err);
+                let time = ev
+                    .get("timestamp")
+                    .and_then(|v| {
+                        v.as_u64()
+                            .map(|ms| format_time_from_ms(Some(ms)))
+                            .or_else(|| v.as_str().and_then(extract_iso_hhmm))
+                    })
+                    .unwrap_or_default();
+                if let Some(block) = crate::components::error_card::message_block_from_notice(
+                    "error",
+                    Some("Bash failed"),
+                    &msg,
+                    time,
+                ) {
+                    return vec![ProtocolUpdate::AppendBlock { block }];
+                }
+            }
+            Vec::new()
         }
         "extension_ui_request" => {
             let req = ev.get("request").unwrap_or(ev);

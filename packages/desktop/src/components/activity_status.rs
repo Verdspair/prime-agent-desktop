@@ -19,6 +19,8 @@ pub const POST_TOOL_IDLE_GRACE_SECS: u64 = 15;
 /// Optimistic local send Waking timeout before assuming wake failed / event lost.
 pub const WAKING_TIMEOUT_SECS: u64 = 20;
 pub const COMPACTING_TIMEOUT_SECS: u64 = 90;
+pub const RETRY_EXTRA_GRACE_SECS: u64 = 30;
+pub const RETRY_MAX_DELAY_CAP_MS: u64 = 300_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ActivityPhase {
@@ -27,10 +29,22 @@ pub enum ActivityPhase {
     Writing,
     ExecutingTool { name: String, summary: String },
     Compacting,
+    Retrying {
+        attempt: u32,
+        max_attempts: u32,
+        reason: String,
+        backup_model: Option<String>,
+        error_message: Option<String>,
+        delay_ms: u64,
+    },
 }
 
 impl ActivityPhase {
     pub fn label(&self) -> String {
+        self.label_for_elapsed(Duration::ZERO)
+    }
+
+    pub fn label_for_elapsed(&self, phase_elapsed: Duration) -> String {
         match self {
             ActivityPhase::Waking => "Waking session...".to_string(),
             ActivityPhase::Thinking => "Thinking...".to_string(),
@@ -43,6 +57,58 @@ impl ActivityPhase {
                 }
             }
             ActivityPhase::Compacting => "Compacting context...".to_string(),
+            ActivityPhase::Retrying {
+                attempt,
+                max_attempts,
+                reason,
+                backup_model,
+                error_message,
+                delay_ms,
+            } => {
+                let rem_ms = delay_ms.saturating_sub(phase_elapsed.as_millis() as u64);
+                let secs = (rem_ms + 999) / 1000;
+                match reason.as_str() {
+                    "backup" => {
+                        let backup = backup_model.as_deref().filter(|s| !s.is_empty()).unwrap_or("unknown");
+                        if let Some(err) = error_message.as_deref().filter(|s| !s.trim().is_empty()) {
+                            let short_err = crate::components::error_card::summarize_error_details(err);
+                            format!(
+                                "Primary model unavailable ({}) — retrying on backup model {}...",
+                                short_err, backup
+                            )
+                        } else {
+                            format!("Primary model unavailable — retrying on backup model {}...", backup)
+                        }
+                    }
+                    "usage" => {
+                        if secs > 0 {
+                            format!(
+                                "Waiting for provider usage to recover ({}/{}), next check in {}s...",
+                                attempt, max_attempts, secs
+                            )
+                        } else {
+                            format!("Waiting for provider usage to recover ({}/{})...", attempt, max_attempts)
+                        }
+                    }
+                    "unavailable" => {
+                        if secs > 0 {
+                            format!(
+                                "Waiting for provider to recover ({}/{}), next check in {}s...",
+                                attempt, max_attempts, secs
+                            )
+                        } else {
+                            format!("Waiting for provider to recover ({}/{})...", attempt, max_attempts)
+                        }
+                    }
+                    _ => {
+                        if secs > 0 {
+                            format!("Retrying ({}/{}) in {}s...", attempt, max_attempts, secs)
+                        } else {
+                            format!("Retrying ({}/{})...", attempt, max_attempts)
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -67,6 +133,10 @@ impl AgentActivityInfo {
             ActivityPhase::ExecutingTool { .. } => silent >= Duration::from_secs(TOOL_SILENCE_TIMEOUT_SECS),
             ActivityPhase::Waking => silent >= Duration::from_secs(WAKING_TIMEOUT_SECS),
             ActivityPhase::Compacting => silent >= Duration::from_secs(COMPACTING_TIMEOUT_SECS),
+            ActivityPhase::Retrying { delay_ms, .. } => {
+                let cap_ms = (*delay_ms).min(RETRY_MAX_DELAY_CAP_MS);
+                silent >= Duration::from_millis(cap_ms) + Duration::from_secs(RETRY_EXTRA_GRACE_SECS)
+            }
             ActivityPhase::Thinking | ActivityPhase::Writing => {
                 if self.awaiting_next_turn && silent >= Duration::from_secs(POST_TOOL_IDLE_GRACE_SECS) {
                     return true;
@@ -234,6 +304,54 @@ pub fn on_session_activity_event(agent_idx: usize, ev_type: &str, ev: &serde_jso
         "compaction_end" => {
             // Compaction finished: drop Compacting immediately. A following turn emits turn_start/agent_start.
             remove_agent_entry(agent_idx);
+        }
+        "auto_retry_start" => {
+            let attempt = ev.get("attempt").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            let max_attempts = ev.get("maxAttempts").and_then(|v| v.as_u64()).unwrap_or(attempt as u64) as u32;
+            let delay_ms = ev.get("delayMs").and_then(|v| v.as_u64()).unwrap_or(0);
+            let reason = ev.get("reason").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let backup_model = ev.get("backupModel").and_then(|v| v.as_str()).map(str::to_string);
+            let error_message = ev.get("errorMessage").and_then(|v| v.as_str()).map(str::to_string);
+            let phase = ActivityPhase::Retrying {
+                attempt,
+                max_attempts,
+                reason,
+                backup_model,
+                error_message,
+                delay_ms,
+            };
+            ACTIVITY_MAP.with(|m| {
+                let mut map = m.borrow_mut();
+                let entry = map.entry(agent_idx).or_insert_with(|| AgentActivityInfo {
+                    phase: phase.clone(),
+                    started_at: now,
+                    phase_started_at: now,
+                    last_event_at: now,
+                    tool_count: 0,
+                    awaiting_next_turn: false,
+                });
+                entry.phase = phase;
+                entry.phase_started_at = now;
+                entry.last_event_at = now;
+                entry.awaiting_next_turn = false;
+            });
+        }
+        "auto_retry_end" => {
+            let success = ev.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !success {
+                remove_agent_entry(agent_idx);
+            } else {
+                ACTIVITY_MAP.with(|m| {
+                    if let Some(entry) = m.borrow_mut().get_mut(&agent_idx) {
+                        if matches!(entry.phase, ActivityPhase::Retrying { .. }) {
+                            entry.phase = ActivityPhase::Thinking;
+                            entry.phase_started_at = now;
+                            entry.last_event_at = now;
+                            entry.awaiting_next_turn = true;
+                        }
+                    }
+                });
+            }
         }
         "turn_start" => {
             ACTIVE_TOOLS.with(|m| {
@@ -492,7 +610,11 @@ fn summarize_tool_args(name: &str, args: &serde_json::Value) -> String {
 /// Compact status strip shown right above composer while agent is active.
 pub fn render_activity_status_strip(agent_idx: usize, p: &ThemePalette) -> Option<gpui_kit::AnyElement> {
     let info = activity_for_agent(agent_idx)?;
-    let accent = p.c(&p.accent);
+    let accent = if matches!(info.phase, ActivityPhase::Retrying { .. }) {
+        p.c(&p.warning)
+    } else {
+        p.c(&p.accent)
+    };
     let text = p.c(&p.text_secondary);
     let muted = p.c(&p.text_muted);
     let err_col = p.c(&p.error);
@@ -501,7 +623,7 @@ pub fn render_activity_status_strip(agent_idx: usize, p: &ThemePalette) -> Optio
     let pill_hover = p.c(&p.bg_hover);
     let elapsed = info.started_at.elapsed().as_secs_f32();
 
-    let phase_text = info.phase.label();
+    let phase_text = info.phase.label_for_elapsed(info.phase_started_at.elapsed());
     let stop_btn = div()
         .id(SharedString::from(format!("activity-stop-btn-{}", agent_idx)))
         .debug_selector(move || format!("activity-stop-btn-{}", agent_idx))

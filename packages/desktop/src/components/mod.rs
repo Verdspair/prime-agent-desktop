@@ -29,6 +29,7 @@ pub mod session_tree_view;
 pub mod markdown;
 pub mod thinking_block;
 pub mod refinement_card;
+pub mod error_card;
 pub mod agent_graph_canvas;
 pub mod trace_panel;
 pub mod model_selector;

@@ -418,6 +418,9 @@ pub(crate) fn estimate_block_height(
         }
         Block::CodeCell { .. } => chat_virtualizer::default_estimate_for_kind(true, false, false, 0),
         Block::UserText { text, .. } => chat_virtualizer::default_estimate_for_kind(false, false, true, text.len()),
+        Block::ErrorCard { kind, title, message, detail, .. } => {
+            crate::components::error_card::estimate_error_card_height(kind, title, message, detail, false)
+        }
         _ => chat_virtualizer::default_estimate_for_kind(false, false, false, 120),
     }
 }
@@ -517,6 +520,7 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
         Block::Thinking { text } => text.len(),
         Block::CodeCell { code, stdout, stderr, result, .. } => code.len() + stdout.len() + stderr.len() + result.len(),
         Block::UserText { text, .. } => text.len(),
+        Block::ErrorCard { kind, title, message, detail, .. } => kind.len() + title.len() + message.len() + detail.len(),
         _ => 24,
     }).sum::<usize>() + s.blocks.len() * 97;
     let (sig_changed, is_first_mount) = pls::record_scroll_signature(leaf_id, sig_now);
@@ -853,6 +857,28 @@ pub(crate) fn render_conversation_blocks(app: &PrimeAgentApp, leaf_id: &str, age
                         .flex()
                         .flex_col()
                         .child(crate::components::refinement_card::refinement_card(&p, &key, summary, scope, edits, time, cx))
+                        .into_any_element(),
+                );
+            }
+            Block::ErrorCard { kind, title, message, detail, time } => {
+                let global_expanded = app.expanded_blocks.contains(&key);
+                __els.push(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(crate::components::error_card::error_card(
+                            &p,
+                            &key,
+                            agent_idx,
+                            kind,
+                            title,
+                            message,
+                            detail,
+                            time,
+                            global_expanded,
+                            cx,
+                        ))
                         .into_any_element(),
                 );
             }
@@ -1769,6 +1795,7 @@ impl PrimeAgentApp {
         });
         chat_virtualizer::retain_live_leaves(&live);
         crate::components::model_selector::retain_trigger_bounds_for_leaves(&live);
+        crate::components::error_card::retain_live_leaves(&live);
     }
 
     pub fn close_focus_pane_real(&mut self, cx: &mut Context<Self>) {

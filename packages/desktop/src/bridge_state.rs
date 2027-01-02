@@ -1430,6 +1430,7 @@ fn convert_history_message_into(msg: &Value, out: &mut Vec<Block>, lookup: Optio
             }
         }
         "assistant" => {
+            let mut has_tool_calls = false;
             if let Some(arr) = m.get("content").and_then(Value::as_array) {
                 for c in arr {
                     let ct = c.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1451,6 +1452,7 @@ fn convert_history_message_into(msg: &Value, out: &mut Vec<Block>, lookup: Optio
                             push_image_values(out, std::slice::from_ref(c), "Image output");
                         }
                         "toolCall" | "tool_call" => {
+                            has_tool_calls = true;
                             let tname = c.get("name").and_then(Value::as_str)
                                 .or_else(|| c.get("toolName").and_then(Value::as_str)).unwrap_or("tool");
                             let tc_id = c.get("id").and_then(Value::as_str).unwrap_or("");
@@ -1495,10 +1497,23 @@ fn convert_history_message_into(msg: &Value, out: &mut Vec<Block>, lookup: Optio
                     out.push(Block::AssistantText { text: s.to_string() });
                 }
             }
-            if out.is_empty() {
-                if let Some(err) = m.get("errorMessage").and_then(Value::as_str) {
-                    if !err.is_empty() { out.push(Block::AssistantText { text: format!("[model error] {}", err) }); }
-                }
+            let stop_reason = m
+                .get("stopReason")
+                .or_else(|| m.get("stop_reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let error_msg = m
+                .get("errorMessage")
+                .or_else(|| m.get("error_message"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if let Some(err_block) = crate::components::error_card::error_block_from_assistant_message(
+                stop_reason,
+                error_msg,
+                has_tool_calls,
+                time.clone(),
+            ) {
+                crate::components::error_card::push_error_card_dedup(out, err_block);
             }
         }
         "toolResult" => {
@@ -1711,6 +1726,7 @@ fn convert_history_blocks_with_lookup(result: &Value, lookup: Option<&SessionLoo
         let role = inner.get("role").and_then(Value::as_str).unwrap_or("");
 
         if role == "assistant" {
+            let mut has_tool_calls = false;
             if let Some(arr) = inner.get("content").and_then(Value::as_array) {
                 for c in arr {
                     let ct = c.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1732,6 +1748,7 @@ fn convert_history_blocks_with_lookup(result: &Value, lookup: Option<&SessionLoo
                             push_image_values(&mut all_blocks, std::slice::from_ref(c), "Image output");
                         }
                         "toolCall" | "tool_call" => {
+                            has_tool_calls = true;
                             let tc_id = c.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                             let tname = c.get("name").and_then(Value::as_str)
                                 .or_else(|| c.get("toolName").and_then(Value::as_str)).unwrap_or("tool");
@@ -1797,10 +1814,27 @@ fn convert_history_blocks_with_lookup(result: &Value, lookup: Option<&SessionLoo
                     all_blocks.push(Block::AssistantText { text: s.to_string() });
                 }
             }
-            if all_blocks.is_empty() {
-                if let Some(err) = inner.get("errorMessage").and_then(Value::as_str) {
-                    if !err.is_empty() { all_blocks.push(Block::AssistantText { text: format!("[model error] {}", err) }); }
-                }
+            let stop_reason = inner
+                .get("stopReason")
+                .or_else(|| inner.get("stop_reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let error_msg = inner
+                .get("errorMessage")
+                .or_else(|| inner.get("error_message"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let time = {
+                let t = format_timestamp_label(inner);
+                if t.is_empty() { format_timestamp_label(m) } else { t }
+            };
+            if let Some(err_block) = crate::components::error_card::error_block_from_assistant_message(
+                stop_reason,
+                error_msg,
+                has_tool_calls,
+                time,
+            ) {
+                crate::components::error_card::push_error_card_dedup(&mut all_blocks, err_block);
             }
             continue;
         }
@@ -1932,6 +1966,13 @@ fn apply_message_block(blocks: &mut Vec<Block>, b: MessageBlock, lookup: &Sessio
             if !dup {
                 blocks.push(Block::Refinement { summary, scope, edits, time });
             }
+        }
+        MessageBlock::ErrorCard { kind, title, message, detail, time } => {
+            let eff_time = if time.trim().is_empty() { now_time_label() } else { time };
+            crate::components::error_card::push_error_card_dedup(
+                blocks,
+                Block::ErrorCard { kind, title, message, detail, time: eff_time },
+            );
         }
         _ => {}
     }
@@ -2411,9 +2452,14 @@ fn apply_protocol_updates(
                 }
                 session.status = if info.is_streaming { AgentStatus::Running } else { AgentStatus::Idle };
             }
-            ProtocolUpdate::StatusNotice { message, .. } => {
-                if !message.is_empty() {
-                    session.blocks.push(Block::AssistantText { text: message });
+            ProtocolUpdate::StatusNotice { level, message } => {
+                if let Some(err_block) = crate::components::error_card::error_block_from_notice(
+                    &level,
+                    None,
+                    &message,
+                    now_time_label(),
+                ) {
+                    crate::components::error_card::push_error_card_dedup(&mut session.blocks, err_block);
                 }
             }
             ProtocolUpdate::SpawnChild { child_session_id, child_name, task, .. } => {
@@ -4920,7 +4966,7 @@ fn pump_bridge_events_inner(app: &mut PrimeAgentApp, cx: &mut gpui_kit::Context<
                     if let Some(agi) = activity_idx {
                         crate::components::activity_status::on_session_activity_event(agi, &raw_t, &raw_inner);
                         // agent_message / custom inbound messages do NOT mean turn end; leave status to agent_end/agent_settled.
-                        if matches!(raw_t.as_str(), "agent_start" | "turn_start") {
+                        if matches!(raw_t.as_str(), "agent_start" | "turn_start" | "auto_retry_start") {
                             if let Some(s) = app.sessions.get_mut(agi) { s.status = AgentStatus::Running; }
                         } else if matches!(raw_t.as_str(), "agent_end" | "agent_settled") {
                             crate::components::activity_status::clear_activity_by_sid(app.sessions.len(), agi);

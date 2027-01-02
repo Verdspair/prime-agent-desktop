@@ -380,11 +380,24 @@ pub fn is_session_lookup_error(msg: &str) -> bool {
         || lower.contains("no active session")
 }
 
-fn push_prompt_error_notice(app: &mut PrimeAgentApp, idx: usize, err_text: &str) {
+pub(crate) fn push_prompt_error_notice(app: &mut PrimeAgentApp, idx: usize, err_text: &str) {
     if let Some(s) = app.sessions.get_mut(idx) {
-        s.blocks.push(Block::AssistantText {
-            text: format!("[Prompt rejected: {}] Your draft was restored to the input box.", err_text),
-        });
+        let trimmed = err_text.trim();
+        let body = if crate::components::error_card::should_collapse_error_details(trimmed) {
+            format!("{}
+
+Your draft was restored to the input box.", trimmed)
+        } else {
+            format!("{} — Your draft was restored to the input box.", trimmed)
+        };
+        if let Some(block) = crate::components::error_card::error_block_from_notice(
+            "error",
+            Some("Prompt rejected"),
+            &body,
+            String::new(),
+        ) {
+            crate::components::error_card::push_error_card_dedup(&mut s.blocks, block);
+        }
     }
 }
 

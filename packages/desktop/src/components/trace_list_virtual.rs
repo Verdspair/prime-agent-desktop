@@ -90,6 +90,9 @@ fn block_payload_len(b: &Block) -> usize {
         Block::Refinement { summary, scope, edits, time } => {
             summary.len() + scope.len() + time.len() + edits.iter().map(|(a, k, t)| a.len() + k.len() + t.len()).sum::<usize>()
         }
+        Block::ErrorCard { kind, title, message, detail, time } => {
+            kind.len() + title.len() + message.len() + detail.len() + time.len()
+        }
     }
 }
 

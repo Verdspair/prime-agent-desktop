@@ -451,6 +451,13 @@ fn block_search_text(b: &crate::mock::Block) -> String {
             }
             s
         }
+        crate::mock::Block::ErrorCard { kind, title, message, detail, .. } => {
+            if detail.is_empty() || detail == message {
+                format!("{}\n{}\n{}", kind, title, message)
+            } else {
+                format!("{}\n{}\n{}\n{}", kind, title, message, detail)
+            }
+        }
     }
 }
 

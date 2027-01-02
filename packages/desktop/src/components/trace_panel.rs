@@ -479,6 +479,22 @@ pub fn build_trace_nodes(blocks: &[Block]) -> Vec<TraceNode> {
                     internal_tool_idx: None,
                 });
             }
+            Block::ErrorCard { kind, title, message, detail, time } => {
+                let display = crate::components::error_card::prepare_error_card_display(kind, title, message, detail);
+                let status = if display.kind == "warning" { "warning" } else { "error" };
+                out.push(TraceNode {
+                    id: block_id,
+                    parent_id: None,
+                    kind: "error".into(),
+                    title: display.title,
+                    subtitle: one_line_preview(&display.summary, 72),
+                    status: status.into(),
+                    duration_label: time.clone(),
+                    duration_ms: None,
+                    block_index: idx,
+                    internal_tool_idx: None,
+                });
+            }
         }
     }
     out
@@ -622,6 +638,12 @@ fn matches_query(node: &TraceNode, query: &str, blocks: &[Block]) -> bool {
                 file.to_ascii_lowercase().contains(&q)
                     || lines.iter().any(|(_, l)| l.to_ascii_lowercase().contains(&q))
             }
+            Block::ErrorCard { kind, title, message, detail, .. } => {
+                kind.to_ascii_lowercase().contains(&q)
+                    || title.to_ascii_lowercase().contains(&q)
+                    || message.to_ascii_lowercase().contains(&q)
+                    || detail.to_ascii_lowercase().contains(&q)
+            }
         }
     } else {
         false
@@ -726,6 +748,9 @@ fn kind_color(kind: &str, status: &str, p: &ThemePalette) -> Hsla {
     if status == "running" {
         return p.c(&p.running);
     }
+    if status == "warning" {
+        return p.c(&p.warning);
+    }
     if status == "error" || kind == "error" {
         return p.c(&p.error);
     }
@@ -747,6 +772,7 @@ fn status_pill_colors(status: &str, p: &ThemePalette) -> (Hsla, Hsla) {
         "ok" => (p.c(&p.success), p.c(&p.success).alpha(0.12)),
         "running" => (p.c(&p.running), p.c(&p.running).alpha(0.12)),
         "error" => (p.c(&p.error), p.c(&p.error).alpha(0.12)),
+        "warning" => (p.c(&p.warning), p.c(&p.warning).alpha(0.12)),
         _ => (p.c(&p.text_muted), p.c(&p.bg_hover)),
     }
 }
@@ -1467,6 +1493,7 @@ pub(crate) fn blocks_fingerprint(blocks: &[Block]) -> u64 {
             Block::ImageCard { .. } => 8,
             Block::DiffCard { .. } => 9,
             Block::Refinement { .. } => 10,
+            Block::ErrorCard { .. } => 11,
         };
         h ^= tag as u64;
         h = h.wrapping_mul(0xbf58476d1ce4e5b9);
@@ -1519,6 +1546,14 @@ pub(crate) fn node_search_haystack(node: &TraceNode, blocks: &[Block]) -> String
                 parts.push(file.to_ascii_lowercase());
                 for (_, l) in lines {
                     parts.push(l.to_ascii_lowercase());
+                }
+            }
+            Block::ErrorCard { kind, title, message, detail, .. } => {
+                parts.push(kind.to_ascii_lowercase());
+                parts.push(title.to_ascii_lowercase());
+                parts.push(message.to_ascii_lowercase());
+                if !detail.is_empty() {
+                    parts.push(detail.to_ascii_lowercase());
                 }
             }
         }
@@ -2503,6 +2538,30 @@ pub fn render_trace_panel(
             content_col = content_col
                 .child(div().text_size(px(11.)).text_color(p.c(&p.accent)).child(format!("Refinement ({})", scope)))
                 .child(render_markdown_with_id(&md_id, summary, None, &p, cx));
+        }
+        Some(Block::ErrorCard { kind, title, message, detail, .. }) => {
+            let display = crate::components::error_card::prepare_error_card_display(kind, title, message, detail);
+            let col = if display.kind == "warning" || display.kind == "aborted" {
+                p.c(&p.warning)
+            } else {
+                p.c(&p.error)
+            };
+            content_col = content_col
+                .child(div().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(col).child(display.title))
+                .child(
+                    div()
+                        .w_full()
+                        .p(px(8.))
+                        .rounded(px(4.))
+                        .bg(p.c(&p.code_bg))
+                        .border_1()
+                        .border_color(col.alpha(0.3))
+                        .text_size(px(11.))
+                        .font_family("Maple Mono NF CN")
+                        .text_color(p.c(&p.text_primary))
+                        .whitespace_normal()
+                        .child(display.full_text),
+                );
         }
         None => {}
     }

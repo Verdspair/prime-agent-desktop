@@ -62,6 +62,13 @@ pub enum Block {
         edits: Vec<(String, String, String)>, // (action, kind, title)
         time: String,
     },
+    ErrorCard {
+        kind: String, // "error", "aborted", or "warning"
+        title: String,
+        message: String,
+        detail: String,
+        time: String,
+    },
 }
 
 /// Pure UI session data container (populated ONLY from real daemon RPCs or explicit test fixtures).
