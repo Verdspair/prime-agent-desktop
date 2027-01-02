@@ -26,7 +26,10 @@ describe("ExtensionRunner", () => {
 		extensionsDir = path.join(tempDir, "extensions");
 		fs.mkdirSync(extensionsDir);
 		sessionManager = SessionManager.inMemory();
-		modelRegistry = ModelRegistry.create(AuthStorage.create(path.join(tempDir, "auth.json")));
+		modelRegistry = ModelRegistry.create(
+			AuthStorage.create(path.join(tempDir, "auth.json")),
+			path.join(tempDir, "models.json"),
+		);
 	});
 
 	afterEach(() => {

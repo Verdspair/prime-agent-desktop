@@ -1,10 +1,19 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	parseExportCommandArgs,
 	parseImportCommandArgs,
@@ -42,10 +51,17 @@ import {
 	isSessionPlaneDaemonCommand,
 } from "../src/modes/daemon/daemon-protocol.js";
 import { RlmSpawnLedger, withPassiveRlmDescendantInfos } from "../src/modes/daemon/rlm-ledger.js";
+import { captureEnv, VITEST_SESSION_DIR_ENV_VARS } from "./vitest-global-setup.js";
 
 const tempDirs: string[] = [];
+let restoreEnv: (() => void) | undefined;
+
+beforeEach(() => {
+	restoreEnv = captureEnv(VITEST_SESSION_DIR_ENV_VARS);
+});
 
 afterEach(() => {
+	restoreEnv?.();
 	while (tempDirs.length > 0) {
 		const dir = tempDirs.pop()!;
 		rmSync(dir, { recursive: true, force: true });
@@ -53,7 +69,7 @@ afterEach(() => {
 });
 
 function createTempDir(prefix = "prime-bundle-test-"): string {
-	const dir = mkdtempSync(join(tmpdir(), prefix));
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
 	tempDirs.push(dir);
 	return dir;
 }

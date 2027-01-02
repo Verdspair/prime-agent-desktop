@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -974,7 +974,7 @@ test("agent.abort falls back to direct daemon abort for watched-only, closed, an
 // ---------------------------------------------------------------------------
 
 test("client.onClose and doDaemonConnect retire stale non-primary entries and daemon.connect preserves requested sessionPath", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "pa-reconnect-test-"));
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pa-reconnect-test-")));
 	const savedPath = join(dir, "focused.jsonl");
 	const originalCwd = join(dir, "workspace-orig");
 	writeFileSync(

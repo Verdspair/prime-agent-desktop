@@ -12,13 +12,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.js";
 import {
 	migrateAuthToAuthJson,
 	migrateLegacySessionDirsToSessionRoot,
 	migrateSessionsFromAgentRoot,
 } from "../src/migrations.js";
+import { captureEnv, VITEST_SESSION_DIR_ENV_VARS } from "./vitest-global-setup.js";
 
 const atomicWriteMock = vi.hoisted(() => ({ error: undefined as Error | undefined }));
 vi.mock("../src/utils/atomic-file.js", async (importOriginal) => {
@@ -34,14 +35,14 @@ vi.mock("../src/utils/atomic-file.js", async (importOriginal) => {
 
 describe("session migrations", () => {
 	const tempDirs: string[] = [];
-	const previousAgentDir = process.env[ENV_AGENT_DIR];
+	let restoreEnv: (() => void) | undefined;
+
+	beforeEach(() => {
+		restoreEnv = captureEnv(VITEST_SESSION_DIR_ENV_VARS, [ENV_AGENT_DIR]);
+	});
 
 	afterEach(() => {
-		if (previousAgentDir === undefined) {
-			delete process.env[ENV_AGENT_DIR];
-		} else {
-			process.env[ENV_AGENT_DIR] = previousAgentDir;
-		}
+		restoreEnv?.();
 		for (const dir of tempDirs.splice(0)) {
 			rmSync(dir, { recursive: true, force: true });
 		}

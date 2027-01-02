@@ -1447,6 +1447,7 @@ describe("ENG-4620 fast mode settings", () => {
 	) {
 		return createAgentSession({
 			cwd: current.tempDir,
+			agentDir: current.tempDir,
 			authStorage: current.authStorage,
 			model: modelId === undefined ? current.getModel() : current.getModel(modelId),
 			resourceLoader: createTestResourceLoader(),
