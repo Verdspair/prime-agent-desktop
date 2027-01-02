@@ -62,7 +62,7 @@ export class SupervisorLink {
 			// A command-level failure (timeout, rejection) leaves a healthy
 			// socket serving other in-flight requests; only socket death
 			// invalidates the shared connection.
-			if (error instanceof DaemonSocketClosedError) this.teardown();
+			if (error instanceof DaemonSocketClosedError && this.client === client) this.teardown();
 			throw error;
 		}
 	}
@@ -80,7 +80,11 @@ export class SupervisorLink {
 				this.options.factory ?? ((socketPath: string) => new DaemonClient(socketPath) as DaemonClientLike)
 			)(this.options.socketPath);
 			this.pendingClient = client;
-			const detach = client.onClose(() => this.teardown());
+			const detach = client.onClose(() => {
+				if (this.client === client || this.pendingClient === client) {
+					this.teardown();
+				}
+			});
 			this.disposers.add(detach);
 			const cleanup = () => {
 				// DaemonClient fires onClose only after a successful connect,
@@ -90,17 +94,20 @@ export class SupervisorLink {
 				if (this.pendingClient === client) this.pendingClient = undefined;
 				client.close();
 			};
+			const isHandshakeStale = () => this.closed || this.client !== undefined || this.pendingClient !== client;
 			try {
 				await client.connect(this.options.connectTimeoutMs ?? 1000);
+				if (isHandshakeStale()) {
+					throw new Error("Supervisor link was closed during handshake");
+				}
 				await client.waitForHello();
+				if (isHandshakeStale()) {
+					// Teardown ran mid-handshake or another coroutine won the race.
+					throw new Error("Supervisor link was closed during handshake");
+				}
 			} catch (error) {
 				cleanup();
 				throw error;
-			}
-			if (this.closed || this.client !== undefined) {
-				// Teardown ran mid-handshake or another coroutine won the race.
-				cleanup();
-				throw new Error("Supervisor link was closed during handshake");
 			}
 			this.pendingClient = undefined;
 			this.client = client;

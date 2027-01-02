@@ -1,15 +1,6 @@
-import {
-	chmodSync,
-	closeSync,
-	fsyncSync,
-	mkdirSync,
-	openSync,
-	readFileSync,
-	renameSync,
-	writeFileSync,
-	writeSync,
-} from "node:fs";
+import { chmodSync, closeSync, fsyncSync, mkdirSync, openSync, readFileSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
+import { writeFileAtomicSync } from "../../utils/atomic-file.js";
 
 export interface WorkerRecoveryRecord {
 	version: 1;
@@ -19,6 +10,10 @@ export interface WorkerRecoveryRecord {
 	busy: boolean;
 	operation: string;
 	recordedAt: string;
+}
+
+function isClosedRecoveryOperation(operation: string): boolean {
+	return operation.startsWith("closed:");
 }
 
 function parseRecords(path: string): Map<string, WorkerRecoveryRecord> {
@@ -36,20 +31,29 @@ function parseRecords(path: string): Map<string, WorkerRecoveryRecord> {
 		if (!line) {
 			continue;
 		}
-		let record: WorkerRecoveryRecord;
+		let parsed: unknown;
 		try {
-			record = JSON.parse(line) as WorkerRecoveryRecord;
+			parsed = JSON.parse(line);
 		} catch {
 			continue;
 		}
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+			continue;
+		}
+		const record = parsed as Partial<WorkerRecoveryRecord>;
 		if (
 			record.version === 1 &&
 			typeof record.activeSessionId === "string" &&
 			typeof record.sessionId === "string" &&
+			(record.sessionFile === undefined || typeof record.sessionFile === "string") &&
 			typeof record.busy === "boolean" &&
 			typeof record.operation === "string"
 		) {
-			latest.set(record.activeSessionId, record);
+			if (!record.busy && isClosedRecoveryOperation(record.operation)) {
+				latest.delete(record.activeSessionId);
+			} else {
+				latest.set(record.activeSessionId, record as WorkerRecoveryRecord);
+			}
 		}
 	}
 	return latest;
@@ -65,8 +69,14 @@ export class WorkerRecoveryJournal {
 
 	record(input: Omit<WorkerRecoveryRecord, "version" | "recordedAt">): void {
 		const previous = this.latest.get(input.activeSessionId);
-		if (
-			previous?.busy === input.busy &&
+		const closed = !input.busy && isClosedRecoveryOperation(input.operation);
+		if (closed) {
+			if (!previous) {
+				return;
+			}
+		} else if (
+			previous?.sessionId === input.sessionId &&
+			previous.busy === input.busy &&
 			previous.operation === input.operation &&
 			previous.sessionFile === input.sessionFile
 		) {
@@ -77,11 +87,40 @@ export class WorkerRecoveryJournal {
 			...input,
 			recordedAt: new Date().toISOString(),
 		};
-		this.append(record);
-		this.latest.set(record.activeSessionId, record);
-		if ([...this.latest.values()].every((entry) => !entry.busy)) {
-			this.compact();
+		if (closed) {
+			this.latest.delete(input.activeSessionId);
+		} else {
+			this.latest.set(record.activeSessionId, record);
 		}
+		try {
+			if (this.allIdle()) {
+				this.compact();
+			} else {
+				this.append(record);
+			}
+		} catch (error) {
+			if (previous) {
+				this.latest.set(input.activeSessionId, previous);
+			} else {
+				this.latest.delete(input.activeSessionId);
+			}
+			throw error;
+		}
+	}
+
+	delete(activeSessionId: string): boolean {
+		const existing = this.latest.get(activeSessionId);
+		if (!existing) {
+			return false;
+		}
+		this.record({
+			activeSessionId: existing.activeSessionId,
+			sessionId: existing.sessionId,
+			...(existing.sessionFile !== undefined ? { sessionFile: existing.sessionFile } : {}),
+			busy: false,
+			operation: "closed:pruned",
+		});
+		return true;
 	}
 
 	getLatest(): WorkerRecoveryRecord[] {
@@ -90,6 +129,15 @@ export class WorkerRecoveryJournal {
 
 	static readLatest(path: string): WorkerRecoveryRecord[] {
 		return [...parseRecords(path).values()];
+	}
+
+	private allIdle(): boolean {
+		for (const entry of this.latest.values()) {
+			if (entry.busy) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	private append(record: WorkerRecoveryRecord): void {
@@ -104,11 +152,10 @@ export class WorkerRecoveryJournal {
 	}
 
 	private compact(): void {
-		const tempPath = `${this.path}.${process.pid}.tmp`;
-		writeFileSync(tempPath, `${[...this.latest.values()].map((record) => JSON.stringify(record)).join("\n")}\n`, {
-			mode: 0o600,
-		});
-		chmodSync(tempPath, 0o600);
-		renameSync(tempPath, this.path);
+		const serialized =
+			this.latest.size === 0
+				? ""
+				: `${[...this.latest.values()].map((record) => JSON.stringify(record)).join("\n")}\n`;
+		writeFileAtomicSync(this.path, serialized, { mode: 0o600, fsync: true, fsyncDir: true });
 	}
 }

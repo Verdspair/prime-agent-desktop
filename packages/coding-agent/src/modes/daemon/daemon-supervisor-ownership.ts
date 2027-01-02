@@ -20,6 +20,7 @@ const SHUTDOWN_ADMISSION_FILE_NAME = "shutdown-admission.json";
 const SHUTDOWN_ADMISSION_LEASE_MS = 5000;
 const SHUTDOWN_ADMISSION_REFRESH_MS = 1000;
 const SHUTDOWN_ADMISSION_WAIT_MS = 50;
+export const SHUTDOWN_ADMISSION_TIMEOUT_MS = 60_000;
 
 type DaemonSupervisorOwnerPhase = "starting" | "owner" | "stopping";
 
@@ -111,7 +112,7 @@ class DaemonSupervisorOwnershipLostError extends Error {
 	}
 }
 
-class DaemonShutdownAdmissionError extends Error {
+export class DaemonShutdownAdmissionError extends Error {
 	readonly code = "daemon_shutdown_in_progress" as const;
 
 	constructor(message = "Daemon shutdown is in progress") {
@@ -621,13 +622,37 @@ export async function assertDaemonSupervisorOwnerCurrent(
 	return fingerprint;
 }
 
-export async function acquireDaemonShutdownAdmission(): Promise<DaemonShutdownAdmission> {
+export interface AcquireDaemonShutdownAdmissionOptions {
+	timeoutMs?: number;
+	signal?: AbortSignal;
+}
+
+export async function acquireDaemonShutdownAdmission(
+	options: AcquireDaemonShutdownAdmissionOptions = {},
+): Promise<DaemonShutdownAdmission> {
+	const throwIfAborted = () => {
+		if (options.signal?.aborted) {
+			throw shutdownAdmissionAbortError(options.signal);
+		}
+	};
+	throwIfAborted();
 	const registryDir = defaultDaemonSupervisorRegistryDir();
 	const processStartId = getProcessStartId(process.pid);
+	const timeoutMs =
+		options.timeoutMs === undefined || Number.isNaN(options.timeoutMs)
+			? SHUTDOWN_ADMISSION_TIMEOUT_MS
+			: Math.max(0, options.timeoutMs);
+	const deadline = Number.isFinite(timeoutMs) ? Date.now() + timeoutMs : Number.POSITIVE_INFINITY;
 	while (true) {
+		throwIfAborted();
 		let acquired: DaemonShutdownAdmissionRecord | undefined;
+		let activeHolder: DaemonShutdownAdmissionRecord | undefined;
 		await withDaemonSupervisorRegistryGuard(registryDir, () => {
-			if (readActiveShutdownAdmission(registryDir)) {
+			if (options.signal?.aborted) {
+				return;
+			}
+			activeHolder = readActiveShutdownAdmission(registryDir);
+			if (activeHolder) {
 				return;
 			}
 			const now = Date.now();
@@ -643,9 +668,22 @@ export async function acquireDaemonShutdownAdmission(): Promise<DaemonShutdownAd
 			writeJsonAtomically(shutdownAdmissionPath(registryDir), acquired);
 		});
 		if (acquired) {
-			return new DaemonShutdownAdmission(acquired, registryDir);
+			const admission = new DaemonShutdownAdmission(acquired, registryDir);
+			if (options.signal?.aborted) {
+				await admission.release();
+				throw shutdownAdmissionAbortError(options.signal);
+			}
+			return admission;
 		}
-		await delay(SHUTDOWN_ADMISSION_WAIT_MS);
+		throwIfAborted();
+		const remainingMs = deadline - Date.now();
+		if (remainingMs <= 0) {
+			const holderDetail = activeHolder ? ` held by pid ${activeHolder.pid}` : "";
+			throw new DaemonShutdownAdmissionError(
+				`Timed out after ${timeoutMs}ms waiting for daemon shutdown admission${holderDetail}`,
+			);
+		}
+		await delayWithSignal(Math.min(SHUTDOWN_ADMISSION_WAIT_MS, remainingMs), options.signal);
 	}
 }
 
@@ -1030,6 +1068,36 @@ function shutdownAdmissionPath(registryDir: string): string {
 	return resolve(registryDir, SHUTDOWN_ADMISSION_FILE_NAME);
 }
 
+function shutdownAdmissionAbortError(signal: AbortSignal): Error {
+	const reason: unknown = signal.reason;
+	if (reason instanceof Error) {
+		return reason;
+	}
+	const error = new Error(reason !== undefined ? String(reason) : "Daemon shutdown admission acquisition aborted");
+	error.name = "AbortError";
+	return error;
+}
+
 function delay(ms: number): Promise<void> {
 	return new Promise((resolveDelay) => setTimeout(resolveDelay, ms));
+}
+
+function delayWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+	if (!signal) {
+		return delay(ms);
+	}
+	if (signal.aborted) {
+		return Promise.reject(shutdownAdmissionAbortError(signal));
+	}
+	return new Promise((resolveDelay, rejectDelay) => {
+		const onAbort = () => {
+			clearTimeout(timer);
+			rejectDelay(shutdownAdmissionAbortError(signal));
+		};
+		const timer = setTimeout(() => {
+			signal.removeEventListener("abort", onAbort);
+			resolveDelay();
+		}, ms);
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
 }

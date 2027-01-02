@@ -186,17 +186,26 @@ export class DaemonWorkerClient {
 		this.directClosingReason = undefined;
 	}
 
-	private async requestWire(
+	private requestWire(
 		command: DaemonWorkerWireCommandBody,
 		timeoutMs: number,
 		onResponse?: DaemonClientRequestOptions["onResponse"],
 	): Promise<DaemonResponse> {
 		if (!this.channel || !this.socket || this.socket.destroyed) {
-			throw new Error("Daemon worker client is not connected");
+			return Promise.reject(new Error("Daemon worker client is not connected"));
 		}
+		const channel = this.channel;
 		const id = `worker_${++this.requestId}`;
 		const fullCommand = { ...command, id } as DaemonWorkerWireCommand;
-		const response = new Promise<DaemonResponse>((resolve, reject) => {
+		return new Promise<DaemonResponse>((resolve, reject) => {
+			const failPending = (error: unknown) => {
+				const pending = this.pending.get(id);
+				if (pending) {
+					clearTimeout(pending.timeout);
+					this.pending.delete(id);
+					pending.reject(error instanceof Error ? error : new Error(String(error)));
+				}
+			};
 			const timeout = setTimeout(() => {
 				this.pending.delete(id);
 				reject(
@@ -215,21 +224,18 @@ export class DaemonWorkerClient {
 				reject,
 				timeout,
 			});
-		});
-		try {
-			await this.channel.send(
-				{ kind: "command", requestId: id, commandType: command.type },
-				Buffer.from(serializeJsonLine(fullCommand)),
-			);
-		} catch (error) {
-			const pending = this.pending.get(id);
-			if (pending) {
-				clearTimeout(pending.timeout);
-				this.pending.delete(id);
-				pending.reject(error instanceof Error ? error : new Error(String(error)));
+			let sendPromise: Promise<void>;
+			try {
+				sendPromise = channel.send(
+					{ kind: "command", requestId: id, commandType: command.type },
+					Buffer.from(serializeJsonLine(fullCommand)),
+				);
+			} catch (error) {
+				failPending(error);
+				return;
 			}
-		}
-		return response;
+			void sendPromise.catch(failPending);
+		});
 	}
 
 	private handleFrame(frame: PrivateFrame<DaemonWorkerFrameHeader>): void {

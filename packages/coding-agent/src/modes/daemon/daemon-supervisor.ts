@@ -315,6 +315,7 @@ const STOP_FINALIZATION_RECHECK_MS = 250;
 const STOP_FINALIZATION_SIGKILL_GRACE_MS = 5000;
 const STOP_FINALIZATION_RETRY_MS = 5000;
 const STALE_RECLAIM_WAIT_MS = 10_000;
+const SHUTDOWN_SERVER_CLOSE_GRACE_MS = 250;
 // Polling loops probe existence cheaply via kill(0); the ps-backed zombie and
 // identity checks are throttled so a wedged worker cannot saturate the
 // supervisor event loop with synchronous subprocess spawns.
@@ -868,10 +869,8 @@ export class DaemonSupervisor {
 	private rosterStore?: AgentRoster;
 	private readonly pendingRosterChanged = new Set<string>();
 	private readonly pendingRosterRemoved = new Set<string>();
-	/** Ids declared to subscribers: gates removals to once and keeps owned-only row ids private. */
-	private readonly publishedRosterIds = new Set<string>();
-	/** Last broadcast serialization per published id: identical rewrites stay off every subscriber's wire. */
-	private readonly publishedRosterJson = new Map<string, string>();
+	/** Per-client last-published roster serialization: gates removals to once, keeps owned-only ids private, and keeps new/resynced clients in sync with deltas. */
+	private clientRosterJson?: WeakMap<DaemonSocketClient, Map<string, string>>;
 	private rosterPushScheduled = false;
 	private rosterWatchdogTimer?: ReturnType<typeof setInterval>;
 	private rlmSpawnLedgerInstance?: RlmSpawnLedger;
@@ -1052,7 +1051,9 @@ export class DaemonSupervisor {
 	private log(message: string): void {
 		console.error(message);
 		structuredLog.warn(message, { socketPath: this.socketPath });
-		appendRotatingLog(getDaemonLogPath(this.socketPath), `[${new Date().toISOString()}] supervisor: ${message}`);
+		if (this.socketPath) {
+			appendRotatingLog(getDaemonLogPath(this.socketPath), `[${new Date().toISOString()}] supervisor: ${message}`);
+		}
 	}
 
 	private clearIdleEvictionTimer(): void {
@@ -1422,7 +1423,7 @@ export class DaemonSupervisor {
 	}
 
 	private async recomputeScheduledSessionWake(): Promise<void> {
-		if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
+		if (this.shuttingDown || this.updateRestartPhase !== undefined || !this.defaultSessionConfig) return;
 		const candidates = await this.scheduledWakeCandidates();
 		this.clearScheduledWakeTimer();
 		if (this.shuttingDown || this.updateRestartPhase !== undefined) return;
@@ -1906,6 +1907,10 @@ export class DaemonSupervisor {
 	}
 
 	private handleConnection(socket: Socket): void {
+		if (this.shuttingDown) {
+			socket.destroy();
+			return;
+		}
 		const client: DaemonSocketClient = {
 			id: createActiveSessionId(),
 			socket,
@@ -1924,7 +1929,7 @@ export class DaemonSupervisor {
 		this.clients.add(client);
 		void this.ready.then(
 			() => {
-				if (!client.socket.destroyed && this.clients.has(client)) {
+				if (!this.shuttingDown && !client.socket.destroyed && this.clients.has(client)) {
 					this.write(client, {
 						type: "daemon_hello",
 						socketPath: this.socketPath,
@@ -1962,6 +1967,7 @@ export class DaemonSupervisor {
 				this.log(`Failed to release input pauses for disconnected client ${ownerClientId}: ${String(error)}`),
 			);
 			this.clients.delete(client);
+			this.clientRosterJson?.delete(client);
 			this.cancelWaitingPromptAdmissionsForClient(client);
 			for (const activeSessionId of [...client.attachedActiveSessionIds]) {
 				client.attachedActiveSessionIds.delete(activeSessionId);
@@ -1977,7 +1983,7 @@ export class DaemonSupervisor {
 			if (client.rosterResyncPending && client.rosterSubscribed === true) {
 				// socket.write queues even when it reports backpressure: one resync per loss gap.
 				client.rosterResyncPending = false;
-				this.write(client, { type: "roster_update", changed: this.rosterEntriesForClient(), resync: true });
+				this.write(client, { type: "roster_update", changed: this.rosterEntriesForClient(client), resync: true });
 			}
 			if (!client.snapshotStreaming) {
 				void this.catchUpClient(client).catch((error) =>
@@ -2425,10 +2431,11 @@ export class DaemonSupervisor {
 				return this.handleList(client, command);
 			case "roster_subscribe":
 				client.rosterSubscribed = true;
-				return success(command.id, command.type, { roster: this.rosterEntriesForClient() });
+				return success(command.id, command.type, { roster: this.rosterEntriesForClient(client) });
 			case "roster_unsubscribe":
 				client.rosterSubscribed = false;
 				client.rosterResyncPending = false;
+				this.clientRosterJson?.delete(client);
 				return success(command.id, command.type);
 			case "list_agent_peers": {
 				const requester = [...this.workers.values()].find(
@@ -3477,29 +3484,24 @@ export class DaemonSupervisor {
 		const key = createCommand.sessionPath
 			? canonicalSessionPath(createCommand.sessionPath)
 			: `new:${command.id ? createCommandIdempotencyKey(clientId, command.id) : createActiveSessionId()}`;
-		const pending = this.openingWorkers.get(key);
-		if (pending) {
-			return this.joinOpeningWorker(pending, ownerClientId, createCommand.sessionPath ?? key);
-		}
-		if (createCommand.sessionPath) {
-			const existing = this.findWorkerBySessionFile(createCommand.sessionPath);
-			if (existing && !(await this.reclaimStaleWorkerRegistration(existing, command.launchEnv !== undefined))) {
-				const reused = await this.tryReuseOrReclaimWorkerForCreate(
-					existing,
-					ownerClientId,
-					createCommand.sessionPath,
-				);
-				if (reused) return reused;
+		let attemptedReclaim: Set<ResidentWorker> | undefined;
+		while (true) {
+			const pending = this.openingWorkers.get(key);
+			if (pending) {
+				return this.joinOpeningWorker(pending, ownerClientId, createCommand.sessionPath ?? key);
 			}
-			// The reclaim await may have let a concurrent opener register; join it instead of double-launching.
-			const opened = this.openingWorkers.get(key);
-			if (opened) {
-				return this.joinOpeningWorker(opened, ownerClientId, createCommand.sessionPath);
+			if (!createCommand.sessionPath) {
+				break;
 			}
-		}
-		if (createCommand.sessionPath) {
 			const existing = this.findWorkerBySessionFile(createCommand.sessionPath);
-			if (existing && !(await this.reclaimStaleWorkerRegistration(existing, command.launchEnv !== undefined))) {
+			if (!existing || attemptedReclaim?.has(existing)) {
+				break;
+			}
+			if (!attemptedReclaim) {
+				attemptedReclaim = new Set();
+			}
+			attemptedReclaim.add(existing);
+			if (!(await this.reclaimStaleWorkerRegistration(existing, command.launchEnv !== undefined))) {
 				const reused = await this.tryReuseOrReclaimWorkerForCreate(
 					existing,
 					ownerClientId,
@@ -3610,31 +3612,55 @@ export class DaemonSupervisor {
 			if (identity === "gone" || identity === "replaced") {
 				current.intentionalStop = true;
 				await this.recoverUncertainWorkerOperations(current);
-				this.retireDeadWorker(current);
+				this.retireDeadWorker(current, { notifyHeartbeats: !this.shuttingDown });
 				this.log(`Reclaimed dead worker ${current.descriptor.workerId} during create for ${sessionPath}`);
 				return undefined;
 			}
 			if (identity === "current" && current.descriptor.processStartId !== undefined) {
 				// Healthy workers busy in a heavy Python cell still answer IPC hello immediately;
 				// run one quick probe if no probe failure has been observed yet before force-reclaiming.
+				let probedClient: DaemonWorkerClient | undefined;
 				if (current.descriptor.consecutiveFailures === 0 && current.descriptor.lastError === undefined) {
-					let probedClient: DaemonWorkerClient | undefined;
 					try {
-						probedClient = await this.connectWorker(current, WORKER_ADOPTION_PROBE_TIMEOUT_MS);
+						probedClient = await this.connectWorkerTrackingClient(current, WORKER_ADOPTION_PROBE_TIMEOUT_MS);
 						await this.subscribeWorker(current, current.descriptor.rootActiveSessionId);
 						await this.refreshWorkerSummaries(current, true);
+						if (this.workers.get(worker.descriptor.workerId) !== current) {
+							this.closeWorkerClientIfOwned(current, probedClient);
+							return undefined;
+						}
 						current.descriptor.lifecycle = "ready";
 						current.descriptor.consecutiveFailures = 0;
 						current.deferredRecoveryRounds = 0;
 						this.persistWorker(current);
 						this.onWorkerResidencyGained(current);
+					} catch (probeError) {
+						this.closeWorkerClientIfOwned(current, probedClient);
+						if (this.workers.get(worker.descriptor.workerId) !== current) {
+							return undefined;
+						}
 						if (this.isWorkerReadyForCreate(current)) {
 							return current;
 						}
-					} catch {
-						probedClient?.close();
-						current.client = undefined;
+						// Never terminate a worker when recovery was cancelled, another coroutine installed
+						// a live client, or connectWorker already proved the worker is alive on IPC.
+						if (
+							isSupervisorRecoveryCancelled(probeError) ||
+							current.client !== undefined ||
+							probedClient !== undefined
+						) {
+							throw probeError;
+						}
 					}
+				}
+				if (this.workers.get(worker.descriptor.workerId) !== current) {
+					return undefined;
+				}
+				if (this.isWorkerReadyForCreate(current)) {
+					return current;
+				}
+				if (current.client !== undefined || probedClient !== undefined) {
+					throw error;
 				}
 				this.log(
 					`Force-reclaiming unresponsive worker ${current.descriptor.workerId} (pid ${current.descriptor.pid}) during create for ${sessionPath}`,
@@ -3707,7 +3733,7 @@ export class DaemonSupervisor {
 			}
 			worker.intentionalStop = true;
 			await this.recoverUncertainWorkerOperations(worker);
-			this.retireDeadWorker(worker);
+			this.retireDeadWorker(worker, { notifyHeartbeats: !this.shuttingDown });
 			return true;
 		}
 		// Fail fast before waiting on anything: only a confirmed-dead process is
@@ -4118,9 +4144,29 @@ export class DaemonSupervisor {
 		}
 	}
 
+	private async connectWorkerTrackingClient(
+		worker: ResidentWorker,
+		timeoutMs: number,
+	): Promise<DaemonWorkerClient | undefined> {
+		const previousClient = worker.client;
+		const returnedClient = await this.connectWorker(worker, timeoutMs);
+		return returnedClient ?? (worker.client !== previousClient ? worker.client : undefined);
+	}
+
+	private closeWorkerClientIfOwned(worker: ResidentWorker, client: DaemonWorkerClient | undefined): void {
+		if (client === undefined) {
+			return;
+		}
+		if (worker.client === client) {
+			worker.client = undefined;
+		}
+		client.close();
+	}
+
 	private async adoptOrRecoverWorker(worker: ResidentWorker): Promise<void> {
 		await this.assertRecoveryAllowed();
 		if (worker.descriptor.stopRequestedAt) {
+			let stopConnectedClient: DaemonWorkerClient | undefined;
 			try {
 				// A descriptor persisted before identity tracking has no
 				// processStartId, so stopWorker could neither signal the live
@@ -4131,12 +4177,18 @@ export class DaemonSupervisor {
 				if (worker.descriptor.processStartId === undefined && isProcessAlive(worker.descriptor.pid)) {
 					const observedProcessStartId = getProcessStartId(worker.descriptor.pid);
 					try {
-						await this.connectWorker(worker, WORKER_ADOPTION_PROBE_TIMEOUT_MS);
+						stopConnectedClient = await this.connectWorkerTrackingClient(
+							worker,
+							WORKER_ADOPTION_PROBE_TIMEOUT_MS,
+						);
 						if (observedProcessStartId) {
 							worker.descriptor.processStartId = observedProcessStartId;
 							this.persistWorker(worker);
 						}
-					} catch {
+					} catch (connectError) {
+						if (isSupervisorRecoveryCancelled(connectError)) {
+							throw connectError;
+						}
 						// Unverifiable identity stays untrusted; the stop below
 						// still runs its graceful path and the finalizer keeps
 						// waiting rather than signalling a possibly-recycled pid.
@@ -4145,6 +4197,13 @@ export class DaemonSupervisor {
 				await this.stopWorker(worker, true, true, worker.descriptor.archiveOnStop === true);
 				this.log(`Completed intentional stop for worker ${worker.descriptor.workerId} during supervisor adoption`);
 			} catch (error) {
+				this.closeWorkerClientIfOwned(worker, stopConnectedClient);
+				if (isSupervisorGenerationStale(error)) {
+					throw error;
+				}
+				if (isSupervisorShutdownAdmissionCancelled(error)) {
+					return;
+				}
 				worker.descriptor.lifecycle = "failed";
 				worker.descriptor.lastError = error instanceof Error ? error.message : String(error);
 				this.persistWorker(worker);
@@ -4154,6 +4213,7 @@ export class DaemonSupervisor {
 		}
 		let observedProcessStartId: string | undefined;
 		let adoptionIdentity: "current" | "replaced" | "gone" | "unknown" | undefined;
+		let connectedClient: DaemonWorkerClient | undefined;
 		try {
 			adoptionIdentity = this.processIdentity(worker.descriptor.pid, worker.descriptor.processStartId);
 			if (adoptionIdentity === "gone") {
@@ -4165,7 +4225,7 @@ export class DaemonSupervisor {
 			if (worker.descriptor.processStartId === undefined) {
 				observedProcessStartId = getProcessStartId(worker.descriptor.pid);
 			}
-			await this.connectWorker(worker, WORKER_ADOPTION_PROBE_TIMEOUT_MS);
+			connectedClient = await this.connectWorkerTrackingClient(worker, WORKER_ADOPTION_PROBE_TIMEOUT_MS);
 			await this.subscribeWorker(worker, worker.descriptor.rootActiveSessionId);
 			await this.refreshWorkerSummaries(worker, true);
 			if (worker.descriptor.processStartId === undefined && observedProcessStartId) {
@@ -4178,7 +4238,11 @@ export class DaemonSupervisor {
 			this.persistWorker(worker);
 			this.onWorkerResidencyGained(worker);
 		} catch (error) {
-			if (isSupervisorRecoveryCancelled(error)) {
+			this.closeWorkerClientIfOwned(worker, connectedClient);
+			if (isSupervisorGenerationStale(error)) {
+				throw error;
+			}
+			if (isSupervisorShutdownAdmissionCancelled(error)) {
 				return;
 			}
 			this.log(`Could not adopt worker ${worker.descriptor.workerId}: ${String(error)}`);
@@ -4188,7 +4252,10 @@ export class DaemonSupervisor {
 					await this.restartPreRosterWorker(worker, observedProcessStartId);
 					return;
 				} catch (restartError) {
-					if (isSupervisorRecoveryCancelled(restartError)) {
+					if (isSupervisorGenerationStale(restartError)) {
+						throw restartError;
+					}
+					if (isSupervisorShutdownAdmissionCancelled(restartError)) {
 						return;
 					}
 					this.log(`Could not restart pre-roster worker ${worker.descriptor.workerId}: ${String(restartError)}`);
@@ -4738,11 +4805,13 @@ export class DaemonSupervisor {
 						identityNow === "current" ||
 						(identityNow === "unknown" && worker.descriptor.processStartId === undefined);
 					if (identityCompatible) {
+						let connectedClient: DaemonWorkerClient | undefined;
 						try {
-							await this.connectWorker(worker, WORKER_RECOVERY_PROBE_TIMEOUT_MS);
+							connectedClient = await this.connectWorkerTrackingClient(worker, WORKER_RECOVERY_PROBE_TIMEOUT_MS);
 							await this.subscribeWorker(worker, worker.descriptor.rootActiveSessionId);
 							await this.refreshWorkerSummaries(worker, true);
 							if (this.isWorkerRecoveryCancelled(worker)) {
+								this.closeWorkerClientIfOwned(worker, connectedClient);
 								return;
 							}
 							if (worker.descriptor.processStartId === undefined) {
@@ -4759,6 +4828,7 @@ export class DaemonSupervisor {
 							this.onWorkerResidencyGained(worker);
 							return;
 						} catch (error) {
+							this.closeWorkerClientIfOwned(worker, connectedClient);
 							if (isSupervisorRecoveryCancelled(error)) {
 								throw error;
 							}
@@ -5096,52 +5166,91 @@ export class DaemonSupervisor {
 		this.rosterPushScheduled = true;
 		setImmediate(() => {
 			this.rosterPushScheduled = false;
+			if (this.shuttingDown) return;
 			this.flushRosterUpdates();
 		});
 	}
 
-	private flushRosterUpdates(): void {
-		const changed: AgentRosterEntry[] = [];
-		const removed: string[] = [];
-		for (const agentId of this.pendingRosterRemoved) {
-			if (this.publishedRosterIds.delete(agentId)) removed.push(agentId);
-			// The id leaves the client view: a re-added row republishes even when its content repeats the last broadcast.
-			this.publishedRosterJson.delete(agentId);
+	private clientRosterBaseline(client: DaemonSocketClient): Map<string, string> {
+		if (!this.clientRosterJson) {
+			this.clientRosterJson = new WeakMap();
 		}
+		const baselines = this.clientRosterJson;
+		let baseline = baselines.get(client);
+		if (!baseline) {
+			baseline = new Map();
+			baselines.set(client, baseline);
+		}
+		return baseline;
+	}
+
+	private flushRosterUpdates(): void {
+		if (this.pendingRosterChanged.size === 0 && this.pendingRosterRemoved.size === 0) return;
+		const subscribers: DaemonSocketClient[] = [];
+		for (const client of this.clients) {
+			if (client.rosterSubscribed === true) subscribers.push(client);
+		}
+		if (subscribers.length === 0) {
+			this.pendingRosterChanged.clear();
+			this.pendingRosterRemoved.clear();
+			return;
+		}
+		const removedCandidates = new Set<string>(this.pendingRosterRemoved);
+		const visibleChanged = new Map<string, { entry: AgentRosterEntry; json: string }>();
 		for (const agentId of this.pendingRosterChanged) {
 			const entry = this.roster().get(agentId);
 			if (!entry) continue;
 			if (this.isRosterEntryVisibleToClients(entry)) {
-				const json = JSON.stringify(entry);
-				if (this.publishedRosterJson.get(agentId) === json) continue;
-				this.publishedRosterJson.set(agentId, json);
-				changed.push(entry);
-				this.publishedRosterIds.add(agentId);
-			} else if (this.publishedRosterIds.delete(agentId)) {
-				this.publishedRosterJson.delete(agentId);
-				removed.push(agentId);
+				visibleChanged.set(agentId, { entry, json: JSON.stringify(entry) });
+			} else {
+				removedCandidates.add(agentId);
 			}
 		}
 		this.pendingRosterChanged.clear();
 		this.pendingRosterRemoved.clear();
-		if (changed.length === 0 && removed.length === 0) return;
-		for (const client of this.clients) {
-			if (client.rosterSubscribed !== true) continue;
+		if (visibleChanged.size === 0 && removedCandidates.size === 0) return;
+		for (const client of subscribers) {
+			const baseline = this.clientRosterBaseline(client);
+			const clientChanged: AgentRosterEntry[] = [];
+			const clientRemoved: string[] = [];
+			for (const agentId of removedCandidates) {
+				if (baseline.has(agentId)) clientRemoved.push(agentId);
+			}
+			for (const [agentId, { entry, json }] of visibleChanged) {
+				if (baseline.get(agentId) === json) continue;
+				clientChanged.push(entry);
+			}
+			if (clientChanged.length === 0 && clientRemoved.length === 0) continue;
 			if (client.backpressured === true) {
 				client.rosterResyncPending = true;
 				continue;
 			}
+			for (const agentId of clientRemoved) {
+				baseline.delete(agentId);
+			}
+			for (const entry of clientChanged) {
+				baseline.set(entry.agentId, visibleChanged.get(entry.agentId)!.json);
+			}
 			this.write(client, {
 				type: "roster_update",
-				changed,
-				...(removed.length > 0 ? { removed } : {}),
+				changed: clientChanged,
+				...(clientRemoved.length > 0 ? { removed: clientRemoved } : {}),
 			});
 		}
 	}
 
-	private rosterEntriesForClient(): AgentRosterEntry[] {
+	private rosterEntriesForClient(client?: DaemonSocketClient): AgentRosterEntry[] {
 		const entries = [...this.roster().values()].filter((entry) => this.isRosterEntryVisibleToClients(entry));
-		for (const entry of entries) this.publishedRosterIds.add(entry.agentId);
+		if (client !== undefined) {
+			const baseline = new Map<string, string>();
+			for (const entry of entries) {
+				baseline.set(entry.agentId, JSON.stringify(entry));
+			}
+			if (!this.clientRosterJson) {
+				this.clientRosterJson = new WeakMap();
+			}
+			this.clientRosterJson.set(client, baseline);
+		}
 		return entries;
 	}
 
@@ -7949,7 +8058,7 @@ export class DaemonSupervisor {
 	 * coalesced per burst window and restricted to clients that track the catalog.
 	 */
 	private notifyHeartbeatsChanged(): void {
-		if (this.shuttingDown || this.heartbeatsChangedBroadcastTimer) return;
+		if (this.shuttingDown || this.heartbeatsChangedBroadcastTimer || !this.clients) return;
 		this.heartbeatsChangedBroadcastTimer = setTimeout(() => {
 			this.heartbeatsChangedBroadcastTimer = undefined;
 			if (this.shuttingDown) return;
@@ -8092,71 +8201,73 @@ export class DaemonSupervisor {
 		return this.cleanupPromise;
 	}
 
-	private async cleanupSupervisorResourcesOnce(): Promise<void> {
-		this.shuttingDown = true;
+	private unregisterSignalHandlers(): void {
+		for (const cleanup of this.signalCleanupHandlers?.splice(0) ?? []) {
+			try {
+				cleanup();
+			} catch (error) {
+				this.reportCleanupFailure("signal handler", error);
+			}
+		}
+	}
+
+	private destroyRemainingClientSockets(): void {
+		for (const client of [...(this.clients ?? [])]) {
+			try {
+				if (!client.socket.destroyed) {
+					client.socket.destroy();
+				}
+			} catch (error) {
+				this.reportCleanupFailure(`daemon client socket destroy ${client.id}`, error);
+			}
+		}
+		this.clients?.clear();
+	}
+
+	private async closeServerWithGrace(
+		server: Server | undefined,
+		graceMs = SHUTDOWN_SERVER_CLOSE_GRACE_MS,
+	): Promise<void> {
+		if (!server) {
+			return;
+		}
+		await new Promise<void>((resolveClose) => {
+			let settled = false;
+			let graceTimer: ReturnType<typeof setTimeout> | undefined;
+			const finish = () => {
+				if (settled) {
+					return;
+				}
+				settled = true;
+				if (graceTimer) {
+					clearTimeout(graceTimer);
+					graceTimer = undefined;
+				}
+				resolveClose();
+			};
+			graceTimer = setTimeout(() => {
+				graceTimer = undefined;
+				this.destroyRemainingClientSockets();
+				finish();
+			}, graceMs);
+			graceTimer.unref();
+			try {
+				server.close(() => finish());
+			} catch (error) {
+				this.reportCleanupFailure("daemon server", error);
+				finish();
+			}
+		});
+	}
+
+	private clearSupervisorTimers(): void {
 		this.clearIdleEvictionTimer();
 		this.clearHeartbeatsChangedBroadcast();
 		this.clearScheduledWakeTimer();
 		this.clearRosterWatchdogTimer();
-		await this.idleEvictionSweep?.catch(() => undefined);
-		for (const cleanup of this.signalCleanupHandlers.splice(0)) {
-			await this.runCleanupStep("signal handler", cleanup);
-		}
-		const server = this.server;
-		this.server = undefined;
-		const serverClosed = new Promise<void>((resolveClose) => {
-			if (!server?.listening) {
-				resolveClose();
-				return;
-			}
-			try {
-				server.close(() => resolveClose());
-			} catch (error) {
-				this.reportCleanupFailure("daemon server", error);
-				resolveClose();
-			}
-		});
-		for (const client of this.clients) {
-			client.attachedActiveSessionIds.clear();
-			await this.runCleanupStep(`daemon client input ${client.id}`, () => client.detachInput());
-			await this.runCleanupStep(`daemon client socket ${client.id}`, () => {
-				client.socket.destroy();
-			});
-		}
-		this.clients.clear();
-		for (const worker of this.workers.values()) {
-			if (worker.ownerCleanupTimer) {
-				clearTimeout(worker.ownerCleanupTimer);
-				worker.ownerCleanupTimer = undefined;
-			}
-			await this.runCleanupStep(`worker client ${worker.descriptor.workerId}`, () => worker.client?.close());
-			worker.client = undefined;
-			const transcripts = new Set(worker.transcriptCaches.values());
-			for (const generations of worker.snapshotGenerations?.values() ?? []) {
-				for (const generation of generations.values()) {
-					transcripts.add(generation.transcript);
-					this.settleSnapshotDuplicateValidation(
-						generation,
-						new Error("Daemon supervisor stopped during snapshot transfer"),
-					);
-					if (!generation.transcript.complete) {
-						generation.transcript.markFailed(new Error("Daemon supervisor stopped during snapshot transfer"));
-					}
-				}
-			}
-			for (const transcript of transcripts) {
-				await this.runCleanupStep(`worker transcript ${worker.descriptor.workerId}`, () => transcript.dispose());
-			}
-			worker.transcriptCaches.clear();
-			worker.snapshotGenerations?.clear();
-			worker.snapshotCache.clear();
-			worker.snapshotLoads.clear();
-		}
-		this.workers.clear();
-		this.openingWorkers.clear();
-		this.catalogOpeningWorkers.clear();
-		await this.runCleanupStep("daemon catalog", () => this.catalog.stop());
-		await this.runCleanupStep("daemon server", () => serverClosed);
+	}
+
+	private async releaseSupervisorPersistentResources(): Promise<void> {
 		await this.runCleanupStep("daemon socket", () => this.cleanupSocket());
 		await this.runCleanupStep("supervisor cache", () => {
 			rmSync(this.snapshotCacheRoot, { recursive: true, force: true });
@@ -8167,6 +8278,61 @@ export class DaemonSupervisor {
 		const ownership = this.ownership;
 		this.ownership = undefined;
 		await this.runCleanupStep("daemon ownership", async () => ownership?.release());
+	}
+
+	private async cleanupSupervisorResourcesOnce(): Promise<void> {
+		this.shuttingDown = true;
+		this.clearSupervisorTimers();
+		try {
+			await this.idleEvictionSweep?.catch(() => undefined);
+			const server = this.server;
+			this.server = undefined;
+			const serverClosed = server?.listening ? this.closeServerWithGrace(server) : Promise.resolve();
+			for (const client of [...this.clients]) {
+				client.attachedActiveSessionIds.clear();
+				await this.runCleanupStep(`daemon client input ${client.id}`, () => client.detachInput());
+				await this.runCleanupStep(`daemon client socket ${client.id}`, () => {
+					client.socket.destroy();
+				});
+			}
+			this.clients.clear();
+			for (const worker of this.workers.values()) {
+				if (worker.ownerCleanupTimer) {
+					clearTimeout(worker.ownerCleanupTimer);
+					worker.ownerCleanupTimer = undefined;
+				}
+				await this.runCleanupStep(`worker client ${worker.descriptor.workerId}`, () => worker.client?.close());
+				worker.client = undefined;
+				const transcripts = new Set(worker.transcriptCaches.values());
+				for (const generations of worker.snapshotGenerations?.values() ?? []) {
+					for (const generation of generations.values()) {
+						transcripts.add(generation.transcript);
+						this.settleSnapshotDuplicateValidation(
+							generation,
+							new Error("Daemon supervisor stopped during snapshot transfer"),
+						);
+						if (!generation.transcript.complete) {
+							generation.transcript.markFailed(new Error("Daemon supervisor stopped during snapshot transfer"));
+						}
+					}
+				}
+				for (const transcript of transcripts) {
+					await this.runCleanupStep(`worker transcript ${worker.descriptor.workerId}`, () => transcript.dispose());
+				}
+				worker.transcriptCaches.clear();
+				worker.snapshotGenerations?.clear();
+				worker.snapshotCache.clear();
+				worker.snapshotLoads.clear();
+			}
+			this.workers.clear();
+			this.openingWorkers.clear();
+			this.catalogOpeningWorkers.clear();
+			await this.runCleanupStep("daemon catalog", () => this.catalog.stop());
+			await this.runCleanupStep("daemon server", () => serverClosed);
+		} finally {
+			await this.releaseSupervisorPersistentResources();
+			this.unregisterSignalHandlers();
+		}
 	}
 
 	private async runCleanupStep(label: string, action: () => void | Promise<void>): Promise<void> {
@@ -8194,63 +8360,63 @@ export class DaemonSupervisor {
 		closingReason?: DaemonClosingReason,
 	): Promise<never> {
 		if (this.shuttingDown) {
+			try {
+				this.cleanupSocket();
+			} catch (error) {
+				this.reportCleanupFailure("daemon socket", error);
+			}
+			this.unregisterSignalHandlers();
 			process.exit(exitCode);
 		}
 		this.shuttingDown = true;
-		this.clearIdleEvictionTimer();
-		this.clearHeartbeatsChangedBroadcast();
-		this.clearScheduledWakeTimer();
-		this.clearRosterWatchdogTimer();
-		await this.idleEvictionSweep?.catch(() => undefined);
-		if (closingReason) {
-			for (const client of this.clients) {
-				this.write(client, { type: "daemon_closing", reason: closingReason });
+		this.clearSupervisorTimers();
+		try {
+			await this.idleEvictionSweep?.catch(() => undefined);
+			if (closingReason) {
+				for (const client of [...this.clients]) {
+					this.write(client, { type: "daemon_closing", reason: closingReason });
+				}
 			}
-		}
-		for (const cleanup of this.signalCleanupHandlers) {
-			cleanup();
-		}
-		if (stopWorkers) {
-			await Promise.all(
-				[...this.workers.values()].map(async (worker) => {
-					try {
-						await this.stopWorker(worker, true, forceWorkers, true);
-					} catch (error) {
-						if (!(error instanceof WorkerStopTimeoutError)) {
-							throw error;
+			if (stopWorkers) {
+				await Promise.all(
+					[...this.workers.values()].map(async (worker) => {
+						try {
+							await this.stopWorker(worker, true, forceWorkers, true);
+						} catch (error) {
+							if (!(error instanceof WorkerStopTimeoutError)) {
+								throw error;
+							}
+							this.log(
+								`Worker ${worker.descriptor.workerId} remains tombstoned for recovery after shutdown: ${error.message}`,
+							);
 						}
-						this.log(
-							`Worker ${worker.descriptor.workerId} remains tombstoned for recovery after shutdown: ${error.message}`,
-						);
-					}
-				}),
-			);
-			if (!this.hasPersistedWorkerDescriptors()) {
-				rmSync(this.supervisorConfigPath, { force: true });
+					}),
+				);
+				if (!this.hasPersistedWorkerDescriptors()) {
+					rmSync(this.supervisorConfigPath, { force: true });
+				}
+			} else {
+				for (const worker of this.workers.values()) {
+					worker.intentionalStop = true;
+					worker.client?.close();
+					worker.client = undefined;
+				}
 			}
-		} else {
-			for (const worker of this.workers.values()) {
-				worker.intentionalStop = true;
-				worker.client?.close();
-				worker.client = undefined;
+			await this.runCleanupStep("daemon catalog", () => this.catalog.stop());
+			for (const client of [...this.clients]) {
+				await this.runCleanupStep(`daemon client input ${client.id}`, () => client.detachInput());
+				await this.runCleanupStep(`daemon client socket ${client.id}`, () => {
+					client.socket.end();
+				});
 			}
+			const server = this.server;
+			this.server = undefined;
+			await this.runCleanupStep("daemon server", () => this.closeServerWithGrace(server));
+			this.destroyRemainingClientSockets();
+		} finally {
+			await this.releaseSupervisorPersistentResources();
+			this.unregisterSignalHandlers();
 		}
-		await this.catalog.stop();
-		for (const client of this.clients) {
-			client.detachInput();
-			client.socket.end();
-		}
-		await new Promise<void>((resolveClose) => this.server?.close(() => resolveClose()) ?? resolveClose());
-		await this.runCleanupStep("daemon socket", () => this.cleanupSocket());
-		await this.runCleanupStep("supervisor cache", () => {
-			rmSync(this.snapshotCacheRoot, { recursive: true, force: true });
-		});
-		const lease = this.socketLease;
-		this.socketLease = undefined;
-		await this.runCleanupStep("daemon socket lock", async () => lease?.release());
-		const ownership = this.ownership;
-		this.ownership = undefined;
-		await this.runCleanupStep("daemon ownership", async () => ownership?.release());
 		if (relaunch) {
 			const launch = createCliSubprocessLaunchSpec(["--mode", "daemon", "--daemon-socket", this.socketPath]);
 			const environment = createCliSubprocessEnv();
