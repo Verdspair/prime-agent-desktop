@@ -1,5 +1,5 @@
-import { statSync } from "node:fs";
-import { resolve } from "node:path";
+import { realpathSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { compactRlmText } from "../../core/agent-session.js";
@@ -115,6 +115,33 @@ export function resolveAttachModelFallbackMessage(
 	return summary.model ? undefined : startupModelFallbackMessage;
 }
 
+/**
+ * Canonicalize a session file path for symlink-safe lookup keys.
+ * Uses `realpathSync` when the file or an existing ancestor directory resolves on disk,
+ * falling back to `resolve(filePath)` when resolution fails.
+ */
+export function canonicalizeSessionPath(filePath: string): string {
+	if (!filePath) {
+		return "";
+	}
+	const resolved = resolve(filePath);
+	let existingAncestor = resolved;
+	const missingSuffix: string[] = [];
+	while (true) {
+		try {
+			const physicalAncestor = realpathSync(existingAncestor);
+			return missingSuffix.length === 0 ? physicalAncestor : join(physicalAncestor, ...missingSuffix);
+		} catch {
+			const parent = dirname(existingAncestor);
+			if (parent === existingAncestor) {
+				return resolved;
+			}
+			missingSuffix.unshift(basename(existingAncestor));
+			existingAncestor = parent;
+		}
+	}
+}
+
 export function scheduledJobRegistrations(scheduledJobs: readonly AgentCronJob[]): {
 	activeHeartbeatSessionIds: Set<string>;
 	heartbeatSessionIds: Set<string>;
@@ -135,7 +162,9 @@ export function scheduledJobRegistrations(scheduledJobs: readonly AgentCronJob[]
 		const registered = heartbeat ? job.status === "active" : job.status === "active" || job.status === "paused";
 		if (!registered) continue;
 		(heartbeat ? heartbeatSessionIds : cronSessionIds).add(job.activeSessionId);
-		(heartbeat ? heartbeatSessionFiles : cronSessionFiles).add(resolve(job.sessionFile));
+		const targetFiles = heartbeat ? heartbeatSessionFiles : cronSessionFiles;
+		targetFiles.add(resolve(job.sessionFile));
+		targetFiles.add(canonicalizeSessionPath(job.sessionFile));
 	}
 	return { activeHeartbeatSessionIds, heartbeatSessionIds, cronSessionIds, heartbeatSessionFiles, cronSessionFiles };
 }
@@ -155,7 +184,18 @@ export function buildSessionList(
 	savedSessions: readonly SessionInfo[],
 	scheduledJobs: readonly AgentCronJob[] = [],
 ): SessionSummary[] {
+	const canonicalCache = new Map<string, string>();
+	const canonicalKey = (filePath: string): string => {
+		let cached = canonicalCache.get(filePath);
+		if (cached === undefined) {
+			cached = canonicalizeSessionPath(filePath);
+			canonicalCache.set(filePath, cached);
+		}
+		return cached;
+	};
+
 	const activeBySessionFile = new Map<string, ActiveSessionState>();
+	const sessionIdByCanonicalPath = new Map<string, string>();
 	const {
 		activeHeartbeatSessionIds: heartbeatSessionIds,
 		heartbeatSessionIds: registeredHeartbeatSessionIds,
@@ -164,17 +204,27 @@ export function buildSessionList(
 		cronSessionFiles: registeredCronSessionFiles,
 	} = scheduledJobRegistrations(scheduledJobs);
 
+	for (const savedSession of savedSessions) {
+		if (savedSession.path && savedSession.id) {
+			sessionIdByCanonicalPath.set(canonicalKey(savedSession.path), savedSession.id);
+		}
+	}
+
 	for (const activeSession of activeSessions) {
 		const sessionFile = activeSession.runtime.session.sessionFile;
 		if (sessionFile) {
-			activeBySessionFile.set(resolve(sessionFile), activeSession);
+			const canonical = canonicalKey(sessionFile);
+			activeBySessionFile.set(canonical, activeSession);
+			if (activeSession.runtime.session.sessionId) {
+				sessionIdByCanonicalPath.set(canonical, activeSession.runtime.session.sessionId);
+			}
 		}
 	}
 
 	const entries: SessionSummary[] = [];
 	const seenActiveSessionIds = new Set<string>();
 	for (const savedSession of savedSessions) {
-		const sessionFile = resolve(savedSession.path);
+		const sessionFile = canonicalKey(savedSession.path);
 		const activeSession = activeBySessionFile.get(sessionFile);
 		if (activeSession) {
 			entries.push(
@@ -191,11 +241,19 @@ export function buildSessionList(
 			seenActiveSessionIds.add(activeSession.activeSessionId);
 			continue;
 		}
+		const parentSessionIdCandidate = savedSession.parentSessionPath
+			? sessionIdByCanonicalPath.get(canonicalKey(savedSession.parentSessionPath))
+			: undefined;
+		const resolvedParentSessionId =
+			parentSessionIdCandidate && parentSessionIdCandidate !== savedSession.id
+				? parentSessionIdCandidate
+				: undefined;
 		entries.push(
 			summaryForInactiveSession(
 				savedSession,
 				registeredHeartbeatSessionFiles.has(sessionFile),
 				registeredCronSessionFiles.has(sessionFile),
+				resolvedParentSessionId,
 			),
 		);
 	}
@@ -203,7 +261,7 @@ export function buildSessionList(
 	for (const activeSession of activeSessions) {
 		if (!seenActiveSessionIds.has(activeSession.activeSessionId)) {
 			const sessionFile = activeSession.runtime.session.sessionFile;
-			const resolvedSessionFile = sessionFile ? resolve(sessionFile) : undefined;
+			const resolvedSessionFile = sessionFile ? canonicalKey(sessionFile) : undefined;
 			entries.push(
 				summaryForActiveSession(
 					activeSession,
@@ -593,7 +651,12 @@ export function summaryForInactiveSession(
 	session: SessionInfo,
 	hasRegisteredHeartbeat = false,
 	hasRegisteredCronJob = false,
+	parentSessionId?: string,
 ): SessionSummary {
+	const rawParentSessionId =
+		parentSessionId || (session as SessionInfo & { parentSessionId?: string }).parentSessionId || undefined;
+	const resolvedParentSessionId =
+		rawParentSessionId && rawParentSessionId !== session.id ? rawParentSessionId : undefined;
 	return {
 		id: session.id,
 		lifecycle: inactiveLifecycleForSession(session),
@@ -615,6 +678,7 @@ export function summaryForInactiveSession(
 		modified: session.modified.toISOString(),
 		lastActivityAt: session.modified.toISOString(),
 		firstMessage: session.firstMessage,
+		...(resolvedParentSessionId ? { parentSessionId: resolvedParentSessionId } : {}),
 		parentSessionPath: session.parentSessionPath,
 		rlmDepth: session.rlmDepth,
 		usage: session.usage,

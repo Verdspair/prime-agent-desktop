@@ -134,17 +134,24 @@ fn merge_inactive_saved_sessions(
         if it.path.trim().is_empty() {
             continue;
         }
-        if HIDDEN_SAVED_PATHS.with(|h| h.borrow().contains(&norm_path_key(&it.path))) {
+        let np = norm_path_key(&it.path);
+        let cp = canonical_path_key(&it.path);
+        if HIDDEN_SAVED_PATHS.with(|h| {
+            let set = h.borrow();
+            set.contains(&np) || (!cp.is_empty() && set.contains(&cp))
+        }) {
             continue;
         }
-        let np = norm_path_key(&it.path);
-        if seen_paths.contains(&np) {
+        if seen_paths.contains(&np) || (!cp.is_empty() && seen_paths.contains(&cp)) {
             continue;
         }
         if !it.id.is_empty() && (active_ids.contains(&it.id) || seen_ids.contains(&it.id)) {
             continue;
         }
         seen_paths.insert(np);
+        if !cp.is_empty() {
+            seen_paths.insert(cp);
+        }
         if !it.id.is_empty() {
             seen_ids.insert(it.id.clone());
         }
@@ -171,39 +178,236 @@ fn norm_path_key(path: &str) -> String {
     }
 }
 
-/// Build parent->children index for inactive saved sessions (by normalized path or session id).
-fn build_saved_children_map(items: &[SavedSessionItem]) -> Vec<Vec<usize>> {
-    let n = items.len();
-    let mut by_path: HashMap<String, usize> = HashMap::with_capacity(n);
-    let mut by_id: HashMap<String, usize> = HashMap::with_capacity(n);
-    for (i, it) in items.iter().enumerate() {
-        if !it.path.is_empty() {
-            by_path.insert(norm_path_key(&it.path), i);
+fn resolve_canonical_path_uncached(raw: &str, lex: &str) -> String {
+    let p = std::path::Path::new(raw);
+    if !p.is_absolute() {
+        return lex.to_string();
+    }
+    if let Ok(canon) = std::fs::canonicalize(p) {
+        return norm_path_key(&canon.to_string_lossy());
+    }
+    // File may not exist yet (or may have been deleted); canonicalize the deepest existing ancestor.
+    let mut cur = p;
+    let mut missing_suffix: Vec<std::ffi::OsString> = Vec::new();
+    for _ in 0..64 {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent == cur || parent.as_os_str().is_empty() {
+            break;
         }
-        if !it.id.is_empty() {
-            by_id.insert(it.id.clone(), i);
+        missing_suffix.push(name.to_os_string());
+        cur = parent;
+        if let Ok(mut canon) = std::fs::canonicalize(cur) {
+            for seg in missing_suffix.into_iter().rev() {
+                canon.push(seg);
+            }
+            return norm_path_key(&canon.to_string_lossy());
         }
     }
-    let mut map = vec![Vec::new(); n];
-    for i in 0..n {
-        let ppath = &items[i].parent_session_path;
-        let pid = &items[i].parent_session_id;
-        let parent = if !ppath.is_empty() {
-            by_path.get(&norm_path_key(ppath)).copied()
-        } else {
-            None
+    lex.to_string()
+}
+
+/// Symlink-safe canonicalized path key with a bounded thread-local cache.
+/// Resolves symlinks (e.g. `~/.prime` -> `~/.local/share/prime-agent/data/prime`) when the file
+/// or an existing ancestor exists on disk, falling back to `norm_path_key`.
+fn canonical_path_key(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lex = norm_path_key(trimmed);
+    if lex.is_empty() {
+        return lex;
+    }
+    if !cfg!(windows) && is_windows_drive_path(&lex) {
+        return lex;
+    }
+    CANONICAL_PATH_CACHE.with(|cache| {
+        if let Some(hit) = cache.borrow().get(&lex) {
+            return hit.clone();
         }
-        .or_else(|| {
-            if !pid.is_empty() {
-                by_id.get(pid).copied()
-            } else {
-                None
+        let resolved = resolve_canonical_path_uncached(trimmed, &lex);
+        let mut map = cache.borrow_mut();
+        if map.len() >= 16_384 {
+            map.clear();
+        }
+        map.insert(lex, resolved.clone());
+        resolved
+    })
+}
+
+fn path_keys_match(a: &str, b: &str) -> bool {
+    let na = norm_path_key(a);
+    let nb = norm_path_key(b);
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    if na == nb {
+        return true;
+    }
+    canonical_path_key(a) == canonical_path_key(b)
+}
+
+fn is_uuid_hex(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (idx, &ch) in b.iter().enumerate() {
+        let is_dash = matches!(idx, 8 | 13 | 18 | 23);
+        if is_dash {
+            if ch != b'-' {
+                return false;
             }
-        });
-        if let Some(pi) = parent {
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extract a trailing `<uuid>` from a session path ending in `<uuid>.jsonl` (or `<prefix>_<uuid>.jsonl`).
+fn extract_uuid_from_session_path(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let fname = trimmed.rsplit(['/', '\\']).next()?;
+    if fname.len() <= 6 || !fname[fname.len() - 6..].eq_ignore_ascii_case(".jsonl") {
+        return None;
+    }
+    let stem = &fname[..fname.len() - 6];
+    if stem.len() == 36 && is_uuid_hex(stem) {
+        return Some(stem.to_ascii_lowercase());
+    }
+    if stem.len() > 36 {
+        let sep = stem.as_bytes()[stem.len() - 37];
+        let tail = &stem[stem.len() - 36..];
+        if (sep == b'_' || sep == b'-') && is_uuid_hex(tail) {
+            return Some(tail.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Record a UUID -> session index candidate, marking collisions as `None` (ambiguous).
+fn record_unique_uuid(map: &mut HashMap<String, Option<usize>>, uuid_raw: &str, idx: usize) {
+    if !is_uuid_hex(uuid_raw) {
+        return;
+    }
+    let key = uuid_raw.to_ascii_lowercase();
+    match map.entry(key) {
+        std::collections::hash_map::Entry::Vacant(e) => {
+            e.insert(Some(idx));
+        }
+        std::collections::hash_map::Entry::Occupied(mut e) => {
+            if *e.get() != Some(idx) {
+                e.insert(None);
+            }
+        }
+    }
+}
+
+/// Resolve a parent session index from `(parent_session_path, parent_session_id)` against
+/// pre-indexed path, ID, and unique-UUID lookup tables:
+/// 1. Canonicalized path -> lexical path
+/// 2. Explicit `parent_session_id` (exact, lowercase UUID, or unique UUID fallback)
+/// 3. Unique trailing `<uuid>.jsonl` filename ID when `parent_session_id` is empty (older daemons)
+fn resolve_parent_index(
+    ppath: &str,
+    pid: &str,
+    by_path: &HashMap<String, usize>,
+    by_id: &HashMap<String, usize>,
+    by_unique_uuid: &HashMap<String, Option<usize>>,
+) -> Option<usize> {
+    if !ppath.is_empty() {
+        let cp = canonical_path_key(ppath);
+        if let Some(pi) = by_path
+            .get(&cp)
+            .copied()
+            .or_else(|| by_path.get(&norm_path_key(ppath)).copied())
+        {
+            return Some(pi);
+        }
+    }
+    if !pid.is_empty() {
+        if let Some(pi) = by_id.get(pid).copied() {
+            return Some(pi);
+        }
+        if is_uuid_hex(pid) {
+            let lower = pid.to_ascii_lowercase();
+            if let Some(pi) = by_id
+                .get(&lower)
+                .copied()
+                .or_else(|| by_unique_uuid.get(&lower).copied().flatten())
+            {
+                return Some(pi);
+            }
+        }
+    } else if !ppath.is_empty() {
+        if let Some(pi) = extract_uuid_from_session_path(ppath)
+            .and_then(|u| by_unique_uuid.get(&u).copied().flatten())
+        {
+            return Some(pi);
+        }
+    }
+    None
+}
+
+/// Resolve each inactive saved session's direct parent index within `items` (if any),
+/// matching by canonicalized path first, then lexical path, then explicit `parent_session_id`,
+/// and finally by unique `<uuid>.jsonl` filename ID when `parent_session_id` is empty.
+fn build_saved_parent_links(items: &[SavedSessionItem]) -> Vec<Option<usize>> {
+    let n = items.len();
+    let mut by_path: HashMap<String, usize> = HashMap::with_capacity(n * 2);
+    let mut by_id: HashMap<String, usize> = HashMap::with_capacity(n);
+    let mut by_unique_uuid: HashMap<String, Option<usize>> = HashMap::with_capacity(n);
+    for (i, it) in items.iter().enumerate() {
+        if !it.path.trim().is_empty() {
+            let np = norm_path_key(&it.path);
+            let cp = canonical_path_key(&it.path);
+            by_path.insert(np, i);
+            if !cp.is_empty() {
+                by_path.insert(cp, i);
+            }
+            if let Some(u) = extract_uuid_from_session_path(&it.path) {
+                record_unique_uuid(&mut by_unique_uuid, &u, i);
+            }
+        }
+        let id = it.id.trim();
+        if !id.is_empty() {
+            by_id.insert(id.to_string(), i);
+            if is_uuid_hex(id) {
+                by_id.insert(id.to_ascii_lowercase(), i);
+                record_unique_uuid(&mut by_unique_uuid, id, i);
+            }
+        }
+    }
+    let mut parents = vec![None; n];
+    for i in 0..n {
+        let ppath = items[i].parent_session_path.trim();
+        let pid = items[i].parent_session_id.trim();
+        if let Some(pi) = resolve_parent_index(ppath, pid, &by_path, &by_id, &by_unique_uuid) {
             if pi != i {
-                map[pi].push(i);
+                parents[i] = Some(pi);
             }
+        }
+    }
+    parents
+}
+
+/// Build parent->children index for inactive saved sessions (by canonical path, session id, or unique filename UUID).
+#[cfg(test)]
+fn build_saved_children_map(items: &[SavedSessionItem]) -> Vec<Vec<usize>> {
+    let parents = build_saved_parent_links(items);
+    let mut map = vec![Vec::new(); items.len()];
+    for (i, parent) in parents.into_iter().enumerate() {
+        if let Some(pi) = parent {
+            map[pi].push(i);
         }
     }
     map
@@ -265,6 +469,8 @@ thread_local! {
     static SAVED_CACHE_DIRTY: Cell<bool> = const { Cell::new(false) };
     static HIDDEN_SAVED_PATHS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     static SAVED_POLL_STARTED: Cell<bool> = const { Cell::new(false) };
+    static SAVED_POLL_GEN: Cell<u64> = const { Cell::new(0) };
+    static CANONICAL_PATH_CACHE: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     static VIEW: RefCell<SidebarViewState> = RefCell::new(SidebarViewState {
         collapsed: HashSet::new(),
         collapsed_synced: false,
@@ -314,6 +520,15 @@ fn project_key_of(cwd: &str) -> String {
     cwd.replace('\\', "/").trim_end_matches('/').to_lowercase()
 }
 
+fn workspace_key_of(cwd: &str) -> String {
+    let clean = cwd.trim();
+    if clean.is_empty() {
+        "(default workspace)".to_string()
+    } else {
+        project_key_of(clean)
+    }
+}
+
 fn project_label(cwd: &str, labels: &HashMap<String, String>) -> String {
     let k = project_key_of(cwd);
     labels
@@ -333,24 +548,75 @@ fn stable_hash(s: &str) -> u64 {
     h
 }
 
-/// Top-level agent sessions inside a given project directory.
-fn project_root_agents(app: &PrimeAgentApp, cwd: &str, hidden: &HashSet<usize>) -> Vec<usize> {
-    let cwd_key = project_key_of(cwd);
-    let mut out = Vec::new();
-    for (idx, s) in app.sessions.iter().enumerate() {
-        if hidden.contains(&idx) || project_key_of(&s.cwd) != cwd_key {
+/// Direct visible active parent for `idx` (independent of `cwd`, so cross-workspace
+/// subagents always remain nested under their visible parent).
+fn valid_active_parent(app: &PrimeAgentApp, idx: usize, hidden: &HashSet<usize>) -> Option<usize> {
+    let n = app.sessions.len();
+    if idx >= n || hidden.contains(&idx) {
+        return None;
+    }
+    let pi = app.sessions[idx].parent_idx?;
+    if pi < n && pi != idx && !hidden.contains(&pi) {
+        Some(pi)
+    } else {
+        None
+    }
+}
+
+/// Resolve each visible active session's top-level root ancestor in O(N) time.
+/// Cycles among active sessions are broken deterministically at the minimum index on the cycle.
+fn compute_active_roots(app: &PrimeAgentApp, hidden: &HashSet<usize>) -> (Vec<Option<usize>>, Vec<bool>) {
+    let n = app.sessions.len();
+    let mut root_of: Vec<Option<usize>> = vec![None; n];
+    let mut is_root = vec![false; n];
+    let mut state = vec![0u8; n]; // 0 = unvisited, 1 = on current path, 2 = resolved
+    let mut path: Vec<usize> = Vec::new();
+    for start in 0..n {
+        if hidden.contains(&start) || state[start] == 2 {
             continue;
         }
-        let is_top = match s.parent_idx {
-            None => true,
-            Some(pi) => {
-                pi >= app.sessions.len()
-                    || pi == idx
-                    || hidden.contains(&pi)
-                    || project_key_of(&app.sessions[pi].cwd) != cwd_key
+        path.clear();
+        let mut cur = start;
+        let resolved_root = loop {
+            if state[cur] == 2 {
+                break root_of[cur].unwrap_or(cur);
+            }
+            if state[cur] == 1 {
+                let cycle_start = path.iter().position(|&x| x == cur).unwrap_or(0);
+                let rep = path[cycle_start..].iter().copied().min().unwrap_or(cur);
+                is_root[rep] = true;
+                break rep;
+            }
+            state[cur] = 1;
+            path.push(cur);
+            match valid_active_parent(app, cur, hidden) {
+                Some(pi) => cur = pi,
+                None => {
+                    is_root[cur] = true;
+                    break cur;
+                }
             }
         };
-        if is_top {
+        for &node in &path {
+            root_of[node] = Some(resolved_root);
+            state[node] = 2;
+        }
+    }
+    (root_of, is_root)
+}
+
+/// Top-level agent sessions inside a given project directory.
+/// Subagents with a valid visible parent remain nested in their parent's workspace
+/// regardless of their own `cwd`.
+fn project_root_agents(app: &PrimeAgentApp, cwd: &str, hidden: &HashSet<usize>) -> Vec<usize> {
+    let cwd_key = workspace_key_of(cwd);
+    let (_, is_root) = compute_active_roots(app, hidden);
+    let mut out = Vec::new();
+    for (idx, s) in app.sessions.iter().enumerate() {
+        if hidden.contains(&idx) || !is_root[idx] {
+            continue;
+        }
+        if workspace_key_of(&s.cwd) == cwd_key {
             out.push(idx);
         }
     }
@@ -364,7 +630,7 @@ struct ProjectInfo {
     cwd: String,
     root_idx: usize,
     roots: Vec<usize>,
-    /// Total visible (non-hidden) sessions in this project.
+    /// Total visible (non-hidden) sessions owned by this project (including nested subagents).
     total_sessions: usize,
 }
 
@@ -375,11 +641,7 @@ fn ensure_project_entry(
     cwd: &str,
 ) -> usize {
     let clean = cwd.trim();
-    let key = if clean.is_empty() {
-        "(default workspace)".to_string()
-    } else {
-        project_key_of(clean)
-    };
+    let key = workspace_key_of(clean);
     if let Some(&pi) = index_by_key.get(&key) {
         return pi;
     }
@@ -397,13 +659,110 @@ fn ensure_project_entry(
     new_pi
 }
 
-fn collect_projects(
+/// Ownership resolution across inactive saved sessions:
+/// - `attached_saved_children[active_idx]` lists direct saved children of active session `active_idx`.
+/// - `attached_saved_root_active[i]` is `Some(active_root_idx)` for any saved session attached directly
+///   or transitively under an active session.
+/// - `saved_owner_root[i]` is `Some(saved_root_idx)` for every non-attached saved session, where
+///   `saved_root_idx` is either a true standalone root or a deterministic disconnected-cycle representative.
+/// - `is_saved_root[i]` marks standalone saved roots and cycle representatives.
+/// - `is_saved_cycle_root[i]` marks only disconnected-cycle representatives (whose back-edge is broken).
+struct SavedOwnership {
+    attached_saved_children: Vec<Vec<usize>>,
+    attached_saved_root_active: Vec<Option<usize>>,
+    saved_owner_root: Vec<Option<usize>>,
+    is_saved_root: Vec<bool>,
+    is_saved_cycle_root: Vec<bool>,
+}
+
+fn compute_saved_ownership(
+    n_inactive: usize,
+    saved_parent: &[Option<usize>],
+    direct_active_parent: &[Option<usize>],
+    active_root_of: &[Option<usize>],
+    n_active: usize,
+) -> SavedOwnership {
+    let mut attached_saved_children: Vec<Vec<usize>> = vec![Vec::new(); n_active];
+    for i in 0..n_inactive {
+        if saved_parent[i].is_none() {
+            if let Some(pi) = direct_active_parent[i] {
+                if pi < n_active {
+                    attached_saved_children[pi].push(i);
+                }
+            }
+        }
+    }
+
+    let mut attached_saved_root_active: Vec<Option<usize>> = vec![None; n_inactive];
+    let mut saved_owner_root: Vec<Option<usize>> = vec![None; n_inactive];
+    let mut is_saved_root = vec![false; n_inactive];
+    let mut is_saved_cycle_root = vec![false; n_inactive];
+    let mut state = vec![0u8; n_inactive]; // 0 = unvisited, 1 = on current path, 2 = resolved
+    let mut path: Vec<usize> = Vec::new();
+
+    for start in 0..n_inactive {
+        if state[start] == 2 {
+            continue;
+        }
+        path.clear();
+        let mut cur = start;
+        let (owner_active, owner_saved) = loop {
+            if state[cur] == 2 {
+                break (attached_saved_root_active[cur], saved_owner_root[cur]);
+            }
+            if state[cur] == 1 {
+                // True disconnected cycle among saved sessions; pick the lowest index on the cycle.
+                let cycle_start = path.iter().position(|&x| x == cur).unwrap_or(0);
+                let rep = path[cycle_start..].iter().copied().min().unwrap_or(cur);
+                is_saved_root[rep] = true;
+                is_saved_cycle_root[rep] = true;
+                break (None, Some(rep));
+            }
+            state[cur] = 1;
+            path.push(cur);
+            if let Some(pi) = saved_parent[cur] {
+                if pi < n_inactive && pi != cur {
+                    cur = pi;
+                    continue;
+                }
+            }
+            if let Some(active_pi) = direct_active_parent[cur] {
+                if active_pi < n_active {
+                    let root_active = active_root_of.get(active_pi).copied().flatten().unwrap_or(active_pi);
+                    break (Some(root_active), None);
+                }
+            }
+            is_saved_root[cur] = true;
+            break (None, Some(cur));
+        };
+        for &node in &path {
+            attached_saved_root_active[node] = owner_active;
+            saved_owner_root[node] = owner_saved;
+            state[node] = 2;
+        }
+    }
+
+    SavedOwnership {
+        attached_saved_children,
+        attached_saved_root_active,
+        saved_owner_root,
+        is_saved_root,
+        is_saved_cycle_root,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_projects_with_ownership(
     app: &PrimeAgentApp,
     labels: &HashMap<String, String>,
     inactive_saved: &[SavedSessionItem],
     placeholders: &[crate::workspace_placeholder::PendingWorkspacePlaceholder],
+    hidden: &HashSet<usize>,
+    active_root_of: &[Option<usize>],
+    is_active_root: &[bool],
+    attached_saved_root_active: &[Option<usize>],
+    saved_owner_root: &[Option<usize>],
 ) -> Vec<ProjectInfo> {
-    let hidden = hidden_set(app);
     let mut projects: Vec<ProjectInfo> = Vec::new();
     let mut index_by_key: HashMap<String, usize> = HashMap::new();
 
@@ -411,13 +770,32 @@ fn collect_projects(
         if hidden.contains(&idx) {
             continue;
         }
-        let pi = ensure_project_entry(&mut projects, &mut index_by_key, labels, &sess.cwd);
+        let owner_cwd = active_root_of
+            .get(idx)
+            .copied()
+            .flatten()
+            .and_then(|r| app.sessions.get(r))
+            .map(|s| s.cwd.as_str())
+            .unwrap_or(sess.cwd.as_str());
+        let pi = ensure_project_entry(&mut projects, &mut index_by_key, labels, owner_cwd);
+        projects[pi].total_sessions += 1;
+        if is_active_root.get(idx).copied().unwrap_or(false) {
+            projects[pi].roots.push(idx);
+        }
+    }
+
+    for (i, it) in inactive_saved.iter().enumerate() {
+        let owner_cwd = if let Some(ar) = attached_saved_root_active.get(i).copied().flatten() {
+            app.sessions.get(ar).map(|s| s.cwd.as_str()).unwrap_or(it.cwd.as_str())
+        } else if let Some(sr) = saved_owner_root.get(i).copied().flatten() {
+            inactive_saved.get(sr).map(|s| s.cwd.as_str()).unwrap_or(it.cwd.as_str())
+        } else {
+            it.cwd.as_str()
+        };
+        let pi = ensure_project_entry(&mut projects, &mut index_by_key, labels, owner_cwd);
         projects[pi].total_sessions += 1;
     }
-    for it in inactive_saved {
-        let pi = ensure_project_entry(&mut projects, &mut index_by_key, labels, &it.cwd);
-        projects[pi].total_sessions += 1;
-    }
+
     for ph in placeholders {
         if !ph.cwd.trim().is_empty() {
             ensure_project_entry(&mut projects, &mut index_by_key, labels, &ph.cwd);
@@ -425,18 +803,39 @@ fn collect_projects(
     }
 
     for p in &mut projects {
-        if p.key == "(default workspace)" {
-            p.roots = project_root_agents(app, "", &hidden);
-        } else {
-            p.roots = project_root_agents(app, &p.cwd, &hidden);
-        }
-        if let Some(first) = p.roots.first().copied() {
-            p.root_idx = first;
-        } else {
-            p.root_idx = usize::MAX;
-        }
+        p.root_idx = p.roots.first().copied().unwrap_or(usize::MAX);
     }
     projects
+}
+
+fn collect_projects(
+    app: &PrimeAgentApp,
+    labels: &HashMap<String, String>,
+    inactive_saved: &[SavedSessionItem],
+    placeholders: &[crate::workspace_placeholder::PendingWorkspacePlaceholder],
+) -> Vec<ProjectInfo> {
+    let hidden = hidden_set(app);
+    let (active_root_of, is_active_root) = compute_active_roots(app, &hidden);
+    let saved_parent = build_saved_parent_links(inactive_saved);
+    let direct_active_parent = vec![None; inactive_saved.len()];
+    let ownership = compute_saved_ownership(
+        inactive_saved.len(),
+        &saved_parent,
+        &direct_active_parent,
+        &active_root_of,
+        app.sessions.len(),
+    );
+    collect_projects_with_ownership(
+        app,
+        labels,
+        inactive_saved,
+        placeholders,
+        &hidden,
+        &active_root_of,
+        &is_active_root,
+        &ownership.attached_saved_root_active,
+        &ownership.saved_owner_root,
+    )
 }
 
 fn matches_query(app: &PrimeAgentApp, idx: usize, q_lower: &str) -> bool {
@@ -449,15 +848,22 @@ fn matches_query(app: &PrimeAgentApp, idx: usize, q_lower: &str) -> bool {
         || s.model.to_lowercase().contains(q_lower)
 }
 
-/// Workspace root index for `+ New session`: project of the focused agent, else first project.
+/// Workspace root index for `+ New session`: project of the focused agent (or its root parent), else first project.
 fn focused_project_root(app: &PrimeAgentApp, labels: &HashMap<String, String>) -> usize {
     if app.focus_agent_idx < app.sessions.len() {
-        let focus_key = project_key_of(&app.sessions[app.focus_agent_idx].cwd);
+        let hidden = hidden_set(app);
+        let (active_root_of, _) = compute_active_roots(app, &hidden);
+        let owner_idx = active_root_of
+            .get(app.focus_agent_idx)
+            .copied()
+            .flatten()
+            .unwrap_or(app.focus_agent_idx);
+        let focus_key = workspace_key_of(&app.sessions[owner_idx].cwd);
         let projects = collect_projects(app, labels, &[], &[]);
         if let Some(p) = projects.iter().find(|p| p.key == focus_key && p.root_idx != usize::MAX) {
             return p.root_idx;
         }
-        return app.focus_agent_idx;
+        return owner_idx;
     }
     if !app.sessions.is_empty() {
         collect_projects(app, labels, &[], &[])
@@ -603,6 +1009,7 @@ impl TopologyIndex {
         status_filter: &Option<AgentStatus>,
         subagent_overrides: &HashMap<String, bool>,
         active_file_by_idx: &[String],
+        is_active_root: &[bool],
         attached_saved_children: &[Vec<usize>],
         saved_subtree_query_match: &[bool],
         saved_matches_status: bool,
@@ -611,16 +1018,13 @@ impl TopologyIndex {
         let status_active = status_filter.is_some();
         let n = app.sessions.len();
         let hidden = hidden_set(app);
-        let cwd_keys: Vec<String> = app.sessions.iter().map(|s| project_key_of(&s.cwd)).collect();
         let mut children_map = vec![Vec::new(); n];
         for i in 0..n {
-            if hidden.contains(&i) {
+            if hidden.contains(&i) || is_active_root.get(i).copied().unwrap_or(false) {
                 continue;
             }
-            if let Some(pi) = app.sessions[i].parent_idx {
-                if pi < n && pi != i && !hidden.contains(&pi) && cwd_keys[pi] == cwd_keys[i] {
-                    children_map[pi].push(i);
-                }
+            if let Some(pi) = valid_active_parent(app, i, &hidden) {
+                children_map[pi].push(i);
             }
         }
 
@@ -815,6 +1219,13 @@ impl TopologyIndex {
                     }
 
                     if !children_expanded {
+                        self.mark_collapsed_active_descendants(
+                            idx,
+                            emitted,
+                            all_saved_children_map,
+                            attached_saved_children,
+                            visited_saved,
+                        );
                         continue;
                     }
 
@@ -864,6 +1275,36 @@ impl TopologyIndex {
                             expanded: false,
                         });
                     }
+                }
+            }
+        }
+    }
+
+    /// Mark all active and attached-saved descendants of a collapsed active parent as visited
+    /// so they are never misclassified as unreachable cycles and flattened to root.
+    fn mark_collapsed_active_descendants(
+        &self,
+        parent_idx: usize,
+        emitted: &mut [bool],
+        all_saved_children_map: &[Vec<usize>],
+        attached_saved_children: &[Vec<usize>],
+        visited_saved: &mut [bool],
+    ) {
+        if let Some(saved_kids) = attached_saved_children.get(parent_idx) {
+            mark_saved_subtree_visited(saved_kids, all_saved_children_map, visited_saved);
+        }
+        let mut active_stack: Vec<usize> = self.children_map[parent_idx].clone();
+        while let Some(cur) = active_stack.pop() {
+            if cur >= self.n || emitted[cur] {
+                continue;
+            }
+            emitted[cur] = true;
+            if let Some(saved_kids) = attached_saved_children.get(cur) {
+                mark_saved_subtree_visited(saved_kids, all_saved_children_map, visited_saved);
+            }
+            for &ch in &self.children_map[cur] {
+                if ch < self.n && !emitted[ch] {
+                    active_stack.push(ch);
                 }
             }
         }
@@ -940,7 +1381,9 @@ fn parse_saved_sessions_from_value(val: &serde_json::Value) -> Vec<SavedSessionI
                 continue;
             }
             let norm = norm_path_key(&path);
-            if !seen.insert(norm) {
+            let canon = canonical_path_key(&path);
+            let dedup_key = if canon.is_empty() { norm } else { canon };
+            if !seen.insert(dedup_key) {
                 continue;
             }
             let id = json_str_field(item, &["id", "sessionId", "activeSessionId"]);
@@ -1016,18 +1459,29 @@ thread_local! {
 fn active_session_identity(app: &PrimeAgentApp) -> (HashSet<String>, HashSet<String>) {
     let mut paths = HashSet::new();
     let mut ids = HashSet::new();
+    let mut insert_path = |sf: &str| {
+        let trimmed = sf.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        paths.insert(norm_path_key(trimmed));
+        let cp = canonical_path_key(trimmed);
+        if !cp.is_empty() {
+            paths.insert(cp);
+        }
+    };
     if let Some(b) = app.bridge.as_ref() {
         if let Ok(m) = b.session_list_cache.lock() {
             for (k, v) in m.iter() {
                 ids.insert(k.clone());
                 if let Some(sf) = v.get("sessionFile").or_else(|| v.get("sessionPath")).and_then(|x| x.as_str()) {
-                    if !sf.trim().is_empty() {
-                        paths.insert(norm_path_key(sf));
-                    }
+                    insert_path(sf);
                 }
-                if let Some(sid) = v.get("sessionId").or_else(|| v.get("activeSessionId")).and_then(|x| x.as_str()) {
-                    if !sid.trim().is_empty() {
-                        ids.insert(sid.to_string());
+                for field in ["sessionId", "activeSessionId", "id"] {
+                    if let Some(sid) = v.get(field).and_then(|x| x.as_str()) {
+                        if !sid.trim().is_empty() {
+                            ids.insert(sid.trim().to_string());
+                        }
                     }
                 }
             }
@@ -1038,8 +1492,19 @@ fn active_session_identity(app: &PrimeAgentApp) -> (HashSet<String>, HashSet<Str
             ids.insert(sid.clone());
             if let Some(b) = app.bridge.as_ref() {
                 if let Some(sf) = b.session_file_for_id(&sid) {
-                    if !sf.trim().is_empty() {
-                        paths.insert(norm_path_key(&sf));
+                    insert_path(&sf);
+                }
+            }
+        }
+        for alias in app.session_id_aliases_for(i) {
+            if !alias.trim().is_empty() {
+                ids.insert(alias.clone());
+                if alias.to_ascii_lowercase().ends_with(".jsonl") {
+                    insert_path(&alias);
+                }
+                if let Some(b) = app.bridge.as_ref() {
+                    if let Some(sf) = b.session_file_for_id(&alias) {
+                        insert_path(&sf);
                     }
                 }
             }
@@ -1058,6 +1523,43 @@ pub fn invalidate_saved_sessions_cache() {
         g.last_error = None;
     });
     SAVED_CACHE_DIRTY.with(|d| d.set(true));
+}
+
+/// Reset window-bound sidebar state and poller liveness before reopening a window
+/// (e.g. macOS Dock reopen after all windows were closed).
+#[allow(dead_code)]
+pub(crate) fn reset_for_reopen() {
+    SAVED_POLL_GEN.with(|g| g.set(g.get().wrapping_add(1)));
+    SAVED_POLL_STARTED.with(|s| s.set(false));
+    CANONICAL_PATH_CACHE.with(|c| c.borrow_mut().clear());
+    with_view(|v| {
+        v.filter_input = None;
+        v.rename_input = None;
+        v.rename_target = None;
+        v.menu_focus = None;
+        v.metric_menu_open = false;
+    });
+}
+
+/// Clear all daemon-scoped saved-session caches and pending-open tracking when switching daemons.
+#[allow(dead_code)]
+pub(crate) fn clear_for_daemon_switch() {
+    SAVED_SESSIONS_CACHE.with(|c| {
+        let mut g = c.borrow_mut();
+        g.items.clear();
+        g.last_fetch = None;
+        g.fetching = false;
+        g.last_error = None;
+    });
+    SAVED_CACHE_DIRTY.with(|d| d.set(true));
+    HIDDEN_SAVED_PATHS.with(|h| h.borrow_mut().clear());
+    PENDING_OPENED_SESSION_PATHS.with(|p| p.borrow_mut().clear());
+    SAVED_OPEN_REFRESH_THROTTLE.with(|t| *t.borrow_mut() = None);
+    OPTIMISTIC_SAVED_OPEN_NOTICE.with(|n| *n.borrow_mut() = None);
+    CANONICAL_PATH_CACHE.with(|c| c.borrow_mut().clear());
+    // Drop the previous channel so any late response from the prior daemon's worker thread is ignored.
+    SAVED_TX_GLOBAL.with(|g| *g.borrow_mut() = None);
+    SAVED_RESULT_RX.with(|r| *r.borrow_mut() = None);
 }
 
 #[cfg(test)]
@@ -1080,9 +1582,8 @@ pub(crate) fn is_saved_sessions_cache_invalidated_for_test() -> bool {
 
 /// Remove a path from pending saved-open tracking (e.g. when `sidebar.session.open` fails).
 pub fn clear_pending_opened_session_path(path: &str) {
-    let target = norm_path_key(path);
     PENDING_OPENED_SESSION_PATHS.with(|p| {
-        p.borrow_mut().retain(|(entry, _)| norm_path_key(entry) != target);
+        p.borrow_mut().retain(|(entry, _)| !path_keys_match(entry, path));
     });
 }
 
@@ -1157,6 +1658,11 @@ fn ensure_saved_cache_poller(cx: &mut Context<PrimeAgentApp>) {
     if already {
         return;
     }
+    let my_gen = SAVED_POLL_GEN.with(|g| {
+        let next = g.get().wrapping_add(1);
+        g.set(next);
+        next
+    });
     ensure_saved_result_receiver();
     let weak = cx.entity().downgrade();
     cx.spawn(async move |_this, async_cx: &mut gpui_kit::AsyncApp| {
@@ -1165,6 +1671,15 @@ fn ensure_saved_cache_poller(cx: &mut Context<PrimeAgentApp>) {
                 .background_executor()
                 .timer(std::time::Duration::from_millis(500))
                 .await;
+            if SAVED_POLL_GEN.with(|g| g.get()) != my_gen {
+                break;
+            }
+            if weak.upgrade().is_none() {
+                if SAVED_POLL_GEN.with(|g| g.get()) == my_gen {
+                    SAVED_POLL_STARTED.with(|s| s.set(false));
+                }
+                break;
+            }
             let mut should_notify = SAVED_CACHE_DIRTY.with(|d| d.replace(false));
             // Drain receiver here and apply to cache; notify via weak entity on UI thread.
             ensure_saved_result_receiver();
@@ -1227,6 +1742,9 @@ fn ensure_saved_cache_poller(cx: &mut Context<PrimeAgentApp>) {
                 }
             });
             if tick.is_err() {
+                if SAVED_POLL_GEN.with(|g| g.get()) == my_gen {
+                    SAVED_POLL_STARTED.with(|s| s.set(false));
+                }
                 break;
             }
         }
@@ -1249,47 +1767,86 @@ fn saved_item_matches_query(it: &SavedSessionItem, q_lower: &str) -> bool {
     hay.contains(q_lower)
 }
 
-/// Build lookup maps from normalized active session file path & active session ids -> active session index.
+/// Build lookup maps from canonical/normalized active session file paths, active session ids,
+/// and unique UUID candidates -> active session index.
 fn build_active_parent_maps(
     app: &PrimeAgentApp,
     active_file_by_idx: &[String],
     hidden: &HashSet<usize>,
-) -> (HashMap<String, usize>, HashMap<String, usize>) {
+) -> (HashMap<String, usize>, HashMap<String, usize>, HashMap<String, Option<usize>>) {
     let mut by_path: HashMap<String, usize> = HashMap::new();
     let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut by_unique_uuid: HashMap<String, Option<usize>> = HashMap::new();
+
+    let register_path = |path_raw: &str,
+                         idx: usize,
+                         by_path: &mut HashMap<String, usize>,
+                         by_unique_uuid: &mut HashMap<String, Option<usize>>| {
+        let trimmed = path_raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        by_path.entry(norm_path_key(trimmed)).or_insert(idx);
+        let cp = canonical_path_key(trimmed);
+        if !cp.is_empty() {
+            by_path.entry(cp).or_insert(idx);
+        }
+        if let Some(u) = extract_uuid_from_session_path(trimmed) {
+            record_unique_uuid(by_unique_uuid, &u, idx);
+        }
+    };
+
+    let register_id = |id_raw: &str,
+                       idx: usize,
+                       by_id: &mut HashMap<String, usize>,
+                       by_unique_uuid: &mut HashMap<String, Option<usize>>| {
+        let trimmed = id_raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        by_id.entry(trimmed.to_string()).or_insert(idx);
+        if is_uuid_hex(trimmed) {
+            by_id.entry(trimmed.to_ascii_lowercase()).or_insert(idx);
+            record_unique_uuid(by_unique_uuid, trimmed, idx);
+        }
+    };
+
     for i in 0..app.sessions.len() {
         if hidden.contains(&i) {
             continue;
         }
         if let Some(sf) = active_file_by_idx.get(i) {
-            if !sf.trim().is_empty() {
-                by_path.entry(norm_path_key(sf)).or_insert(i);
+            register_path(sf, i, &mut by_path, &mut by_unique_uuid);
+        }
+        let mut sids = app.session_id_aliases_for(i);
+        if let Some(primary) = app.session_id_for_agent(i) {
+            if !sids.iter().any(|s| s == &primary) {
+                sids.push(primary);
             }
         }
-        if let Some(sid) = app.session_id_for_agent(i) {
-            if !sid.trim().is_empty() {
-                by_id.entry(sid.clone()).or_insert(i);
+        for sid in sids {
+            let trimmed = sid.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            register_id(trimmed, i, &mut by_id, &mut by_unique_uuid);
+            if trimmed.to_ascii_lowercase().ends_with(".jsonl") {
+                register_path(trimmed, i, &mut by_path, &mut by_unique_uuid);
             }
             if let Some(b) = app.bridge.as_ref() {
-                if let Some(sf) = b.session_file_for_id(&sid) {
-                    if !sf.trim().is_empty() {
-                        by_path.entry(norm_path_key(&sf)).or_insert(i);
-                    }
+                if let Some(sf) = b.session_file_for_id(trimmed) {
+                    register_path(&sf, i, &mut by_path, &mut by_unique_uuid);
                 }
                 if let Ok(m) = b.session_list_cache.lock() {
-                    if let Some(v) = m.get(&sid) {
+                    if let Some(v) = m.get(trimmed) {
                         for k in ["sessionId", "activeSessionId", "id"] {
                             if let Some(s) = v.get(k).and_then(|x| x.as_str()) {
-                                if !s.trim().is_empty() {
-                                    by_id.entry(s.trim().to_string()).or_insert(i);
-                                }
+                                register_id(s, i, &mut by_id, &mut by_unique_uuid);
                             }
                         }
                         for k in ["sessionFile", "sessionPath", "path"] {
                             if let Some(s) = v.get(k).and_then(|x| x.as_str()) {
-                                if !s.trim().is_empty() {
-                                    by_path.entry(norm_path_key(s)).or_insert(i);
-                                }
+                                register_path(s, i, &mut by_path, &mut by_unique_uuid);
                             }
                         }
                     }
@@ -1297,7 +1854,7 @@ fn build_active_parent_maps(
             }
         }
     }
-    (by_path, by_id)
+    (by_path, by_id, by_unique_uuid)
 }
 
 /// Filter inactive saved sessions matching `query` (active sessions already match in the main tree).
@@ -1334,19 +1891,17 @@ fn push_local_sidebar_toast(this: &mut PrimeAgentApp, message: String, level: &s
 }
 
 fn find_agent_idx_by_session_file(app: &PrimeAgentApp, path: &str) -> Option<usize> {
-    let target_norm = norm_path_key(path);
     (0..app.sessions.len()).find(|&i| {
         app.session_id_for_agent(i)
             .and_then(|sid| app.bridge.as_ref().and_then(|b| b.session_file_for_id(&sid)))
-            .map(|sf| norm_path_key(&sf) == target_norm)
+            .map(|sf| path_keys_match(&sf, path))
             .unwrap_or(false)
     })
 }
 
 /// Locate a saved session's metadata snapshot by path from the cached saved list.
 fn find_saved_item_by_path(path: &str) -> Option<SavedSessionItem> {
-    let np = norm_path_key(path);
-    SAVED_SESSIONS_CACHE.with(|c| c.borrow().items.iter().find(|it| norm_path_key(&it.path) == np).cloned())
+    SAVED_SESSIONS_CACHE.with(|c| c.borrow().items.iter().find(|it| path_keys_match(&it.path, path)).cloned())
 }
 
 /// Open a saved session in split (new pane) or main pane with immediate sidebar feedback.
@@ -1614,15 +2169,14 @@ fn open_session_manager_for_path_only(
 /// Optimistically update a saved session's display name in the local cache so sidebar
 /// rows reflect the rename immediately without waiting for the 15s saved-sessions TTL.
 pub fn update_saved_session_name_optimistic(path: &str, name: &str) {
-    let np = norm_path_key(path);
-    if np.is_empty() {
+    if norm_path_key(path).is_empty() {
         return;
     }
     let mut updated = false;
     SAVED_SESSIONS_CACHE.with(|c| {
         let mut g = c.borrow_mut();
         for it in &mut g.items {
-            if norm_path_key(&it.path) == np && it.name != name {
+            if path_keys_match(&it.path, path) && it.name != name {
                 it.name = name.to_string();
                 updated = true;
             }
@@ -1635,10 +2189,9 @@ pub fn update_saved_session_name_optimistic(path: &str, name: &str) {
 
 /// Mark a saved session hidden/removed locally after optimistic delete confirmation.
 pub fn mark_saved_session_deleted_optimistic(path: &str) {
-    let np = norm_path_key(path);
     SAVED_SESSIONS_CACHE.with(|c| {
         let mut g = c.borrow_mut();
-        g.items.retain(|it| norm_path_key(&it.path) != np);
+        g.items.retain(|it| !path_keys_match(&it.path, path));
     });
     SAVED_CACHE_DIRTY.with(|d| d.set(true));
     crate::components::session_manager_modal::set_optimistic_sidebar_selected(None);
@@ -1651,7 +2204,7 @@ pub fn rollback_saved_session_delete(item_json: &serde_json::Value) {
         SAVED_SESSIONS_CACHE.with(|c| {
             let mut g = c.borrow_mut();
             for it in restored {
-                if !g.items.iter().any(|x| norm_path_key(&x.path) == norm_path_key(&it.path)) {
+                if !g.items.iter().any(|x| path_keys_match(&x.path, &it.path)) {
                     g.items.push(it);
                 }
             }
@@ -1745,16 +2298,57 @@ fn build_flat_rows_with_saved(
         .collect();
 
     let hidden_active = hidden_set(app);
-    let (active_by_path, active_by_id) = build_active_parent_maps(app, &active_file_by_idx, &hidden_active);
+    let (active_root_of, is_active_root) = compute_active_roots(app, &hidden_active);
+    let (active_by_path, active_by_id, active_by_unique_uuid) =
+        build_active_parent_maps(app, &active_file_by_idx, &hidden_active);
 
-    // Build global parent->children map across inactive saved sessions and propagate subtree query matches
-    // so text search preserves parent context and saved subagents whose parent is active attach cleanly.
+    // Build global parent links across inactive saved sessions (canonical path -> lexical path ->
+    // parent_session_id -> unique filename UUID), then resolve active attachment and cycle roots.
     let n_inactive = inactive_saved.len();
-    let all_saved_children_map = build_saved_children_map(&inactive_saved);
-    let mut has_saved_parent = vec![false; n_inactive];
-    for children in &all_saved_children_map {
-        for &c in children {
-            has_saved_parent[c] = true;
+    let saved_parent = build_saved_parent_links(&inactive_saved);
+
+    // S-01: Match saved sessions without a saved parent against active parents (symlink-safe + UUID fallback).
+    let mut direct_active_parent: Vec<Option<usize>> = vec![None; n_inactive];
+    for i in 0..n_inactive {
+        if saved_parent[i].is_some() {
+            continue;
+        }
+        let ppath = inactive_saved[i].parent_session_path.trim();
+        let pid = inactive_saved[i].parent_session_id.trim();
+        let parent_active_idx = resolve_parent_index(
+            ppath,
+            pid,
+            &active_by_path,
+            &active_by_id,
+            &active_by_unique_uuid,
+        );
+        if let Some(pi) = parent_active_idx {
+            if pi < app.sessions.len() && !hidden_active.contains(&pi) {
+                direct_active_parent[i] = Some(pi);
+            }
+        }
+    }
+
+    let ownership = compute_saved_ownership(
+        n_inactive,
+        &saved_parent,
+        &direct_active_parent,
+        &active_root_of,
+        app.sessions.len(),
+    );
+    let attached_saved_children = ownership.attached_saved_children;
+    let attached_saved_root_active = ownership.attached_saved_root_active;
+    let saved_owner_root = ownership.saved_owner_root;
+    let is_saved_root = ownership.is_saved_root;
+    let is_saved_cycle_root = ownership.is_saved_cycle_root;
+
+    // Build acyclic parent -> children forest (breaking cycle back-edges into chosen cycle roots).
+    let mut all_saved_children_map: Vec<Vec<usize>> = vec![Vec::new(); n_inactive];
+    for (i, parent) in saved_parent.iter().enumerate() {
+        if let Some(pi) = *parent {
+            if !is_saved_cycle_root[i] {
+                all_saved_children_map[pi].push(i);
+            }
         }
     }
 
@@ -1765,7 +2359,16 @@ fn build_flat_rows_with_saved(
             .map(|it| saved_item_matches_query(it, &q_lower))
             .collect();
         let mut s_state = vec![0u8; n_inactive];
-        for r in 0..n_inactive {
+        // Start from true/cycle roots first so cycle representatives always receive full subtree matches.
+        let mut visit_order: Vec<usize> = (0..n_inactive)
+            .filter(|&i| is_saved_root[i] || direct_active_parent[i].is_some())
+            .collect();
+        for i in 0..n_inactive {
+            if !is_saved_root[i] && direct_active_parent[i].is_none() {
+                visit_order.push(i);
+            }
+        }
+        for r in visit_order {
             if s_state[r] == 2 {
                 continue;
             }
@@ -1791,44 +2394,17 @@ fn build_flat_rows_with_saved(
         }
     }
 
-    // S-01: Attach completed/saved subagents whose parent is currently active directly beneath that active parent.
-    let mut attached_saved_children: Vec<Vec<usize>> = vec![Vec::new(); app.sessions.len()];
-    let mut attached_saved_mask = vec![false; n_inactive];
-    for i in 0..n_inactive {
-        if has_saved_parent[i] {
-            continue;
-        }
-        let parent_active_idx = (!inactive_saved[i].parent_session_path.is_empty())
-            .then(|| active_by_path.get(&norm_path_key(&inactive_saved[i].parent_session_path)).copied())
-            .flatten()
-            .or_else(|| {
-                (!inactive_saved[i].parent_session_id.is_empty())
-                    .then(|| active_by_id.get(&inactive_saved[i].parent_session_id).copied())
-                    .flatten()
-            });
-        if let Some(pi) = parent_active_idx {
-            if pi < app.sessions.len() && !hidden_active.contains(&pi) {
-                attached_saved_children[pi].push(i);
-                let mut mark_stack = vec![i];
-                while let Some(cur) = mark_stack.pop() {
-                    if !attached_saved_mask[cur] {
-                        attached_saved_mask[cur] = true;
-                        for &ch in &all_saved_children_map[cur] {
-                            mark_stack.push(ch);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    let standalone_saved_for_projects: Vec<SavedSessionItem> = inactive_saved
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| !attached_saved_mask[*i])
-        .map(|(_, it)| it.clone())
-        .collect();
-    let projects = collect_projects(app, labels, &standalone_saved_for_projects, &placeholders);
+    let projects = collect_projects_with_ownership(
+        app,
+        labels,
+        &inactive_saved,
+        &placeholders,
+        &hidden_active,
+        &active_root_of,
+        &is_active_root,
+        &attached_saved_root_active,
+        &saved_owner_root,
+    );
 
     let topo = TopologyIndex::build(
         app,
@@ -1836,6 +2412,7 @@ fn build_flat_rows_with_saved(
         &status_filter,
         subagent_overrides,
         &active_file_by_idx,
+        &is_active_root,
         &attached_saved_children,
         &saved_subtree_query_match,
         saved_matches_status,
@@ -1859,31 +2436,21 @@ fn build_flat_rows_with_saved(
     let mut visited_saved_global = vec![false; n_inactive];
     let mut matched_any_project = false;
     for proj in &projects {
-        let proj_standalone_indices: Vec<usize> = (0..n_inactive)
+        // Standalone saved roots (and deterministic disconnected-cycle roots) owned by this project.
+        // Saved children whose parent is in another workspace remain nested under their parent and
+        // never appear here or create a phantom workspace.
+        let proj_saved_roots: Vec<usize> = (0..n_inactive)
             .filter(|&i| {
-                if attached_saved_mask[i] {
-                    return false;
-                }
-                let it = &inactive_saved[i];
-                let in_proj = if proj.key == "(default workspace)" {
-                    it.cwd.trim().is_empty() || project_key_of(&it.cwd) == proj.key
-                } else {
-                    project_key_of(&it.cwd) == proj.key
-                };
-                in_proj && (!filtering || saved_subtree_query_match[i])
+                attached_saved_root_active[i].is_none()
+                    && is_saved_root[i]
+                    && workspace_key_of(&inactive_saved[i].cwd) == proj.key
+                    && (!filtering || saved_subtree_query_match[i])
             })
             .collect();
-        let proj_standalone_set: HashSet<usize> = proj_standalone_indices.iter().copied().collect();
 
         let proj_placeholders: Vec<_> = placeholders
             .iter()
-            .filter(|ph| {
-                if proj.key == "(default workspace)" {
-                    ph.cwd.trim().is_empty()
-                } else {
-                    project_key_of(&ph.cwd) == proj.key
-                }
-            })
+            .filter(|ph| workspace_key_of(&ph.cwd) == proj.key)
             .cloned()
             .collect();
 
@@ -1901,7 +2468,7 @@ fn build_flat_rows_with_saved(
             })
             .collect();
 
-        if (filtering || status_active) && filtered_roots.is_empty() && proj_standalone_indices.is_empty() {
+        if (filtering || status_active) && filtered_roots.is_empty() && proj_saved_roots.is_empty() {
             continue;
         }
         matched_any_project = true;
@@ -1942,22 +2509,9 @@ fn build_flat_rows_with_saved(
             }
 
             // 3. Standalone inactive historical saved sessions belonging to this project.
-            if !proj_standalone_indices.is_empty() {
-                let mut child_in_proj: HashSet<usize> = HashSet::new();
-                for &i in &proj_standalone_indices {
-                    for &c in &all_saved_children_map[i] {
-                        if proj_standalone_set.contains(&c) {
-                            child_in_proj.insert(c);
-                        }
-                    }
-                }
-                let roots: Vec<usize> = proj_standalone_indices
-                    .iter()
-                    .copied()
-                    .filter(|i| !child_in_proj.contains(i))
-                    .collect();
-                let n_sroots = roots.len();
-                for (pos, r_i) in roots.iter().copied().enumerate() {
+            if !proj_saved_roots.is_empty() {
+                let n_sroots = proj_saved_roots.len();
+                for (pos, r_i) in proj_saved_roots.iter().copied().enumerate() {
                     push_saved_subtree_filtered(
                         &mut body_rows,
                         &inactive_saved,
@@ -1974,30 +2528,37 @@ fn build_flat_rows_with_saved(
                         &mut visited_saved_global,
                     );
                 }
-                // Any unreachable nodes (cycles) appended flat so no session is lost.
-                let leftover: Vec<usize> = proj_standalone_indices
-                    .iter()
-                    .copied()
-                    .filter(|&i| !visited_saved_global[i])
-                    .collect();
-                let n_left = leftover.len();
-                for (pos, li) in leftover.into_iter().enumerate() {
-                    push_saved_subtree_filtered(
-                        &mut body_rows,
-                        &inactive_saved,
-                        &all_saved_children_map,
-                        &saved_subtree_query_match,
-                        li,
-                        pos + 1 == n_left,
-                        n_left,
-                        0,
-                        Vec::new(),
-                        false,
-                        subagent_overrides,
-                        filtering,
-                        &mut visited_saved_global,
-                    );
-                }
+            }
+
+            // Defensive fallback: recover any unvisited node owned by this project that was not
+            // hidden beneath a collapsed ancestor (collapsed descendants are marked visited).
+            let leftover: Vec<usize> = (0..n_inactive)
+                .filter(|&i| {
+                    !visited_saved_global[i]
+                        && attached_saved_root_active[i].is_none()
+                        && saved_owner_root[i]
+                            .map(|sr| workspace_key_of(&inactive_saved[sr].cwd) == proj.key)
+                            .unwrap_or(false)
+                        && (!filtering || saved_subtree_query_match[i])
+                })
+                .collect();
+            let n_left = leftover.len();
+            for (pos, li) in leftover.into_iter().enumerate() {
+                push_saved_subtree_filtered(
+                    &mut body_rows,
+                    &inactive_saved,
+                    &all_saved_children_map,
+                    &saved_subtree_query_match,
+                    li,
+                    pos + 1 == n_left,
+                    n_left,
+                    0,
+                    Vec::new(),
+                    false,
+                    subagent_overrides,
+                    filtering,
+                    &mut visited_saved_global,
+                );
             }
         }
 
@@ -2005,21 +2566,11 @@ fn build_flat_rows_with_saved(
             .iter()
             .filter(|r| matches!(r, FlatRow::AgentRow { .. } | FlatRow::SavedChildRow { .. }))
             .count();
-        let attached_in_proj: usize = proj
-            .roots
-            .iter()
-            .map(|&r| attached_saved_children.get(r).map(|v| v.len()).unwrap_or(0))
-            .sum();
-        let count_total = if filtering || status_active {
-            visible_session_rows
+        let total_in_proj = proj.total_sessions;
+        let (count_visible, count_total) = if filtering || status_active {
+            (visible_session_rows, total_in_proj.max(visible_session_rows))
         } else {
-            proj.total_sessions + attached_in_proj
-        };
-        let count_visible = if effective_collapsed {
-            topo_project_visible_count(app, proj, &hidden_active)
-                + if filtering || status_active { proj_standalone_indices.len() } else { attached_in_proj }
-        } else {
-            count_total
+            (total_in_proj, total_in_proj)
         };
 
         out.push(FlatRow::ProjectHeader {
@@ -2045,6 +2596,30 @@ fn build_flat_rows_with_saved(
     }
 
     out
+}
+
+/// Iteratively mark all reachable descendants of `start_children` in `visited` (cycle-safe).
+/// Called when a parent node is collapsed so hidden descendants are never misclassified as
+/// unreachable cycles and flattened to the project root.
+fn mark_saved_subtree_visited(
+    start_children: &[usize],
+    children_map: &[Vec<usize>],
+    visited: &mut [bool],
+) {
+    let mut stack: Vec<usize> = start_children.to_vec();
+    while let Some(node) = stack.pop() {
+        if node >= visited.len() || visited[node] {
+            continue;
+        }
+        visited[node] = true;
+        if let Some(kids) = children_map.get(node) {
+            for &ch in kids {
+                if ch < visited.len() && !visited[ch] {
+                    stack.push(ch);
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2075,12 +2650,17 @@ fn push_saved_subtree_filtered(
         visited[cur] = true;
         let item = &items[cur];
         let node_key = format!("saved:{}", norm_path_key(&item.path));
-        let visible_children: Vec<usize> = children_map[cur]
+        let unvisited_children: Vec<usize> = children_map[cur]
+            .iter()
+            .copied()
+            .filter(|&c| c < items.len() && !visited[c])
+            .collect();
+        let visible_children: Vec<usize> = unvisited_children
             .iter()
             .copied()
             .filter(|&c| !filtering || subtree_query_match.get(c).copied().unwrap_or(false))
             .collect();
-        let all_child_count = children_map[cur].len();
+        let all_child_count = unvisited_children.len();
         let vis_count = visible_children.len();
         let expanded = is_subagent_group_expanded(overrides.get(&node_key).copied(), all_child_count, filtering);
         out.push(FlatRow::SavedChildRow {
@@ -2095,7 +2675,11 @@ fn push_saved_subtree_filtered(
             children_expanded: expanded,
             hidden_child_count: if expanded { 0 } else { if filtering { vis_count } else { all_child_count } },
         });
-        if !expanded || vis_count == 0 {
+        if !expanded {
+            mark_saved_subtree_visited(&unvisited_children, children_map, visited);
+            continue;
+        }
+        if vis_count == 0 {
             continue;
         }
         let child_anc = extend_ancestor_flags(&anc_flags, d, last_sib);
@@ -2104,14 +2688,6 @@ fn push_saved_subtree_filtered(
             stack.push((ch, d + 1, child_anc.clone(), pos + 1 == total, total, true));
         }
     }
-}
-
-fn topo_project_visible_count(app: &PrimeAgentApp, proj: &ProjectInfo, hidden: &HashSet<usize>) -> usize {
-    app.sessions
-        .iter()
-        .enumerate()
-        .filter(|(i, s)| !hidden.contains(i) && project_key_of(&s.cwd) == proj.key)
-        .count()
 }
 
 // ---------------------------------------------------------------------------
@@ -3650,8 +4226,9 @@ fn menu_item_row(
                     open_saved_session_path(this, path, cx);
                 }
                 MenuAction::HideSavedSession(path) => {
-                    let np = norm_path_key(path);
-                    HIDDEN_SAVED_PATHS.with(|h| { h.borrow_mut().insert(np); });
+                    let cp = canonical_path_key(path);
+                    let key = if cp.is_empty() { norm_path_key(path) } else { cp };
+                    HIDDEN_SAVED_PATHS.with(|h| { h.borrow_mut().insert(key); });
                     SAVED_CACHE_DIRTY.with(|d| d.set(true));
                 }
                 MenuAction::RenameWorkspace(key, _cwd) => {
@@ -3911,7 +4488,7 @@ fn render_context_menu(
         }
         header_label = saved_path.to_string();
         let saved_item = SAVED_SESSIONS_CACHE.with(|c| {
-            c.borrow().items.iter().find(|it| norm_path_key(&it.path) == norm_path_key(saved_path)).cloned()
+            c.borrow().items.iter().find(|it| path_keys_match(&it.path, saved_path)).cloned()
         });
         let sid_opt = saved_item.as_ref().map(|it| it.id.clone()).filter(|i| !i.is_empty());
         let mspec = |id: &str, icon_name: &'static str, label: &'static str, disabled: bool, action: MenuAction| {
@@ -4149,11 +4726,15 @@ pub fn render_sidebar(
 
     FOCUSED_COST_SNAPSHOT.with(|c| c.set(app.context_card_data.total_cost_usd));
 
-    // Map saved sessions by normalized path and by id so active rows can reuse historical cost/timestamps.
+    // Map saved sessions by canonical/normalized path and by id so active rows can reuse historical cost/timestamps.
     let mut saved_by_path: HashMap<String, &SavedSessionItem> = HashMap::new();
     let mut saved_by_id: HashMap<String, &SavedSessionItem> = HashMap::new();
     for it in &saved_snapshot {
         saved_by_path.insert(norm_path_key(&it.path), it);
+        let cp = canonical_path_key(&it.path);
+        if !cp.is_empty() {
+            saved_by_path.insert(cp, it);
+        }
         if !it.id.is_empty() {
             saved_by_id.entry(it.id.clone()).or_insert(it);
         }
@@ -4172,7 +4753,10 @@ pub fn render_sidebar(
                 .unwrap_or_default();
             path_by_idx.push(sfile.clone());
             let matched_saved = if !sfile.is_empty() {
-                saved_by_path.get(&norm_path_key(&sfile)).copied()
+                saved_by_path
+                    .get(&canonical_path_key(&sfile))
+                    .copied()
+                    .or_else(|| saved_by_path.get(&norm_path_key(&sfile)).copied())
             } else {
                 None
             }
@@ -5268,6 +5852,842 @@ mod tests {
         SAVED_CACHE_DIRTY.with(|d| d.set(false));
         update_saved_session_name_optimistic("c:/work/renametarget.jsonl", "New Saved Name");
         assert!(!SAVED_CACHE_DIRTY.with(|d| d.get()));
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "pa-sidebar-b1e-{}-{}-{}",
+                prefix,
+                std::process::id(),
+                seq
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn setup_test_gpui(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx: &mut gpui_kit::App| {
+            crate::load_fonts_for_test(cx);
+            crate::register_test_assets(cx);
+            gpui_kit::init(cx);
+            crate::bind_global_keys(cx);
+        });
+    }
+
+    fn mk_active_session(name: &str, cwd: &str, parent_idx: Option<usize>) -> crate::mock::AgentSessionData {
+        let mut s = crate::mock::AgentSessionData::new_pending(name, cwd);
+        s.role = if parent_idx.is_some() {
+            crate::mock::AgentRole::Child
+        } else {
+            crate::mock::AgentRole::Root
+        };
+        s.parent_idx = parent_idx;
+        s.status = AgentStatus::Idle;
+        s
+    }
+
+    fn register_active_session_file(
+        ctrl: &crate::bridge_state::BridgeController,
+        app: &mut PrimeAgentApp,
+        idx: usize,
+        active_sid: &str,
+        persistent_sid: &str,
+        session_file: &str,
+    ) {
+        app.session_id_to_index.insert(active_sid.to_string(), idx);
+        if let Ok(mut ids) = ctrl.session_ids.lock() {
+            ids.insert(idx, active_sid.to_string());
+        }
+        if let Ok(mut cache) = ctrl.session_list_cache.lock() {
+            cache.insert(
+                active_sid.to_string(),
+                serde_json::json!({
+                    "id": active_sid,
+                    "activeSessionId": active_sid,
+                    "sessionId": persistent_sid,
+                    "sessionFile": session_file,
+                }),
+            );
+        }
+    }
+
+    fn mk_saved_with_pid(
+        path: &str,
+        id: &str,
+        name: &str,
+        cwd: &str,
+        parent_path: &str,
+        parent_id: &str,
+        modified_ms: i64,
+    ) -> SavedSessionItem {
+        let mut item = mk_saved(path, id, name, cwd, parent_path, modified_ms, None);
+        item.parent_session_id = parent_id.to_string();
+        item
+    }
+
+    #[gpui_kit::test]
+    fn symlink_path_mismatch_and_uuid_fallback_attach_saved_children(cx: &mut gpui_kit::TestAppContext) {
+        clear_for_daemon_switch();
+        reset_for_reopen();
+        setup_test_gpui(cx);
+
+        let (app_entity, win_cx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        let ctrl = std::sync::Arc::new(crate::bridge_state::BridgeController::new());
+
+        let tmp = TempDirGuard::new("symlink");
+        let real_prime = tmp.0.join("local-share").join("prime-agent").join("data").join("prime");
+        let real_sessions = real_prime.join("agent").join("sessions");
+        let real_artifacts = real_prime.join("agent").join("session-artifacts").join("sub");
+        std::fs::create_dir_all(&real_sessions).unwrap();
+        std::fs::create_dir_all(&real_artifacts).unwrap();
+
+        #[cfg(unix)]
+        let symlink_prime = {
+            let link = tmp.0.join("dot-prime");
+            std::os::unix::fs::symlink(&real_prime, &link).expect("create symlink");
+            link
+        };
+        #[cfg(not(unix))]
+        let symlink_prime = real_prime.clone();
+
+        let active_uuid = "01a2d11f-a4f9-771d-a917-c1e0991e37cf";
+        let active_real = real_sessions.join(format!("2026-05-01T10-00-00-000Z_{}.jsonl", active_uuid));
+        let active_sym = symlink_prime
+            .join("agent")
+            .join("sessions")
+            .join(format!("2026-05-01T10-00-00-000Z_{}.jsonl", active_uuid));
+        let saved_child_of_active = real_artifacts.join("01a2d55d-4868-750a-99cc-36fdb23acf24.jsonl");
+
+        let saved_parent_real = real_sessions.join("2026-05-01T09-00-00-000Z_11111111-2222-3333-4444-555555555555.jsonl");
+        let saved_parent_sym = symlink_prime
+            .join("agent")
+            .join("sessions")
+            .join("2026-05-01T09-00-00-000Z_11111111-2222-3333-4444-555555555555.jsonl");
+        let saved_child_of_saved = real_artifacts.join("22222222-3333-4444-5555-666666666666.jsonl");
+
+        for f in [&active_real, &saved_child_of_active, &saved_parent_real, &saved_child_of_saved] {
+            std::fs::write(f, "{}\n").unwrap();
+        }
+
+        // Also test older-daemon fallback when paths do not exist on disk (e.g. remote host)
+        // using explicit parent_session_id and unique trailing <uuid>.jsonl matching.
+        let remote_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let remote_parent_path = format!("/remote-a/sessions/2026-05-01_{}.jsonl", remote_uuid);
+        let remote_child_parent_path_mismatch = format!("/remote-b/sessions/2026-05-01_{}.jsonl", remote_uuid);
+        let remote_child_path = "/remote-b/artifacts/child-uuid-fallback.jsonl".to_string();
+        let remote_child_by_pid_path = "/remote-b/artifacts/child-pid.jsonl".to_string();
+
+        // Ambiguous UUID across two distinct saved sessions must NOT falsely attach.
+        let dup_uuid = "99999999-8888-7777-6666-555555555555";
+        let dup_a = format!("/nonexistent-a/{}.jsonl", dup_uuid);
+        let dup_b = format!("/nonexistent-b/{}.jsonl", dup_uuid);
+        let dup_child = "/nonexistent-c/ambig-child.jsonl".to_string();
+        let dup_parent_ref = format!("/nonexistent-other/{}.jsonl", dup_uuid);
+
+        let saved_items = vec![
+            // Duplicate of the active parent via realpath (active uses symlink): must dedup!
+            mk_saved_with_pid(
+                &active_real.to_string_lossy(),
+                active_uuid,
+                "active-root-dup",
+                "/Users/dev/ws",
+                "",
+                "",
+                900,
+            ),
+            // Child of active parent: parent_session_path is realpath, parent_session_id is EMPTY (old daemon)
+            mk_saved_with_pid(
+                &saved_child_of_active.to_string_lossy(),
+                "01a2d55d-4868-750a-99cc-36fdb23acf24",
+                "child-of-active-via-symlink",
+                "/Users/dev/ws",
+                &active_real.to_string_lossy(),
+                "",
+                850,
+            ),
+            // Saved parent via symlink path
+            mk_saved_with_pid(
+                &saved_parent_sym.to_string_lossy(),
+                "11111111-2222-3333-4444-555555555555",
+                "saved-parent-symlink",
+                "/Users/dev/ws",
+                "",
+                "",
+                800,
+            ),
+            // Child of saved parent via realpath and empty parent_session_id
+            mk_saved_with_pid(
+                &saved_child_of_saved.to_string_lossy(),
+                "22222222-3333-4444-5555-666666666666",
+                "child-of-saved-via-symlink",
+                "/Users/dev/ws",
+                &saved_parent_real.to_string_lossy(),
+                "",
+                750,
+            ),
+            // Remote saved parent + 2 children (one via unique filename UUID, one via parent_session_id)
+            mk_saved_with_pid(
+                &remote_parent_path,
+                remote_uuid,
+                "remote-saved-parent",
+                "/Users/dev/ws",
+                "",
+                "",
+                700,
+            ),
+            mk_saved_with_pid(
+                &remote_child_path,
+                "sid-remote-child-uuid",
+                "child-via-filename-uuid",
+                "/Users/dev/ws",
+                &remote_child_parent_path_mismatch,
+                "",
+                650,
+            ),
+            mk_saved_with_pid(
+                &remote_child_by_pid_path,
+                "sid-remote-child-pid",
+                "child-via-parent-id",
+                "/Users/dev/ws",
+                "/completely-different/unresolvable.jsonl",
+                remote_uuid,
+                640,
+            ),
+            // Ambiguous UUID test entries
+            mk_saved_with_pid(&dup_a, "sid-dup-a", "dup-a", "/Users/dev/ws", "", "", 500),
+            mk_saved_with_pid(&dup_b, "sid-dup-b", "dup-b", "/Users/dev/ws", "", "", 490),
+            mk_saved_with_pid(&dup_child, "sid-dup-child", "ambig-child", "/Users/dev/ws", &dup_parent_ref, "", 480),
+        ];
+
+        let rows = app_entity.update(win_cx, |app, _cx| {
+            app.sessions = vec![mk_active_session("active-root", "/Users/dev/ws", None)];
+            app.bridge = Some(ctrl.clone());
+            register_active_session_file(
+                &ctrl,
+                app,
+                0,
+                "act-root-0",
+                active_uuid,
+                &active_sym.to_string_lossy(),
+            );
+            build_flat_rows_with_saved(
+                app,
+                &HashMap::new(),
+                "",
+                &None,
+                &HashSet::new(),
+                &HashMap::new(),
+                Some(&saved_items),
+            )
+        });
+
+        // Active parent must NOT be duplicated as a SavedChildRow.
+        assert!(
+            !rows.iter().any(|r| matches!(r, FlatRow::SavedChildRow { item, .. } if item.name == "active-root-dup")),
+            "active session opened via symlink must dedup against saved session via realpath"
+        );
+
+        // Verify child-of-active-via-symlink is nested at depth 1 right after active-root (AgentRow 0).
+        let active_pos = rows
+            .iter()
+            .position(|r| matches!(r, FlatRow::AgentRow { session_idx: 0, depth: 0, has_subagents: true, .. }))
+            .expect("active-root row with subagent");
+        match &rows[active_pos + 1] {
+            FlatRow::SavedChildRow { item, depth, show_elbow, .. } => {
+                assert_eq!(item.name, "child-of-active-via-symlink");
+                assert_eq!(*depth, 1);
+                assert!(*show_elbow);
+            }
+            other => panic!("expected saved child nested beneath active parent, got {:?}", other),
+        }
+
+        // Verify child-of-saved-via-symlink is nested at depth 1 right after saved-parent-symlink.
+        let sp_pos = rows
+            .iter()
+            .position(|r| matches!(r, FlatRow::SavedChildRow { item, depth: 0, has_children: true, .. } if item.name == "saved-parent-symlink"))
+            .expect("saved-parent-symlink row");
+        match &rows[sp_pos + 1] {
+            FlatRow::SavedChildRow { item, depth, show_elbow, .. } => {
+                assert_eq!(item.name, "child-of-saved-via-symlink");
+                assert_eq!(*depth, 1);
+                assert!(*show_elbow);
+            }
+            other => panic!("expected saved child nested beneath symlink saved parent, got {:?}", other),
+        }
+
+        // Verify both remote fallback children (unique filename UUID + explicit parent_session_id) attach at depth 1.
+        let rp_pos = rows
+            .iter()
+            .position(|r| matches!(r, FlatRow::SavedChildRow { item, depth: 0, has_children: true, .. } if item.name == "remote-saved-parent"))
+            .expect("remote-saved-parent row");
+        let remote_children: Vec<(&str, usize)> = rows[rp_pos + 1..rp_pos + 3]
+            .iter()
+            .map(|r| match r {
+                FlatRow::SavedChildRow { item, depth, .. } => (item.name.as_str(), *depth),
+                other => panic!("expected remote child row, got {:?}", other),
+            })
+            .collect();
+        assert_eq!(
+            remote_children,
+            vec![("child-via-filename-uuid", 1), ("child-via-parent-id", 1)]
+        );
+
+        // Verify ambiguous UUID stays top-level (depth 0) instead of falsely attaching.
+        let ambig = rows
+            .iter()
+            .find(|r| matches!(r, FlatRow::SavedChildRow { item, .. } if item.name == "ambig-child"))
+            .expect("ambig-child row");
+        match ambig {
+            FlatRow::SavedChildRow { depth, show_elbow, .. } => {
+                assert_eq!(*depth, 0, "ambiguous UUID must stay top-level");
+                assert!(!*show_elbow);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn cross_workspace_cwd_subagents_stay_nested_without_phantom_workspace(cx: &mut gpui_kit::TestAppContext) {
+        clear_for_daemon_switch();
+        reset_for_reopen();
+        setup_test_gpui(cx);
+
+        let (app_entity, win_cx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        let ctrl = std::sync::Arc::new(crate::bridge_state::BridgeController::new());
+
+        let saved_items = vec![
+            // Saved child attached to active parent, but with a different cwd (/tmp/...)
+            mk_saved_with_pid(
+                "/sessions/saved-child-of-active.jsonl",
+                "sid-saved-child-active",
+                "saved-child-in-tmp",
+                "/tmp/subagent-scratch",
+                "/sessions/active-root.jsonl",
+                "sid-active-root",
+                900,
+            ),
+            // Standalone saved root in /Users/dev/project-alpha
+            mk_saved_with_pid(
+                "/sessions/saved-root.jsonl",
+                "sid-saved-root",
+                "saved-root",
+                "/Users/dev/project-alpha",
+                "",
+                "",
+                800,
+            ),
+            // Saved child of saved-root, also in /tmp/...
+            mk_saved_with_pid(
+                "/sessions/saved-child-of-saved.jsonl",
+                "sid-saved-child-saved",
+                "saved-child-of-saved-in-tmp",
+                "/tmp/another-scratch",
+                "/sessions/saved-root.jsonl",
+                "sid-saved-root",
+                700,
+            ),
+        ];
+
+        let (rows, collapsed_rows) = app_entity.update(win_cx, |app, _cx| {
+            app.sessions = vec![
+                mk_active_session("active-root", "/Users/dev/project-alpha", None),
+                mk_active_session("active-child-in-tmp", "/tmp/worktree-child", Some(0)),
+                mk_active_session("active-grandchild-in-var", "/var/tmp/grandchild", Some(1)),
+            ];
+            app.bridge = Some(ctrl.clone());
+            register_active_session_file(&ctrl, app, 0, "act-0", "sid-active-root", "/sessions/active-root.jsonl");
+            register_active_session_file(&ctrl, app, 1, "act-1", "sid-active-child", "/sessions/active-child.jsonl");
+            register_active_session_file(&ctrl, app, 2, "act-2", "sid-active-grand", "/sessions/active-grand.jsonl");
+
+            let expanded = build_flat_rows_with_saved(
+                app,
+                &HashMap::new(),
+                "",
+                &None,
+                &HashSet::new(),
+                &HashMap::new(),
+                Some(&saved_items),
+            );
+            let mut collapsed = HashSet::new();
+            collapsed.insert("/users/dev/project-alpha".to_string());
+            let coll = build_flat_rows_with_saved(
+                app,
+                &HashMap::new(),
+                "",
+                &None,
+                &collapsed,
+                &HashMap::new(),
+                Some(&saved_items),
+            );
+            (expanded, coll)
+        });
+
+        let headers: Vec<(&str, usize, usize)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                FlatRow::ProjectHeader { key, count_visible, count_total, .. } => {
+                    Some((key.as_str(), *count_visible, *count_total))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            headers,
+            vec![("/users/dev/project-alpha", 6, 6)],
+            "must NOT create phantom /tmp or /var/tmp workspace and must count all 6 sessions without double-counting"
+        );
+
+        // Verify exact tree nesting depths.
+        let tree_shape: Vec<(String, usize, bool)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                FlatRow::AgentRow { session_idx, depth, show_elbow, .. } => {
+                    Some((format!("agent:{}", session_idx), *depth, *show_elbow))
+                }
+                FlatRow::SavedChildRow { item, depth, show_elbow, .. } => {
+                    Some((format!("saved:{}", item.name), *depth, *show_elbow))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tree_shape,
+            vec![
+                ("agent:0".to_string(), 0, false),
+                ("agent:1".to_string(), 1, true),
+                ("agent:2".to_string(), 2, true),
+                ("saved:saved-child-in-tmp".to_string(), 1, true),
+                ("saved:saved-root".to_string(), 0, false),
+                ("saved:saved-child-of-saved-in-tmp".to_string(), 1, true),
+            ]
+        );
+
+        // When project is collapsed, count_visible & count_total still equal 6 and no child rows emit.
+        assert_eq!(collapsed_rows.len(), 1);
+        match &collapsed_rows[0] {
+            FlatRow::ProjectHeader { key, collapsed, count_visible, count_total, .. } => {
+                assert_eq!(key, "/users/dev/project-alpha");
+                assert!(*collapsed);
+                assert_eq!((*count_visible, *count_total), (6, 6));
+            }
+            other => panic!("expected collapsed ProjectHeader, got {:?}", other),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn collapsed_saved_and_active_parents_never_flatten_children_and_expand_on_toggle(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        clear_for_daemon_switch();
+        reset_for_reopen();
+        setup_test_gpui(cx);
+
+        let (app_entity, win_cx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        let ctrl = std::sync::Arc::new(crate::bridge_state::BridgeController::new());
+
+        let parent_path = "/sessions/audit-backend.jsonl";
+        let mut saved_items = vec![mk_saved_with_pid(
+            parent_path,
+            "sid-audit-root",
+            "audit-backend",
+            "/Users/dev/backend",
+            "",
+            "",
+            1000,
+        )];
+        for i in 1..=6 {
+            saved_items.push(mk_saved_with_pid(
+                &format!("/sessions/audit-child-{}.jsonl", i),
+                &format!("sid-audit-child-{}", i),
+                &format!("audit-child-{}", i),
+                if i % 2 == 0 { "/tmp/sub-cwd" } else { "/Users/dev/backend" },
+                parent_path,
+                "sid-audit-root",
+                900 - i as i64,
+            ));
+        }
+        // Grandchild beneath child-1: also must NOT flatten when audit-backend is collapsed.
+        saved_items.push(mk_saved_with_pid(
+            "/sessions/audit-grandchild-1.jsonl",
+            "sid-audit-grand-1",
+            "audit-grandchild-1",
+            "/tmp/grand-cwd",
+            "/sessions/audit-child-1.jsonl",
+            "sid-audit-child-1",
+            800,
+        ));
+
+        // 1. Default collapsed (>5 children) on saved root.
+        let (rows_collapsed, rows_expanded) = app_entity.update(win_cx, |app, _cx| {
+            app.sessions.clear();
+            let collapsed = build_flat_rows_with_saved(
+                app,
+                &HashMap::new(),
+                "",
+                &None,
+                &HashSet::new(),
+                &HashMap::new(),
+                Some(&saved_items),
+            );
+            let mut overrides = HashMap::new();
+            overrides.insert(format!("saved:{}", norm_path_key(parent_path)), true);
+            let expanded = build_flat_rows_with_saved(
+                app,
+                &HashMap::new(),
+                "",
+                &None,
+                &HashSet::new(),
+                &overrides,
+                Some(&saved_items),
+            );
+            (collapsed, expanded)
+        });
+
+        // Collapsed: ONLY ProjectHeader + 1 SavedChildRow (audit-backend, hidden_child_count = 6).
+        let saved_rows_collapsed: Vec<&FlatRow> = rows_collapsed
+            .iter()
+            .filter(|r| matches!(r, FlatRow::SavedChildRow { .. }))
+            .collect();
+        assert_eq!(
+            saved_rows_collapsed.len(),
+            1,
+            "collapsed saved children must NEVER be flattened to root: {:?}",
+            saved_rows_collapsed
+        );
+        match saved_rows_collapsed[0] {
+            FlatRow::SavedChildRow {
+                item,
+                depth,
+                has_children,
+                children_expanded,
+                hidden_child_count,
+                ..
+            } => {
+                assert_eq!(item.name, "audit-backend");
+                assert_eq!(*depth, 0);
+                assert!(*has_children);
+                assert!(!*children_expanded);
+                assert_eq!(*hidden_child_count, 6);
+            }
+            _ => unreachable!(),
+        }
+        match &rows_collapsed[0] {
+            FlatRow::ProjectHeader { key, count_visible, count_total, .. } => {
+                assert_eq!(key, "/users/dev/backend");
+                assert_eq!((*count_visible, *count_total), (8, 8));
+            }
+            other => panic!("expected ProjectHeader, got {:?}", other),
+        }
+
+        // Expanded: root at depth 0, all 6 children at depth 1, grandchild at depth 2.
+        let expanded_items: Vec<(&str, usize)> = rows_expanded
+            .iter()
+            .filter_map(|r| match r {
+                FlatRow::SavedChildRow { item, depth, .. } => Some((item.name.as_str(), *depth)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(expanded_items.len(), 8);
+        assert_eq!(expanded_items[0], ("audit-backend", 0));
+        let depth1_count = expanded_items.iter().filter(|(_, d)| *d == 1).count();
+        let depth2_count = expanded_items.iter().filter(|(_, d)| *d == 2).count();
+        assert_eq!(depth1_count, 6, "all 6 children must appear nested at depth 1");
+        assert_eq!(depth2_count, 1, "grandchild must appear nested at depth 2");
+
+        // 2. Active parent with 6 attached saved children (default collapsed) + toggle expanded.
+        let mut active_attached_saved = Vec::new();
+        for i in 1..=6 {
+            active_attached_saved.push(mk_saved_with_pid(
+                &format!("/sessions/active-sub-{}.jsonl", i),
+                &format!("sid-active-sub-{}", i),
+                &format!("active-sub-{}", i),
+                "/tmp/active-sub-cwd",
+                "/sessions/active-parent.jsonl",
+                "sid-active-parent",
+                700 - i as i64,
+            ));
+        }
+
+        let (act_collapsed, act_expanded) = app_entity.update(win_cx, |app, _cx| {
+            app.sessions = vec![mk_active_session("active-parent", "/Users/dev/backend", None)];
+            app.bridge = Some(ctrl.clone());
+            register_active_session_file(
+                &ctrl,
+                app,
+                0,
+                "act-parent",
+                "sid-active-parent",
+                "/sessions/active-parent.jsonl",
+            );
+            let coll = build_flat_rows_with_saved(
+                app,
+                &HashMap::new(),
+                "",
+                &None,
+                &HashSet::new(),
+                &HashMap::new(),
+                Some(&active_attached_saved),
+            );
+            let active_key = coll
+                .iter()
+                .find_map(|r| match r {
+                    FlatRow::AgentRow { subagent_key, .. } => Some(subagent_key.clone()),
+                    _ => None,
+                })
+                .expect("active parent row");
+            let mut overrides = HashMap::new();
+            overrides.insert(active_key, true);
+            let exp = build_flat_rows_with_saved(
+                app,
+                &HashMap::new(),
+                "",
+                &None,
+                &HashSet::new(),
+                &overrides,
+                Some(&active_attached_saved),
+            );
+            (coll, exp)
+        });
+
+        assert!(
+            !act_collapsed.iter().any(|r| matches!(r, FlatRow::SavedChildRow { .. })),
+            "collapsed active parent must NOT flatten its 6 attached saved children"
+        );
+        match act_collapsed.iter().find(|r| matches!(r, FlatRow::AgentRow { .. })).unwrap() {
+            FlatRow::AgentRow {
+                has_subagents,
+                subagents_expanded,
+                hidden_subagent_count,
+                ..
+            } => {
+                assert!(*has_subagents);
+                assert!(!*subagents_expanded);
+                assert_eq!(*hidden_subagent_count, 6);
+            }
+            _ => unreachable!(),
+        }
+        let exp_saved_depths: Vec<usize> = act_expanded
+            .iter()
+            .filter_map(|r| match r {
+                FlatRow::SavedChildRow { depth, .. } => Some(*depth),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(exp_saved_depths, vec![1, 1, 1, 1, 1, 1]);
+    }
+
+    #[gpui_kit::test]
+    fn disconnected_saved_and_active_cycles_recover_safely_without_losing_sessions(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        clear_for_daemon_switch();
+        reset_for_reopen();
+        setup_test_gpui(cx);
+
+        let (app_entity, win_cx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+
+        // Disconnected saved cycle A <-> B plus tail C -> B, with mixed cwds.
+        let saved_cycle = vec![
+            mk_saved_with_pid(
+                "/sessions/cycle-a.jsonl",
+                "sid-cycle-a",
+                "cycle-a",
+                "/Users/dev/cycle-ws",
+                "/sessions/cycle-b.jsonl",
+                "sid-cycle-b",
+                300,
+            ),
+            mk_saved_with_pid(
+                "/sessions/cycle-b.jsonl",
+                "sid-cycle-b",
+                "cycle-b-needle",
+                "/tmp/cycle-other-cwd",
+                "/sessions/cycle-a.jsonl",
+                "sid-cycle-a",
+                200,
+            ),
+            mk_saved_with_pid(
+                "/sessions/cycle-c.jsonl",
+                "sid-cycle-c",
+                "cycle-c-tail",
+                "/tmp/cycle-tail-cwd",
+                "/sessions/cycle-b.jsonl",
+                "sid-cycle-b",
+                100,
+            ),
+        ];
+
+        let (rows, filtered_rows) = app_entity.update(win_cx, |app, _cx| {
+            // Also include an active 2-cycle (0 <-> 1)
+            app.sessions = vec![
+                mk_active_session("act-cycle-0", "/Users/dev/cycle-ws", Some(1)),
+                mk_active_session("act-cycle-1", "/tmp/act-cycle-other", Some(0)),
+            ];
+            let all = build_flat_rows_with_saved(
+                app,
+                &HashMap::new(),
+                "",
+                &None,
+                &HashSet::new(),
+                &HashMap::new(),
+                Some(&saved_cycle),
+            );
+            let filt = build_flat_rows_with_saved(
+                app,
+                &HashMap::new(),
+                "needle",
+                &None,
+                &HashSet::new(),
+                &HashMap::new(),
+                Some(&saved_cycle),
+            );
+            (all, filt)
+        });
+
+        let project_keys: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| match r {
+                FlatRow::ProjectHeader { key, .. } => Some(key.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(project_keys, vec!["/users/dev/cycle-ws"]);
+
+        let emitted_active: Vec<usize> = rows
+            .iter()
+            .filter_map(|r| match r {
+                FlatRow::AgentRow { session_idx, .. } => Some(*session_idx),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(emitted_active, vec![0, 1], "both active cycle nodes must emit once");
+
+        let emitted_saved: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| match r {
+                FlatRow::SavedChildRow { item, .. } => Some(item.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            emitted_saved,
+            vec!["cycle-a", "cycle-b-needle", "cycle-c-tail"],
+            "all saved cycle and tail nodes must emit once with zero loss"
+        );
+
+        let filtered_saved: Vec<&str> = filtered_rows
+            .iter()
+            .filter_map(|r| match r {
+                FlatRow::SavedChildRow { item, .. } => Some(item.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            filtered_saved,
+            vec!["cycle-a", "cycle-b-needle"],
+            "search query matching non-root cycle node must preserve cycle root context"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn reset_for_reopen_and_clear_for_daemon_switch_reset_state(cx: &mut gpui_kit::TestAppContext) {
+        setup_test_gpui(cx);
+        let (_app_entity, win_cx) = cx.add_window_view(|window, cx| {
+            let filter_ent = cx.new(|cx| InputState::new(window, cx));
+            let rename_ent = cx.new(|cx| InputState::new(window, cx));
+            let focus = cx.focus_handle();
+            with_view(|v| {
+                v.filter_input = Some(filter_ent);
+                v.rename_input = Some(rename_ent);
+                v.rename_target = Some(("agent".into(), "0".into()));
+                v.menu_focus = Some(focus);
+                v.metric_menu_open = true;
+            });
+            PrimeAgentApp::new(window, cx)
+        });
+        let _ = win_cx;
+
+        SAVED_POLL_STARTED.with(|s| s.set(true));
+        let gen_before = SAVED_POLL_GEN.with(|g| g.get());
+        CANONICAL_PATH_CACHE.with(|c| {
+            c.borrow_mut().insert("/a".into(), "/b".into());
+        });
+
+        reset_for_reopen();
+
+        assert!(!SAVED_POLL_STARTED.with(|s| s.get()), "reset_for_reopen must reset SAVED_POLL_STARTED");
+        assert_ne!(SAVED_POLL_GEN.with(|g| g.get()), gen_before, "reset_for_reopen must bump SAVED_POLL_GEN");
+        assert!(CANONICAL_PATH_CACHE.with(|c| c.borrow().is_empty()));
+        read_view(|v| {
+            assert!(v.filter_input.is_none());
+            assert!(v.rename_input.is_none());
+            assert!(v.rename_target.is_none());
+            assert!(v.menu_focus.is_none());
+            assert!(!v.metric_menu_open);
+        });
+
+        // Now populate daemon-scoped state and test clear_for_daemon_switch().
+        ensure_saved_result_receiver();
+        let old_tx = SAVED_TX_GLOBAL.with(|g| g.borrow().clone()).expect("saved tx");
+        SAVED_SESSIONS_CACHE.with(|c| {
+            let mut g = c.borrow_mut();
+            g.items.push(mk_saved("/sessions/old.jsonl", "old", "old", "/tmp", "", 100, None));
+            g.last_fetch = Some(std::time::Instant::now());
+            g.fetching = true;
+            g.last_error = Some("old daemon err".into());
+        });
+        SAVED_CACHE_DIRTY.with(|d| d.set(false));
+        HIDDEN_SAVED_PATHS.with(|h| {
+            h.borrow_mut().insert("/sessions/hidden.jsonl".into());
+        });
+        PENDING_OPENED_SESSION_PATHS.with(|p| {
+            p.borrow_mut().push(("/sessions/pending.jsonl".into(), std::time::Instant::now()));
+        });
+        SAVED_OPEN_REFRESH_THROTTLE.with(|t| *t.borrow_mut() = Some(std::time::Instant::now()));
+        OPTIMISTIC_SAVED_OPEN_NOTICE.with(|n| {
+            *n.borrow_mut() = Some(OptimisticSavedOpenNotice {
+                path: "/sessions/pending.jsonl".into(),
+                name: "pending".into(),
+                started_at: std::time::Instant::now(),
+                error: None,
+            });
+        });
+        CANONICAL_PATH_CACHE.with(|c| {
+            c.borrow_mut().insert("/x".into(), "/y".into());
+        });
+
+        clear_for_daemon_switch();
+
+        SAVED_SESSIONS_CACHE.with(|c| {
+            let g = c.borrow();
+            assert!(g.items.is_empty());
+            assert!(g.last_fetch.is_none());
+            assert!(!g.fetching);
+            assert!(g.last_error.is_none());
+        });
+        assert!(SAVED_CACHE_DIRTY.with(|d| d.get()));
+        assert!(HIDDEN_SAVED_PATHS.with(|h| h.borrow().is_empty()));
+        assert!(PENDING_OPENED_SESSION_PATHS.with(|p| p.borrow().is_empty()));
+        assert!(SAVED_OPEN_REFRESH_THROTTLE.with(|t| t.borrow().is_none()));
+        assert!(OPTIMISTIC_SAVED_OPEN_NOTICE.with(|n| n.borrow().is_none()));
+        assert!(CANONICAL_PATH_CACHE.with(|c| c.borrow().is_empty()));
+        assert!(
+            old_tx.send(SavedFetchMsg::Done { result: Ok(Vec::new()) }).is_err(),
+            "prior daemon worker channel must be dropped on daemon switch"
+        );
     }
 }
 
