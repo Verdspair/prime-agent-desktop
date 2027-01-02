@@ -431,9 +431,9 @@ class WinJobTest(unittest.TestCase):
     def test_job_process_close_before_exit_cached_is_safe(self):
         proc = _winjob.JobProcess(201, 202, 4242, mock.Mock())
         proc.close()
-        self.k32.CloseHandle.assert_called_once_with(201)
+        self.assertEqual([c.args[0] for c in self.k32.CloseHandle.call_args_list], [201, 202])
         proc.close()  # idempotent
-        self.k32.CloseHandle.assert_called_once_with(201)
+        self.assertEqual([c.args[0] for c in self.k32.CloseHandle.call_args_list], [201, 202])
         proc.kill()  # closed without exit: killing is a no-op
         self.k32.TerminateProcess.assert_not_called()
         with self.assertRaises(OSError):

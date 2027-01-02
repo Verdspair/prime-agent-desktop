@@ -5,7 +5,7 @@ import { type Static, Type } from "typebox";
 import { expandCollapseHint } from "../../modes/interactive/components/keybinding-hints.js";
 import { truncateToVisualLines } from "../../modes/interactive/components/visual-truncate.js";
 import { theme } from "../../modes/interactive/theme/theme.js";
-import { spawnHidden, waitForChildProcess } from "../../utils/child-process.js";
+import { processGroupHasLiveMember, spawnHidden, waitForChildProcess } from "../../utils/child-process.js";
 import {
 	getShellConfig,
 	getShellEnv,
@@ -62,6 +62,31 @@ export interface BashOperations {
 	) => Promise<{ exitCode: number | null }>;
 }
 
+const DETACHED_GROUP_POLL_MS = 250;
+const DETACHED_GROUP_MAX_POLL_MS = 2000;
+
+/**
+ * Untrack a detached child's process group only once no live members remain.
+ * If background descendants outlive the shell leader, keep the pgid tracked
+ * (in-memory and in the orphan journal) until the group exits or shutdown kills it.
+ */
+function releaseDetachedChildTracking(pid: number): void {
+	if (process.platform === "win32" || !processGroupHasLiveMember(pid)) {
+		untrackDetachedChildPid(pid);
+		return;
+	}
+	let delayMs = DETACHED_GROUP_POLL_MS;
+	const check = () => {
+		if (!processGroupHasLiveMember(pid)) {
+			untrackDetachedChildPid(pid);
+			return;
+		}
+		delayMs = Math.min(delayMs * 2, DETACHED_GROUP_MAX_POLL_MS);
+		setTimeout(check, delayMs).unref();
+	};
+	setTimeout(check, delayMs).unref();
+}
+
 /**
  * Create bash operations using pi's built-in local shell execution backend.
  *
@@ -103,11 +128,14 @@ export function createLocalBashOperations(options?: { shellPath?: string }): Bas
 				}
 				// Handle shell spawn errors and wait for the process to terminate without hanging
 				// on inherited stdio handles held by detached descendants.
+				const cleanup = () => {
+					if (child.pid) releaseDetachedChildTracking(child.pid);
+					if (timeoutHandle) clearTimeout(timeoutHandle);
+					if (signal) signal.removeEventListener("abort", onAbort);
+				};
 				waitForChildProcess(child)
 					.then((code) => {
-						if (child.pid) untrackDetachedChildPid(child.pid);
-						if (timeoutHandle) clearTimeout(timeoutHandle);
-						if (signal) signal.removeEventListener("abort", onAbort);
+						cleanup();
 						if (signal?.aborted) {
 							reject(new Error("aborted"));
 							return;
@@ -119,9 +147,7 @@ export function createLocalBashOperations(options?: { shellPath?: string }): Bas
 						resolve({ exitCode: code });
 					})
 					.catch((err) => {
-						if (child.pid) untrackDetachedChildPid(child.pid);
-						if (timeoutHandle) clearTimeout(timeoutHandle);
-						if (signal) signal.removeEventListener("abort", onAbort);
+						cleanup();
 						reject(err);
 					});
 			});

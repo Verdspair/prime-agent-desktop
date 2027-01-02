@@ -367,6 +367,12 @@ export class IpythonKernelProvisioner {
 	private readonly disposeController = new AbortController();
 	/** Snapshot policy of the dispose that aborted a startup, honored by startKernel's failure teardown. */
 	private disposeSnapshot = true;
+	/** Shared in-flight startup state; aborts only when disposed or when every active waiter has aborted. */
+	private activeStartup?: {
+		promise: Promise<KernelClient>;
+		controller: AbortController;
+		waiters: number;
+	};
 
 	constructor(
 		private readonly cwd: string,
@@ -427,15 +433,56 @@ export class IpythonKernelProvisioner {
 
 	/** Remove live variables above the snapshot's per-variable size limit. */
 	async pruneOversizedVariables(): Promise<string[] | null> {
-		const m = this.startedManager ?? (await this.managerPromise?.catch(() => undefined));
+		const m = this.startedManager ?? (await this.awaitInFlightStartup());
 		const result = await m?.pruneOversizedVariables();
 		return result ? (result.pruned ?? []) : null;
 	}
 
 	/** Live user-defined names in the kernel namespace, or null if listing failed / no kernel. */
 	async listNamespaceNames(signal?: AbortSignal): Promise<string[] | null> {
-		const m = this.startedManager ?? (await this.managerPromise?.catch(() => undefined));
+		if (signal?.aborted) return null;
+		const m = this.startedManager ?? (await this.awaitInFlightStartup(signal));
 		return (await m?.listNamespaceNames(signal)) ?? null;
+	}
+
+	private async awaitInFlightStartup(signal?: AbortSignal): Promise<KernelClient | undefined> {
+		const pending = this.managerPromise;
+		if (!pending) return undefined;
+		const startup = this.activeStartup?.promise === pending ? this.activeStartup : undefined;
+		const cleanupWaiter = startup ? this.attachStartupWaiter(startup, signal) : undefined;
+		try {
+			return await raceWithAbort(pending, signal);
+		} catch {
+			return undefined;
+		} finally {
+			cleanupWaiter?.();
+		}
+	}
+
+	private attachStartupWaiter(
+		startup: NonNullable<IpythonKernelProvisioner["activeStartup"]>,
+		signal?: AbortSignal,
+	): () => void {
+		startup.waiters += 1;
+		let active = true;
+		const onAbort = () => {
+			if (!active) return;
+			active = false;
+			startup.waiters -= 1;
+			if (this.activeStartup === startup && startup.waiters === 0) {
+				startup.controller.abort();
+			}
+		};
+		if (signal) {
+			if (signal.aborted) {
+				onAbort();
+			} else {
+				signal.addEventListener("abort", onAbort, { once: true });
+			}
+		}
+		return () => {
+			signal?.removeEventListener("abort", onAbort);
+		};
 	}
 
 	/** Flush the live kernel namespace to disk if a kernel is already running (never spawns one). */
@@ -455,6 +502,7 @@ export class IpythonKernelProvisioner {
 		const pending = this.managerPromise;
 		this.managerPromise = undefined;
 		this.startedManager = undefined;
+		this.activeStartup = undefined;
 		if (!pending) return;
 		try {
 			const m = await pending;
@@ -468,6 +516,7 @@ export class IpythonKernelProvisioner {
 		const pending = this.managerPromise;
 		this.managerPromise = undefined;
 		this.startedManager = undefined;
+		this.activeStartup = undefined;
 		if (!pending) return;
 		try {
 			const m = await pending;
@@ -486,6 +535,23 @@ export class IpythonKernelProvisioner {
 			this.managerPromise = undefined;
 			this.startedManager = undefined;
 		}
+		// If an earlier startup was aborted only because its own callers left, wait for
+		// its teardown to finish (preventing snapshot file races) before starting fresh.
+		if (
+			this.managerPromise &&
+			this.activeStartup?.promise === this.managerPromise &&
+			this.activeStartup.controller.signal.aborted &&
+			!this.disposeController.signal.aborted
+		) {
+			const settling = this.managerPromise;
+			return raceWithAbort(
+				settling.then(
+					() => undefined,
+					() => undefined,
+				),
+				signal,
+			).then(() => this.ensure(onProgress, signal));
+		}
 		let cleanupProgressListener: (() => void) | undefined;
 		if (onProgress && !this.startedManager) {
 			this.startupListeners.add(onProgress);
@@ -499,28 +565,47 @@ export class IpythonKernelProvisioner {
 				onProgress(this.lastStartupMessage);
 			}
 		}
+		let cleanupWaiter: (() => void) | undefined;
 		if (!this.managerPromise) {
-			const startup = this.startKernel(signal);
-			this.managerPromise = startup;
-			startup.then(
+			const controller = new AbortController();
+			const startup: NonNullable<IpythonKernelProvisioner["activeStartup"]> = {
+				promise: undefined as unknown as Promise<KernelClient>,
+				controller,
+				waiters: 0,
+			};
+			this.activeStartup = startup;
+			cleanupWaiter = this.attachStartupWaiter(startup, signal);
+			const startupPromise = this.startKernel(controller.signal);
+			startup.promise = startupPromise;
+			this.managerPromise = startupPromise;
+			startupPromise.then(
 				(m) => {
-					if (this.managerPromise === startup) {
+					if (this.managerPromise === startupPromise) {
 						this.startedManager = m;
+					}
+					if (this.activeStartup === startup) {
+						this.activeStartup = undefined;
 					}
 					this.settleStartup();
 				},
 				() => {
 					// Clear the memo so the next ensure() retries instead of
 					// rethrowing a cached rejection forever.
-					if (this.managerPromise === startup) {
+					if (this.managerPromise === startupPromise) {
 						this.managerPromise = undefined;
+					}
+					if (this.activeStartup === startup) {
+						this.activeStartup = undefined;
 					}
 					this.settleStartup();
 				},
 			);
+		} else if (this.activeStartup?.promise === this.managerPromise) {
+			cleanupWaiter = this.attachStartupWaiter(this.activeStartup, signal);
 		}
 		return raceWithAbort(this.managerPromise, signal).finally(() => {
 			cleanupProgressListener?.();
+			cleanupWaiter?.();
 		});
 	}
 
@@ -578,6 +663,7 @@ export class IpythonKernelProvisioner {
 			});
 			let pendingRestore: RestoreResult | undefined;
 			let snapshotExisted = false;
+			let restoreCompleted = !snapshotDir;
 			try {
 				// Emitted synchronously (before the permit await) so a listener attaching
 				// mid-flight can replay the current stage.
@@ -600,7 +686,11 @@ export class IpythonKernelProvisioner {
 				if (snapshotDir) {
 					snapshotExisted = existsSync(snapshotPathIn(snapshotDir));
 					this.emitStartupProgress("Restoring Python state...");
-					const restore = await raceWithAbort(m.restoreState(), startupSignal);
+					const restore = await raceWithAbort(m.restoreState(startupSignal), startupSignal);
+					if (startupSignal.aborted) {
+						throw createAbortError();
+					}
+					restoreCompleted = restore !== null;
 					if (snapshotExisted) {
 						pendingRestore = restore ?? { restored: [], failed: [], path: snapshotPathIn(snapshotDir) };
 					}
@@ -627,7 +717,11 @@ export class IpythonKernelProvisioner {
 				// surface the failure before the teardown (final snapshot flush included)
 				// finished, or a replacement provisioner gated on this dispose could
 				// race the still-flushing kernel over the same snapshot files.
-				await m.shutdown({ snapshot: this.disposeSnapshot, drainHostRequests: true }).catch(() => undefined);
+				// Never flush a snapshot unless restore completed cleanly, or a startup
+				// abort/failure before or during restore would wipe the on-disk snapshot.
+				await m
+					.shutdown({ snapshot: this.disposeSnapshot && restoreCompleted, drainHostRequests: true })
+					.catch(() => undefined);
 				throw error;
 			}
 			// Only tell the model what was revived once the kernel is actually usable —

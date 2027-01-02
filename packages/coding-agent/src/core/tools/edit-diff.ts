@@ -83,6 +83,17 @@ export interface AppliedEditsResult {
  * Unicode quotes/dashes normalized to ASCII).
  */
 export function fuzzyFindText(content: string, oldText: string): FuzzyMatchResult {
+	const notFound = (): FuzzyMatchResult => ({
+		found: false,
+		index: -1,
+		matchLength: 0,
+		usedFuzzyMatch: false,
+		contentForReplacement: content,
+	});
+	if (oldText.length === 0) {
+		return notFound();
+	}
+
 	const exactIndex = content.indexOf(oldText);
 	if (exactIndex !== -1) {
 		return {
@@ -94,18 +105,18 @@ export function fuzzyFindText(content: string, oldText: string): FuzzyMatchResul
 		};
 	}
 
-	const fuzzyContent = normalizeForFuzzyMatch(content);
 	const fuzzyOldText = normalizeForFuzzyMatch(oldText);
+	// Single-line whitespace-only needles (e.g. "   " or "\t") normalize to ""
+	// because trimEnd() strips trailing whitespace. Never fuzzy-match an empty needle.
+	if (fuzzyOldText.length === 0) {
+		return notFound();
+	}
+
+	const fuzzyContent = normalizeForFuzzyMatch(content);
 	const fuzzyIndex = fuzzyContent.indexOf(fuzzyOldText);
 
 	if (fuzzyIndex === -1) {
-		return {
-			found: false,
-			index: -1,
-			matchLength: 0,
-			usedFuzzyMatch: false,
-			contentForReplacement: content,
-		};
+		return notFound();
 	}
 
 	// When fuzzy matching, we work in the normalized space for replacement.
@@ -126,8 +137,16 @@ export function stripBom(content: string): { bom: string; text: string } {
 }
 
 function countOccurrences(content: string, oldText: string): number {
-	const fuzzyContent = normalizeForFuzzyMatch(content);
+	if (oldText.length === 0) {
+		return 0;
+	}
 	const fuzzyOldText = normalizeForFuzzyMatch(oldText);
+	// When fuzzy normalization collapses oldText to "" (e.g. single-line whitespace),
+	// count exact occurrences rather than splitting on "".
+	if (fuzzyOldText.length === 0) {
+		return content.split(oldText).length - 1;
+	}
+	const fuzzyContent = normalizeForFuzzyMatch(content);
 	return fuzzyContent.split(fuzzyOldText).length - 1;
 }
 
@@ -194,14 +213,13 @@ export function applyEditsToNormalizedContent(
 	}
 
 	const initialMatches = normalizedEdits.map((edit) => fuzzyFindText(normalizedContent, edit.oldText));
-	const baseContent = initialMatches.some((match) => match.usedFuzzyMatch)
-		? normalizeForFuzzyMatch(normalizedContent)
-		: normalizedContent;
+	const usedFuzzy = initialMatches.some((match) => match.usedFuzzyMatch);
+	const baseContent = usedFuzzy ? normalizeForFuzzyMatch(normalizedContent) : normalizedContent;
 
 	const matchedEdits: MatchedEdit[] = [];
 	for (let i = 0; i < normalizedEdits.length; i++) {
 		const edit = normalizedEdits[i];
-		const matchResult = fuzzyFindText(baseContent, edit.oldText);
+		const matchResult = usedFuzzy ? fuzzyFindText(baseContent, edit.oldText) : initialMatches[i];
 		if (!matchResult.found) {
 			throw getNotFoundError(path, i, normalizedEdits.length);
 		}

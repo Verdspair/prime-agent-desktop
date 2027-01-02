@@ -20,6 +20,7 @@ import hashlib
 import io
 import os
 import re
+import selectors
 import threading
 import time
 from contextlib import AsyncExitStack
@@ -106,12 +107,26 @@ class _StderrTail(io.TextIOBase):
 
     def __init__(self) -> None:
         self._read_fd, self._write_fd = os.pipe()
-        self._buffer = bytearray()
-        self._lock = threading.Lock()
-        self._capture = True
-        self._pipe_closed = False
-        self._reader = threading.Thread(target=self._drain, name="mcp-stderr-drain", daemon=True)
-        self._reader.start()
+        self._wake_read = -1
+        self._wake_write = -1
+        try:
+            if os.name == "posix":
+                self._wake_read, self._wake_write = os.pipe()
+            self._buffer = bytearray()
+            self._lock = threading.Lock()
+            self._capture = True
+            self._pipe_closed = False
+            self._reader = threading.Thread(target=self._drain, name="mcp-stderr-drain", daemon=True)
+            self._reader.start()
+        except BaseException:
+            for fd in (self._read_fd, self._write_fd, self._wake_read, self._wake_write):
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            self._read_fd = self._write_fd = self._wake_read = self._wake_write = -1
+            raise
 
     def fileno(self) -> int:
         return self._write_fd
@@ -127,20 +142,44 @@ class _StderrTail(io.TextIOBase):
     def flush(self) -> None:
         return None
 
+    def _append(self, chunk: bytes) -> None:
+        with self._lock:
+            if not self._capture:
+                return
+            self._buffer.extend(chunk)
+            if len(self._buffer) > _STDERR_BYTE_LIMIT:
+                del self._buffer[: len(self._buffer) - _STDERR_BYTE_LIMIT]
+            lines = self._buffer.splitlines(keepends=True)
+            if len(lines) > _STDERR_LINE_LIMIT:
+                self._buffer[:] = b"".join(lines[-_STDERR_LINE_LIMIT:])
+
     def _drain(self) -> None:
         try:
-            while chunk := os.read(self._read_fd, 4096):
-                with self._lock:
-                    if not self._capture:
-                        continue
-                    self._buffer.extend(chunk)
-                    if len(self._buffer) > _STDERR_BYTE_LIMIT:
-                        del self._buffer[: len(self._buffer) - _STDERR_BYTE_LIMIT]
-                    lines = self._buffer.splitlines(keepends=True)
-                    if len(lines) > _STDERR_LINE_LIMIT:
-                        self._buffer[:] = b"".join(lines[-_STDERR_LINE_LIMIT:])
+            if self._wake_read >= 0:
+                with selectors.DefaultSelector() as sel:
+                    sel.register(self._read_fd, selectors.EVENT_READ)
+                    sel.register(self._wake_read, selectors.EVENT_READ)
+                    while True:
+                        ready = {key.fd for key, _ in sel.select()}
+                        if self._wake_read in ready:
+                            break
+                        if self._read_fd in ready:
+                            chunk = os.read(self._read_fd, 4096)
+                            if not chunk:
+                                break
+                            self._append(chunk)
+            else:
+                while chunk := os.read(self._read_fd, 4096):
+                    self._append(chunk)
+        except (OSError, ValueError):
+            pass
         finally:
-            os.close(self._read_fd)
+            for fd in (self._read_fd, self._wake_read):
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
 
     def stop_capture(self) -> None:
         with self._lock:
@@ -153,11 +192,30 @@ class _StderrTail(io.TextIOBase):
         return _sanitize_diagnostic(raw.decode("utf-8", errors="replace"), secrets, private_values)
 
     def close(self) -> None:
-        if self._pipe_closed:
-            return
-        self._pipe_closed = True
-        os.close(self._write_fd)
-        self._reader.join(timeout=1)
+        with self._lock:
+            if self._pipe_closed:
+                return
+            self._pipe_closed = True
+            self._capture = False
+            write_fd, self._write_fd = self._write_fd, -1
+            wake_write, self._wake_write = self._wake_write, -1
+        if write_fd >= 0:
+            try:
+                os.close(write_fd)
+            except OSError:
+                pass
+        if wake_write >= 0:
+            try:
+                os.write(wake_write, b"x")
+            except OSError:
+                pass
+            try:
+                os.close(wake_write)
+            except OSError:
+                pass
+        # Never call self._reader.join() synchronously here: close() runs on the
+        # asyncio event loop during teardown, and a grandchild holding write_fd
+        # open would otherwise stall the loop for 1s per server.
         super().close()
 
 
