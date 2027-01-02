@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -13,11 +13,42 @@ import {
 	normalizeSocketPath,
 	prepareDaemonSocketPath,
 } from "../src/modes/daemon/daemon-socket.js";
+import { canonicalizePath, canonicalizeSocketPath } from "../src/utils/daemon-socket-path.js";
 
 describe("normalizeSocketPath", () => {
 	it("normalizes equivalent Unix spellings", () => {
 		if (process.platform === "win32") return;
 		expect(normalizeSocketPath("/a//b.sock/")).toBe("/a/b.sock");
+	});
+});
+
+describe("canonicalizeSocketPath", () => {
+	it("canonicalizes symlinks even when the socket and parent subdirectories do not exist yet", () => {
+		const base = mkdtempSync(join(tmpdir(), "pa-canon-"));
+		try {
+			const realDir = join(base, "real");
+			const linkDir = join(base, "link");
+			mkdirSync(realDir, { recursive: true });
+			symlinkSync(realDir, linkDir, process.platform === "win32" ? "junction" : undefined);
+
+			const physicalRealDir = realpathSync.native(realDir);
+			const expectedCanonicalDir = process.platform === "win32" ? physicalRealDir.toLowerCase() : physicalRealDir;
+			const viaLink = join(linkDir, "not-yet-created", "nested", "daemon.sock");
+			const viaReal = join(realDir, "not-yet-created", "nested", "daemon.sock");
+
+			expect(canonicalizePath(linkDir)).toBe(expectedCanonicalDir);
+			expect(canonicalizePath(viaLink)).toBe(canonicalizePath(viaReal));
+			if (process.platform === "win32") {
+				expect(canonicalizeSocketPath("\\\\.\\PIPE\\Prime-Agent-Daemon")).toBe("\\\\.\\pipe\\prime-agent-daemon");
+			} else {
+				expect(canonicalizeSocketPath(viaLink)).toBe(
+					join(physicalRealDir, "not-yet-created", "nested", "daemon.sock"),
+				);
+				expect(canonicalizeSocketPath(viaLink)).toBe(canonicalizeSocketPath(viaReal));
+			}
+		} finally {
+			rmSync(base, { recursive: true, force: true });
+		}
 	});
 });
 

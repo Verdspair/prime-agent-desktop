@@ -1,5 +1,6 @@
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { dirname, isAbsolute, relative } from "node:path";
 import { getAgentDir } from "../../config.js";
+import { canonicalizePath, canonicalizeSocketPath } from "../../utils/daemon-socket-path.js";
 import { defaultDaemonSocketDir, defaultDaemonSocketPath, normalizeSocketPath } from "./daemon-socket.js";
 import { listDaemonSupervisorSocketPathsForAgentDir } from "./daemon-supervisor-ownership.js";
 
@@ -58,17 +59,20 @@ export function createDaemonStateRootMatcher(
 		// Windows daemons share one named pipe per machine, so there is nothing to scope.
 		return () => true;
 	}
-	const socketDir = resolve(root.socketDir);
-	const agentDir = resolve(root.agentDir);
+	const defaultSocketPath = canonicalizeSocketPath(root.defaultSocketPath);
+	const socketDir = canonicalizePath(root.socketDir);
+	const agentDir = canonicalizePath(root.agentDir);
 	let registeredSocketPaths: Set<string> | undefined;
 	return (socketPath: string): boolean => {
-		const normalized = normalizeSocketPath(socketPath);
-		const directory = resolve(dirname(normalized));
-		if (normalized === root.defaultSocketPath || directory === socketDir || isInside(directory, agentDir)) {
+		const canonical = canonicalizeSocketPath(socketPath);
+		const directory = dirname(canonical);
+		if (canonical === defaultSocketPath || directory === socketDir || isInside(directory, agentDir)) {
 			return true;
 		}
-		registeredSocketPaths ??= new Set(listDaemonSupervisorSocketPathsForAgentDir(root.agentDir));
-		return registeredSocketPaths.has(normalized);
+		registeredSocketPaths ??= new Set(
+			listDaemonSupervisorSocketPathsForAgentDir(root.agentDir).map((entry) => canonicalizeSocketPath(entry)),
+		);
+		return registeredSocketPaths.has(canonical);
 	};
 }
 

@@ -74,7 +74,9 @@ export function buildBatchShimInvocation(
 	};
 }
 
-const UV_INSTALL_COMMAND = "curl -LsSf https://astral.sh/uv/install.sh | sh";
+const UV_INSTALL_COMMAND_POSIX = "curl -LsSf https://astral.sh/uv/install.sh | sh";
+const UV_INSTALL_SCRIPT_WINDOWS = "irm https://astral.sh/uv/install.ps1 | iex";
+const UV_INSTALL_COMMAND_WINDOWS = `powershell -NoProfile -ExecutionPolicy Bypass -Command "${UV_INSTALL_SCRIPT_WINDOWS}"`;
 /** MCP discovery surface the kernel runtime must expose for /plugins work. */
 const REQUIRED_MCP_DISCOVERY_METHODS = [
 	"list_plugins",
@@ -615,12 +617,66 @@ export function windowsExecutableCandidates(name: string, pathext: string | unde
 	return candidates;
 }
 
+function readEnvValue(
+	env: NodeJS.ProcessEnv,
+	name: string,
+	platform: NodeJS.Platform = process.platform,
+): string | undefined {
+	if (env[name] !== undefined) return env[name];
+	if (platform === "win32") {
+		const lower = name.toLowerCase();
+		const matchedKey = Object.keys(env).find((key) => key.toLowerCase() === lower);
+		if (matchedKey) return env[matchedKey];
+	}
+	return undefined;
+}
+
+/** Split PATH entries and strip surrounding double quotes on Windows (e.g. `"C:\Program Files\uv"`). */
+export function parsePathEntries(
+	pathValue: string | undefined,
+	platform: NodeJS.Platform = process.platform,
+): string[] {
+	if (!pathValue) return [];
+	const delimiter = platform === "win32" ? ";" : ":";
+	const entries: string[] = [];
+	for (const rawEntry of pathValue.split(delimiter)) {
+		let entry = platform === "win32" ? rawEntry.trim() : rawEntry;
+		if (platform === "win32") {
+			while (entry.length >= 2 && entry.startsWith('"') && entry.endsWith('"')) {
+				entry = entry.slice(1, -1);
+			}
+		}
+		if (entry) entries.push(entry);
+	}
+	return entries;
+}
+
+export function getUvInstallCommand(platform: NodeJS.Platform = process.platform): string {
+	return platform === "win32" ? UV_INSTALL_COMMAND_WINDOWS : UV_INSTALL_COMMAND_POSIX;
+}
+
+function resolveUvHomeDir(platform: NodeJS.Platform = process.platform): string {
+	if (platform === "win32") {
+		const userProfile = readEnvValue(process.env, "USERPROFILE", platform)?.trim();
+		if (userProfile) return userProfile;
+	}
+	return os.homedir();
+}
+
+export function defaultUvCandidatePaths(
+	homeDir: string = resolveUvHomeDir(),
+	platform: NodeJS.Platform = process.platform,
+): string[] {
+	const binName = platform === "win32" ? "uv.exe" : "uv";
+	return [path.join(homeDir, ".local", "bin", binName), path.join(homeDir, ".cargo", "bin", binName)];
+}
+
 async function findExecutable(name: string): Promise<string | null> {
-	const pathValue = process.env.PATH;
+	const pathValue = readEnvValue(process.env, "PATH");
 	if (!pathValue) return null;
-	const candidates = process.platform === "win32" ? windowsExecutableCandidates(name, process.env.PATHEXT) : [name];
-	for (const dir of pathValue.split(path.delimiter)) {
-		if (!dir) continue;
+	const pathext = readEnvValue(process.env, "PATHEXT");
+	const candidates = process.platform === "win32" ? windowsExecutableCandidates(name, pathext) : [name];
+	for (const dir of parsePathEntries(pathValue)) {
 		for (const candidate of candidates) {
 			const fullPath = path.join(dir, candidate);
 			if (await isExecutable(fullPath)) return fullPath;
@@ -629,35 +685,57 @@ async function findExecutable(name: string): Promise<string | null> {
 	return null;
 }
 
+async function findDefaultUv(): Promise<string | null> {
+	for (const candidate of defaultUvCandidatePaths()) {
+		if (await isExecutable(candidate)) return candidate;
+	}
+	return null;
+}
+
 async function ensureUv(options: EnsureKernelPythonOptions): Promise<string> {
 	const fromPath = await findExecutable("uv");
 	if (fromPath) return fromPath;
 
-	const localUv = path.join(os.homedir(), ".local", "bin", process.platform === "win32" ? "uv.exe" : "uv");
-	if (await isExecutable(localUv)) return localUv;
+	const fromDefault = await findDefaultUv();
+	if (fromDefault) return fromDefault;
 
+	const isWin32 = process.platform === "win32";
+	const installCommand = getUvInstallCommand();
 	const shouldInstallUv =
 		process.env.PRIME_AGENT_INSTALL_UV === "1" || (!options.onProgress && (await confirmUvInstall()));
 	if (!shouldInstallUv) {
 		throw new Error(
-			`uv is required to set up the Python kernel. Install uv yourself: ${UV_INSTALL_COMMAND}, ` +
+			`uv is required to set up the Python kernel. Install uv yourself: ${installCommand}, ` +
 				"or set PRIME_AGENT_INSTALL_UV=1 to let prime-agent run that installer.",
 		);
 	}
 
 	reportProgress(options, "› installing uv (one-time)…");
+	const stdio = options.onProgress ? "ignore" : "inherit";
 	try {
-		await run("sh", ["-c", UV_INSTALL_COMMAND], { stdio: options.onProgress ? "ignore" : "inherit" });
+		if (isWin32) {
+			await run(
+				"powershell.exe",
+				["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", UV_INSTALL_SCRIPT_WINDOWS],
+				{ stdio },
+			);
+		} else {
+			await run("sh", ["-c", UV_INSTALL_COMMAND_POSIX], { stdio });
+		}
 	} catch (error) {
 		throw new Error(
-			`couldn't install uv from astral.sh; install it yourself: ${UV_INSTALL_COMMAND}, then re-run prime-agent. ${errorMessage(error)}`,
+			`couldn't install uv from astral.sh; install it yourself: ${installCommand}, then re-run prime-agent. ${errorMessage(error)}`,
 		);
 	}
 
-	if (await isExecutable(localUv)) return localUv;
+	const installedDefault = await findDefaultUv();
+	if (installedDefault) return installedDefault;
 	const installedFromPath = await findExecutable("uv");
 	if (installedFromPath) return installedFromPath;
-	throw new Error("uv install completed but binary not found at ~/.local/bin/uv");
+	const expectedLocations = isWin32
+		? "%USERPROFILE%\\.local\\bin\\uv.exe or %USERPROFILE%\\.cargo\\bin\\uv.exe"
+		: "~/.local/bin/uv or ~/.cargo/bin/uv";
+	throw new Error(`uv install completed but binary not found at ${expectedLocations}`);
 }
 
 async function confirmUvInstall(): Promise<boolean> {

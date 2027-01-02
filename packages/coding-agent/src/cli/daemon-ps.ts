@@ -26,6 +26,7 @@ import {
 	signalProcessGroupIfHeld,
 	spawnSyncHidden,
 } from "../utils/child-process.js";
+import { canonicalizeSocketPath } from "../utils/daemon-socket-path.js";
 import { formatDaemonListTable } from "./daemon-ps-format.js";
 import { promptYesNo } from "./daemon-stop-confirm.js";
 
@@ -168,13 +169,45 @@ export function mergeDiscoveredDaemonProcesses(
 	return [...byIdentity.values()];
 }
 
-/** Parse `ps -o pid=,etimes=` output into a pid → uptime-seconds map. */
+/** Parse a POSIX `ps` `etime` value (`[[dd-]hh:]mm:ss`) or raw integer seconds into seconds. */
+export function parsePsElapsedTime(value: string): number | undefined {
+	const trimmed = value.trim();
+	const withDays = trimmed.match(/^(\d+)-(\d+):(\d+):(\d+)$/);
+	if (withDays) {
+		const days = Number.parseInt(withDays[1]!, 10);
+		const hours = Number.parseInt(withDays[2]!, 10);
+		const minutes = Number.parseInt(withDays[3]!, 10);
+		const seconds = Number.parseInt(withDays[4]!, 10);
+		return ((days * 24 + hours) * 60 + minutes) * 60 + seconds;
+	}
+	const hms = trimmed.match(/^(\d+):(\d+):(\d+)$/);
+	if (hms) {
+		const hours = Number.parseInt(hms[1]!, 10);
+		const minutes = Number.parseInt(hms[2]!, 10);
+		const seconds = Number.parseInt(hms[3]!, 10);
+		return (hours * 60 + minutes) * 60 + seconds;
+	}
+	const ms = trimmed.match(/^(\d+):(\d+)$/);
+	if (ms) {
+		const minutes = Number.parseInt(ms[1]!, 10);
+		const seconds = Number.parseInt(ms[2]!, 10);
+		return minutes * 60 + seconds;
+	}
+	if (/^\d+$/.test(trimmed)) {
+		return Number.parseInt(trimmed, 10);
+	}
+	return undefined;
+}
+
+/** Parse `ps -o pid=,etime=` (or `etimes=`) output into a pid → uptime-seconds map. */
 export function parsePsEtimes(stdout: string): Map<number, number> {
 	const uptimes = new Map<number, number>();
 	for (const line of stdout.split("\n")) {
-		const match = line.trim().match(/^(\d+)\s+(\d+)$/);
-		if (match) {
-			uptimes.set(Number.parseInt(match[1]!, 10), Number.parseInt(match[2]!, 10));
+		const match = line.trim().match(/^(\d+)\s+(\S+)$/);
+		if (!match) continue;
+		const seconds = parsePsElapsedTime(match[2]!);
+		if (seconds !== undefined) {
+			uptimes.set(Number.parseInt(match[1]!, 10), seconds);
 		}
 	}
 	return uptimes;
@@ -218,16 +251,22 @@ function scanAllListeningDaemons(): DiscoveredDaemonProcess[] {
 }
 
 function isDaemonProcessListening(pid: number, socketPath: string): boolean {
-	const target = normalizeSocketPath(socketPath);
-	return scanListeningDaemons().some((daemon) => daemon.pid === pid && daemon.socketPath === target);
+	const target = canonicalizeSocketPath(socketPath);
+	return scanListeningDaemons().some(
+		(daemon) => daemon.pid === pid && canonicalizeSocketPath(daemon.socketPath) === target,
+	);
 }
 
-function enrichUptimes(daemons: DiscoveredDaemonProcess[]): DiscoveredDaemonProcess[] {
-	const pids = daemons.map((daemon) => daemon.pid);
+export function enrichUptimes(daemons: DiscoveredDaemonProcess[]): DiscoveredDaemonProcess[] {
+	const pids = [...new Set(daemons.map((daemon) => daemon.pid))];
 	if (pids.length === 0) {
 		return daemons;
 	}
-	const ps = spawnSyncHidden("ps", ["-o", "pid=,etimes=", "-p", pids.join(",")], { encoding: "utf8" });
+	// POSIX `etime=` works across macOS/BSD and GNU/Linux (`etimes=` is GNU-only).
+	const ps = spawnSyncHidden("ps", ["-o", "pid=,etime=", "-p", pids.join(",")], {
+		encoding: "utf8",
+		env: { ...process.env, LC_ALL: "C" },
+	});
 	if (ps.error || typeof ps.stdout !== "string") {
 		return daemons;
 	}
@@ -361,29 +400,44 @@ export function verifyHelloSupervisorPid(
 /** Discover every daemon in this state root and probe each for version + session count. */
 export async function discoverDaemons(): Promise<DaemonInfo[]> {
 	const processBySocket = new Map<string, DiscoveredDaemonProcess>();
+	const socketByCanonical = new Map<string, string>();
 	for (const daemon of scanListeningDaemons()) {
 		if (isWorkerSocketPath(daemon.socketPath)) {
 			continue;
 		}
-		processBySocket.set(daemon.socketPath, daemon);
+		const canonical = canonicalizeSocketPath(daemon.socketPath);
+		processBySocket.set(canonical, daemon);
+		if (!socketByCanonical.has(canonical)) {
+			socketByCanonical.set(canonical, daemon.socketPath);
+		}
 	}
 
-	const workerSockets = new Set(
-		findAllTrackedWorkers().map((worker) => normalizeSocketPath(worker.descriptor.supervisorSocketPath)),
-	);
-	const sockets = new Set<string>([
-		...processBySocket.keys(),
-		...scanSocketDir().filter((socketPath) => !isWorkerSocketPath(socketPath)),
-		...workerSockets,
-	]);
-	const defaultSocket = normalizeSocketPath(defaultDaemonSocketPath());
+	const workerSockets = new Set<string>();
+	for (const worker of findAllTrackedWorkers()) {
+		const normalized = normalizeSocketPath(worker.descriptor.supervisorSocketPath);
+		const canonical = canonicalizeSocketPath(normalized);
+		workerSockets.add(canonical);
+		if (!socketByCanonical.has(canonical)) {
+			socketByCanonical.set(canonical, normalized);
+		}
+	}
+	for (const socketPath of scanSocketDir()) {
+		if (isWorkerSocketPath(socketPath)) {
+			continue;
+		}
+		const canonical = canonicalizeSocketPath(socketPath);
+		if (!socketByCanonical.has(canonical)) {
+			socketByCanonical.set(canonical, socketPath);
+		}
+	}
+	const defaultSocket = canonicalizeSocketPath(defaultDaemonSocketPath());
 
 	const infos = await Promise.all(
-		[...sockets].map(async (socketPath): Promise<DaemonInfo> => {
-			const proc = processBySocket.get(socketPath);
+		[...socketByCanonical.entries()].map(async ([canonicalSocket, socketPath]): Promise<DaemonInfo> => {
+			const proc = processBySocket.get(canonicalSocket);
 			const probe = await probeDaemon(socketPath);
 			const pid = proc?.pid ?? verifyHelloSupervisorPid(probe.supervisorPid, probe.supervisorProcessStartId);
-			const hasTrackedWorkers = workerSockets.has(socketPath);
+			const hasTrackedWorkers = workerSockets.has(canonicalSocket);
 			const status: DaemonStatus = probe.reachable
 				? classifyReachable(probe)
 				: proc || hasTrackedWorkers
@@ -402,7 +456,7 @@ export async function discoverDaemons(): Promise<DaemonInfo[]> {
 				...(pid !== undefined ? { pidSource: proc ? ("listener" as const) : ("hello" as const) } : {}),
 				sessionCount: probe.sessionCount,
 				status,
-				isDefault: socketPath === defaultSocket,
+				isDefault: canonicalSocket === defaultSocket,
 				...(hasTrackedWorkers ? { hasTrackedWorkers: true } : {}),
 			};
 		}),
@@ -1021,9 +1075,9 @@ async function forceStopTrackedWorkers(
 }
 
 function findTrackedWorkers(supervisorSocketPath: string): TrackedWorker[] {
+	const target = canonicalizeSocketPath(supervisorSocketPath);
 	return findAllTrackedWorkers().filter(
-		(worker) =>
-			normalizeSocketPath(worker.descriptor.supervisorSocketPath) === normalizeSocketPath(supervisorSocketPath),
+		(worker) => canonicalizeSocketPath(worker.descriptor.supervisorSocketPath) === target,
 	);
 }
 

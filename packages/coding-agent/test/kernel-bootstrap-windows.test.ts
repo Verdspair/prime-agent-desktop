@@ -9,10 +9,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
 	buildBatchShimInvocation,
 	DEFAULT_RLM_EXTRA_UV_ARGS,
+	defaultUvCandidatePaths,
 	ensureKernelPython,
 	getKernelVenvDir,
+	getUvInstallCommand,
 	type KernelPythonSkill,
 	kernelVenvPython,
+	parsePathEntries,
 	resolveRuntimeIdentity,
 	windowsExecutableCandidates,
 } from "../src/core/kernel/bootstrap.js";
@@ -513,5 +516,104 @@ describe("kernel bootstrap cross-platform edge cases", () => {
 
 		await expect(ensureKernelPython({ pythonSkills: [skill] })).resolves.toBe(python);
 		expect(spawn).toHaveBeenCalledTimes(1);
+	});
+
+	it("strips surrounding quotes from Windows PATH entries and probes default uv locations", () => {
+		expect(parsePathEntries('"C:\\Program Files\\uv"; "D:\\Tools\\bin";;C:\\Windows', "win32")).toEqual([
+			"C:\\Program Files\\uv",
+			"D:\\Tools\\bin",
+			"C:\\Windows",
+		]);
+		expect(parsePathEntries("/usr/local/bin::/opt/bin", "linux")).toEqual(["/usr/local/bin", "/opt/bin"]);
+		expect(getUvInstallCommand("win32")).toContain("irm https://astral.sh/uv/install.ps1 | iex");
+		expect(getUvInstallCommand("linux")).toContain("curl -LsSf https://astral.sh/uv/install.sh | sh");
+		expect(defaultUvCandidatePaths("/fake/home", "win32")).toEqual([
+			join("/fake/home", ".local", "bin", "uv.exe"),
+			join("/fake/home", ".cargo", "bin", "uv.exe"),
+		]);
+		expect(defaultUvCandidatePaths("/fake/home", "darwin")).toEqual([
+			join("/fake/home", ".local", "bin", "uv"),
+			join("/fake/home", ".cargo", "bin", "uv"),
+		]);
+	});
+
+	it("finds uv.exe inside a quoted Windows PATH directory with spaces", async () => {
+		Object.defineProperty(process, "platform", { value: "win32" });
+		const quotedDir = join(tempDir, "Program Files", "uv bin");
+		const uvExe = join(quotedDir, "uv.exe");
+		mkdirSync(quotedDir, { recursive: true });
+		writeFileSync(uvExe, "");
+		chmodSync(uvExe, 0o755);
+
+		process.env.PRIME_AGENT_KERNEL_VENV = join(tempDir, "venv");
+		process.env.USERPROFILE = join(tempDir, "empty-profile");
+		process.env.PATH = `"${quotedDir}";"${join(tempDir, "missing")}"`;
+		process.env.PATHEXT = ".EXE";
+
+		spawn.mockImplementation(() => {
+			throw new Error("spawn refused by test");
+		});
+
+		await expect(ensureKernelPython({ onProgress: () => {} })).rejects.toThrow("spawn refused by test");
+		expect(spawn.mock.calls.at(-1)?.[0]).toBe(uvExe);
+	});
+
+	it("probes %USERPROFILE%\\.cargo\\bin\\uv.exe on Windows when PATH lacks uv", async () => {
+		Object.defineProperty(process, "platform", { value: "win32" });
+		const profileDir = join(tempDir, "profile");
+		const cargoUv = join(profileDir, ".cargo", "bin", "uv.exe");
+		mkdirSync(join(profileDir, ".cargo", "bin"), { recursive: true });
+		writeFileSync(cargoUv, "");
+		chmodSync(cargoUv, 0o755);
+
+		process.env.PRIME_AGENT_KERNEL_VENV = join(tempDir, "venv");
+		process.env.USERPROFILE = profileDir;
+		process.env.PATH = "";
+
+		spawn.mockImplementation(() => {
+			throw new Error("spawn refused by test");
+		});
+
+		await expect(ensureKernelPython({ onProgress: () => {} })).rejects.toThrow("spawn refused by test");
+		expect(spawn.mock.calls.at(-1)?.[0]).toBe(cargoUv);
+	});
+
+	it("uses PowerShell with windowsHide instead of POSIX sh when installing uv on Windows", async () => {
+		Object.defineProperty(process, "platform", { value: "win32" });
+		const profileDir = join(tempDir, "win-profile");
+		const installedUv = join(profileDir, ".local", "bin", "uv.exe");
+		const venv = join(tempDir, "venv");
+		process.env.PRIME_AGENT_KERNEL_VENV = venv;
+		process.env.USERPROFILE = profileDir;
+		process.env.PATH = "";
+		delete process.env.PRIME_AGENT_INSTALL_UV;
+
+		await expect(ensureKernelPython({ onProgress: () => {} })).rejects.toThrow(
+			/irm https:\/\/astral\.sh\/uv\/install\.ps1 \| iex/,
+		);
+		expect(spawn).not.toHaveBeenCalled();
+
+		process.env.PRIME_AGENT_INSTALL_UV = "1";
+		spawn.mockImplementation((command) => {
+			if (command === "powershell.exe") {
+				mkdirSync(join(profileDir, ".local", "bin"), { recursive: true });
+				writeFileSync(installedUv, "");
+				chmodSync(installedUv, 0o755);
+				return createFakeChild({ exitCode: 0 });
+			}
+			throw new Error(`next step invoked: ${String(command)}`);
+		});
+
+		await expect(ensureKernelPython({ onProgress: () => {} })).rejects.toThrow(`next step invoked: ${installedUv}`);
+		const psCall = spawn.mock.calls[0];
+		expect(psCall?.[0]).toBe("powershell.exe");
+		expect(psCall?.[1]).toEqual([
+			"-NoProfile",
+			"-ExecutionPolicy",
+			"Bypass",
+			"-Command",
+			"irm https://astral.sh/uv/install.ps1 | iex",
+		]);
+		expect(psCall?.[2]).toMatchObject({ windowsHide: true, stdio: "ignore" });
 	});
 });

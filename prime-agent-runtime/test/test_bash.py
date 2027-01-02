@@ -160,16 +160,19 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
                 "EDITOR": "vim",
                 "PAGER": "less",
                 "GIT_SEQUENCE_EDITOR": "vim",
+                "GIT_TERMINAL_PROMPT": "1",
                 "GIT_ASKPASS": "/usr/bin/git-credential-manager",
                 "SSH_ASKPASS_REQUIRE": "force",
             },
         ):
+            os.environ.pop("GIT_TERMINAL_PROMPTS", None)
             env = bash_module._child_env()
         self.assertEqual(env["GIT_EDITOR"], "true")
         self.assertEqual(env["GIT_SEQUENCE_EDITOR"], "true")
         self.assertEqual(env["EDITOR"], "true")
         self.assertEqual(env["VISUAL"], "true")
-        self.assertEqual(env["GIT_TERMINAL_PROMPTS"], "0")
+        self.assertEqual(env["GIT_TERMINAL_PROMPT"], "0")
+        self.assertNotIn("GIT_TERMINAL_PROMPTS", env)
         self.assertEqual(env["GIT_ASKPASS"], "true")
         self.assertEqual(env["SSH_ASKPASS_REQUIRE"], "never")
         self.assertEqual(env["PAGER"], "cat")
@@ -178,7 +181,7 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_spawned_shell_receives_non_interactive_env(self):
         handle = bash(
-            'echo "$GIT_EDITOR|$GIT_SEQUENCE_EDITOR|$GIT_TERMINAL_PROMPTS|$GIT_ASKPASS|$SSH_ASKPASS_REQUIRE"'
+            'echo "$GIT_EDITOR|$GIT_SEQUENCE_EDITOR|$GIT_TERMINAL_PROMPT|$GIT_ASKPASS|$SSH_ASKPASS_REQUIRE"'
         )
         result = await handle
         self.assertEqual(result.exit_code, 0)
@@ -1184,15 +1187,68 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         finally:
             handle._job = None
 
-    def test_darwin_start_id_uses_absolute_ps(self):
+    def test_darwin_start_id_uses_absolute_ps_with_utc_c_locale(self):
         completed = mock.Mock(stdout="Mon Jan  1 00:00:00 2026\n")
-        with mock.patch.object(bash_module.sys, "platform", "darwin"):
-            with mock.patch("builtins.open", side_effect=OSError):
-                with mock.patch.object(bash_module.subprocess, "run", return_value=completed) as run:
-                    self.assertEqual(
-                        bash_module._process_start_id(1234), "ps:Mon Jan  1 00:00:00 2026"
-                    )
+        with mock.patch.dict(
+            os.environ,
+            {"TZ": "Asia/Shanghai", "LC_ALL": "zh_CN.UTF-8", "LC_TIME": "zh_CN.UTF-8", "LANG": "zh_CN.UTF-8"},
+        ):
+            with mock.patch.object(bash_module.sys, "platform", "darwin"):
+                with mock.patch("builtins.open", side_effect=OSError):
+                    with mock.patch.object(bash_module.subprocess, "run", return_value=completed) as run:
+                        self.assertEqual(
+                            bash_module._process_start_id(1234), "ps:Mon Jan  1 00:00:00 2026"
+                        )
         self.assertEqual(run.call_args.args[0][0], "/bin/ps")
+        ps_env = run.call_args.kwargs["env"]
+        self.assertEqual(ps_env["TZ"], "UTC")
+        self.assertEqual(ps_env["LC_ALL"], "C")
+        self.assertEqual(ps_env["LC_TIME"], "C")
+        self.assertEqual(ps_env["LANG"], "C")
+
+    def test_live_start_id_is_invariant_across_timezone_and_locale(self):
+        with mock.patch.dict(
+            os.environ,
+            {"TZ": "UTC", "LC_ALL": "C", "LC_TIME": "C", "LANG": "C"},
+        ):
+            utc_id = bash_module._process_start_id(os.getpid())
+        with mock.patch.dict(
+            os.environ,
+            {"TZ": "Asia/Shanghai", "LC_ALL": "zh_CN.UTF-8", "LC_TIME": "zh_CN.UTF-8", "LANG": "zh_CN.UTF-8"},
+        ):
+            local_id = bash_module._process_start_id(os.getpid())
+        self.assertIsNotNone(utc_id)
+        self.assertEqual(local_id, utc_id)
+
+    def test_windows_start_id_uses_kernel32_without_spawning_powershell(self):
+        with mock.patch.object(bash_module.os, "name", "nt"):
+            with mock.patch.object(
+                bash_module._winjob, "process_creation_ticks", return_value=638700000000000000
+            ) as query_ticks:
+                with mock.patch.object(bash_module.subprocess, "run") as run:
+                    self.assertEqual(
+                        bash_module._process_start_id(4242), "win:638700000000000000"
+                    )
+        query_ticks.assert_called_once_with(4242)
+        run.assert_not_called()
+
+    def test_windows_start_id_powershell_fallback_uses_create_no_window(self):
+        completed = mock.Mock(stdout="638700000000000001\n")
+        with mock.patch.object(bash_module.os, "name", "nt"):
+            with mock.patch.object(bash_module._winjob, "process_creation_ticks", return_value=None):
+                with mock.patch.object(bash_module.subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True):
+                    with mock.patch.object(bash_module.subprocess, "run", return_value=completed) as run:
+                        self.assertEqual(
+                            bash_module._process_start_id(4242), "win:638700000000000001"
+                        )
+        self.assertEqual(run.call_args.kwargs["creationflags"], 0x08000000)
+
+    def test_windows_taskkill_tree_uses_create_no_window(self):
+        completed = mock.Mock(returncode=0)
+        with mock.patch.object(bash_module.subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True):
+            with mock.patch.object(bash_module.subprocess, "run", return_value=completed) as run:
+                self.assertTrue(bash_module._taskkill_tree(4242))
+        self.assertEqual(run.call_args.kwargs["creationflags"], 0x08000000)
 
     async def test_undelivered_kill_leaves_journal_record_active(self):
         if not bash_module._IS_POSIX:

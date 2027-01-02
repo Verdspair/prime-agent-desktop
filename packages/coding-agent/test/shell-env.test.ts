@@ -4,7 +4,7 @@ import { getShellEnv } from "../src/utils/shell.js";
 const GUARD_VARS: Record<string, string> = {
 	GIT_EDITOR: "true",
 	GIT_SEQUENCE_EDITOR: "true",
-	GIT_TERMINAL_PROMPTS: "0",
+	GIT_TERMINAL_PROMPT: "0",
 	GIT_ASKPASS: "true",
 	SSH_ASKPASS_REQUIRE: "never",
 	EDITOR: "true",
@@ -17,6 +17,7 @@ const GUARD_VARS: Record<string, string> = {
 const KEPT = [
 	"GIT_EDITOR",
 	"GIT_SEQUENCE_EDITOR",
+	"GIT_TERMINAL_PROMPT",
 	"GIT_TERMINAL_PROMPTS",
 	"GIT_ASKPASS",
 	"SSH_ASKPASS_REQUIRE",
@@ -53,12 +54,14 @@ describe("getShellEnv", () => {
 		for (const [key, value] of Object.entries(GUARD_VARS)) {
 			expect(env[key]).toBe(value);
 		}
+		expect(env.GIT_TERMINAL_PROMPTS).toBeUndefined();
 	});
 
 	it("overrides inherited terminal settings instead of honoring them", () => {
 		process.env.EDITOR = "vim";
 		process.env.PAGER = "less";
 		process.env.GIT_SEQUENCE_EDITOR = "vim";
+		process.env.GIT_TERMINAL_PROMPT = "1";
 		const env = getShellEnv();
 		// stdin is never a TTY for agent shells, so an inherited EDITOR/PAGER is
 		// exactly the hang this guard prevents; it must be replaced, not kept.
@@ -67,6 +70,7 @@ describe("getShellEnv", () => {
 		// GIT_SEQUENCE_EDITOR outranks GIT_EDITOR for `git rebase -i`, so an
 		// inherited value would still hang the interactive todo editor.
 		expect(env.GIT_SEQUENCE_EDITOR).toBe("true");
+		expect(env.GIT_TERMINAL_PROMPT).toBe("0");
 	});
 
 	it("keeps unrelated inherited variables intact", () => {

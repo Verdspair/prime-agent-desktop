@@ -26,6 +26,10 @@ _PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x20002  # value 2 | PROC_THREAD_ATTRIBUTE_
 _EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 _CREATE_SUSPENDED = 0x4
 _CREATE_UNICODE_ENVIRONMENT = 0x400
+_CREATE_NO_WINDOW = 0x08000000
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+# 100-ns ticks between 0001-01-01T00:00:00Z (.NET DateTime epoch) and 1601-01-01T00:00:00Z (Win32 FILETIME epoch).
+_DOTNET_FILETIME_EPOCH_OFFSET = 504_911_232_000_000_000
 _STARTF_USESTDHANDLES = 0x100
 _HANDLE_FLAG_INHERIT = 0x1
 _GENERIC_READ = 0x80000000
@@ -91,6 +95,10 @@ class _PROCESS_INFORMATION(ctypes.Structure):
         ("dwProcessId", _DWORD32), ("dwThreadId", _DWORD32)]
 
 
+class _FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", _DWORD32), ("dwHighDateTime", _DWORD32)]
+
+
 _kernel32_cache: ctypes.WinDLL | None = None  # type: ignore[name-defined]
 
 
@@ -118,6 +126,8 @@ def _kernel32():
             ("WaitForSingleObject", [h, _DWORD], _DWORD),
             ("GetExitCodeProcess", [h, p], b),
             ("TerminateProcess", [h, wintypes.UINT], b),
+            ("OpenProcess", [_DWORD, b, _DWORD], h),
+            ("GetProcessTimes", [h, p, p, p, p], b),
         ):
             fn = getattr(k32, name)
             fn.argtypes, fn.restype = argtypes, restype
@@ -323,7 +333,12 @@ def spawn_in_job(job: int, argv: list[str], cwd: str, env: dict[str, str]) -> Jo
                 f"{key}={value}" for key, value in sorted(env.items(), key=lambda kv: kv[0].upper())
             ) + "\0")
         info = _PROCESS_INFORMATION()
-        flags = _EXTENDED_STARTUPINFO_PRESENT | _CREATE_SUSPENDED | _CREATE_UNICODE_ENVIRONMENT
+        flags = (
+            _EXTENDED_STARTUPINFO_PRESENT
+            | _CREATE_SUSPENDED
+            | _CREATE_UNICODE_ENVIRONMENT
+            | _CREATE_NO_WINDOW
+        )
         if not k32.CreateProcessW(
             None, cmdline, None, None, True, flags, env_block, cwd,
             ctypes.byref(startup), ctypes.byref(info)):
@@ -376,3 +391,48 @@ def close(job: int) -> None:
         _kernel32().CloseHandle(job)
     except (OSError, AttributeError):
         pass
+
+
+def process_creation_ticks(pid: int) -> int | None:
+    """Return process creation time in UTC .NET DateTime ticks (100-ns intervals since 0001-01-01).
+
+    Matches PowerShell's `([System.Diagnostics.Process]::GetProcessById(pid)).StartTime.ToUniversalTime().Ticks`
+    without spawning powershell.exe or flashing a console window. Returns None when kernel32 is
+    unavailable or the process cannot be queried.
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 or pid > 0xFFFFFFFF:
+        return None
+    try:
+        k32 = _kernel32()
+    except (OSError, AttributeError):
+        return None
+    try:
+        handle = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    except (OSError, AttributeError):
+        return None
+    if not handle:
+        return None
+    try:
+        creation = _FILETIME()
+        exit_time = _FILETIME()
+        kernel_time = _FILETIME()
+        user_time = _FILETIME()
+        if not k32.GetProcessTimes(
+            handle,
+            ctypes.byref(creation),
+            ctypes.byref(exit_time),
+            ctypes.byref(kernel_time),
+            ctypes.byref(user_time),
+        ):
+            return None
+        filetime = (int(creation.dwHighDateTime) << 32) | int(creation.dwLowDateTime)
+        if filetime <= 0:
+            return None
+        return filetime + _DOTNET_FILETIME_EPOCH_OFFSET
+    except (OSError, AttributeError):
+        return None
+    finally:
+        try:
+            k32.CloseHandle(handle)
+        except (OSError, AttributeError):
+            pass
