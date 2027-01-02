@@ -83,7 +83,7 @@ describe("AgentSession queue mutation", () => {
 			sessionManager: SessionManager.inMemory(),
 			settingsManager: SettingsManager.create(tempDir, tempDir),
 			cwd: tempDir,
-			modelRegistry: ModelRegistry.create(authStorage, tempDir),
+			modelRegistry: ModelRegistry.create(authStorage, join(tempDir, "models.json")),
 			resourceLoader: createTestResourceLoader(),
 		});
 		return session;

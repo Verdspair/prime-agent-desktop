@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -195,7 +195,7 @@ test("session.export(format=bundle) falls back locally when daemon lacks session
 });
 
 test("session.import isolates into desktop agentDir on fallback and emits sessions.changed + roster.update", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "pa-gui-bundle-import-iso-"));
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pa-gui-bundle-import-iso-")));
 	const desktopAgentDir = join(dir, "desktop-agent-home");
 	const targetCwd = join(dir, "target-workspace");
 	mkdirSync(targetCwd, { recursive: true });

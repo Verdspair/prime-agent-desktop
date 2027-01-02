@@ -367,6 +367,9 @@ describe("agent trace upload", () => {
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		vi.useRealTimers();
+		// Every writer this test started must finish before restoring ENV_AGENT_DIR or
+		// removing tempDir so late flushes cannot leak into the ambient agent directory.
+		await Promise.all(installations.map((installation) => installation.whenIdle()));
 		for (const [name, value] of savedEnv) {
 			if (value === undefined) {
 				delete process.env[name];
@@ -374,8 +377,6 @@ describe("agent trace upload", () => {
 				process.env[name] = value;
 			}
 		}
-		// Every writer this test started must finish before the directory it writes into disappears.
-		await Promise.all(installations.map((installation) => installation.whenIdle()));
 		await rm(tempDir, { recursive: true, force: true });
 	});
 

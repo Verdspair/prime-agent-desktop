@@ -251,7 +251,8 @@ describe("request timing", () => {
 		} finally {
 			for (const session of created) session.dispose();
 			rmSync(dir, { recursive: true, force: true });
-			process.env.PRIME_AGENT_CODING_AGENT_DIR = ambientAgentDir;
+			if (ambientAgentDir === undefined) delete process.env.PRIME_AGENT_CODING_AGENT_DIR;
+			else process.env.PRIME_AGENT_CODING_AGENT_DIR = ambientAgentDir;
 		}
 	});
 });

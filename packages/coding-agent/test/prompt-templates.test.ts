@@ -6,7 +6,6 @@ import { mkdirSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { afterAll, describe, expect, test } from "vitest";
-import { getAgentDir } from "../src/config.js";
 import { loadPromptTemplates, parseCommandArgs, substituteArgs } from "../src/core/prompt-templates.js";
 
 describe("substituteArgs", () => {
@@ -97,7 +96,7 @@ describe("loadPromptTemplates - argument-hint", () => {
 
 		const templates = loadPromptTemplates({
 			cwd: process.cwd(),
-			agentDir: getAgentDir(),
+			agentDir: testDir,
 			promptPaths: [testDir],
 			includeDefaults: false,
 		});

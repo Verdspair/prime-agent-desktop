@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { ENV_AGENT_DIR } from "../src/config.js";
+import { ENV_AGENT_DIR, ENV_LEGACY_SESSION_DIR, ENV_SESSION_DIR } from "../src/config.js";
 
 /**
  * Cold real-CLI stdin guard coverage.
@@ -38,6 +38,8 @@ function makeEnv(agentDir: string, extra?: Record<string, string>): NodeJS.Proce
 	return {
 		...process.env,
 		[ENV_AGENT_DIR]: agentDir,
+		[ENV_SESSION_DIR]: undefined,
+		[ENV_LEGACY_SESSION_DIR]: undefined,
 		HOME: agentDir,
 		TSX_TSCONFIG_PATH: tsconfigPath,
 		// Keep the guard's give-up window short and deterministic.

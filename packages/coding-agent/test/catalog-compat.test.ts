@@ -15,6 +15,7 @@ import { ModelRegistry } from "../src/core/model-registry.js";
 import { PRIME_INFERENCE_BASE_URL } from "../src/core/prime-inference-model-catalog.js";
 import { PROVIDER_MODEL_CATALOG_URL, parseProviderModelCatalog } from "../src/core/provider-model-catalog.js";
 import { createAgentSession } from "../src/core/sdk.js";
+import { SessionManager } from "../src/core/session-manager.js";
 import { createTestResourceLoader } from "./utilities.js";
 
 const tempDirs: string[] = [];
@@ -242,6 +243,7 @@ describe("remote catalog compatibility", () => {
 			authStorage,
 			modelRegistry,
 			model: activeModel,
+			sessionManager: SessionManager.create(tempDir, join(tempDir, "agent", "sessions")),
 			resourceLoader: createTestResourceLoader(),
 		});
 		const session = sessionResult.session;

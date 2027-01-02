@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -158,7 +158,7 @@ function makeFakeRuntime(
 }
 
 test("session.fork without entryId creates an independent forked session and keeps code/history streams isolated", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "pa-fork-iso-"));
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pa-fork-iso-")));
 	const prevSocket = process.env.PA_DAEMON_SOCKET;
 	const prevPrefs = process.env.PA_DESKTOP_PREFS_PATH;
 	process.env.PA_DAEMON_SOCKET =
@@ -363,7 +363,7 @@ test("session.fork without entryId creates an independent forked session and kee
 });
 
 test("in-place session.fork (explicit entryId) prunes stale sessionAliases so reopening old session never collides", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "pa-fork-inplace-"));
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pa-fork-inplace-")));
 	const prevSocket = process.env.PA_DAEMON_SOCKET;
 	const prevPrefs = process.env.PA_DESKTOP_PREFS_PATH;
 	process.env.PA_DAEMON_SOCKET =
@@ -518,7 +518,7 @@ test("in-place session.fork (explicit entryId) prunes stale sessionAliases so re
 });
 
 test("same-session session_resynced emits lightweight session.resynced without triggering session.replaced", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "pa-resync-isolation-"));
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "pa-resync-isolation-")));
 	const sessionDir = join(dir, "sessions");
 	const workDir = join(dir, "work");
 	mkdirSync(sessionDir, { recursive: true });

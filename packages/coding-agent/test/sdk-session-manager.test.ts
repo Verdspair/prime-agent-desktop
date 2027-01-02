@@ -9,13 +9,16 @@ import { SessionManager } from "../src/core/session-manager.js";
 import type { Skill } from "../src/core/skills.js";
 import { createSyntheticSourceInfo } from "../src/core/source-info.js";
 import { getCodingAgentFixtureModel } from "./fixture-models.js";
+import { captureEnv, VITEST_SESSION_DIR_ENV_VARS } from "./vitest-global-setup.js";
 
 describe("createAgentSession session manager defaults", () => {
 	let tempDir: string;
 	let cwd: string;
 	let agentDir: string;
+	let restoreEnv: (() => void) | undefined;
 
 	beforeEach(() => {
+		restoreEnv = captureEnv(VITEST_SESSION_DIR_ENV_VARS);
 		tempDir = join(tmpdir(), `pi-sdk-session-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		cwd = join(tempDir, "project");
 		agentDir = join(tempDir, "agent");
@@ -24,6 +27,7 @@ describe("createAgentSession session manager defaults", () => {
 	});
 
 	afterEach(() => {
+		restoreEnv?.();
 		if (tempDir && existsSync(tempDir)) {
 			rmSync(tempDir, { recursive: true, force: true });
 		}

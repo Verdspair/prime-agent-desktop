@@ -79,7 +79,7 @@ it.each([
 		sessionManager: SessionManager.inMemory(),
 		settingsManager: SettingsManager.create(dir, dir),
 		cwd: dir,
-		modelRegistry: ModelRegistry.create(auth, dir),
+		modelRegistry: ModelRegistry.create(auth, join(dir, "models.json")),
 		resourceLoader: createTestResourceLoader(),
 	});
 	cycleMidStreamHook = () => void session.cycleModel("forward", { waitForExtensions: false });
