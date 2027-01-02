@@ -161,7 +161,14 @@ import { parseNewSessionCommand } from "../../core/new-session-command.js";
 import { PRIME_INFERENCE_PROVIDER_ID, resolvePrimeAgentTracesBaseUrl } from "../../core/prime-inference-auth.js";
 import { resolvePrimeInferencePostLoginModelAction } from "../../core/prime-inference-model-selection.js";
 import { parseCommandArgs } from "../../core/prompt-templates.js";
-import { isSessionBundleFile } from "../../core/session-bundle.js";
+import {
+	buildDefaultSessionBundleFilename,
+	exportSessionBundle,
+	importSessionBundle,
+	inferRootSessionStorageFromFile,
+	isSessionBundleFile,
+	isUnsupportedSessionBundleCommand,
+} from "../../core/session-bundle.js";
 import { formatMissingSessionCwdPrompt, MissingSessionCwdError } from "../../core/session-cwd.js";
 import { SessionImportFileNotFoundError } from "../../core/session-import-errors.js";
 import { resolveSessionPath, SessionSelectorError, SessionSelectorNotFoundError } from "../../core/session-resolver.js";
@@ -11437,11 +11444,35 @@ export class InteractiveMode {
 
 		try {
 			if (parsed.isBundle) {
-				const result = await this.agentConnection.exportSessionBundle({
-					outputPath: parsed.outputPath,
-					includeKernelState: parsed.includeKernelState,
-					includeSubagents: parsed.includeSubagents,
-				});
+				const resolvedOutputPath = parsed.outputPath
+					? path.resolve(expandTildePath(parsed.outputPath))
+					: await this.resolveDefaultSessionBundleOutputPath();
+				let result: Awaited<ReturnType<AgentConnection["exportSessionBundle"]>>;
+				try {
+					result = await this.agentConnection.exportSessionBundle({
+						outputPath: resolvedOutputPath,
+						includeKernelState: parsed.includeKernelState,
+						includeSubagents: parsed.includeSubagents,
+					});
+				} catch (error: unknown) {
+					if (!isUnsupportedSessionBundleCommand(error, "export_session_bundle")) {
+						throw error;
+					}
+					const sessionFile =
+						this.connectionState?.sessionFile ?? (await this.agentConnection.getState()).sessionFile;
+					if (!sessionFile) {
+						throw new Error("Cannot export session bundle: current session has no persisted session file");
+					}
+					result = await exportSessionBundle({
+						sessionPath: sessionFile,
+						outputPath: resolvedOutputPath,
+						includeKernelState: parsed.includeKernelState,
+						includeSubagents: parsed.includeSubagents,
+					});
+					result.warnings.push(
+						"Connected daemon does not support session_bundle; exported session directly from disk without live flush or kernel snapshot.",
+					);
+				}
 				const subagentNote = result.subagentCount > 0 ? `, ${result.subagentCount} subagent(s)` : "";
 				this.showStatus(
 					`Session bundle exported to: ${result.outputPath} (${result.fileCount} file(s)${subagentNote})`,
@@ -11459,6 +11490,19 @@ export class InteractiveMode {
 		} catch (error: unknown) {
 			this.showError(`Failed to export session: ${error instanceof Error ? error.message : "Unknown error"}`);
 		}
+	}
+
+	private async resolveDefaultSessionBundleOutputPath(): Promise<string> {
+		let label = this.getCurrentSessionName() || this.connectionState?.sessionId;
+		if (!label) {
+			try {
+				const state = await this.agentConnection.getState();
+				label = state.sessionName || state.sessionId;
+			} catch {
+				// Fall back to generic prefix below.
+			}
+		}
+		return path.resolve(process.cwd(), buildDefaultSessionBundleFilename(label || "session"));
 	}
 
 	private async handleImportCommand(text: string): Promise<void> {
@@ -11487,14 +11531,34 @@ export class InteractiveMode {
 		try {
 			this.stopWorkingLoader();
 			const resolvedInput = path.resolve(expandTildePath(parsed.inputPath));
+			const resolvedCwdOverride = parsed.cwdOverride ? path.resolve(expandTildePath(parsed.cwdOverride)) : undefined;
 			const isBundle = parsed.hasBundleFlags || (await isSessionBundleFile(resolvedInput));
 			if (isBundle) {
-				const result = await this.agentConnection.importSessionBundle({
-					inputPath: resolvedInput,
-					cwdOverride: parsed.cwdOverride,
-					idPolicy: parsed.idPolicy,
-					includeKernelState: parsed.includeKernelState,
-				});
+				let result: Awaited<ReturnType<AgentConnection["importSessionBundle"]>>;
+				try {
+					result = await this.agentConnection.importSessionBundle({
+						inputPath: resolvedInput,
+						cwdOverride: resolvedCwdOverride,
+						idPolicy: parsed.idPolicy,
+						includeKernelState: parsed.includeKernelState,
+					});
+				} catch (error: unknown) {
+					if (!isUnsupportedSessionBundleCommand(error, "import_session_bundle")) {
+						throw error;
+					}
+					const sessionFile =
+						this.connectionState?.sessionFile ??
+						(await this.agentConnection.getState().catch(() => undefined))?.sessionFile;
+					const inferred = inferRootSessionStorageFromFile(sessionFile);
+					result = await importSessionBundle({
+						inputPath: resolvedInput,
+						...(inferred.agentDir !== undefined ? { agentDir: inferred.agentDir } : {}),
+						...(inferred.sessionDir !== undefined ? { sessionDir: inferred.sessionDir } : {}),
+						cwdOverride: resolvedCwdOverride,
+						idPolicy: parsed.idPolicy,
+						includeKernelState: parsed.includeKernelState,
+					});
+				}
 				const switched = await this.agentConnection.switchSession(result.sessionPath);
 				if (!switched.cancelled) {
 					await this.renderCurrentSessionState();
@@ -11510,7 +11574,7 @@ export class InteractiveMode {
 				return;
 			}
 
-			const result = await this.agentConnection.importFromJsonl(parsed.inputPath, parsed.cwdOverride);
+			const result = await this.agentConnection.importFromJsonl(resolvedInput, resolvedCwdOverride);
 			if (result.cancelled) {
 				this.showStatus("Import cancelled");
 				return;

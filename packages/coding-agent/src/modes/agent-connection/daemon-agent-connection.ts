@@ -3,7 +3,7 @@ import { realpathSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { ImageContent, ServiceTier, Transport } from "@earendil-works/pi-ai";
-import { appendRotatingLog, getAgentLogPath, getDaemonLogPath } from "../../config.js";
+import { appendRotatingLog, expandTildePath, getAgentLogPath, getDaemonLogPath } from "../../config.js";
 import type { AgentSessionMessageReceipt, AgentSessionMessageSafetyStatus } from "../../core/agent-messages.js";
 import type { AgentSessionEvent, RunUserPythonOptions, UserPythonResult } from "../../core/agent-session.js";
 import type { AgentSessionRuntimeConfig } from "../../core/agent-session-config.js";
@@ -20,11 +20,15 @@ import type {
 import type { AcpMcpServerConfig } from "../../core/mcp/acp-mcp-types.js";
 import type { CustomMessage } from "../../core/messages.js";
 import type { RefinementResult } from "../../core/refinement/index.js";
-import type {
-	ExportSessionBundleOptions,
-	ExportSessionBundleResult,
-	ImportSessionBundleOptions,
-	ImportSessionBundleResult,
+import {
+	type ExportSessionBundleOptions,
+	type ExportSessionBundleResult,
+	exportSessionBundle,
+	type ImportSessionBundleOptions,
+	type ImportSessionBundleResult,
+	importSessionBundle,
+	inferRootSessionStorageFromFile,
+	isUnsupportedSessionBundleCommand,
 } from "../../core/session-bundle.js";
 import type { DeleteSessionFileResult } from "../../core/session-file-actions.js";
 import { SessionAlreadyActiveError } from "../../core/session-lease.js";
@@ -1835,45 +1839,132 @@ export class DaemonAgentConnection implements AgentConnection {
 		return data.path;
 	}
 
+	private async resolveSessionBundleBaseCwd(): Promise<string | undefined> {
+		if (this.latestSnapshot?.state.cwd) {
+			return this.latestSnapshot.state.cwd;
+		}
+		try {
+			return (await this.getState()).cwd;
+		} catch {
+			return undefined;
+		}
+	}
+
+	private async resolvePathAgainstSessionCwd(rawPath: string): Promise<string> {
+		const expanded = expandTildePath(rawPath);
+		if (isAbsolute(expanded)) return resolve(expanded);
+		const sessionCwd = await this.resolveSessionBundleBaseCwd();
+		return sessionCwd ? resolve(sessionCwd, expanded) : resolve(expanded);
+	}
+
+	private async exportSessionBundleLocally(
+		sessionPath: string,
+		resolvedOutputPath: string | undefined,
+		defaultOutputDir: string | undefined,
+		options?: Omit<ExportSessionBundleOptions, "sessionPath"> & { sessionPath?: string },
+	): Promise<ExportSessionBundleResult> {
+		const result = await exportSessionBundle({
+			sessionPath,
+			...(resolvedOutputPath !== undefined ? { outputPath: resolvedOutputPath } : {}),
+			...(resolvedOutputPath === undefined && defaultOutputDir ? { defaultOutputDir } : {}),
+			includeKernelState: options?.includeKernelState,
+			includeSubagents: options?.includeSubagents,
+		});
+		result.warnings.push(
+			"Connected daemon does not support session_bundle; exported session directly from disk without live flush or kernel snapshot.",
+		);
+		return result;
+	}
+
+	private async importSessionBundleLocally(
+		options: ImportSessionBundleOptions,
+		resolvedInputPath: string,
+		resolvedCwdOverride: string | undefined,
+	): Promise<ImportSessionBundleResult> {
+		let sessionFile = this.attachedSessionFile;
+		if (!sessionFile && (!options.sessionDir || !options.agentDir)) {
+			try {
+				sessionFile = (await this.getState()).sessionFile;
+			} catch {
+				// Fall back to default agent/session dirs below.
+			}
+		}
+		const inferred = inferRootSessionStorageFromFile(sessionFile);
+		const sessionDir = options.sessionDir ?? inferred.sessionDir;
+		const agentDir = options.agentDir ?? (options.sessionDir ? undefined : inferred.agentDir);
+		return importSessionBundle({
+			inputPath: resolvedInputPath,
+			...(agentDir !== undefined ? { agentDir } : {}),
+			...(sessionDir !== undefined ? { sessionDir } : {}),
+			...(resolvedCwdOverride !== undefined ? { cwdOverride: resolvedCwdOverride } : {}),
+			...(options.nameOverride !== undefined ? { nameOverride: options.nameOverride } : {}),
+			...(options.idPolicy !== undefined ? { idPolicy: options.idPolicy } : {}),
+			...(options.includeKernelState !== undefined ? { includeKernelState: options.includeKernelState } : {}),
+		});
+	}
+
 	async exportSessionBundle(
 		options?: Omit<ExportSessionBundleOptions, "sessionPath"> & { sessionPath?: string },
 	): Promise<ExportSessionBundleResult> {
-		if (!this.client.supportsServerCapability("session_bundle")) {
-			throw new Error("the daemon does not support session_bundle; restart the daemon and try again");
-		}
 		const sessionPath = options?.sessionPath ?? this.attachedSessionFile ?? (await this.getState()).sessionFile;
 		if (!sessionPath) {
 			throw new Error("Cannot export session bundle: current session has no persisted session file");
 		}
-		return this.requestData<ExportSessionBundleResult>(
-			{
-				type: "export_session_bundle",
-				activeSessionId: this.activeSessionId,
-				sessionPath,
-				...(options?.outputPath !== undefined ? { outputPath: options.outputPath } : {}),
-				...(options?.includeKernelState !== undefined ? { includeKernelState: options.includeKernelState } : {}),
-				...(options?.includeSubagents !== undefined ? { includeSubagents: options.includeSubagents } : {}),
-			},
-			120_000,
-		);
+		const resolvedOutputPath =
+			options?.outputPath !== undefined ? await this.resolvePathAgainstSessionCwd(options.outputPath) : undefined;
+		const defaultOutputDir =
+			resolvedOutputPath === undefined
+				? (options?.defaultOutputDir ?? (await this.resolveSessionBundleBaseCwd()))
+				: undefined;
+		if (!this.client.supportsServerCapability("session_bundle")) {
+			return this.exportSessionBundleLocally(sessionPath, resolvedOutputPath, defaultOutputDir, options);
+		}
+		try {
+			return await this.requestData<ExportSessionBundleResult>(
+				{
+					type: "export_session_bundle",
+					activeSessionId: this.activeSessionId,
+					sessionPath,
+					...(resolvedOutputPath !== undefined ? { outputPath: resolvedOutputPath } : {}),
+					...(options?.includeKernelState !== undefined ? { includeKernelState: options.includeKernelState } : {}),
+					...(options?.includeSubagents !== undefined ? { includeSubagents: options.includeSubagents } : {}),
+				},
+				120_000,
+			);
+		} catch (error) {
+			if (isUnsupportedSessionBundleCommand(error, "export_session_bundle")) {
+				return this.exportSessionBundleLocally(sessionPath, resolvedOutputPath, defaultOutputDir, options);
+			}
+			throw error;
+		}
 	}
 
 	async importSessionBundle(options: ImportSessionBundleOptions): Promise<ImportSessionBundleResult> {
+		const resolvedInputPath = resolve(expandTildePath(options.inputPath));
+		const resolvedCwdOverride =
+			options.cwdOverride !== undefined ? await this.resolvePathAgainstSessionCwd(options.cwdOverride) : undefined;
 		if (!this.client.supportsServerCapability("session_bundle")) {
-			throw new Error("the daemon does not support session_bundle; restart the daemon and try again");
+			return this.importSessionBundleLocally(options, resolvedInputPath, resolvedCwdOverride);
 		}
-		return this.requestData<ImportSessionBundleResult>(
-			{
-				type: "import_session_bundle",
-				inputPath: options.inputPath,
-				...(options.cwdOverride !== undefined ? { cwdOverride: options.cwdOverride } : {}),
-				...(options.sessionDir !== undefined ? { sessionDir: options.sessionDir } : {}),
-				...(options.nameOverride !== undefined ? { nameOverride: options.nameOverride } : {}),
-				...(options.idPolicy !== undefined ? { idPolicy: options.idPolicy } : {}),
-				...(options.includeKernelState !== undefined ? { includeKernelState: options.includeKernelState } : {}),
-			},
-			120_000,
-		);
+		try {
+			return await this.requestData<ImportSessionBundleResult>(
+				{
+					type: "import_session_bundle",
+					inputPath: resolvedInputPath,
+					...(resolvedCwdOverride !== undefined ? { cwdOverride: resolvedCwdOverride } : {}),
+					...(options.sessionDir !== undefined ? { sessionDir: options.sessionDir } : {}),
+					...(options.nameOverride !== undefined ? { nameOverride: options.nameOverride } : {}),
+					...(options.idPolicy !== undefined ? { idPolicy: options.idPolicy } : {}),
+					...(options.includeKernelState !== undefined ? { includeKernelState: options.includeKernelState } : {}),
+				},
+				120_000,
+			);
+		} catch (error) {
+			if (isUnsupportedSessionBundleCommand(error, "import_session_bundle")) {
+				return this.importSessionBundleLocally(options, resolvedInputPath, resolvedCwdOverride);
+			}
+			throw error;
+		}
 	}
 
 	async setSessionName(name: string): Promise<void> {
@@ -3166,3 +3257,5 @@ function invalidatesCachedSnapshot(commandType: DaemonCommandBody["type"]): bool
 			return true;
 	}
 }
+
+export { isUnsupportedSessionBundleCommand };

@@ -339,6 +339,43 @@ function generateId(byId: { has(id: string): boolean }): string {
 	return randomUUID();
 }
 
+/**
+ * Filter entries out of a session tree while preserving ancestry: any kept entry
+ * whose parentId points to an omitted entry is re-linked to the nearest kept
+ * ancestor (or null if none).
+ */
+function omitEntriesAndRelinkParents(
+	entries: readonly SessionEntry[],
+	shouldOmit: (entry: SessionEntry) => boolean,
+): SessionEntry[] {
+	const omittedParents = new Map<string, string | null>();
+	for (const entry of entries) {
+		if (shouldOmit(entry)) {
+			omittedParents.set(entry.id, entry.parentId);
+		}
+	}
+	if (omittedParents.size === 0) {
+		return [...entries];
+	}
+	const resolveLiveParent = (parentId: string | null): string | null => {
+		let current = parentId;
+		const seen = new Set<string>();
+		while (current !== null && omittedParents.has(current)) {
+			if (seen.has(current)) return null;
+			seen.add(current);
+			current = omittedParents.get(current) ?? null;
+		}
+		return current;
+	};
+	const kept: SessionEntry[] = [];
+	for (const entry of entries) {
+		if (shouldOmit(entry)) continue;
+		const parentId = resolveLiveParent(entry.parentId);
+		kept.push(parentId === entry.parentId ? entry : { ...entry, parentId });
+	}
+	return kept;
+}
+
 function migrateV1ToV2(entries: FileEntry[]): void {
 	const ids = new Set<string>();
 	let prevId: string | null = null;
@@ -2548,7 +2585,7 @@ export class SessionManager {
 			throw new Error(`Entry ${leafId} not found`);
 		}
 
-		const pathWithoutLabels = path.filter((e) => e.type !== "label");
+		const pathWithoutLabels = omitEntriesAndRelinkParents(path, (e) => e.type === "label");
 
 		const target = this.persist
 			? createUniqueSessionFileTarget(this.getSessionDir())
@@ -2576,64 +2613,47 @@ export class SessionManager {
 			}
 		}
 
-		if (this.persist) {
-			const lastEntryId = pathWithoutLabels[pathWithoutLabels.length - 1]?.id || null;
-			let parentId = lastEntryId;
-			const labelEntries: LabelEntry[] = [];
-			for (const { targetId, label, timestamp: labelTimestamp } of labelsToWrite) {
-				const labelEntry: LabelEntry = {
-					type: "label",
-					id: generateId(new Set(pathEntryIds)),
-					parentId,
-					timestamp: labelTimestamp,
-					targetId,
-					label,
-				};
-				pathEntryIds.add(labelEntry.id);
-				labelEntries.push(labelEntry);
-				parentId = labelEntry.id;
-			}
-
-			this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
-			this._refreshHasAssistantEntry();
-			this.sessionId = newSessionId;
-			this.sessionFile = newSessionFile;
-			this._buildIndex();
-
-			// Only write the file now if it contains an assistant message.
-			// Otherwise defer to _persist(), which creates the file on the
-			// first assistant response, matching the newSession() contract
-			// and avoiding the duplicate-header bug when _persist()'s
-			// no-assistant guard later resets flushed to false.
-			if (this.hasAssistantEntry) {
-				this._rewriteFile();
-				this.flushed = true;
-			} else {
-				this.flushed = false;
-			}
-
-			return newSessionFile;
-		}
-
 		const labelEntries: LabelEntry[] = [];
 		let parentId = pathWithoutLabels[pathWithoutLabels.length - 1]?.id || null;
 		for (const { targetId, label, timestamp: labelTimestamp } of labelsToWrite) {
 			const labelEntry: LabelEntry = {
 				type: "label",
-				id: generateId(new Set([...pathEntryIds, ...labelEntries.map((e) => e.id)])),
+				id: generateId(pathEntryIds),
 				parentId,
 				timestamp: labelTimestamp,
 				targetId,
 				label,
 			};
+			pathEntryIds.add(labelEntry.id);
 			labelEntries.push(labelEntry);
 			parentId = labelEntry.id;
 		}
+
 		this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
 		this._refreshHasAssistantEntry();
 		this.sessionId = newSessionId;
+		if (this.persist) {
+			this.sessionFile = newSessionFile;
+		}
 		this._buildIndex();
-		return undefined;
+
+		if (!this.persist) {
+			return undefined;
+		}
+
+		// Only write the file now if it contains an assistant message.
+		// Otherwise defer to _persist(), which creates the file on the
+		// first assistant response, matching the newSession() contract
+		// and avoiding the duplicate-header bug when _persist()'s
+		// no-assistant guard later resets flushed to false.
+		if (this.hasAssistantEntry) {
+			this._rewriteFile();
+			this.flushed = true;
+		} else {
+			this.flushed = false;
+		}
+
+		return newSessionFile;
 	}
 
 	static create(cwd: string, sessionDir?: string): SessionManager {
@@ -2738,19 +2758,8 @@ export class SessionManager {
 
 			// Drop the source's git_state entries (re-linking children): they describe the source repo,
 			// so the fork would otherwise report the source's git instead of its own target context.
-			const droppedParent = new Map<string, string | null>();
-			for (const entry of sourceEntries) {
-				if (entry.type === "git_state") droppedParent.set(entry.id, entry.parentId);
-			}
-			const liveParent = (parentId: string | null): string | null => {
-				let pid = parentId;
-				while (pid !== null && droppedParent.has(pid)) pid = droppedParent.get(pid) ?? null;
-				return pid;
-			};
-			for (const entry of sourceEntries) {
-				if (entry.type === "session" || entry.type === "git_state") continue;
-				const parentId = liveParent(entry.parentId);
-				const out = parentId === entry.parentId ? entry : { ...entry, parentId };
+			const bodyEntries = sourceEntries.filter((entry): entry is SessionEntry => entry.type !== "session");
+			for (const out of omitEntriesAndRelinkParents(bodyEntries, (entry) => entry.type === "git_state")) {
 				writeAllSync(descriptor, `${JSON.stringify(out)}\n`, newSessionFile);
 			}
 		} finally {

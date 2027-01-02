@@ -15,6 +15,7 @@ import { type Api, findEnvKeys, getLogger, type Model } from "@earendil-works/pi
 import { createCliSubprocessEnv, createCliSubprocessLaunchSpec } from "../../cli/subprocess-launch.js";
 import {
 	appendRotatingLog,
+	expandTildePath,
 	getCronJobsPath,
 	getDaemonLogPath,
 	getDaemonUpdateRestartManifestPath,
@@ -108,6 +109,7 @@ import { exportSessionBundle, importSessionBundle } from "../../core/session-bun
 import { deleteSessionArtifacts, deleteSessionFile } from "../../core/session-file-actions.js";
 import { acquireSessionLease, canonicalSessionPath, type SessionLease } from "../../core/session-lease.js";
 import {
+	findMostRecentSessionForCwd,
 	getSessionArtifactPathForFile,
 	readSessionInfo,
 	resolveSessionRlmDepth,
@@ -422,6 +424,8 @@ export async function runDaemonMode(options: DaemonModeOptions): Promise<never> 
 export class AgentDaemon {
 	private server?: Server;
 	private shuttingDown = false;
+	private shutdownPromise?: Promise<never>;
+	private shutdownTriggeredBySignal = false;
 	private readonly updateRestartQueuePauses = new Map<string, { release(): void }>();
 	private readonly sessionInputPauses = new Map<
 		string,
@@ -1798,9 +1802,14 @@ export class AgentDaemon {
 		const agentDir = config.agentDir;
 		const clientEnv = filterClientEnv(command.env);
 		const cwdOverride = command.config?.cwd ? resolve(command.config.cwd) : undefined;
+		// Resolve continueRecent upfront so it goes through the same passivation,
+		// open-reservation, deduplication, and SessionLease path before opening or
+		// repairing the target JSONL file.
 		const sessionPath = command.sessionPath
 			? await resolveDaemonSessionPath(command.sessionPath, cwd, config.sessionDir)
-			: undefined;
+			: !command.noSession && command.continueRecent
+				? (findMostRecentSessionForCwd(config.sessionDir ?? getSessionsDir(agentDir), cwd) ?? undefined)
+				: undefined;
 		const sessionKey = sessionPath ? resolve(sessionPath) : undefined;
 		if (sessionKey && this.findPassivationBySessionFile(sessionKey)) {
 			await this.waitForPassivation(sessionKey);
@@ -1916,12 +1925,14 @@ export class AgentDaemon {
 		try {
 			sessionLease = acquireSessionLease(sessionPath, agentDir);
 			sessionManager = sessionPath
-				? await SessionManager.openAsync(sessionPath, config.sessionDir, cwdOverride)
+				? await SessionManager.openAsync(
+						sessionPath,
+						config.sessionDir,
+						cwdOverride ?? (command.continueRecent ? cwd : undefined),
+					)
 				: command.noSession
 					? SessionManager.inMemory(cwd)
-					: command.continueRecent
-						? SessionManager.continueRecent(cwd, config.sessionDir)
-						: SessionManager.create(cwd, config.sessionDir);
+					: SessionManager.create(cwd, config.sessionDir);
 		} catch (error) {
 			sessionLease?.release();
 			releaseOpenReservation();
@@ -2973,6 +2984,26 @@ export class AgentDaemon {
 		return runtime;
 	}
 
+	/**
+	 * Count clients that should keep a subagent resident during idle passivation.
+	 * The supervisor multiplexes all sessions over one persistent socket that never
+	 * sends detach to the worker, so only count the supervisor connection when it
+	 * actively advertises extension_ui for this specific session.
+	 */
+	private countPassivationAttachedClients(state: ActiveSessionState): number {
+		let count = state.pendingAttaches;
+		for (const client of state.clients) {
+			if (client.authenticationRole === "supervisor") {
+				if (client.capabilitiesByActiveSessionId?.get(state.activeSessionId)?.has("extension_ui") === true) {
+					count++;
+				}
+				continue;
+			}
+			count++;
+		}
+		return count;
+	}
+
 	private async sessionPassivationSnapshot(
 		state: ActiveSessionState,
 		passiveRlmSubagents?: readonly PassiveRlmSubagent[],
@@ -2994,7 +3025,7 @@ export class AgentDaemon {
 			) || state.runtime.session.hasPendingAdmissionWaiters;
 		return {
 			isSessionActive: summary.isSessionActive || summary.hasRunningRlmChildren === true || hasPendingAdmission,
-			attachedClients: state.clients.size + state.pendingAttaches,
+			attachedClients: this.countPassivationAttachedClients(state),
 			hasRegisteredCronJob: jobs.some((job) => !isHeartbeatCronJob(job)),
 			lastActivityAt: Date.parse(summary.lastActivityAt ?? ""),
 			hasParent: state.runtime.metadata.kind === "subagent" && !!state.runtime.metadata.parentActiveSessionId,
@@ -4333,6 +4364,9 @@ export class AgentDaemon {
 					});
 					return success(command.id, "attach", streamedResult);
 				}
+				if (!client.snapshotActiveSessionIds?.has(state.activeSessionId)) {
+					client.deferredSessionFramesDropped?.delete(state.activeSessionId);
+				}
 				// Slim clients consume only the command response; legacy clients (e.g.
 				// the plain daemon attach REPL) read state/messages off this event.
 				// Skipping it for slim clients halves the attach payload.
@@ -4498,9 +4532,18 @@ export class AgentDaemon {
 						await state.runtime.session.snapshotKernelState();
 					}
 				}
+				const resolvedSessionPath = targetState?.runtime.session.sessionFile ?? command.sessionPath;
+				const fallbackCwd =
+					targetState?.runtime.session.sessionManager.getCwd() ??
+					(await readSessionInfo(resolvedSessionPath).catch(() => null))?.cwd ??
+					this.options.defaultSessionConfig.cwd;
+				const resolvedOutputPath = command.outputPath
+					? resolveDaemonRelativePath(command.outputPath, fallbackCwd)
+					: undefined;
 				const result = await exportSessionBundle({
-					sessionPath: targetState?.runtime.session.sessionFile ?? command.sessionPath,
-					outputPath: command.outputPath,
+					sessionPath: resolvedSessionPath,
+					outputPath: resolvedOutputPath,
+					...(resolvedOutputPath === undefined && fallbackCwd ? { defaultOutputDir: fallbackCwd } : {}),
 					includeKernelState: command.includeKernelState,
 					includeSubagents: command.includeSubagents,
 				});
@@ -4509,11 +4552,14 @@ export class AgentDaemon {
 
 			case "import_session_bundle": {
 				const sessionDir = command.sessionDir ?? this.rlmLedgerSessionsDir();
+				const resolvedCwdOverride = command.cwdOverride
+					? resolveDaemonRelativePath(command.cwdOverride, this.options.defaultSessionConfig.cwd)
+					: undefined;
 				const result = await importSessionBundle({
 					inputPath: command.inputPath,
 					agentDir: this.agentDir,
 					sessionDir,
-					cwdOverride: command.cwdOverride,
+					cwdOverride: resolvedCwdOverride,
 					nameOverride: command.nameOverride,
 					idPolicy: command.idPolicy,
 					includeKernelState: command.includeKernelState,
@@ -5770,7 +5816,10 @@ export class AgentDaemon {
 			if (!snapshotDelivered) return;
 			// A replay failure needs a resync; the snapshot is already delivered.
 			try {
-				this.flushDeferredSessionFrames(client, result.activeSessionId);
+				this.flushDeferredSessionFrames(client, result.activeSessionId, {
+					generation: result.lastEventCursor?.generation,
+					sequence: result.lastEventSequence,
+				});
 			} catch (error) {
 				this.log(`could not replay deferred frames for ${result.activeSessionId}: ${String(error)}`);
 				this.queueClientCatchup(client, result.activeSessionId, "resync");
@@ -6576,11 +6625,16 @@ export class AgentDaemon {
 	 * draft is.
 	 */
 	private isEmptyDraftContent(state: ActiveSessionState): boolean {
-		const session = state.runtime.session;
-		if (session.messages.length > 0 || session.sessionManager.hasUserContent()) {
+		const session = state.runtime.session as Partial<ActiveSessionState["runtime"]["session"]>;
+		if ((session.messages?.length ?? 0) > 0 || session.sessionManager?.hasUserContent?.() === true) {
 			return false;
 		}
 		return !this.hasScheduledJobsForSession(state.activeSessionId);
+	}
+
+	private flushSessionManagerForPersist(state: ActiveSessionState): void {
+		const sessionManager = state.runtime.session.sessionManager as { flushNow?: () => void } | undefined;
+		sessionManager?.flushNow?.();
 	}
 
 	private createUpdateRestartSession(state: ActiveSessionState): DaemonUpdateRestartSession | undefined {
@@ -6654,6 +6708,7 @@ export class AgentDaemon {
 				hadAcceptedPromptInFlight: restartSession.hadAcceptedPromptInFlight,
 			},
 		);
+		this.flushSessionManagerForPersist(state);
 	}
 
 	private writeUpdateRestartManifest(manifest: DaemonUpdateRestartManifest): void {
@@ -7041,6 +7096,20 @@ export class AgentDaemon {
 		} else if (reason === "shutdown" || reason === "replaced") {
 			await state.runtime.session.abort().catch(() => undefined);
 		}
+		// Flush buffered pre-assistant entries (e.g., first-turn prompts, !bash runs,
+		// config changes, or prime-agent.update_restart markers) before disposal without
+		// materializing empty draft sessions on disk.
+		if (!isEmptyDraftSession && (reason === "update" || !this.isEmptyDraftContent(state))) {
+			try {
+				this.flushSessionManagerForPersist(state);
+			} catch (error) {
+				if (keepsResumeEntry) {
+					this.log(`failed flushing session ${state.activeSessionId} during ${reason}: ${String(error)}`);
+				} else {
+					persistError ??= error;
+				}
+			}
+		}
 		this.recordWorkerRecoveryState(state, `closed:${reason}`, false);
 		state.unsubscribe?.();
 		let disposeError: unknown;
@@ -7055,6 +7124,7 @@ export class AgentDaemon {
 		this.broadcastToSession(state, { type: "session_closed", activeSessionId: state.activeSessionId, reason });
 		for (const client of state.clients) {
 			client.attachedActiveSessionIds.delete(state.activeSessionId);
+			client.deferredSessionFramesDropped?.delete(state.activeSessionId);
 			removeDaemonClientSessionCapabilities(client, state.activeSessionId);
 		}
 		state.clients.clear();
@@ -7136,6 +7206,7 @@ export class AgentDaemon {
 			}
 			if (sequencedMessage.type === "session_closed") {
 				this.discardDeferredSessionFrames(client, state.activeSessionId);
+				client.deferredSessionFramesDropped?.delete(state.activeSessionId);
 				client.catchupActiveSessionIds?.delete(state.activeSessionId);
 				client.catchupPurposes?.delete(state.activeSessionId);
 				this.write(client, sequencedMessage);
@@ -7776,7 +7847,10 @@ export class AgentDaemon {
 							}
 						: { type: "session_resynced", activeSessionId, snapshot: result.snapshot, meta };
 				const accepted = this.write(client, catchup);
-				this.flushDeferredSessionFrames(client, activeSessionId);
+				this.flushDeferredSessionFrames(client, activeSessionId, {
+					generation: result.lastEventCursor?.generation ?? state.eventGeneration,
+					sequence: result.lastEventSequence,
+				});
 				if (!accepted) {
 					for (const remaining of pending.slice(index + 1)) {
 						this.queueClientCatchup(client, remaining.activeSessionId, remaining.purpose);
@@ -7845,7 +7919,11 @@ export class AgentDaemon {
 	}
 
 	/** Replay frames deferred during a completed snapshot stream, in order. */
-	private flushDeferredSessionFrames(client: DaemonSocketClient, activeSessionId: string): void {
+	private flushDeferredSessionFrames(
+		client: DaemonSocketClient,
+		activeSessionId: string,
+		snapshotCutoff?: { generation?: string; sequence: number },
+	): void {
 		// A queued snapshot would overwrite an earlier replay of this shared buffer.
 		if ((client.snapshotActiveSessionCounts?.get(activeSessionId) ?? 1) > 1) return;
 		const frames = client.deferredSessionOutbounds?.get(activeSessionId)?.frames;
@@ -7855,6 +7933,23 @@ export class AgentDaemon {
 		client.deferredSessionOutbounds?.delete(activeSessionId);
 		if (!client.attachedActiveSessionIds.has(activeSessionId)) return;
 		for (const frame of frames) {
+			if (snapshotCutoff !== undefined) {
+				const frameMeta = "meta" in frame ? frame.meta : undefined;
+				const frameSequence = frameMeta?.cursor?.sequence ?? frameMeta?.sequence;
+				const frameGeneration = frameMeta?.cursor?.generation;
+				if (frameSequence !== undefined) {
+					if (
+						snapshotCutoff.generation !== undefined &&
+						frameGeneration !== undefined &&
+						frameGeneration !== snapshotCutoff.generation
+					) {
+						continue;
+					}
+					if (frameSequence <= snapshotCutoff.sequence) {
+						continue;
+					}
+				}
+			}
 			if (client.socket.destroyed) {
 				return;
 			}
@@ -8050,12 +8145,33 @@ export class AgentDaemon {
 	}
 
 	private async shutdown(exitCode: number): Promise<never> {
+		const isForceSignal = exitCode === 130 || exitCode === 143;
 		if (this.shuttingDown) {
-			this.cleanupSocketPath();
-			this.unregisterSignalHandlers();
-			return process.exit(exitCode);
+			// A second SIGINT/SIGTERM while signal-triggered teardown is already in
+			// progress acts as an intentional force-exit escape hatch (cleaning the
+			// socket first). All graceful re-entries (RPC shutdown/restart, extension
+			// ctx.shutdown, SIGHUP, or the first signal during graceful teardown)
+			// await the in-flight shutdown so session closes, kernel snapshots, and
+			// lease releases complete cleanly.
+			if (isForceSignal && this.shutdownTriggeredBySignal) {
+				this.cleanupSocketPath();
+				this.unregisterSignalHandlers();
+				return process.exit(exitCode);
+			}
+			if (isForceSignal) {
+				this.shutdownTriggeredBySignal = true;
+			}
+			return this.shutdownPromise ?? new Promise<never>(() => {});
 		}
 		this.shuttingDown = true;
+		if (isForceSignal) {
+			this.shutdownTriggeredBySignal = true;
+		}
+		this.shutdownPromise = this.runShutdown(exitCode);
+		return this.shutdownPromise;
+	}
+
+	private async runShutdown(exitCode: number): Promise<never> {
 		this.peerAdmissionsFenced = true;
 		this.peerGrants.clear();
 		this.supervisorLinkInstance?.close();
@@ -8305,6 +8421,12 @@ export function shouldSendDaemonOutboundToClient(client: DaemonSocketClient, mes
 		!isDaemonDialogExtensionUiRequest(message.method) ||
 		daemonClientSupportsExtensionUi(client, message.activeSessionId)
 	);
+}
+
+function resolveDaemonRelativePath(rawPath: string, baseCwd?: string): string {
+	const expanded = expandTildePath(rawPath);
+	if (isAbsolute(expanded)) return resolve(expanded);
+	return baseCwd ? resolve(baseCwd, expanded) : resolve(expanded);
 }
 
 export async function resolveDaemonSessionPath(selector: string, cwd: string, sessionDir?: string): Promise<string> {

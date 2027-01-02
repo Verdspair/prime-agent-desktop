@@ -63,6 +63,8 @@ export interface SessionBundleManifest {
 export interface ExportSessionBundleOptions {
 	sessionPath: string;
 	outputPath?: string;
+	/** Base directory used when outputPath is omitted (defaults to process.cwd()). */
+	defaultOutputDir?: string;
 	includeKernelState?: boolean;
 	includeSubagents?: boolean;
 }
@@ -312,9 +314,13 @@ export async function createTarGzArchive(outputPath: string, entries: readonly T
 
 	const gzip = createGzip({ level: 6 });
 	const fileOut = createWriteStream(tempPath, { mode: 0o600 });
+	fileOut.on("error", (err) => {
+		gzip.destroy(err);
+	});
 	gzip.pipe(fileOut);
 
 	const outFinished = finished(fileOut);
+	outFinished.catch(() => {});
 	const gzipError = new Promise<never>((_, reject) => {
 		gzip.once("error", reject);
 	});
@@ -410,6 +416,7 @@ export async function createTarGzArchive(outputPath: string, entries: readonly T
 	} catch (error) {
 		gzip.destroy();
 		fileOut.destroy();
+		await outFinished.catch(() => {});
 		await rm(tempPath, { force: true }).catch(() => {});
 		throw error;
 	}
@@ -903,6 +910,27 @@ function formatBundleTimestamp(date: Date): string {
 	);
 }
 
+export function buildDefaultSessionBundleFilename(nameOrId: string, now: Date = new Date()): string {
+	return `${sanitizeBundleFilename(nameOrId)}-${formatBundleTimestamp(now)}${SESSION_BUNDLE_EXTENSION}`;
+}
+
+/**
+ * Infer the root sessions directory (and parent agentDir when using the standard
+ * `<agentDir>/sessions` layout) from any root or nested subagent session file path.
+ */
+export function inferRootSessionStorageFromFile(sessionFile: string | undefined): {
+	sessionDir?: string;
+	agentDir?: string;
+} {
+	if (!sessionFile) return {};
+	const resolved = resolve(sessionFile);
+	const parts = resolved.split(sep);
+	const artifactIdx = parts.indexOf("session-artifacts");
+	const sessionDir = artifactIdx > 0 ? parts.slice(0, artifactIdx).join(sep) || sep : dirname(resolved);
+	const agentDir = basename(sessionDir) === "sessions" ? dirname(sessionDir) : undefined;
+	return { sessionDir, ...(agentDir ? { agentDir } : {}) };
+}
+
 interface ParsedSessionMetadata {
 	header: SessionHeader;
 	sessionId: string;
@@ -960,8 +988,14 @@ function pathKey(filePath: string): string {
 	return process.platform === "win32" ? canonical.toLowerCase() : canonical;
 }
 
-async function readSourceLedgerEdges(sessionPath: string): Promise<Map<string, RlmLedgerEdge>> {
-	const map = new Map<string, RlmLedgerEdge>();
+interface SourceLedgerSnapshot {
+	liveByChildPath: Map<string, RlmLedgerEdge>;
+	tombstonedChildPaths: Set<string>;
+}
+
+async function readSourceLedgerEdges(sessionPath: string): Promise<SourceLedgerSnapshot> {
+	const liveByChildPath = new Map<string, RlmLedgerEdge>();
+	const tombstonedChildPaths = new Set<string>();
 	const sessionsDir = dirname(sessionPath);
 	const candidateAgentDirs = [dirname(sessionsDir), getAgentDir()];
 	const seenLedgerPaths = new Set<string>();
@@ -973,16 +1007,24 @@ async function readSourceLedgerEdges(sessionPath: string): Promise<Map<string, R
 		if (!existsSync(ledgerFile)) continue;
 		try {
 			const ledger = new RlmSpawnLedger(candidateAgentDir, sessionsDir);
-			const edges = await ledger.edges(false);
+			const edges = await ledger.edges(true);
 			for (const edge of edges) {
-				map.set(pathKey(edge.child), edge);
+				const key = pathKey(edge.child);
+				if (edge.deleted) {
+					tombstonedChildPaths.add(key);
+				} else {
+					liveByChildPath.set(key, edge);
+				}
 			}
-			if (map.size > 0) return map;
+			for (const liveKey of liveByChildPath.keys()) {
+				tombstonedChildPaths.delete(liveKey);
+			}
+			if (edges.length > 0) return { liveByChildPath, tombstonedChildPaths };
 		} catch {
 			// Best-effort metadata lookup from ledger; export can still traverse sub-* dirs.
 		}
 	}
-	return map;
+	return { liveByChildPath, tombstonedChildPaths };
 }
 
 async function isRegularFileNoFollow(filePath: string): Promise<boolean> {
@@ -1151,13 +1193,20 @@ async function collectWhitelistedArtifactsInDir(
 	await walkExtra(dirPath, archivePrefix);
 }
 
+function toSafeChildId(value: unknown): string | undefined {
+	if (typeof value !== "string" || !value || value === "." || value === ".." || !SAFE_ID_PATTERN.test(value)) {
+		return undefined;
+	}
+	return value;
+}
+
 async function traverseSubagents(
 	collector: ExportCollectorState,
 	parentDir: string,
 	parentArchivePrefix: string,
 	parentSessionId: string,
 	depth: number,
-	ledgerByChildPath: ReadonlyMap<string, RlmLedgerEdge>,
+	sourceLedger: SourceLedgerSnapshot,
 ): Promise<void> {
 	if (!(await isDirectoryNoFollow(parentDir))) return;
 	let names: string[];
@@ -1169,17 +1218,21 @@ async function traverseSubagents(
 
 	for (const name of names) {
 		if (!name.startsWith("sub-")) continue;
-		const childId = name.slice("sub-".length);
-		if (!childId || !SAFE_ID_PATTERN.test(childId)) continue;
+		const suffix = name.slice("sub-".length);
+		if (!suffix || !SAFE_ID_PATTERN.test(name)) continue;
 		const subDirPath = join(parentDir, name);
 		if (!(await isDirectoryNoFollow(subDirPath))) continue;
 
 		const displayEntry = await readSubagentDisplayMetadata(subDirPath);
+		if (displayEntry?.status === "deleted") continue;
 		const foundChild = await findChildSessionFile(subDirPath, displayEntry);
 		if (!foundChild) continue;
 
 		const { filePath: childSessionFile, metadata: childMeta } = foundChild;
-		const ledgerEdge = ledgerByChildPath.get(pathKey(childSessionFile));
+		const childPathKey = pathKey(childSessionFile);
+		if (sourceLedger.tombstonedChildPaths.has(childPathKey)) continue;
+		const ledgerEdge = sourceLedger.liveByChildPath.get(childPathKey);
+		const childId = toSafeChildId(ledgerEdge?.childId) ?? toSafeChildId(displayEntry?.childId) ?? name;
 		const edgeDepth =
 			ledgerEdge?.depth ??
 			(typeof childMeta.header.rlmDepth === "number" &&
@@ -1223,14 +1276,7 @@ async function traverseSubagents(
 		}
 
 		// Recurse into grandchildren
-		await traverseSubagents(
-			collector,
-			subDirPath,
-			relativeDir,
-			childMeta.sessionId,
-			edgeDepth + 1,
-			ledgerByChildPath,
-		);
+		await traverseSubagents(collector, subDirPath, relativeDir, childMeta.sessionId, edgeDepth + 1, sourceLedger);
 	}
 }
 
@@ -1270,8 +1316,8 @@ export async function exportSessionBundle(options: ExportSessionBundleOptions): 
 	if (await isDirectoryNoFollow(rootArtifactDir)) {
 		await collectWhitelistedArtifactsInDir(collector, rootArtifactDir, "artifacts", false);
 		if (includeSubagents) {
-			const ledgerByChildPath = await readSourceLedgerEdges(resolvedSessionPath);
-			await traverseSubagents(collector, rootArtifactDir, "artifacts", rootMeta.sessionId, 1, ledgerByChildPath);
+			const sourceLedger = await readSourceLedgerEdges(resolvedSessionPath);
+			await traverseSubagents(collector, rootArtifactDir, "artifacts", rootMeta.sessionId, 1, sourceLedger);
 		}
 	}
 
@@ -1319,10 +1365,10 @@ export async function exportSessionBundle(options: ExportSessionBundleOptions): 
 		...tarEntries,
 	];
 
-	const defaultFilename = `${sanitizeBundleFilename(rootMeta.sessionName || rootMeta.sessionId)}-${formatBundleTimestamp(now)}${SESSION_BUNDLE_EXTENSION}`;
+	const defaultFilename = buildDefaultSessionBundleFilename(rootMeta.sessionName || rootMeta.sessionId, now);
 	const outputPath = options.outputPath
 		? resolve(expandTildePath(options.outputPath))
-		: resolve(process.cwd(), defaultFilename);
+		: resolve(options.defaultOutputDir ? expandTildePath(options.defaultOutputDir) : process.cwd(), defaultFilename);
 
 	await createTarGzArchive(outputPath, allTarEntries);
 	const archiveStat = await stat(outputPath);
@@ -1930,6 +1976,7 @@ export async function importSessionBundle(options: ImportSessionBundleOptions): 
 		let skippedKernelState = false;
 		let pausedScheduledJobsCount = 0;
 		const allowKernelRestore = options.includeKernelState === true && manifest.includesKernelState === true;
+		const effectiveChildIdByEdge = new Map<SessionBundleSubagentEdge, string>();
 
 		for (const fileEntry of manifest.files) {
 			if (fileEntry.path === "session.jsonl") continue;
@@ -1987,6 +2034,14 @@ export async function importSessionBundle(options: ImportSessionBundleOptions): 
 						if (parsedDisplay && typeof parsedDisplay === "object") {
 							const targetChildDir = targetDirByEdge.get(dirEdge)!;
 							const targetChildFile = sessionFileByOldId.get(dirEdge.childSessionId)!;
+							const displayChildId = toSafeChildId(parsedDisplay.childId);
+							// Legacy bundles exported before the childId fix stripped "sub-" in the manifest while
+							// rlm-subagent.json retained runtime's "sub-<hex>" childId. Keep both sides aligned so
+							// post-import daemon hydration matches display.childId === edge.childId.
+							const effectiveChildId =
+								displayChildId === `sub-${dirEdge.childId}` ? displayChildId : dirEdge.childId;
+							effectiveChildIdByEdge.set(dirEdge, effectiveChildId);
+							parsedDisplay.childId = effectiveChildId;
 							parsedDisplay.sessionDir = targetChildDir;
 							parsedDisplay.sessionFile = targetChildFile;
 							if (dirEdge.name && typeof parsedDisplay.sessionName === "string") {
@@ -2071,12 +2126,13 @@ export async function importSessionBundle(options: ImportSessionBundleOptions): 
 			for (const edge of sortedEdges) {
 				const parentFile = sessionFileByOldId.get(edge.parentSessionId)!;
 				const childFile = sessionFileByOldId.get(edge.childSessionId)!;
+				const effectiveChildId = effectiveChildIdByEdge.get(edge) ?? edge.childId;
 				await ledger.appendSpawn({
-					childId: edge.childId,
+					childId: effectiveChildId,
 					parent: parentFile,
 					child: childFile,
 					depth: edge.depth,
-					name: edge.name || edge.childId,
+					name: edge.name || effectiveChildId,
 				});
 			}
 			await ledger.flush();
@@ -2102,4 +2158,24 @@ export async function importSessionBundle(options: ImportSessionBundleOptions): 
 	} finally {
 		await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
 	}
+}
+
+/**
+ * Tight check for daemons that do not implement Rev-33 session bundle RPCs.
+ * Intentionally excludes arbitrary errors containing "unsupported" (such as
+ * archive security or format-version rejections) so validation failures never
+ * fall back to local re-parsing.
+ */
+export function isUnsupportedSessionBundleCommand(
+	error: unknown,
+	command: "export_session_bundle" | "import_session_bundle",
+): boolean {
+	if (!(error instanceof Error)) return false;
+	if (error.name === "DaemonCapabilityUnavailableError") {
+		const typed = error as Error & { command?: unknown; capability?: unknown };
+		if (typed.command === command || typed.capability === "session_bundle") {
+			return true;
+		}
+	}
+	return error.message.includes(`Unknown daemon command: ${command}`);
 }

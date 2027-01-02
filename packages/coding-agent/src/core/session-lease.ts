@@ -1,5 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+	closeSync,
+	existsSync,
+	fsyncSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	realpathSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeSync,
+} from "node:fs";
+import { uptime } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { lockSync } from "proper-lockfile";
 import { execFileSyncHidden, isProcessAlive } from "../utils/child-process.js";
@@ -83,7 +96,59 @@ export function canonicalSessionPath(sessionPath: string): string {
 	}
 }
 
-// An unreadable owner may hold a live lease. Only a missing owner is safely absent.
+// Grace margin when comparing a corrupt owner.json mtime against OS boot time.
+const PRE_BOOT_CORRUPT_LEASE_SKEW_MS = 5_000;
+
+function isFileOlderThanCurrentBoot(filePath: string): boolean {
+	try {
+		const mtimeMs = statSync(filePath).mtimeMs;
+		const bootTimeMs = Date.now() - Math.floor(uptime() * 1000);
+		return mtimeMs < bootTimeMs - PRE_BOOT_CORRUPT_LEASE_SKEW_MS;
+	} catch {
+		return false;
+	}
+}
+
+function fsyncDirectoryBestEffort(dirPath: string): void {
+	if (process.platform === "win32") return;
+	let fd: number | undefined;
+	try {
+		fd = openSync(dirPath, "r");
+		fsyncSync(fd);
+	} catch {
+		// Some filesystems do not support fsync on directories; file-level fsync still ran.
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {
+				// Best-effort close.
+			}
+		}
+	}
+}
+
+function writeFileDurableSync(filePath: string, content: string, mode: number): void {
+	const buffer = Buffer.from(content, "utf8");
+	const fd = openSync(filePath, "w", mode);
+	try {
+		let offset = 0;
+		while (offset < buffer.length) {
+			const written = writeSync(fd, buffer, offset, buffer.length - offset);
+			if (written <= 0) {
+				throw new Error(`Short write while persisting session lease owner file: ${filePath}`);
+			}
+			offset += written;
+		}
+		fsyncSync(fd);
+	} finally {
+		closeSync(fd);
+	}
+	fsyncDirectoryBestEffort(dirname(filePath));
+}
+
+// An unreadable owner may hold a live lease. Only a missing owner, a zero-byte
+// power-loss artifact, or a pre-boot corrupt file is safely reclaimable.
 function readLeaseOwner(directory: string): SessionLeaseOwner | "absent" | "unreadable" {
 	const ownerPath = join(directory, "owner.json");
 	let raw: string;
@@ -91,6 +156,9 @@ function readLeaseOwner(directory: string): SessionLeaseOwner | "absent" | "unre
 		raw = readFileSync(ownerPath, "utf8");
 	} catch (error) {
 		return (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "unreadable";
+	}
+	if (raw.trim().length === 0) {
+		return "absent";
 	}
 	try {
 		const parsed = JSON.parse(raw) as Partial<SessionLeaseOwner>;
@@ -106,6 +174,9 @@ function readLeaseOwner(directory: string): SessionLeaseOwner | "absent" | "unre
 		return parsed as SessionLeaseOwner;
 	} catch (error) {
 		if (error instanceof SyntaxError || error instanceof TypeError) {
+			if (isFileOlderThanCurrentBoot(ownerPath)) {
+				return "absent";
+			}
 			throw new Error(`Corrupt session lease owner file: ${ownerPath} - ${error.message}`);
 		}
 		throw error;
@@ -389,11 +460,10 @@ export function acquireSessionLease(
 				createdAt: new Date().toISOString(),
 			};
 			mkdirSync(candidateDirectory, { mode: 0o700 });
-			writeFileSync(join(candidateDirectory, "owner.json"), `${JSON.stringify(owner, null, 2)}\n`, {
-				mode: 0o600,
-			});
+			writeFileDurableSync(join(candidateDirectory, "owner.json"), `${JSON.stringify(owner, null, 2)}\n`, 0o600);
 			try {
 				renameSync(candidateDirectory, directory);
+				fsyncDirectoryBestEffort(root);
 				return new SessionLease(canonicalPath, directory, token);
 			} catch (error) {
 				const err = error as NodeJS.ErrnoException;
