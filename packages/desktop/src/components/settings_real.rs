@@ -402,24 +402,15 @@ thread_local! {
     static FONT_SCALE_CACHE: Cell<f32> = const { Cell::new(12.0) };
     static PROVIDERS_CACHE: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
     static PROVIDERS_META: RefCell<Value> = RefCell::new(json!({}));
-    static PROVIDER_FORM: RefCell<Value> = RefCell::new(json!({
-        "id": "",
-        "originalId": "",
-        "name": "",
-        "baseUrl": "",
-        "apiKey": "",
-        "api": "openai-completions",
-        "authHeader": Value::Null,
-        "headersJson": ""
-    }));
+    static PROVIDER_FORM: RefCell<Value> = RefCell::new(default_provider_form());
+    static PROVIDER_FORM_BASELINE: RefCell<ProviderFormSnapshot> = RefCell::new(ProviderFormSnapshot::default());
     static PROVIDER_FORM_INITIALIZED: Cell<bool> = const { Cell::new(false) };
     static FORCE_INPUT_SYNC: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     static REMOTE_MODELS: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
     static REMOTE_SELECTED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     static PROVIDER_STATUS: RefCell<Option<(String, bool)>> = const { RefCell::new(None) };
     static PROVIDER_TEST_RESULT: RefCell<Option<Value>> = const { RefCell::new(None) };
-    static PROVIDER_BUSY: Cell<bool> = const { Cell::new(false) };
-    static PROVIDER_BUSY_ACTION: RefCell<Option<String>> = const { RefCell::new(None) };
+    static PROVIDER_ACTIVE_OPS: RefCell<Vec<(ProviderBusyOp, String)>> = const { RefCell::new(Vec::new()) };
     static CONFIRM_DELETE_PROVIDER: RefCell<Option<String>> = const { RefCell::new(None) };
     static PENDING_IMPORT_AFTER_SAVE: RefCell<Option<Vec<Value>>> = const { RefCell::new(None) };
     static LAST_PROVIDERS_FETCH: Cell<Option<Instant>> = const { Cell::new(None) };
@@ -429,6 +420,43 @@ thread_local! {
     static REMOTE_VISIBLE_LIMIT: Cell<usize> = const { Cell::new(250) };
     static CONFIGURED_VISIBLE_LIMIT: Cell<usize> = const { Cell::new(250) };
     static MODEL_EDITOR: RefCell<ModelEditorState> = RefCell::new(ModelEditorState::default());
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ProviderBusyOp {
+    UpsertProvider,
+    DeleteProvider,
+    FetchRemoteModels,
+    TestConnection,
+    SetAuth,
+    ClearAuth,
+    UpsertModels,
+    DeleteModel,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProviderFormSnapshot {
+    id: String,
+    name: String,
+    base_url: String,
+    api_key: String,
+    api: String,
+    auth_header: Option<bool>,
+    headers_json: String,
+}
+
+impl Default for ProviderFormSnapshot {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            base_url: String::new(),
+            api_key: String::new(),
+            api: "openai-completions".to_string(),
+            auth_header: None,
+            headers_json: String::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -460,13 +488,13 @@ pub fn reset_settings_real_state_for_test() {
     PROVIDERS_CACHE.with(|m| m.borrow_mut().clear());
     PROVIDERS_META.with(|m| *m.borrow_mut() = json!({}));
     PROVIDER_FORM.with(|m| *m.borrow_mut() = default_provider_form());
+    PROVIDER_FORM_BASELINE.with(|b| *b.borrow_mut() = ProviderFormSnapshot::default());
     PROVIDER_FORM_INITIALIZED.with(|c| c.set(false));
     REMOTE_MODELS.with(|m| m.borrow_mut().clear());
     REMOTE_SELECTED.with(|m| m.borrow_mut().clear());
     PROVIDER_STATUS.with(|m| *m.borrow_mut() = None);
     PROVIDER_TEST_RESULT.with(|m| *m.borrow_mut() = None);
-    PROVIDER_BUSY.with(|c| c.set(false));
-    PROVIDER_BUSY_ACTION.with(|m| *m.borrow_mut() = None);
+    PROVIDER_ACTIVE_OPS.with(|ops| ops.borrow_mut().clear());
     CONFIRM_DELETE_PROVIDER.with(|m| *m.borrow_mut() = None);
     PENDING_IMPORT_AFTER_SAVE.with(|m| *m.borrow_mut() = None);
     LAST_PROVIDERS_FETCH.with(|c| c.set(None));
@@ -476,7 +504,6 @@ pub fn reset_settings_real_state_for_test() {
     REMOTE_VISIBLE_LIMIT.with(|c| c.set(250));
     CONFIGURED_VISIBLE_LIMIT.with(|c| c.set(250));
     MODEL_EDITOR.with(|m| *m.borrow_mut() = ModelEditorState::default());
-    MANUAL_CLEAR_PENDING.with(|c| c.set(false));
     CLEAR_MANUAL_MODEL_INPUT.with(|c| c.set(false));
     set_font_scale_cache(12.0);
 }
@@ -501,6 +528,17 @@ fn push_rpc(method: &str, params: Value, tag: impl Into<String>) {
 
 fn push_effect(effect: SettingsSideEffect) {
     SIDE_EFFECTS.with(|q| q.borrow_mut().push(effect));
+}
+
+fn request_global_settings_refresh() {
+    let already_queued = RPC_QUEUE.with(|q| {
+        q.borrow()
+            .iter()
+            .any(|r| r.method == "settings.get" && r.tag == "settings.get")
+    });
+    if !already_queued {
+        push_rpc("settings.get", json!({ "scope": "global" }), "settings.get");
+    }
 }
 
 fn set_font_scale_cache(font_size: f32) {
@@ -563,7 +601,7 @@ pub fn ensure_settings_fetch_requested() -> bool {
                 st.prefs_state = LoadState::Loading;
             }
         });
-        push_rpc("settings.get", json!({ "scope": "global" }), "settings.get");
+        request_global_settings_refresh();
         push_rpc("desktop.prefs.get", json!({}), "desktop.prefs.get");
         push_rpc("providers.list", json!({}), "providers.list");
         push_effect(SettingsSideEffect::SettingsFetchRequested);
@@ -579,9 +617,9 @@ pub fn request_settings_reload() {
         st.prefs_state = LoadState::Loading;
         st.global_error = None;
     });
-    push_rpc("settings.get", json!({ "scope": "global" }), "settings.get");
+    request_global_settings_refresh();
     push_rpc("desktop.prefs.get", json!({}), "desktop.prefs.get");
-        push_rpc("providers.list", json!({}), "providers.list");
+    push_rpc("providers.list", json!({}), "providers.list");
     push_effect(SettingsSideEffect::SettingsFetchRequested);
 }
 
@@ -1064,8 +1102,10 @@ pub fn on_settings_rpc_response(tag: &str, ok: bool, result: &Value, error: Opti
                 level: "info".to_string(),
             });
             request_daemons_list(false);
-            push_rpc("settings.get", json!({ "scope": "global" }), "settings.get");
-            PROVIDER_FORM_INITIALIZED.with(|c| c.set(false));
+            request_global_settings_refresh();
+            PROVIDER_ACTIVE_OPS.with(|ops| ops.borrow_mut().clear());
+            PENDING_IMPORT_AFTER_SAVE.with(|m| *m.borrow_mut() = None);
+            reset_provider_form_to_draft(false);
             LAST_PROVIDERS_FETCH.with(|c| c.set(Some(Instant::now())));
             push_rpc("providers.list", json!({}), "providers.list");
         } else {
@@ -1455,10 +1495,21 @@ fn commit_setting_input(input_key: &str, val: String) {
     }
 }
 
+fn should_commit_input_on_event(key: &str, is_enter: bool, is_blur: bool) -> bool {
+    if key == "prov.newModelId" {
+        is_enter
+    } else if key.starts_with("prov.") {
+        false
+    } else {
+        is_enter || is_blur
+    }
+}
+
 fn create_input_entity_now(
     key: &str,
     placeholder: &str,
     initial: &str,
+    masked: bool,
     window: &mut gpui_kit::Window,
     app_cx: &mut App,
 ) -> Entity<InputState> {
@@ -1466,7 +1517,11 @@ fn create_input_entity_now(
         InputState::new(window, cx)
             .placeholder(placeholder.to_string())
             .default_value(initial.to_string())
+            .masked(masked)
             .clean_on_escape()
+    });
+    INPUT_MASKED_STATE.with(|m| {
+        m.borrow_mut().insert(key.to_string(), masked);
     });
     let key_c = key.to_string();
     window
@@ -1481,13 +1536,12 @@ fn create_input_entity_now(
                 app_cx.refresh_windows();
                 return;
             }
-            if !matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+            let is_enter = matches!(ev, InputEvent::PressEnter { .. });
+            let is_blur = matches!(ev, InputEvent::Blur);
+            if !should_commit_input_on_event(&key_c, is_enter, is_blur) {
                 return;
             }
             if INPUT_SYNC_GUARD.with(|g| g.get()) {
-                return;
-            }
-            if key_c.starts_with("prov.") && key_c != "prov.newModelId" {
                 return;
             }
             let val = emitter.read(app_cx).value().to_string().trim().to_string();
@@ -1497,39 +1551,6 @@ fn create_input_entity_now(
         .detach();
     INPUTS.with(|m| m.borrow_mut().insert(key.to_string(), ent.clone()));
     ent
-}
-
-fn ensure_input_entity(
-    key: &str,
-    placeholder: &str,
-    initial: &str,
-    cx: &mut Context<PrimeAgentApp>,
-) -> Option<Entity<InputState>> {
-    if let Some(ent) = INPUTS.with(|m| m.borrow().get(key).cloned()) {
-        return Some(ent);
-    }
-    let key_c = key.to_string();
-    let ph_c = placeholder.to_string();
-    let init_c = initial.to_string();
-    // Creation requires &mut Window; defer until render borrow releases (0ms blocking, next frame paints input).
-    cx.defer(move |app_cx| {
-        if INPUTS.with(|m| m.borrow().contains_key(&key_c)) {
-            return;
-        }
-        let handles = app_cx.windows();
-        for h in handles {
-            let ph2 = ph_c.clone();
-            let init2 = init_c.clone();
-            let key2 = key_c.clone();
-            let res = h.update(app_cx, |_v, window, app_cx| {
-                create_input_entity_now(&key2, &ph2, &init2, window, app_cx);
-            });
-            if res.is_ok() {
-                break;
-            }
-        }
-    });
-    None
 }
 
 /// Segmented button group where `on_select` is called with the chosen string value.
@@ -2099,7 +2120,6 @@ pub fn render_model_real_section(
 thread_local! {
     static LIVE_INPUT_VALUES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     static INPUT_MASKED_STATE: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
-    static MANUAL_CLEAR_PENDING: Cell<bool> = const { Cell::new(false) };
     static CLEAR_MANUAL_MODEL_INPUT: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -2255,17 +2275,96 @@ fn load_form_into_inputs() {
     }
 }
 
-fn set_provider_busy(action: Option<&str>) {
-    match action {
-        Some(msg) => {
-            PROVIDER_BUSY.with(|b| b.set(true));
-            PROVIDER_BUSY_ACTION.with(|a| *a.borrow_mut() = Some(msg.to_string()));
+fn begin_provider_op(op: ProviderBusyOp, action: &str) {
+    PROVIDER_ACTIVE_OPS.with(|ops| {
+        ops.borrow_mut().push((op, action.to_string()));
+    });
+}
+
+fn end_provider_op(op: ProviderBusyOp) {
+    PROVIDER_ACTIVE_OPS.with(|ops| {
+        let mut list = ops.borrow_mut();
+        if let Some(pos) = list.iter().position(|(kind, _)| *kind == op) {
+            list.remove(pos);
         }
-        None => {
-            PROVIDER_BUSY.with(|b| b.set(false));
-            PROVIDER_BUSY_ACTION.with(|a| *a.borrow_mut() = None);
-        }
+    });
+}
+
+fn is_provider_busy() -> bool {
+    PROVIDER_ACTIVE_OPS.with(|ops| !ops.borrow().is_empty())
+}
+
+fn provider_busy_action() -> Option<String> {
+    PROVIDER_ACTIVE_OPS.with(|ops| ops.borrow().last().map(|(_, msg)| msg.clone()))
+}
+
+fn is_provider_op_busy(op: ProviderBusyOp) -> bool {
+    PROVIDER_ACTIVE_OPS.with(|ops| ops.borrow().iter().any(|(kind, _)| *kind == op))
+}
+
+fn has_provider_mutation_in_flight() -> bool {
+    PROVIDER_ACTIVE_OPS.with(|ops| {
+        ops.borrow().iter().any(|(kind, _)| {
+            matches!(
+                kind,
+                ProviderBusyOp::UpsertProvider
+                    | ProviderBusyOp::DeleteProvider
+                    | ProviderBusyOp::SetAuth
+                    | ProviderBusyOp::ClearAuth
+                    | ProviderBusyOp::UpsertModels
+                    | ProviderBusyOp::DeleteModel
+            )
+        })
+    })
+}
+
+fn read_provider_text_field(field: &str, input_key: &str) -> String {
+    read_input_value(input_key).unwrap_or_else(|| provider_form_field(field))
+}
+
+fn current_provider_form_snapshot() -> ProviderFormSnapshot {
+    let api_raw = provider_form_field("api");
+    ProviderFormSnapshot {
+        id: read_provider_text_field("id", "prov.id"),
+        name: read_provider_text_field("name", "prov.name"),
+        base_url: read_provider_text_field("baseUrl", "prov.baseUrl"),
+        api_key: read_provider_text_field("apiKey", "prov.apiKey"),
+        api: if api_raw.is_empty() {
+            "openai-completions".to_string()
+        } else {
+            api_raw
+        },
+        auth_header: provider_form_auth_header(),
+        headers_json: read_provider_text_field("headersJson", "prov.headersJson"),
     }
+}
+
+fn is_provider_form_dirty() -> bool {
+    let current = current_provider_form_snapshot();
+    PROVIDER_FORM_BASELINE.with(|b| *b.borrow() != current)
+}
+
+fn clear_provider_transient_panels() {
+    REMOTE_MODELS.with(|m| m.borrow_mut().clear());
+    REMOTE_SELECTED.with(|m| m.borrow_mut().clear());
+    REMOTE_VISIBLE_LIMIT.with(|c| c.set(250));
+    CONFIGURED_VISIBLE_LIMIT.with(|c| c.set(250));
+    set_live_and_sync_input("prov.remoteSearch", "");
+    set_live_and_sync_input("prov.configuredSearch", "");
+    PROVIDER_TEST_RESULT.with(|r| *r.borrow_mut() = None);
+    PROVIDER_AUTH_EDITOR_OPEN.with(|o| o.set(false));
+    MODEL_EDITOR.with(|m| *m.borrow_mut() = ModelEditorState::default());
+    CONFIRM_DELETE_PROVIDER.with(|m| *m.borrow_mut() = None);
+}
+
+fn reset_provider_form_to_draft(initialized: bool) {
+    PROVIDER_FORM.with(|m| *m.borrow_mut() = default_provider_form());
+    PROVIDER_FORM_INITIALIZED.with(|c| c.set(initialized));
+    PROVIDER_API_KEY_REVEALED.with(|r| r.set(true));
+    PROVIDER_ADVANCED_OPEN.with(|o| o.set(false));
+    load_form_into_inputs();
+    PROVIDER_FORM_BASELINE.with(|b| *b.borrow_mut() = ProviderFormSnapshot::default());
+    clear_provider_transient_panels();
 }
 
 fn select_provider_in_form(pid: &str, clear_remote: bool) {
@@ -2303,19 +2402,14 @@ fn select_provider_in_form(pid: &str, clear_remote: bool) {
         PROVIDER_FORM.with(|m| *m.borrow_mut() = next);
         PROVIDER_FORM_INITIALIZED.with(|c| c.set(true));
         load_form_into_inputs();
+        let baseline = current_provider_form_snapshot();
+        PROVIDER_FORM_BASELINE.with(|b| *b.borrow_mut() = baseline);
     }
     if clear_remote {
-        REMOTE_MODELS.with(|m| m.borrow_mut().clear());
-        REMOTE_SELECTED.with(|m| m.borrow_mut().clear());
-        REMOTE_VISIBLE_LIMIT.with(|c| c.set(250));
-        CONFIGURED_VISIBLE_LIMIT.with(|c| c.set(250));
-        set_live_and_sync_input("prov.remoteSearch", "");
-        set_live_and_sync_input("prov.configuredSearch", "");
-        PROVIDER_TEST_RESULT.with(|r| *r.borrow_mut() = None);
-        PROVIDER_AUTH_EDITOR_OPEN.with(|o| o.set(false));
-        MODEL_EDITOR.with(|m| *m.borrow_mut() = ModelEditorState::default());
+        clear_provider_transient_panels();
+    } else {
+        CONFIRM_DELETE_PROVIDER.with(|m| *m.borrow_mut() = None);
     }
-    CONFIRM_DELETE_PROVIDER.with(|m| *m.borrow_mut() = None);
 }
 
 fn ensure_providers_list_auto() {
@@ -2367,7 +2461,6 @@ fn upsert_provider_cache_entry(p: &Value, renamed_from: Option<&str>) {
 }
 
 fn handle_providers_list_response(ok: bool, result: &Value, err_msg: &str) {
-    set_provider_busy(None);
     if ok {
         let list = result
             .get("providers")
@@ -2382,12 +2475,14 @@ fn handle_providers_list_response(ok: bool, result: &Value, err_msg: &str) {
             });
         });
 
-        let current_id = provider_form_field("id");
+        let original_id = provider_form_field("originalId");
         let form_initialized = PROVIDER_FORM_INITIALIZED.with(|c| c.get());
-        let still_exists = !current_id.is_empty()
+        let is_dirty = is_provider_form_dirty();
+        let in_flight = has_provider_mutation_in_flight();
+        let original_still_exists = !original_id.is_empty()
             && list
                 .iter()
-                .any(|p| p.get("id").and_then(Value::as_str) == Some(current_id.as_str()));
+                .any(|p| p.get("id").and_then(Value::as_str) == Some(original_id.as_str()));
 
         PROVIDERS_CACHE.with(|c| *c.borrow_mut() = list.clone());
         let default_provider = result
@@ -2396,7 +2491,13 @@ fn handle_providers_list_response(ok: bool, result: &Value, err_msg: &str) {
             .unwrap_or("")
             .to_string();
 
-        if !form_initialized || (!still_exists && !list.is_empty() && !current_id.is_empty()) {
+        let should_rebind = if !form_initialized {
+            !is_dirty && !in_flight
+        } else {
+            !original_id.is_empty() && !original_still_exists && !is_dirty && !in_flight
+        };
+
+        if should_rebind {
             let pick = if !default_provider.is_empty()
                 && list
                     .iter()
@@ -2412,8 +2513,10 @@ fn handle_providers_list_response(ok: bool, result: &Value, err_msg: &str) {
             if !pick.is_empty() {
                 select_provider_in_form(&pick, true);
             } else {
-                PROVIDER_FORM_INITIALIZED.with(|c| c.set(true));
+                reset_provider_form_to_draft(true);
             }
+        } else if !form_initialized {
+            PROVIDER_FORM_INITIALIZED.with(|c| c.set(true));
         }
     } else {
         PROVIDER_STATUS.with(|s| {
@@ -2423,8 +2526,8 @@ fn handle_providers_list_response(ok: bool, result: &Value, err_msg: &str) {
 }
 
 fn handle_provider_upsert_response(ok: bool, result: &Value, err_msg: &str) {
+    end_provider_op(ProviderBusyOp::UpsertProvider);
     if !ok {
-        set_provider_busy(None);
         PENDING_IMPORT_AFTER_SAVE.with(|m| *m.borrow_mut() = None);
         PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some((format!("Save provider failed: {}", err_msg), false)));
         push_effect(SettingsSideEffect::Toast {
@@ -2447,9 +2550,10 @@ fn handle_provider_upsert_response(ok: bool, result: &Value, err_msg: &str) {
     if !saved_id.is_empty() {
         select_provider_in_form(&saved_id, false);
     }
+    request_global_settings_refresh();
     if let Some(pending) = PENDING_IMPORT_AFTER_SAVE.with(|m| m.borrow_mut().take()) {
         if !pending.is_empty() && !saved_id.is_empty() {
-            set_provider_busy(Some("Importing selected models..."));
+            begin_provider_op(ProviderBusyOp::UpsertModels, "Importing selected models...");
             push_rpc(
                 "models.upsert",
                 json!({ "providerId": saved_id, "models": pending }),
@@ -2458,7 +2562,6 @@ fn handle_provider_upsert_response(ok: bool, result: &Value, err_msg: &str) {
             return;
         }
     }
-    set_provider_busy(None);
     PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some(("Provider saved to models.json".to_string(), true)));
     push_effect(SettingsSideEffect::RefreshModels);
     push_effect(SettingsSideEffect::Toast {
@@ -2467,17 +2570,36 @@ fn handle_provider_upsert_response(ok: bool, result: &Value, err_msg: &str) {
     });
 }
 
-fn handle_provider_delete_response(ok: bool, _result: &Value, err_msg: &str) {
-    set_provider_busy(None);
+fn handle_provider_delete_response(ok: bool, result: &Value, err_msg: &str) {
+    end_provider_op(ProviderBusyOp::DeleteProvider);
     CONFIRM_DELETE_PROVIDER.with(|m| *m.borrow_mut() = None);
     if ok {
+        let deleted_id = result
+            .get("deleted")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        if let Some(del) = deleted_id {
+            PROVIDERS_CACHE.with(|c| {
+                c.borrow_mut()
+                    .retain(|it| it.get("id").and_then(Value::as_str) != Some(del));
+            });
+        }
+        let cur_orig = provider_form_field("originalId");
+        let cur_id = provider_form_field("id");
+        let deleted_matches_form = match deleted_id {
+            Some(del) => {
+                cur_orig == del
+                    || cur_id == del
+                    || (!is_provider_form_dirty() && cur_orig.is_empty())
+            }
+            None => true,
+        };
+        if deleted_matches_form {
+            reset_provider_form_to_draft(false);
+        }
         PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some(("Provider deleted".to_string(), true)));
-        PROVIDER_FORM_INITIALIZED.with(|c| c.set(false));
-        REMOTE_MODELS.with(|m| m.borrow_mut().clear());
-        REMOTE_SELECTED.with(|m| m.borrow_mut().clear());
-        PROVIDER_TEST_RESULT.with(|r| *r.borrow_mut() = None);
         push_rpc("providers.list", json!({}), "providers.list");
-        push_rpc("settings.get", json!({ "scope": "global" }), "settings.get");
+        request_global_settings_refresh();
         push_effect(SettingsSideEffect::RefreshSidebar);
         push_effect(SettingsSideEffect::RefreshModels);
     } else {
@@ -2488,7 +2610,7 @@ fn handle_provider_delete_response(ok: bool, _result: &Value, err_msg: &str) {
 }
 
 fn handle_fetch_remote_models_response(ok: bool, result: &Value, err_msg: &str) {
-    set_provider_busy(None);
+    end_provider_op(ProviderBusyOp::FetchRemoteModels);
     if ok && result.get("ok").and_then(Value::as_bool).unwrap_or(true) {
         let models = result
             .get("models")
@@ -2538,7 +2660,7 @@ fn handle_fetch_remote_models_response(ok: bool, result: &Value, err_msg: &str) 
 }
 
 fn handle_test_connection_response(ok: bool, result: &Value, err_msg: &str) {
-    set_provider_busy(None);
+    end_provider_op(ProviderBusyOp::TestConnection);
     if ok && result.is_object() {
         PROVIDER_TEST_RESULT.with(|r| *r.borrow_mut() = Some(result.clone()));
     } else {
@@ -2553,7 +2675,7 @@ fn handle_test_connection_response(ok: bool, result: &Value, err_msg: &str) {
 }
 
 fn handle_set_auth_response(ok: bool, result: &Value, err_msg: &str) {
-    set_provider_busy(None);
+    end_provider_op(ProviderBusyOp::SetAuth);
     if ok {
         if let Some(p) = result.get("provider") {
             upsert_provider_cache_entry(p, None);
@@ -2576,7 +2698,7 @@ fn handle_set_auth_response(ok: bool, result: &Value, err_msg: &str) {
 }
 
 fn handle_clear_auth_response(ok: bool, result: &Value, err_msg: &str) {
-    set_provider_busy(None);
+    end_provider_op(ProviderBusyOp::ClearAuth);
     if ok {
         if let Some(p) = result.get("provider") {
             upsert_provider_cache_entry(p, None);
@@ -2598,7 +2720,7 @@ fn handle_clear_auth_response(ok: bool, result: &Value, err_msg: &str) {
 }
 
 fn handle_models_upsert_response(tag: &str, ok: bool, result: &Value, err_msg: &str) {
-    set_provider_busy(None);
+    end_provider_op(ProviderBusyOp::UpsertModels);
     if ok {
         if let Some(p) = result.get("provider") {
             let pid = p.get("id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -2609,7 +2731,6 @@ fn handle_models_upsert_response(tag: &str, ok: bool, result: &Value, err_msg: &
             }
         }
         if tag.starts_with("models.upsert:manual") {
-            MANUAL_CLEAR_PENDING.with(|c| c.set(false));
             CLEAR_MANUAL_MODEL_INPUT.with(|c| c.set(true));
             set_live_and_sync_input("prov.newModelId", "");
         }
@@ -2617,24 +2738,25 @@ fn handle_models_upsert_response(tag: &str, ok: bool, result: &Value, err_msg: &
             MODEL_EDITOR.with(|m| *m.borrow_mut() = ModelEditorState::default());
         }
         PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some(("Models saved".to_string(), true)));
+        request_global_settings_refresh();
         push_effect(SettingsSideEffect::RefreshModels);
         push_effect(SettingsSideEffect::Toast {
             message: "Models updated".to_string(),
             level: "info".to_string(),
         });
     } else {
-        MANUAL_CLEAR_PENDING.with(|c| c.set(false));
         PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some((format!("Save models failed: {}", err_msg), false)));
     }
 }
 
 fn handle_models_delete_response(ok: bool, result: &Value, err_msg: &str) {
-    set_provider_busy(None);
+    end_provider_op(ProviderBusyOp::DeleteModel);
     if ok {
         if let Some(p) = result.get("provider") {
             upsert_provider_cache_entry(p, None);
         }
         PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some(("Model removed".to_string(), true)));
+        request_global_settings_refresh();
         push_effect(SettingsSideEffect::RefreshModels);
     } else {
         PROVIDER_STATUS.with(|s| {
@@ -2648,10 +2770,7 @@ fn add_manual_model_id(val: String) {
     if model_id.is_empty() {
         return;
     }
-    let pid = read_input_value("prov.id")
-        .unwrap_or_else(|| provider_form_field("id"))
-        .trim()
-        .to_string();
+    let pid = read_provider_text_field("id", "prov.id").trim().to_string();
     if pid.is_empty() {
         PROVIDER_STATUS.with(|s| {
             *s.borrow_mut() = Some(("Save the provider before adding models".to_string(), false));
@@ -2666,8 +2785,7 @@ fn add_manual_model_id(val: String) {
         "reasoning": false,
         "input": ["text"],
     });
-    MANUAL_CLEAR_PENDING.with(|c| c.set(true));
-    set_provider_busy(Some("Saving model..."));
+    begin_provider_op(ProviderBusyOp::UpsertModels, "Saving model...");
     push_rpc(
         "models.upsert",
         json!({ "providerId": pid, "model": model }),
@@ -2815,7 +2933,7 @@ fn save_model_from_editor() {
             payload["previousModelId"] = json!(prev_id);
         }
     }
-    set_provider_busy(Some("Saving model..."));
+    begin_provider_op(ProviderBusyOp::UpsertModels, "Saving model...");
     push_rpc("models.upsert", payload, format!("models.upsert:edit:{}", id));
 }
 
@@ -2848,33 +2966,14 @@ fn parse_headers_json_input() -> Result<Option<Value>, String> {
 }
 
 fn save_current_provider_from_form(after_models: Option<Vec<Value>>) {
-    let form = PROVIDER_FORM.with(|m| m.borrow().clone());
-    let id = read_input_value("prov.id")
-        .unwrap_or_else(|| form.get("id").and_then(Value::as_str).unwrap_or("").to_string())
-        .trim()
-        .to_string();
-    let original_id = form
-        .get("originalId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let name = read_input_value("prov.name")
-        .unwrap_or_else(|| form.get("name").and_then(Value::as_str).unwrap_or("").to_string())
-        .trim()
-        .to_string();
-    let base_url = read_input_value("prov.baseUrl")
-        .unwrap_or_else(|| form.get("baseUrl").and_then(Value::as_str).unwrap_or("").to_string())
-        .trim()
-        .to_string();
-    let api_key = read_input_value("prov.apiKey")
-        .unwrap_or_else(|| form.get("apiKey").and_then(Value::as_str).unwrap_or("").to_string());
-    let api = form
-        .get("api")
-        .and_then(Value::as_str)
-        .unwrap_or("openai-completions")
-        .to_string();
-    let auth_header = provider_form_auth_header();
+    let snap = current_provider_form_snapshot();
+    let id = snap.id.trim().to_string();
+    let original_id = provider_form_field("originalId").trim().to_string();
+    let name = snap.name.trim().to_string();
+    let base_url = snap.base_url.trim().to_string();
+    let api_key = snap.api_key;
+    let api = snap.api;
+    let auth_header = snap.auth_header;
 
     if id.is_empty() {
         PROVIDER_STATUS.with(|s| *s.borrow_mut() = Some(("Provider ID is required".to_string(), false)));
@@ -2908,57 +3007,31 @@ fn save_current_provider_from_form(after_models: Option<Vec<Value>>) {
         "apiKey": api_key,
         "api": api,
         "headers": parsed_headers.unwrap_or(Value::Null),
-        "authHeader": match auth_header {
-            Some(flag) => json!(flag),
-            None => Value::Null,
-        },
+        "authHeader": auth_header.map(Value::Bool).unwrap_or(Value::Null),
     });
     if !original_id.is_empty() && original_id != id {
         params["previousProviderId"] = json!(original_id);
     }
 
-    set_provider_busy(Some("Saving provider..."));
+    begin_provider_op(ProviderBusyOp::UpsertProvider, "Saving provider...");
     push_rpc("providers.upsert", params, "providers.upsert");
 }
 
 fn build_provider_probe_params() -> Result<Value, String> {
-    let base_url = read_input_value("prov.baseUrl")
-        .unwrap_or_else(|| provider_form_field("baseUrl"))
-        .trim()
-        .to_string();
+    let snap = current_provider_form_snapshot();
+    let base_url = snap.base_url.trim().to_string();
     if base_url.is_empty() {
         return Err("Enter Base URL first".to_string());
     }
-    let api_key = read_input_value("prov.apiKey").unwrap_or_else(|| provider_form_field("apiKey"));
-    let api = {
-        let a = provider_form_field("api");
-        if a.is_empty() {
-            "openai-completions".to_string()
-        } else {
-            a
-        }
-    };
-    let pid = read_input_value("prov.id")
-        .unwrap_or_else(|| provider_form_field("id"))
-        .trim()
-        .to_string();
     let headers = parse_headers_json_input()?;
-    let auth_header = provider_form_auth_header();
-    let mut params = json!({
+    Ok(json!({
         "baseUrl": base_url,
-        "apiKey": api_key,
-        "api": api,
-        "providerId": pid,
-    });
-    if let Some(h) = headers {
-        params["headers"] = h;
-    } else {
-        params["headers"] = Value::Null;
-    }
-    if let Some(flag) = auth_header {
-        params["authHeader"] = json!(flag);
-    }
-    Ok(params)
+        "apiKey": snap.api_key,
+        "api": snap.api,
+        "providerId": snap.id.trim(),
+        "headers": headers.unwrap_or(Value::Null),
+        "authHeader": snap.auth_header.map(Value::Bool).unwrap_or(Value::Null),
+    }))
 }
 
 /// RenderOnce host that builds `InputState` with a real `&mut Window` from GPUI's
@@ -2987,7 +3060,14 @@ impl gpui_kit::RenderOnce for SettingsInputHost {
             }
         }
 
-        let ent = ensure_input_entity_with_window(&key, &self.placeholder, &initial, window, app);
+        let ent = ensure_input_entity_with_window(
+            &key,
+            &self.placeholder,
+            &initial,
+            self.masked,
+            window,
+            app,
+        );
         let is_forced = FORCE_INPUT_SYNC.with(|m| m.borrow_mut().remove(&key));
         let target_val = if is_forced {
             LIVE_INPUT_VALUES
@@ -3052,13 +3132,14 @@ fn ensure_input_entity_with_window(
     key: &str,
     placeholder: &str,
     initial: &str,
+    masked: bool,
     window: &mut gpui_kit::Window,
     app: &mut App,
 ) -> Entity<InputState> {
     if let Some(ent) = INPUTS.with(|m| m.borrow().get(key).cloned()) {
         return ent;
     }
-    let ent = create_input_entity_now(key, placeholder, initial, window, app);
+    let ent = create_input_entity_now(key, placeholder, initial, masked, window, app);
     LIVE_INPUT_VALUES.with(|m| {
         m.borrow_mut().insert(key.to_string(), initial.to_string());
     });
@@ -3186,8 +3267,8 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
     let api_key_revealed = PROVIDER_API_KEY_REVEALED.with(|r| r.get());
     let advanced_open = PROVIDER_ADVANCED_OPEN.with(|o| o.get());
     let auth_editor_open = PROVIDER_AUTH_EDITOR_OPEN.with(|o| o.get());
-    let busy = PROVIDER_BUSY.with(|b| b.get());
-    let busy_action = PROVIDER_BUSY_ACTION.with(|a| a.borrow().clone());
+    let busy = is_provider_busy();
+    let busy_action = provider_busy_action();
     let status = PROVIDER_STATUS.with(|s| s.borrow().clone());
     let test_result = PROVIDER_TEST_RESULT.with(|r| r.borrow().clone());
     let remote_models = REMOTE_MODELS.with(|m| m.borrow().clone());
@@ -3363,19 +3444,7 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
         true,
         cx,
         |_this, _cx| {
-            PROVIDER_FORM.with(|m| *m.borrow_mut() = default_provider_form());
-            PROVIDER_FORM_INITIALIZED.with(|c| c.set(true));
-            PROVIDER_API_KEY_REVEALED.with(|r| r.set(true));
-            PROVIDER_ADVANCED_OPEN.with(|o| o.set(false));
-            PROVIDER_AUTH_EDITOR_OPEN.with(|o| o.set(false));
-            for k in ["prov.id", "prov.name", "prov.baseUrl", "prov.apiKey", "prov.headersJson"] {
-                set_live_and_sync_input(k, "");
-            }
-            REMOTE_MODELS.with(|m| m.borrow_mut().clear());
-            REMOTE_SELECTED.with(|m| m.borrow_mut().clear());
-            PROVIDER_TEST_RESULT.with(|r| *r.borrow_mut() = None);
-            MODEL_EDITOR.with(|m| *m.borrow_mut() = ModelEditorState::default());
-            CONFIRM_DELETE_PROVIDER.with(|m| *m.borrow_mut() = None);
+            reset_provider_form_to_draft(true);
             PROVIDER_STATUS.with(|s| {
                 *s.borrow_mut() = Some((
                     "New provider draft. Fill fields and click Save Provider.".to_string(),
@@ -3527,7 +3596,7 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
                 if pid.is_empty() {
                     return;
                 }
-                set_provider_busy(Some("Clearing auth.json credential..."));
+                begin_provider_op(ProviderBusyOp::ClearAuth, "Clearing auth.json credential...");
                 push_rpc("providers.clearAuth", json!({ "providerId": pid }), format!("providers.clearAuth:{}", pid));
             },
         );
@@ -3618,7 +3687,7 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
                         });
                         return;
                     }
-                    set_provider_busy(Some("Saving credential to auth.json..."));
+                    begin_provider_op(ProviderBusyOp::SetAuth, "Saving credential to auth.json...");
                     push_rpc(
                         "providers.setAuth",
                         json!({ "providerId": pid, "apiKey": secret }),
@@ -3775,7 +3844,7 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
         },
     );
 
-    let is_testing = busy_action.as_deref() == Some("Testing connection...");
+    let is_testing = is_provider_op_busy(ProviderBusyOp::TestConnection);
     let test_btn_label = if is_testing {
         tr("settings.providers.testing")
     } else {
@@ -3790,7 +3859,7 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
         |_this, _cx| match build_provider_probe_params() {
             Ok(params) => {
                 PROVIDER_TEST_RESULT.with(|r| *r.borrow_mut() = None);
-                set_provider_busy(Some("Testing connection..."));
+                begin_provider_op(ProviderBusyOp::TestConnection, "Testing connection...");
                 push_rpc("providers.testConnection", params, "providers.testConnection");
             }
             Err(msg) => {
@@ -3820,7 +3889,7 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
                 return;
             }
             if is_confirming {
-                set_provider_busy(Some("Deleting provider..."));
+                begin_provider_op(ProviderBusyOp::DeleteProvider, "Deleting provider...");
                 push_rpc(
                     "providers.delete",
                     json!({ "providerId": delete_id_for_handler }),
@@ -4011,7 +4080,7 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
     // ------------------------------------------------------------------
     // 3. Remote models discovery & import
     // ------------------------------------------------------------------
-    let is_fetching = busy_action.as_deref() == Some("Fetching models...");
+    let is_fetching = is_provider_op_busy(ProviderBusyOp::FetchRemoteModels);
     let fetch_label = if is_fetching {
         tr("settings.providers.fetching")
     } else {
@@ -4025,7 +4094,7 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
         cx,
         |_this, _cx| match build_provider_probe_params() {
             Ok(params) => {
-                set_provider_busy(Some("Fetching models..."));
+                begin_provider_op(ProviderBusyOp::FetchRemoteModels, "Fetching models...");
                 push_rpc("providers.fetchRemoteModels", params, "providers.fetchRemoteModels");
             }
             Err(msg) => {
@@ -4507,7 +4576,7 @@ pub fn render_provider_manager(c: &RealColors, cx: &mut Context<PrimeAgentApp>) 
                 false,
                 cx,
                 move |_this, _cx| {
-                    set_provider_busy(Some("Removing model..."));
+                    begin_provider_op(ProviderBusyOp::DeleteModel, "Removing model...");
                     push_rpc(
                         "models.delete",
                         json!({ "providerId": pid_rm, "modelId": mid_rm }),
@@ -5929,6 +5998,708 @@ mod settings_center_e2e_tests {
         redraw(cx);
         assert_eq!(REMOTE_SELECTED.with(|s| s.borrow().len()), 2);
         assert!(!REMOTE_SELECTED.with(|s| s.borrow().contains("model-001")));
+    }
+
+    #[gpui_kit::test]
+    fn e2e_provider_reliability_delete_last_auth_header_null_busy_and_settings_refresh(
+        cx: &mut TestAppContext,
+    ) {
+        setup(cx);
+        on_settings_rpc_response("settings.get", true, &sample_settings_json(), None);
+        on_settings_rpc_response("desktop.prefs.get", true, &json!({ "prefs": {} }), None);
+        on_settings_rpc_response(
+            "providers.list",
+            true,
+            &json!({
+                "providers": [{
+                    "id": "only-prov",
+                    "name": "Only Provider",
+                    "baseUrl": "https://only.example.com/v1",
+                    "apiKey": "ONLY_KEY",
+                    "api": "openai-completions",
+                    "authHeader": false,
+                    "authStatus": "configured",
+                    "authSource": "env: ONLY_KEY",
+                    "hasAuthJsonCredential": false,
+                    "authJsonShadowsModelsKey": false,
+                    "models": [
+                        { "id": "m1", "name": "M1", "contextWindow": 128000, "maxTokens": 8192, "reasoning": false, "input": ["text"] }
+                    ]
+                }],
+                "defaultProvider": "only-prov",
+                "defaultModel": "m1"
+            }),
+            None,
+        );
+        let _ = drain_settings_rpc_requests();
+
+        let (app_entity, cx) = mount_provider_manager_window(cx);
+        crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_entity.downgrade()));
+        redraw(cx);
+
+        // Finding 2.10: Switching authHeader from false -> Auto emits explicit null on both Test Connection & Fetch Models
+        assert!(click_sel("provider-advanced-toggle".to_string(), cx));
+        redraw(cx);
+        assert!(click_sel("provider-auth-header-auto".to_string(), cx));
+        redraw(cx);
+        assert_eq!(provider_form_auth_header(), None);
+
+        assert!(click_sel("provider-test-connection-btn".to_string(), cx));
+        redraw(cx);
+        let reqs = drain_settings_rpc_requests();
+        let probe = reqs
+            .iter()
+            .find(|r| r.method == "providers.testConnection")
+            .expect("testConnection queued");
+        assert!(
+            probe.params.as_object().unwrap().contains_key("authHeader"),
+            "authHeader key must be explicitly present"
+        );
+        assert!(
+            probe.params["authHeader"].is_null(),
+            "Auto authHeader must serialize as JSON null"
+        );
+
+        // Finding 2.9: Background providers.list while Test Connection is active must NOT clear busy banner or clobber dirty draft
+        assert!(cx.debug_bounds("provider-busy-banner").is_some(), "busy banner visible during test");
+        assert!(is_provider_op_busy(ProviderBusyOp::TestConnection));
+        on_settings_rpc_response(
+            "providers.list",
+            true,
+            &json!({
+                "providers": [{
+                    "id": "only-prov",
+                    "name": "Only Provider",
+                    "baseUrl": "https://only.example.com/v1",
+                    "apiKey": "ONLY_KEY",
+                    "api": "openai-completions",
+                    "authHeader": false,
+                    "models": []
+                }]
+            }),
+            None,
+        );
+        redraw(cx);
+        assert!(
+            cx.debug_bounds("provider-busy-banner").is_some(),
+            "background providers.list must not clear TestConnection busy banner"
+        );
+        assert!(is_provider_op_busy(ProviderBusyOp::TestConnection));
+        assert_eq!(
+            provider_form_auth_header(),
+            None,
+            "background providers.list must not clobber unsaved authHeader=Auto edit"
+        );
+
+        // Also check Fetch Models sends explicit authHeader: null
+        assert!(click_sel("provider-fetch-models-btn".to_string(), cx));
+        redraw(cx);
+        let reqs = drain_settings_rpc_requests();
+        let fetch = reqs
+            .iter()
+            .find(|r| r.method == "providers.fetchRemoteModels")
+            .expect("fetchRemoteModels queued");
+        assert!(fetch.params.as_object().unwrap().contains_key("authHeader"));
+        assert!(fetch.params["authHeader"].is_null());
+
+        // Complete TestConnection -> FetchRemoteModels still busy until it completes too
+        on_settings_rpc_response(
+            "providers.testConnection",
+            true,
+            &json!({ "ok": true, "status": 200, "latencyMs": 10, "modelCount": 1 }),
+            None,
+        );
+        redraw(cx);
+        assert!(is_provider_busy(), "FetchRemoteModels still busy after TestConnection finishes");
+        assert!(is_provider_op_busy(ProviderBusyOp::FetchRemoteModels));
+        on_settings_rpc_response(
+            "providers.fetchRemoteModels",
+            true,
+            &json!({ "ok": true, "status": 200, "models": [] }),
+            None,
+        );
+        redraw(cx);
+        assert!(!is_provider_busy(), "busy cleared once all active ops finish");
+
+        // Finding 2.5: Delete the last provider -> originalId cleared -> next provider saves without previousProviderId
+        assert!(click_sel("provider-delete-btn".to_string(), cx));
+        redraw(cx);
+        assert!(click_sel("provider-delete-btn".to_string(), cx));
+        redraw(cx);
+        let reqs = drain_settings_rpc_requests();
+        assert!(reqs.iter().any(|r| r.method == "providers.delete" && r.params["providerId"] == json!("only-prov")));
+
+        on_settings_rpc_response(
+            "providers.delete:only-prov",
+            true,
+            &json!({ "saved": true, "deleted": "only-prov" }),
+            None,
+        );
+        assert_eq!(provider_form_field("originalId"), "");
+        assert_eq!(provider_form_field("id"), "");
+        let _ = drain_settings_rpc_requests();
+
+        on_settings_rpc_response("providers.list", true, &json!({ "providers": [] }), None);
+        redraw(cx);
+        assert_eq!(provider_form_field("originalId"), "");
+
+        set_live_and_sync_input("prov.id", "brand-new");
+        set_live_and_sync_input("prov.baseUrl", "https://brand-new.example.com/v1");
+        redraw(cx);
+        assert!(click_sel("provider-save-btn".to_string(), cx));
+        redraw(cx);
+        let reqs = drain_settings_rpc_requests();
+        let upsert = reqs
+            .iter()
+            .find(|r| r.method == "providers.upsert")
+            .expect("Save Provider queues providers.upsert");
+        assert_eq!(upsert.params["providerId"], json!("brand-new"));
+        assert!(
+            upsert.params.get("previousProviderId").is_none(),
+            "Creating a new provider after deleting the last one must NOT send stale previousProviderId: {:?}",
+            upsert.params
+        );
+
+        // Finding 2.12: Provider upsert response queues global settings.get to refresh Default badges
+        on_settings_rpc_response(
+            "providers.upsert",
+            true,
+            &json!({
+                "saved": true,
+                "provider": {
+                    "id": "brand-new",
+                    "name": "Brand New",
+                    "baseUrl": "https://brand-new.example.com/v1",
+                    "apiKey": "",
+                    "api": "openai-completions",
+                    "models": []
+                }
+            }),
+            None,
+        );
+        let reqs = drain_settings_rpc_requests();
+        assert!(
+            reqs.iter()
+                .any(|r| r.method == "settings.get" && r.params == json!({ "scope": "global" })),
+            "providers.upsert success must queue global settings.get"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn e2e_manual_model_input_only_submits_on_enter_and_no_duplicate_on_add_click(
+        cx: &mut TestAppContext,
+    ) {
+        setup(cx);
+        on_settings_rpc_response("settings.get", true, &sample_settings_json(), None);
+        on_settings_rpc_response("desktop.prefs.get", true, &json!({ "prefs": {} }), None);
+        on_settings_rpc_response(
+            "providers.list",
+            true,
+            &json!({
+                "providers": [{
+                    "id": "prov-a",
+                    "name": "Provider A",
+                    "baseUrl": "https://a.example.com/v1",
+                    "apiKey": "KEY_A",
+                    "api": "openai-completions",
+                    "models": []
+                }],
+                "defaultProvider": "prov-a",
+                "defaultModel": ""
+            }),
+            None,
+        );
+        let _ = drain_settings_rpc_requests();
+
+        let (app_entity, cx) = mount_provider_manager_window(cx);
+        crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_entity.downgrade()));
+        redraw(cx);
+
+        let ent = input_entity_for_key("prov.newModelId").expect("prov.newModelId InputState created");
+
+        // 1) Typing partial model ID and blurring must NOT submit models.upsert
+        cx.update(|window, app| {
+            ent.update(app, |s, cx_in| {
+                s.set_value("partial-model".to_string(), window, cx_in);
+                cx_in.emit(InputEvent::Blur);
+            });
+        });
+        redraw(cx);
+        assert!(
+            drain_settings_rpc_requests()
+                .iter()
+                .all(|r| r.method != "models.upsert"),
+            "Blurring prov.newModelId must not auto-submit models.upsert"
+        );
+
+        // 2) Typing full model ID, blurring (as focus leaves on click) + clicking Add Model fires EXACTLY ONE models.upsert
+        cx.update(|window, app| {
+            ent.update(app, |s, cx_in| {
+                s.set_value("gpt-4o-manual".to_string(), window, cx_in);
+                cx_in.emit(InputEvent::Blur);
+            });
+        });
+        assert!(click_sel("provider-manual-add-model-btn".to_string(), cx));
+        redraw(cx);
+        let reqs = drain_settings_rpc_requests();
+        let upserts: Vec<_> = reqs.iter().filter(|r| r.method == "models.upsert").collect();
+        assert_eq!(
+            upserts.len(),
+            1,
+            "Blur + clicking Add Model must queue exactly one models.upsert, got {:?}",
+            upserts
+        );
+        assert_eq!(upserts[0].params["model"]["id"], json!("gpt-4o-manual"));
+
+        // 3) Pressing Enter inside prov.newModelId submits exactly one models.upsert
+        cx.update(|window, app| {
+            ent.update(app, |s, cx_in| {
+                s.set_value("gpt-4o-enter".to_string(), window, cx_in);
+                cx_in.emit(InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                });
+            });
+        });
+        redraw(cx);
+        let reqs = drain_settings_rpc_requests();
+        let upserts: Vec<_> = reqs.iter().filter(|r| r.method == "models.upsert").collect();
+        assert_eq!(
+            upserts.len(),
+            1,
+            "PressEnter on prov.newModelId must queue one models.upsert"
+        );
+        assert_eq!(upserts[0].params["model"]["id"], json!("gpt-4o-enter"));
+    }
+
+    #[gpui_kit::test]
+    fn e2e_masked_api_key_inputs_are_masked_immediately_on_initial_creation(
+        cx: &mut TestAppContext,
+    ) {
+        setup(cx);
+        on_settings_rpc_response("settings.get", true, &sample_settings_json(), None);
+        on_settings_rpc_response("desktop.prefs.get", true, &json!({ "prefs": {} }), None);
+        on_settings_rpc_response(
+            "providers.list",
+            true,
+            &json!({
+                "providers": [{
+                    "id": "secret-prov",
+                    "name": "Secret Provider",
+                    "baseUrl": "https://secret.example.com/v1",
+                    "apiKey": "sk-first-frame-secret-value",
+                    "api": "openai-completions",
+                    "models": []
+                }],
+                "defaultProvider": "secret-prov",
+                "defaultModel": ""
+            }),
+            None,
+        );
+        let _ = drain_settings_rpc_requests();
+        assert!(
+            !PROVIDER_API_KEY_REVEALED.with(|r| r.get()),
+            "literal sk- key starts masked"
+        );
+
+        let (app_entity, cx) = mount_provider_manager_window(cx);
+        crate::MAIN_APP.with(|m| *m.borrow_mut() = Some(app_entity.downgrade()));
+
+        // Direct synchronous check: create_input_entity_now initializes InputState masked immediately
+        cx.update(|window, app| {
+            let direct_masked = create_input_entity_now(
+                "test.directMasked",
+                "sk-...",
+                "sk-sync-secret",
+                true,
+                window,
+                app,
+            );
+            assert!(
+                direct_masked.read(app).presentation().is_masked(),
+                "InputState must be masked synchronously on creation without waiting for window.defer"
+            );
+            assert_eq!(
+                INPUT_MASKED_STATE.with(|m| m.borrow().get("test.directMasked").copied()),
+                Some(true)
+            );
+            let direct_plain = create_input_entity_now(
+                "test.directPlain",
+                "ENV_VAR",
+                "OPENAI_API_KEY",
+                false,
+                window,
+                app,
+            );
+            assert!(!direct_plain.read(app).presentation().is_masked());
+        });
+
+        // First render frame of SettingsInputHost("prov.apiKey"): masked immediately BEFORE run_until_parked()
+        cx.update(|window, app| {
+            window.refresh();
+            window.draw(app).clear(app);
+            let api_key_ent = input_entity_for_key("prov.apiKey")
+                .expect("prov.apiKey entity created on first draw");
+            assert!(
+                api_key_ent.read(app).presentation().is_masked(),
+                "prov.apiKey must already be masked on its very first render frame"
+            );
+            assert_eq!(
+                INPUT_MASKED_STATE.with(|m| m.borrow().get("prov.apiKey").copied()),
+                Some(true)
+            );
+        });
+
+        // Opening auth.json key editor: prov.authJsonKey is also masked immediately on its first draw pass
+        PROVIDER_AUTH_EDITOR_OPEN.with(|o| o.set(true));
+        cx.update(|window, app| {
+            window.refresh();
+            window.draw(app).clear(app);
+            let auth_ent = input_entity_for_key("prov.authJsonKey")
+                .expect("prov.authJsonKey entity created on first draw");
+            assert!(
+                auth_ent.read(app).presentation().is_masked(),
+                "prov.authJsonKey must already be masked on its very first render frame"
+            );
+            assert_eq!(
+                INPUT_MASKED_STATE.with(|m| m.borrow().get("prov.authJsonKey").copied()),
+                Some(true)
+            );
+        });
+
+        // Toggling Show/Hide still reveals and masks cleanly
+        redraw(cx);
+        assert!(click_sel("provider-api-key-toggle-mask".to_string(), cx));
+        redraw(cx);
+        cx.update(|_window, app| {
+            let api_key_ent = input_entity_for_key("prov.apiKey").unwrap();
+            assert!(!api_key_ent.read(app).presentation().is_masked(), "toggle reveals API key");
+        });
+        assert!(click_sel("provider-api-key-toggle-mask".to_string(), cx));
+        redraw(cx);
+        cx.update(|_window, app| {
+            let api_key_ent = input_entity_for_key("prov.apiKey").unwrap();
+            assert!(api_key_ent.read(app).presentation().is_masked(), "second toggle re-masks API key");
+        });
+    }
+}
+
+#[cfg(test)]
+mod settings_real_unit_tests {
+    use super::*;
+
+    fn sample_provider(id: &str, base_url: &str, auth_header: Value) -> Value {
+        json!({
+            "id": id,
+            "name": format!("Provider {}", id),
+            "baseUrl": base_url,
+            "apiKey": "TEST_API_KEY",
+            "api": "openai-completions",
+            "authHeader": auth_header,
+            "models": [
+                { "id": "m-1", "name": "Model 1", "contextWindow": 128000, "maxTokens": 8192, "reasoning": false, "input": ["text"] }
+            ]
+        })
+    }
+
+    #[test]
+    fn finding_2_5_deleting_last_provider_resets_original_id_for_next_create() {
+        reset_settings_real_state_for_test();
+        on_settings_rpc_response(
+            "providers.list",
+            true,
+            &json!({
+                "providers": [sample_provider("foo", "https://foo.example.com/v1", Value::Null)],
+                "defaultProvider": "foo"
+            }),
+            None,
+        );
+        assert_eq!(provider_form_field("id"), "foo");
+        assert_eq!(provider_form_field("originalId"), "foo");
+
+        // Delete the sole provider
+        begin_provider_op(ProviderBusyOp::DeleteProvider, "Deleting provider...");
+        on_settings_rpc_response(
+            "providers.delete:foo",
+            true,
+            &json!({ "saved": true, "deleted": "foo" }),
+            None,
+        );
+        assert_eq!(provider_form_field("originalId"), "");
+        assert_eq!(provider_form_field("id"), "");
+        assert_eq!(read_input_value("prov.id").as_deref(), Some(""));
+        let _ = drain_settings_rpc_requests();
+
+        // Empty providers.list arrives
+        on_settings_rpc_response("providers.list", true, &json!({ "providers": [] }), None);
+        assert_eq!(provider_form_field("originalId"), "");
+        assert!(PROVIDER_FORM_INITIALIZED.with(|c| c.get()));
+
+        // User creates new provider "bar" -> must NOT send previousProviderId: "foo"
+        set_live_and_sync_input("prov.id", "bar");
+        set_live_and_sync_input("prov.baseUrl", "https://bar.example.com/v1");
+        save_current_provider_from_form(None);
+        let reqs = drain_settings_rpc_requests();
+        let upsert = reqs
+            .iter()
+            .find(|r| r.method == "providers.upsert")
+            .expect("providers.upsert queued");
+        assert_eq!(upsert.params["providerId"], json!("bar"));
+        assert!(upsert.params.get("previousProviderId").is_none());
+
+        // Also verify external deletion of the last provider clears originalId when clean
+        on_settings_rpc_response(
+            "providers.upsert",
+            true,
+            &json!({
+                "saved": true,
+                "provider": sample_provider("bar", "https://bar.example.com/v1", Value::Null)
+            }),
+            None,
+        );
+        assert_eq!(provider_form_field("originalId"), "bar");
+        assert!(!is_provider_form_dirty());
+        on_settings_rpc_response("providers.list", true, &json!({ "providers": [] }), None);
+        assert_eq!(provider_form_field("originalId"), "");
+        assert_eq!(provider_form_field("id"), "");
+    }
+
+    #[test]
+    fn finding_2_5_deleting_one_of_multiple_providers_selects_remaining_provider() {
+        reset_settings_real_state_for_test();
+        on_settings_rpc_response(
+            "providers.list",
+            true,
+            &json!({
+                "providers": [
+                    sample_provider("foo", "https://foo.example.com/v1", Value::Null),
+                    sample_provider("bar", "https://bar.example.com/v1", Value::Null)
+                ],
+                "defaultProvider": "foo"
+            }),
+            None,
+        );
+        assert_eq!(provider_form_field("originalId"), "foo");
+
+        begin_provider_op(ProviderBusyOp::DeleteProvider, "Deleting provider...");
+        on_settings_rpc_response(
+            "providers.delete:foo",
+            true,
+            &json!({ "saved": true, "deleted": "foo" }),
+            None,
+        );
+        let _ = drain_settings_rpc_requests();
+
+        on_settings_rpc_response(
+            "providers.list",
+            true,
+            &json!({
+                "providers": [sample_provider("bar", "https://bar.example.com/v1", Value::Null)],
+                "defaultProvider": "bar"
+            }),
+            None,
+        );
+        assert_eq!(provider_form_field("id"), "bar");
+        assert_eq!(provider_form_field("originalId"), "bar");
+    }
+
+    #[test]
+    fn finding_2_9_background_providers_list_preserves_busy_ops_and_dirty_drafts() {
+        reset_settings_real_state_for_test();
+        on_settings_rpc_response(
+            "providers.list",
+            true,
+            &json!({
+                "providers": [
+                    sample_provider("alpha", "https://alpha.example.com/v1", json!(true)),
+                    sample_provider("beta", "https://beta.example.com/v1", Value::Null)
+                ],
+                "defaultProvider": "alpha"
+            }),
+            None,
+        );
+        assert_eq!(provider_form_field("id"), "alpha");
+        assert!(!is_provider_form_dirty());
+
+        // 1) In-flight busy ops survive both successful and failed providers.list responses
+        begin_provider_op(ProviderBusyOp::UpsertProvider, "Saving provider...");
+        begin_provider_op(ProviderBusyOp::TestConnection, "Testing connection...");
+        on_settings_rpc_response(
+            "providers.list",
+            true,
+            &json!({ "providers": [sample_provider("alpha", "https://alpha.example.com/v1", json!(true))] }),
+            None,
+        );
+        assert!(is_provider_busy());
+        assert!(is_provider_op_busy(ProviderBusyOp::UpsertProvider));
+        assert!(is_provider_op_busy(ProviderBusyOp::TestConnection));
+
+        on_settings_rpc_response("providers.list", false, &Value::Null, Some("timeout".into()));
+        assert!(is_provider_busy());
+        assert!(is_provider_op_busy(ProviderBusyOp::UpsertProvider));
+        assert!(is_provider_op_busy(ProviderBusyOp::TestConnection));
+
+        end_provider_op(ProviderBusyOp::TestConnection);
+        assert!(is_provider_busy());
+        assert_eq!(provider_busy_action().as_deref(), Some("Saving provider..."));
+        end_provider_op(ProviderBusyOp::UpsertProvider);
+        assert!(!is_provider_busy());
+
+        // 2) Unsaved draft after clicking + New is never clobbered by background providers.list
+        reset_provider_form_to_draft(true);
+        set_live_and_sync_input("prov.id", "unsaved-draft");
+        set_live_and_sync_input("prov.baseUrl", "https://draft.example.com/v1");
+        assert!(is_provider_form_dirty());
+        on_settings_rpc_response(
+            "providers.list",
+            true,
+            &json!({
+                "providers": [sample_provider("alpha", "https://alpha.example.com/v1", json!(true))],
+                "defaultProvider": "alpha"
+            }),
+            None,
+        );
+        assert_eq!(read_input_value("prov.id").as_deref(), Some("unsaved-draft"));
+        assert_eq!(read_input_value("prov.baseUrl").as_deref(), Some("https://draft.example.com/v1"));
+        assert_eq!(provider_form_field("originalId"), "");
+
+        // 3) Failed rename/save draft is preserved even when providers.list arrives afterwards
+        select_provider_in_form("alpha", true);
+        set_live_and_sync_input("prov.id", "alpha-renamed");
+        set_live_and_sync_input("prov.baseUrl", "https://alpha-new.example.com/v1");
+        save_current_provider_from_form(None);
+        let _ = drain_settings_rpc_requests();
+        on_settings_rpc_response("providers.upsert", false, &Value::Null, Some("disk error".into()));
+        assert!(!is_provider_busy());
+        assert!(is_provider_form_dirty());
+
+        on_settings_rpc_response(
+            "providers.list",
+            true,
+            &json!({
+                "providers": [sample_provider("alpha", "https://alpha.example.com/v1", json!(true))],
+                "defaultProvider": "alpha"
+            }),
+            None,
+        );
+        assert_eq!(read_input_value("prov.id").as_deref(), Some("alpha-renamed"));
+        assert_eq!(
+            read_input_value("prov.baseUrl").as_deref(),
+            Some("https://alpha-new.example.com/v1")
+        );
+        assert_eq!(provider_form_field("originalId"), "alpha");
+    }
+
+    #[test]
+    fn finding_2_10_probe_params_emit_explicit_null_for_auto_auth_header() {
+        reset_settings_real_state_for_test();
+        on_settings_rpc_response(
+            "providers.list",
+            true,
+            &json!({
+                "providers": [sample_provider("p1", "https://p1.example.com/v1", json!(false))]
+            }),
+            None,
+        );
+
+        let p_false = build_provider_probe_params().expect("probe params for authHeader=false");
+        assert_eq!(p_false["authHeader"], json!(false));
+
+        set_provider_form_auth_header(Some(true));
+        let p_true = build_provider_probe_params().expect("probe params for authHeader=true");
+        assert_eq!(p_true["authHeader"], json!(true));
+
+        set_provider_form_auth_header(None);
+        let p_auto = build_provider_probe_params().expect("probe params for authHeader=Auto");
+        assert!(
+            p_auto.as_object().unwrap().contains_key("authHeader"),
+            "authHeader key must not be omitted when Auto"
+        );
+        assert!(p_auto["authHeader"].is_null());
+        assert!(p_auto["headers"].is_null());
+    }
+
+    #[test]
+    fn finding_2_11_manual_model_input_commits_only_on_press_enter() {
+        assert!(should_commit_input_on_event("prov.newModelId", true, false));
+        assert!(!should_commit_input_on_event("prov.newModelId", false, true));
+        assert!(!should_commit_input_on_event("prov.newModelId", false, false));
+
+        assert!(!should_commit_input_on_event("prov.id", true, false));
+        assert!(!should_commit_input_on_event("prov.id", false, true));
+        assert!(!should_commit_input_on_event("prov.baseUrl", true, false));
+
+        assert!(should_commit_input_on_event("setting.defaultProvider", true, false));
+        assert!(should_commit_input_on_event("setting.defaultProvider", false, true));
+        assert!(!should_commit_input_on_event("setting.defaultProvider", false, false));
+    }
+
+    #[test]
+    fn finding_2_12_provider_and_model_mutations_refresh_global_settings() {
+        reset_settings_real_state_for_test();
+        let prov = sample_provider("p1", "https://p1.example.com/v1", Value::Null);
+        let has_settings_get = |reqs: &[SettingsRpcRequest]| {
+            reqs.iter()
+                .any(|r| r.method == "settings.get" && r.params == json!({ "scope": "global" }))
+        };
+
+        // 1) providers.upsert failure does NOT refresh settings
+        on_settings_rpc_response("providers.upsert", false, &Value::Null, Some("err".into()));
+        assert!(!has_settings_get(&drain_settings_rpc_requests()));
+
+        // 2) providers.upsert success refreshes global settings
+        on_settings_rpc_response("providers.upsert", true, &json!({ "saved": true, "provider": prov }), None);
+        assert!(has_settings_get(&drain_settings_rpc_requests()));
+
+        // 3) providers.upsert with pending import queues BOTH settings.get and models.upsert
+        PENDING_IMPORT_AFTER_SAVE.with(|m| {
+            *m.borrow_mut() = Some(vec![json!({ "id": "m-new", "name": "New" })]);
+        });
+        on_settings_rpc_response("providers.upsert", true, &json!({ "saved": true, "provider": prov }), None);
+        let reqs = drain_settings_rpc_requests();
+        assert!(has_settings_get(&reqs));
+        assert!(reqs.iter().any(|r| r.method == "models.upsert"));
+
+        // 4) models.upsert failure does NOT refresh settings
+        on_settings_rpc_response("models.upsert:manual:m2", false, &Value::Null, Some("err".into()));
+        assert!(!has_settings_get(&drain_settings_rpc_requests()));
+
+        // 5) models.upsert success refreshes global settings
+        on_settings_rpc_response(
+            "models.upsert:edit:m-renamed",
+            true,
+            &json!({ "saved": true, "provider": prov }),
+            None,
+        );
+        assert!(has_settings_get(&drain_settings_rpc_requests()));
+
+        // 6) models.delete failure does NOT refresh settings
+        on_settings_rpc_response("models.delete:m-1", false, &Value::Null, Some("err".into()));
+        assert!(!has_settings_get(&drain_settings_rpc_requests()));
+
+        // 7) models.delete success refreshes global settings
+        on_settings_rpc_response(
+            "models.delete:m-1",
+            true,
+            &json!({ "saved": true, "provider": prov }),
+            None,
+        );
+        assert!(has_settings_get(&drain_settings_rpc_requests()));
+
+        // 8) providers.delete success refreshes global settings
+        on_settings_rpc_response(
+            "providers.delete:p1",
+            true,
+            &json!({ "saved": true, "deleted": "p1" }),
+            None,
+        );
+        assert!(has_settings_get(&drain_settings_rpc_requests()));
+
+        // 9) In-queue deduplication avoids redundant back-to-back settings.get
+        request_global_settings_refresh();
+        request_global_settings_refresh();
+        let reqs = drain_settings_rpc_requests();
+        assert_eq!(reqs.iter().filter(|r| r.method == "settings.get").count(), 1);
     }
 }
 
