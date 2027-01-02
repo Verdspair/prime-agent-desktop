@@ -116,20 +116,116 @@ struct SavedSessionItem {
     message_count: Option<u64>,
     daemon_label: Option<String>,
     daemon_socket: Option<String>,
+    has_explicit_name: bool,
+    has_all_messages_text: bool,
+    has_scheduled_jobs: bool,
+    is_subagent: bool,
+}
+
+/// True when `text` is blank or the internal `"(no messages)"` sentinel emitted for
+/// zero-message sessions by `SessionManager.listAll()`.
+fn is_placeholder_session_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("(no messages)")
+}
+
+/// Collapse whitespace and strip empty/`"(no messages)"` sentinel text for tooltips and search.
+fn sanitize_preview_subtitle(text: &str) -> String {
+    if is_placeholder_session_text(text) {
+        return String::new();
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Display title for a live sidebar session row and its hover tooltip.
+fn display_live_session_title(name: &str, summary: &str) -> String {
+    let trimmed = name.trim();
+    if !is_placeholder_session_text(trimmed) {
+        return trimmed.to_string();
+    }
+    let clean_summary = sanitize_preview_subtitle(summary);
+    if !clean_summary.is_empty() {
+        return clean_summary.chars().take(72).collect();
+    }
+    "New session".to_string()
+}
+
+/// Display title for an inactive saved sidebar session row and its hover tooltip.
+fn display_saved_session_title(name: &str, summary: &str) -> String {
+    let trimmed = name.trim();
+    if !is_placeholder_session_text(trimmed) {
+        return trimmed.to_string();
+    }
+    let clean_summary = sanitize_preview_subtitle(summary);
+    if !clean_summary.is_empty() {
+        return clean_summary.chars().take(72).collect();
+    }
+    "Empty session".to_string()
+}
+
+/// Whether an inactive saved session itself carries user content, explicit naming,
+/// usage, scheduled jobs, or subagent status (parity with TUI `filterEmptyAgentsViewSessions`).
+fn should_retain_saved_session_self(it: &SavedSessionItem) -> bool {
+    if it.message_count.map(|n| n > 0).unwrap_or(false) {
+        return true;
+    }
+    if it.has_explicit_name {
+        return true;
+    }
+    if !sanitize_preview_subtitle(&it.summary).is_empty() || it.has_all_messages_text {
+        return true;
+    }
+    if it.message_count.is_none()
+        && !is_placeholder_session_text(&it.name)
+        && !it.name.trim().eq_ignore_ascii_case("Empty session")
+        && !it.name.trim().eq_ignore_ascii_case("Empty draft")
+    {
+        return true;
+    }
+    if it.cost.map(|c| c.is_finite() && c > 0.0).unwrap_or(false) {
+        return true;
+    }
+    if it.input_tokens.map(|t| t > 0).unwrap_or(false) {
+        return true;
+    }
+    if it.has_scheduled_jobs {
+        return true;
+    }
+    if it.is_subagent
+        || !it.parent_session_path.trim().is_empty()
+        || !it.parent_session_id.trim().is_empty()
+    {
+        return true;
+    }
+    false
 }
 
 /// Pure merge of full saved history with active session identity.
 /// - `active_paths_norm` and `active_ids` identify sessions already in `app.sessions`;
 ///   active rows always come from live `app.sessions`, never duplicated as saved rows.
-/// - `inactive` contains saved sessions not active, deduplicated by normalized path.
+/// - Abandoned empty saved sessions are filtered out while preserving ancestors of
+///   retained saved sessions and live active sessions.
+/// - `inactive` contains retained saved sessions not active, deduplicated by normalized path.
+#[cfg(test)]
 fn merge_inactive_saved_sessions(
     saved: &[SavedSessionItem],
     active_paths_norm: &HashSet<String>,
     active_ids: &HashSet<String>,
 ) -> Vec<SavedSessionItem> {
-    let mut out: Vec<SavedSessionItem> = Vec::new();
-    let mut seen_paths: HashSet<String> = active_paths_norm.clone();
+    merge_inactive_saved_sessions_with_preserved_parents(saved, active_paths_norm, active_ids, &[])
+}
+
+fn merge_inactive_saved_sessions_with_preserved_parents(
+    saved: &[SavedSessionItem],
+    active_paths_norm: &HashSet<String>,
+    active_ids: &HashSet<String>,
+    active_parent_refs: &[(String, String)],
+) -> Vec<SavedSessionItem> {
+    let mut candidates: Vec<SavedSessionItem> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut all_active_parent_refs: Vec<(String, String)> = active_parent_refs.to_vec();
+
     for it in saved {
         if it.path.trim().is_empty() {
             continue;
@@ -142,10 +238,21 @@ fn merge_inactive_saved_sessions(
         }) {
             continue;
         }
+        let is_active = active_paths_norm.contains(&np)
+            || (!cp.is_empty() && active_paths_norm.contains(&cp))
+            || (!it.id.is_empty() && active_ids.contains(&it.id));
+        if is_active {
+            let ppath = it.parent_session_path.trim();
+            let pid = it.parent_session_id.trim();
+            if !ppath.is_empty() || !pid.is_empty() {
+                all_active_parent_refs.push((ppath.to_string(), pid.to_string()));
+            }
+            continue;
+        }
         if seen_paths.contains(&np) || (!cp.is_empty() && seen_paths.contains(&cp)) {
             continue;
         }
-        if !it.id.is_empty() && (active_ids.contains(&it.id) || seen_ids.contains(&it.id)) {
+        if !it.id.is_empty() && seen_ids.contains(&it.id) {
             continue;
         }
         seen_paths.insert(np);
@@ -155,8 +262,50 @@ fn merge_inactive_saved_sessions(
         if !it.id.is_empty() {
             seen_ids.insert(it.id.clone());
         }
-        out.push(it.clone());
+        candidates.push(it.clone());
     }
+
+    if candidates.is_empty() {
+        return candidates;
+    }
+
+    let (by_path, by_id, by_unique_uuid) = build_saved_lookup_maps(&candidates);
+    let saved_parent = build_saved_parent_links_with_maps(&candidates, &by_path, &by_id, &by_unique_uuid);
+    let mut retained = vec![false; candidates.len()];
+
+    let mark_with_ancestors = |start: usize, retained: &mut [bool]| {
+        let mut cur = Some(start);
+        while let Some(idx) = cur {
+            if retained[idx] {
+                break;
+            }
+            retained[idx] = true;
+            cur = saved_parent[idx];
+        }
+    };
+
+    for (i, it) in candidates.iter().enumerate() {
+        if should_retain_saved_session_self(it) {
+            mark_with_ancestors(i, &mut retained);
+        }
+    }
+    for (ppath, pid) in &all_active_parent_refs {
+        if let Some(pi) = resolve_parent_index(
+            ppath.trim(),
+            pid.trim(),
+            &by_path,
+            &by_id,
+            &by_unique_uuid,
+        ) {
+            mark_with_ancestors(pi, &mut retained);
+        }
+    }
+
+    let mut out: Vec<SavedSessionItem> = candidates
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, it)| retained[i].then_some(it))
+        .collect();
     // Most recently modified first so active-looking history floats up.
     out.sort_by(|a, b| b.modified_ms.unwrap_or(0).cmp(&a.modified_ms.unwrap_or(0)));
     out
@@ -358,10 +507,13 @@ fn resolve_parent_index(
     None
 }
 
-/// Resolve each inactive saved session's direct parent index within `items` (if any),
-/// matching by canonicalized path first, then lexical path, then explicit `parent_session_id`,
-/// and finally by unique `<uuid>.jsonl` filename ID when `parent_session_id` is empty.
-fn build_saved_parent_links(items: &[SavedSessionItem]) -> Vec<Option<usize>> {
+fn build_saved_lookup_maps(
+    items: &[SavedSessionItem],
+) -> (
+    HashMap<String, usize>,
+    HashMap<String, usize>,
+    HashMap<String, Option<usize>>,
+) {
     let n = items.len();
     let mut by_path: HashMap<String, usize> = HashMap::with_capacity(n * 2);
     let mut by_id: HashMap<String, usize> = HashMap::with_capacity(n);
@@ -387,17 +539,35 @@ fn build_saved_parent_links(items: &[SavedSessionItem]) -> Vec<Option<usize>> {
             }
         }
     }
+    (by_path, by_id, by_unique_uuid)
+}
+
+fn build_saved_parent_links_with_maps(
+    items: &[SavedSessionItem],
+    by_path: &HashMap<String, usize>,
+    by_id: &HashMap<String, usize>,
+    by_unique_uuid: &HashMap<String, Option<usize>>,
+) -> Vec<Option<usize>> {
+    let n = items.len();
     let mut parents = vec![None; n];
     for i in 0..n {
         let ppath = items[i].parent_session_path.trim();
         let pid = items[i].parent_session_id.trim();
-        if let Some(pi) = resolve_parent_index(ppath, pid, &by_path, &by_id, &by_unique_uuid) {
+        if let Some(pi) = resolve_parent_index(ppath, pid, by_path, by_id, by_unique_uuid) {
             if pi != i {
                 parents[i] = Some(pi);
             }
         }
     }
     parents
+}
+
+/// Resolve each inactive saved session's direct parent index within `items` (if any),
+/// matching by canonicalized path first, then lexical path, then explicit `parent_session_id`,
+/// and finally by unique `<uuid>.jsonl` filename ID when `parent_session_id` is empty.
+fn build_saved_parent_links(items: &[SavedSessionItem]) -> Vec<Option<usize>> {
+    let (by_path, by_id, by_unique_uuid) = build_saved_lookup_maps(items);
+    build_saved_parent_links_with_maps(items, &by_path, &by_id, &by_unique_uuid)
 }
 
 /// Build parent->children index for inactive saved sessions (by canonical path, session id, or unique filename UUID).
@@ -843,7 +1013,9 @@ fn matches_query(app: &PrimeAgentApp, idx: usize, q_lower: &str) -> bool {
         return true;
     }
     let s = &app.sessions[idx];
-    s.name.to_lowercase().contains(q_lower)
+    display_live_session_title(&s.name, &s.summary)
+        .to_lowercase()
+        .contains(q_lower)
         || s.cwd.to_lowercase().contains(q_lower)
         || s.model.to_lowercase().contains(q_lower)
 }
@@ -1322,6 +1494,54 @@ fn json_str_field(v: &serde_json::Value, keys: &[&str]) -> String {
     String::new()
 }
 
+fn json_non_placeholder_str_field(v: &serde_json::Value, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(s) = v.get(*k).and_then(|x| x.as_str()) {
+            let trimmed = s.trim();
+            if !is_placeholder_session_text(trimmed) {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn parse_has_scheduled_jobs(item: &serde_json::Value) -> bool {
+    let flag = |key: &str| item.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
+    if flag("hasActiveHeartbeat") || flag("hasRegisteredHeartbeat") || flag("hasRegisteredCronJob") {
+        return true;
+    }
+    if let Some(hb) = item.get("heartbeat").and_then(|v| v.as_object()) {
+        let active = hb.get("activeCount").and_then(|v| v.as_u64()).unwrap_or(0);
+        let paused = hb.get("pausedCount").and_then(|v| v.as_u64()).unwrap_or(0);
+        if active.saturating_add(paused) > 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_is_subagent_field(
+    item: &serde_json::Value,
+    parent_session_path: &str,
+    parent_session_id: &str,
+) -> bool {
+    if item.get("rlmDepth").and_then(|v| v.as_u64()).unwrap_or(0) > 0 {
+        return true;
+    }
+    if item
+        .get("runtimeKind")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().eq_ignore_ascii_case("subagent"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    !parent_session_path.trim().is_empty()
+        || !parent_session_id.trim().is_empty()
+        || !json_str_field(item, &["rlmChildId", "rlmParentNodeId"]).is_empty()
+}
+
 fn parse_cost_field(item: &serde_json::Value) -> Option<f64> {
     for path in ["/usage/cost", "/cost", "/costUsd", "/totalCost"] {
         if let Some(n) = item.pointer(path).and_then(|v| v.as_f64()) {
@@ -1387,15 +1607,14 @@ fn parse_saved_sessions_from_value(val: &serde_json::Value) -> Vec<SavedSessionI
                 continue;
             }
             let id = json_str_field(item, &["id", "sessionId", "activeSessionId"]);
-            let mut name = json_str_field(item, &["name", "sessionName"]);
-            let summary = json_str_field(item, &["firstMessage", "summary", "allMessagesText"]);
-            if name.is_empty() || name.trim().eq_ignore_ascii_case("(no messages)") {
-                let clean_summary: String = summary.split_whitespace().collect::<Vec<_>>().join(" ");
-                name = clean_summary.chars().take(72).collect();
-            }
-            if name.is_empty() {
-                name = "Empty draft".to_string();
-            }
+            let raw_name = json_non_placeholder_str_field(item, &["name", "sessionName"]);
+            let has_explicit_name = !raw_name.is_empty();
+            let raw_summary =
+                json_non_placeholder_str_field(item, &["firstMessage", "summary", "allMessagesText"]);
+            let summary = sanitize_preview_subtitle(&raw_summary);
+            let has_all_messages_text =
+                !json_non_placeholder_str_field(item, &["allMessagesText"]).is_empty();
+            let name = display_saved_session_title(&raw_name, &summary);
             let cwd = json_str_field(item, &["cwd"]);
             let model = crate::mock::extract_model_label(item.get("model"))
                 .filter(|m| !m.trim().is_empty())
@@ -1420,6 +1639,8 @@ fn parse_saved_sessions_from_value(val: &serde_json::Value) -> Vec<SavedSessionI
             let message_count = item.get("messageCount").and_then(|v| v.as_u64());
             let daemon_label = item.get("daemonLabel").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).map(|s| s.to_string());
             let daemon_socket = item.get("daemonSocket").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).map(|s| s.to_string());
+            let has_scheduled_jobs = parse_has_scheduled_jobs(item);
+            let is_subagent = parse_is_subagent_field(item, &parent_session_path, &parent_session_id);
             out.push(SavedSessionItem {
                 path,
                 id,
@@ -1437,6 +1658,10 @@ fn parse_saved_sessions_from_value(val: &serde_json::Value) -> Vec<SavedSessionI
                 message_count,
                 daemon_label,
                 daemon_socket,
+                has_explicit_name,
+                has_all_messages_text,
+                has_scheduled_jobs,
+                is_subagent,
             });
         }
     }
@@ -1511,6 +1736,26 @@ fn active_session_identity(app: &PrimeAgentApp) -> (HashSet<String>, HashSet<Str
         }
     }
     (paths, ids)
+}
+
+/// Collect `(parent_session_path, parent_session_id)` references from live active sessions
+/// (via bridge `session_list_cache`) so empty saved ancestors of live subagents are retained.
+fn active_session_parent_refs(app: &PrimeAgentApp) -> Vec<(String, String)> {
+    let mut refs = Vec::new();
+    let Some(b) = app.bridge.as_ref() else {
+        return refs;
+    };
+    let Ok(m) = b.session_list_cache.lock() else {
+        return refs;
+    };
+    for v in m.values() {
+        let ppath = json_str_field(v, &["parentSessionPath", "parentSessionFile"]);
+        let pid = json_str_field(v, &["parentSessionId", "parentActiveSessionId", "parentId"]);
+        if !ppath.is_empty() || !pid.is_empty() {
+            refs.push((ppath, pid));
+        }
+    }
+    refs
 }
 
 /// Invalidate the saved-sessions cache (e.g. on bridge disconnect) so reconnect immediately
@@ -1759,9 +2004,15 @@ fn saved_item_matches_query(it: &SavedSessionItem, q_lower: &str) -> bool {
     if q_lower.is_empty() {
         return true;
     }
+    let title = if is_placeholder_session_text(&it.name) {
+        ""
+    } else {
+        it.name.as_str()
+    };
+    let summary = sanitize_preview_subtitle(&it.summary);
     let hay = format!(
         "{} {} {} {} {} {}",
-        it.name, it.cwd, it.summary, it.path, it.id, it.model
+        title, it.cwd, summary, it.path, it.id, it.model
     )
     .to_lowercase();
     hay.contains(q_lower)
@@ -1866,14 +2117,7 @@ fn matching_inactive_saved_items(inactive: &[SavedSessionItem], query: &str) -> 
     }
     inactive
         .iter()
-        .filter(|it| {
-            let hay = format!(
-                "{} {} {} {} {} {}",
-                it.name, it.cwd, it.summary, it.path, it.id, it.model
-            )
-            .to_lowercase();
-            hay.contains(&q)
-        })
+        .filter(|it| saved_item_matches_query(it, &q))
         .cloned()
         .collect()
 }
@@ -1924,7 +2168,7 @@ fn open_saved_session_path_with_split(this: &mut PrimeAgentApp, path: &str, spli
         if matches!(this.sessions.get(idx).map(|s| &s.status), Some(AgentStatus::Inactive)) {
             this.begin_session_loading(
                 idx,
-                this.sessions[idx].name.clone(),
+                display_live_session_title(&this.sessions[idx].name, &this.sessions[idx].summary),
                 this.session_id_for_agent(idx),
                 Some(path_trim.clone()),
             );
@@ -1936,7 +2180,9 @@ fn open_saved_session_path_with_split(this: &mut PrimeAgentApp, path: &str, spli
         // Record pending saved path + publish loading notice.
         OPTIMISTIC_SAVED_OPEN_NOTICE.with(|n| *n.borrow_mut() = Some(OptimisticSavedOpenNotice {
             path: path_trim.clone(),
-            name: find_saved_item_by_path(&path_trim).map(|it| it.name).unwrap_or_else(|| "Saved session".to_string()),
+            name: find_saved_item_by_path(&path_trim)
+                .map(|it| display_saved_session_title(&it.name, &it.summary))
+                .unwrap_or_else(|| "Saved session".to_string()),
             started_at: std::time::Instant::now(),
             error: None,
         }));
@@ -2039,7 +2285,7 @@ pub fn click_session_optimistic_with(app: &mut PrimeAgentApp, idx: usize, split:
     if idx >= app.sessions.len() {
         return;
     }
-    let name = app.sessions[idx].name.clone();
+    let name = display_live_session_title(&app.sessions[idx].name, &app.sessions[idx].summary);
     let status_inactive = matches!(app.sessions[idx].status, AgentStatus::Inactive);
     let sid = app.session_id_for_agent(idx);
     let session_file = sid.as_deref().and_then(|s| app.bridge.as_ref().and_then(|b| b.session_file_for_id(s)));
@@ -2105,12 +2351,20 @@ fn build_session_target_for_agent(app: &PrimeAgentApp, idx: usize) -> crate::com
     crate::components::session_manager_modal::SessionTargetInfo {
         session_path: sp,
         session_id: sid,
-        name: app.sessions.get(idx).map(|s| s.name.clone()).unwrap_or_default(),
+        name: app
+            .sessions
+            .get(idx)
+            .map(|s| display_live_session_title(&s.name, &s.summary))
+            .unwrap_or_default(),
         cwd: app.sessions.get(idx).map(|s| s.cwd.clone()).unwrap_or_default(),
         model: app.sessions.get(idx).map(|s| s.model.clone()).unwrap_or_default(),
         daemon_label,
         is_active: app.sessions.get(idx).map(|s| !matches!(s.status, AgentStatus::Inactive)).unwrap_or(false),
-        preview_message: app.sessions.get(idx).map(|s| s.summary.clone()).filter(|s| !s.trim().is_empty()),
+        preview_message: app
+            .sessions
+            .get(idx)
+            .map(|s| sanitize_preview_subtitle(&s.summary))
+            .filter(|s| !s.is_empty()),
     }
 }
 
@@ -2153,12 +2407,18 @@ fn open_session_manager_for_path_only(
     let target = crate::components::session_manager_modal::SessionTargetInfo {
         session_path: Some(path.to_string()),
         session_id: saved.as_ref().map(|s| s.id.clone()).filter(|s| !s.is_empty()),
-        name: saved.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "Saved session".to_string()),
+        name: saved
+            .as_ref()
+            .map(|s| display_saved_session_title(&s.name, &s.summary))
+            .unwrap_or_else(|| "Saved session".to_string()),
         cwd: saved.as_ref().map(|s| s.cwd.clone()).unwrap_or_default(),
         model: saved.as_ref().map(|s| s.model.clone()).unwrap_or_default(),
         daemon_label: saved.as_ref().and_then(|s| s.daemon_label.clone()),
         is_active: false,
-        preview_message: saved.as_ref().map(|s| s.summary.clone()).filter(|s| !s.trim().is_empty()),
+        preview_message: saved
+            .as_ref()
+            .map(|s| sanitize_preview_subtitle(&s.summary))
+            .filter(|s| !s.is_empty()),
     };
     crate::components::session_manager_modal::open_session_manager(target, mode, cx);
     app.sidebar_menu = None;
@@ -2176,9 +2436,14 @@ pub fn update_saved_session_name_optimistic(path: &str, name: &str) {
     SAVED_SESSIONS_CACHE.with(|c| {
         let mut g = c.borrow_mut();
         for it in &mut g.items {
-            if path_keys_match(&it.path, path) && it.name != name {
-                it.name = name.to_string();
-                updated = true;
+            if path_keys_match(&it.path, path) {
+                let clean_name = display_saved_session_title(name, &it.summary);
+                let explicit = !is_placeholder_session_text(name);
+                if it.name != clean_name || it.has_explicit_name != explicit {
+                    it.name = clean_name;
+                    it.has_explicit_name = explicit;
+                    updated = true;
+                }
             }
         }
     });
@@ -2282,8 +2547,14 @@ fn build_flat_rows_with_saved(
     let status_active = status_filter.is_some();
     let saved_matches_status = !status_active || matches!(status_filter, Some(AgentStatus::Inactive));
 
+    let active_parent_refs = active_session_parent_refs(app);
     let inactive_saved = if saved_matches_status {
-        merge_inactive_saved_sessions(all_saved, &active_paths, &active_ids)
+        merge_inactive_saved_sessions_with_preserved_parents(
+            all_saved,
+            &active_paths,
+            &active_ids,
+            &active_parent_refs,
+        )
     } else {
         Vec::new()
     };
@@ -2420,7 +2691,7 @@ fn build_flat_rows_with_saved(
 
     let mut out = Vec::new();
     if projects.is_empty() {
-        let msg = if app.sessions.is_empty() && all_saved.is_empty() {
+        let msg = if app.sessions.is_empty() && inactive_saved.is_empty() {
             if app.bridge_connected || app.bridge.as_ref().map(|b| b.current_state().is_connected()).unwrap_or(false) {
                 "Loading sessions..."
             } else {
@@ -3881,6 +4152,9 @@ fn render_meta_agent_row(
     });
     let rename_ent = read_view(|v| v.rename_input.clone());
 
+    let display_name = display_live_session_title(&s.name, &s.summary_preview);
+    let tip_subtitle = sanitize_preview_subtitle(&s.summary_preview);
+
     let name_el: AnyElement = if renaming {
         if let Some(ent) = rename_ent {
             div()
@@ -3900,7 +4174,13 @@ fn render_meta_agent_row(
                 )
                 .into_any_element()
         } else {
-            div().flex_1().min_w_0().truncate().text_size(px(12.)).child(SharedString::from(if s.name.trim() == "(no messages)" { "New session".to_string() } else { s.name.clone() })).into_any_element()
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.))
+                .child(SharedString::from(display_name.clone()))
+                .into_any_element()
         }
     } else {
         div()
@@ -3913,7 +4193,7 @@ fn render_meta_agent_row(
             .text_size(px(12.))
             .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
             .text_color(if selected { text_primary } else { text_secondary })
-            .child(SharedString::from(s.name.clone()))
+            .child(SharedString::from(display_name.clone()))
             .into_any_element()
     };
 
@@ -3924,8 +4204,8 @@ fn render_meta_agent_row(
 
     let status_text = if s.recovering { "recovering" } else { status_tag(&s.status) };
     let tip_info = RowPreviewInfo {
-        title: s.name.clone(),
-        subtitle: s.summary_preview.clone(),
+        title: display_name.clone(),
+        subtitle: tip_subtitle,
         status_line: format!("Status: {}  |  Context: {}", status_text, s.ctx_percent.map(|p| format!("{}%", p)).unwrap_or_else(|| "--%".to_string())),
         model_line: format!("Model: {}", s.model),
         context_line: format!("Row metric ({}): {}", cur_metric.label(), metric_text),
@@ -3938,7 +4218,7 @@ fn render_meta_agent_row(
         inactive: false,
     };
 
-    let name_for_dbl = s.name.clone();
+    let name_for_dbl = display_name;
     let mut row = div()
         .id(SharedString::from(format!("sb-agent-row-{}", idx)))
         .debug_selector(move || format!("sidebar-agent-row-{}", idx))
@@ -4411,7 +4691,8 @@ fn render_context_menu(
             return None;
         }
         let s = &app.sessions[idx];
-        header_label = s.name.clone();
+        let display_name = display_live_session_title(&s.name, &s.summary);
+        header_label = display_name.clone();
         let sid = app.session_id_for_agent(idx);
 
         let session_file = sid
@@ -4426,7 +4707,7 @@ fn render_context_menu(
         items.push(mspec("open-beside", "panel-right-open", "Open in Split", false, MenuAction::OpenBeside(idx)));
         items.push(mspec("sm-details", "sliders", "Session Details & Manage", false, MenuAction::SessionDetailsAgent(idx)));
         items.push(mspec("rename", "pencil", "Rename", false, MenuAction::RenameAgent(idx)));
-        items.push(mspec("export-bundle", "layers", "Export Bundle...", !has_sf, MenuAction::ExportBundle { path: session_file.clone(), suggested_name: Some(s.name.clone()) }));
+        items.push(mspec("export-bundle", "layers", "Export Bundle...", !has_sf, MenuAction::ExportBundle { path: session_file.clone(), suggested_name: Some(display_name) }));
         items.push(mspec("export-html", "download", "Export HTML", !has_sf, MenuAction::ExportSession { path: session_file.clone(), format: "html" }));
         items.push(mspec("export-jsonl", "file", "Export JSONL", !has_sf, MenuAction::ExportSession { path: session_file.clone(), format: "jsonl" }));
         items.push(mspec("fork", "git-fork", "Fork session", false, MenuAction::ForkAgent(idx)));
@@ -4498,7 +4779,7 @@ fn render_context_menu(
         items.push(mspec("s-open-split", "panel-right-open", "Open in Split", false, MenuAction::OpenSavedInSplit(saved_path.to_string())));
         items.push(mspec("s-details", "sliders", "Session Details & Manage", false, MenuAction::SessionDetailsSaved(saved_path.to_string())));
         items.push(mspec("s-rename", "pencil", "Rename", false, MenuAction::RenameSavedSession(saved_path.to_string())));
-        let saved_name_opt = saved_item.as_ref().map(|it| it.name.clone()).filter(|n| !n.trim().is_empty());
+        let saved_name_opt = saved_item.as_ref().map(|it| display_saved_session_title(&it.name, &it.summary));
         items.push(mspec("s-export-bundle", "layers", "Export Bundle...", false, MenuAction::ExportBundle { path: saved_path.to_string(), suggested_name: saved_name_opt }));
         items.push(mspec("s-export-html", "download", "Export HTML", false, MenuAction::ExportSession { path: saved_path.to_string(), format: "html" }));
         items.push(mspec("s-export-jsonl", "file", "Export JSONL", false, MenuAction::ExportSession { path: saved_path.to_string(), format: "jsonl" }));
@@ -4786,7 +5067,7 @@ pub fn render_sidebar(
                 .and_then(|s| app.bridge.as_ref().map(|b| b.is_session_recovering(s)))
                 .unwrap_or(false);
             SessionMeta {
-                name: s.name.clone(),
+                name: display_live_session_title(&s.name, &s.summary),
                 role: s.role.clone(),
                 model: s.model.clone(),
                 status: s.status.clone(),
@@ -4794,7 +5075,7 @@ pub fn render_sidebar(
                 ctx_percent: s.ctx_percent,
                 cwd: s.cwd.clone(),
                 session_file: sfile,
-                summary_preview: s.summary.chars().take(140).collect(),
+                summary_preview: sanitize_preview_subtitle(&s.summary).chars().take(140).collect(),
                 cost,
                 age_label,
             }
@@ -5225,11 +5506,8 @@ fn render_saved_child_row(
     let text_muted = p.c(&p.text_muted);
     let line_color = with_alpha(p.c(&p.border_strong), 0.8);
 
-    let name = if item.name.trim().is_empty() {
-        item.summary.trim().chars().take(48).collect::<String>()
-    } else {
-        item.name.clone()
-    };
+    let name = display_saved_session_title(&item.name, &item.summary);
+    let tip_subtitle: String = sanitize_preview_subtitle(&item.summary).chars().take(140).collect();
     let metric_text = metric_label_for_saved(item, prefs::metric(), None);
     let path_for_click = item.path.clone();
     let path_for_ctx = item.path.clone();
@@ -5244,7 +5522,7 @@ fn render_saved_child_row(
     );
     let tip = RowPreviewInfo {
         title: name.clone(),
-        subtitle: item.summary.chars().take(140).collect(),
+        subtitle: tip_subtitle,
         status_line: format!(
             "Inactive saved session - click to wake | Daemon: {}",
             item.daemon_label.clone().unwrap_or_else(|| "Desktop".to_string())
@@ -5705,6 +5983,10 @@ mod tests {
             message_count: Some(4),
             daemon_label: None,
             daemon_socket: None,
+            has_explicit_name: !is_placeholder_session_text(name),
+            has_all_messages_text: false,
+            has_scheduled_jobs: false,
+            is_subagent: !parent.trim().is_empty(),
         }
     }
 
@@ -5839,6 +6121,10 @@ mod tests {
                 message_count: None,
                 daemon_label: None,
                 daemon_socket: None,
+                has_explicit_name: true,
+                has_all_messages_text: false,
+                has_scheduled_jobs: false,
+                is_subagent: false,
             });
         });
         SAVED_CACHE_DIRTY.with(|d| d.set(false));
@@ -6689,6 +6975,506 @@ mod tests {
             "prior daemon worker channel must be dropped on daemon switch"
         );
     }
+
+    #[test]
+    fn parse_saved_sessions_strips_no_messages_placeholder_from_name_and_summary() {
+        let v = serde_json::json!({
+            "sessions": [
+                {
+                    "path": "/sessions/empty-1.jsonl",
+                    "id": "empty-1",
+                    "cwd": "/repo",
+                    "messageCount": 0,
+                    "firstMessage": "(no messages)",
+                    "allMessagesText": ""
+                },
+                {
+                    "path": "/sessions/fallback-summary.jsonl",
+                    "id": "fallback-summary",
+                    "cwd": "/repo",
+                    "name": "  (No Messages)  ",
+                    "firstMessage": "(no messages)",
+                    "summary": "  Real   summary
+from assistant  ",
+                    "messageCount": 1
+                },
+                {
+                    "path": "/sessions/named-empty.jsonl",
+                    "id": "named-empty",
+                    "cwd": "/repo",
+                    "sessionName": "Pinned Empty Scratchpad",
+                    "firstMessage": "(no messages)",
+                    "messageCount": 0
+                }
+            ]
+        });
+        let parsed = parse_saved_sessions_from_value(&v);
+        assert_eq!(parsed.len(), 3);
+
+        assert_eq!(parsed[0].name, "Empty session");
+        assert_eq!(parsed[0].summary, "");
+        assert!(!parsed[0].has_explicit_name);
+
+        assert_eq!(parsed[1].name, "Real summary from assistant");
+        assert_eq!(parsed[1].summary, "Real summary from assistant");
+        assert!(!parsed[1].has_explicit_name);
+
+        assert_eq!(parsed[2].name, "Pinned Empty Scratchpad");
+        assert_eq!(parsed[2].summary, "");
+        assert!(parsed[2].has_explicit_name);
+    }
+
+    #[test]
+    fn merge_filters_abandoned_empty_saved_sessions_and_retains_meaningful_ones() {
+        let v = serde_json::json!({
+            "sessions": [
+                {
+                    "path": "/s/abandoned-a.jsonl",
+                    "id": "abandoned-a",
+                    "cwd": "/repo",
+                    "messageCount": 0,
+                    "firstMessage": "(no messages)",
+                    "allMessagesText": "",
+                    "usage": { "cost": 0.0, "inputTokens": 0 },
+                    "modifiedAt": 900
+                },
+                {
+                    "path": "/s/abandoned-null-count.jsonl",
+                    "id": "abandoned-null-count",
+                    "cwd": "/repo",
+                    "firstMessage": "(no messages)",
+                    "modifiedAt": 850
+                },
+                {
+                    "path": "/s/with-messages.jsonl",
+                    "id": "with-messages",
+                    "cwd": "/repo",
+                    "messageCount": 2,
+                    "firstMessage": "(no messages)",
+                    "modifiedAt": 100
+                },
+                {
+                    "path": "/s/with-name.jsonl",
+                    "id": "with-name",
+                    "cwd": "/repo",
+                    "name": "Named draft",
+                    "messageCount": 0,
+                    "firstMessage": "(no messages)",
+                    "modifiedAt": 200
+                },
+                {
+                    "path": "/s/with-first-msg.jsonl",
+                    "id": "with-first-msg",
+                    "cwd": "/repo",
+                    "messageCount": 0,
+                    "firstMessage": "Investigate memory leak",
+                    "modifiedAt": 300
+                },
+                {
+                    "path": "/s/with-all-text.jsonl",
+                    "id": "with-all-text",
+                    "cwd": "/repo",
+                    "messageCount": 0,
+                    "firstMessage": "(no messages)",
+                    "allMessagesText": "Tool output transcript",
+                    "modifiedAt": 350
+                },
+                {
+                    "path": "/s/with-cost.jsonl",
+                    "id": "with-cost",
+                    "cwd": "/repo",
+                    "messageCount": 0,
+                    "firstMessage": "(no messages)",
+                    "usage": { "cost": 0.002 },
+                    "modifiedAt": 400
+                },
+                {
+                    "path": "/s/with-tokens.jsonl",
+                    "id": "with-tokens",
+                    "cwd": "/repo",
+                    "messageCount": 0,
+                    "firstMessage": "(no messages)",
+                    "usage": { "inputTokens": 42 },
+                    "modifiedAt": 450
+                },
+                {
+                    "path": "/s/with-active-hb.jsonl",
+                    "id": "with-active-hb",
+                    "cwd": "/repo",
+                    "messageCount": 0,
+                    "firstMessage": "(no messages)",
+                    "hasActiveHeartbeat": true,
+                    "modifiedAt": 500
+                },
+                {
+                    "path": "/s/with-reg-hb.jsonl",
+                    "id": "with-reg-hb",
+                    "cwd": "/repo",
+                    "messageCount": 0,
+                    "firstMessage": "(no messages)",
+                    "hasRegisteredHeartbeat": true,
+                    "modifiedAt": 520
+                },
+                {
+                    "path": "/s/with-cron.jsonl",
+                    "id": "with-cron",
+                    "cwd": "/repo",
+                    "messageCount": 0,
+                    "firstMessage": "(no messages)",
+                    "hasRegisteredCronJob": true,
+                    "modifiedAt": 540
+                },
+                {
+                    "path": "/s/with-paused-hb.jsonl",
+                    "id": "with-paused-hb",
+                    "cwd": "/repo",
+                    "messageCount": 0,
+                    "firstMessage": "(no messages)",
+                    "heartbeat": { "activeCount": 0, "pausedCount": 1 },
+                    "modifiedAt": 560
+                },
+                {
+                    "path": "/s/with-rlm-depth.jsonl",
+                    "id": "with-rlm-depth",
+                    "cwd": "/repo",
+                    "messageCount": 0,
+                    "firstMessage": "(no messages)",
+                    "rlmDepth": 1,
+                    "modifiedAt": 580
+                },
+                {
+                    "path": "/s/with-runtime-subagent.jsonl",
+                    "id": "with-runtime-subagent",
+                    "cwd": "/repo",
+                    "messageCount": 0,
+                    "firstMessage": "(no messages)",
+                    "runtimeKind": "subagent",
+                    "modifiedAt": 600
+                },
+                {
+                    "path": "/s/legacy-no-count.jsonl",
+                    "id": "legacy-no-count",
+                    "cwd": "/repo",
+                    "summary": "Legacy summary without messageCount",
+                    "modifiedAt": 620
+                }
+            ]
+        });
+
+        let parsed = parse_saved_sessions_from_value(&v);
+        let inactive = merge_inactive_saved_sessions(&parsed, &HashSet::new(), &HashSet::new());
+        let ids: Vec<&str> = inactive.iter().map(|it| it.id.as_str()).collect();
+
+        assert!(!ids.contains(&"abandoned-a"), "abandoned zero-message session must be filtered out");
+        assert!(
+            !ids.contains(&"abandoned-null-count"),
+            "empty session without messageCount or real title must be filtered out"
+        );
+        assert_eq!(
+            ids,
+            vec![
+                "legacy-no-count",
+                "with-runtime-subagent",
+                "with-rlm-depth",
+                "with-paused-hb",
+                "with-cron",
+                "with-reg-hb",
+                "with-active-hb",
+                "with-tokens",
+                "with-cost",
+                "with-all-text",
+                "with-first-msg",
+                "with-name",
+                "with-messages",
+            ],
+            "all meaningful saved sessions must be retained and sorted most-recently-modified first"
+        );
+    }
+
+    #[test]
+    fn empty_saved_ancestors_are_retained_for_saved_and_live_subagents() {
+        let v = serde_json::json!({
+            "sessions": [
+                {
+                    "path": "/s/abandoned-orphan.jsonl",
+                    "id": "abandoned-orphan",
+                    "cwd": "/repo",
+                    "messageCount": 0,
+                    "firstMessage": "(no messages)",
+                    "modifiedAt": 900
+                },
+                {
+                    "path": "/s/empty-grandparent.jsonl",
+                    "id": "empty-grandparent",
+                    "cwd": "/repo",
+                    "messageCount": 0,
+                    "firstMessage": "(no messages)",
+                    "modifiedAt": 100
+                },
+                {
+                    "path": "/s/empty-parent.jsonl",
+                    "id": "empty-parent",
+                    "cwd": "/repo",
+                    "parentSessionPath": "/s/empty-grandparent.jsonl",
+                    "messageCount": 0,
+                    "firstMessage": "(no messages)",
+                    "modifiedAt": 200
+                },
+                {
+                    "path": "/s/saved-leaf.jsonl",
+                    "id": "saved-leaf",
+                    "cwd": "/repo",
+                    "parentSessionPath": "/s/empty-parent.jsonl",
+                    "messageCount": 3,
+                    "firstMessage": "Leaf work",
+                    "modifiedAt": 300
+                },
+                {
+                    "path": "/s/empty-live-parent.jsonl",
+                    "id": "empty-live-parent",
+                    "cwd": "/repo",
+                    "messageCount": 0,
+                    "firstMessage": "(no messages)",
+                    "modifiedAt": 400
+                },
+                {
+                    "path": "/s/live-child.jsonl",
+                    "id": "live-child",
+                    "cwd": "/repo",
+                    "parentSessionPath": "/s/empty-live-parent.jsonl",
+                    "messageCount": 1,
+                    "firstMessage": "Live subagent",
+                    "modifiedAt": 500
+                },
+                {
+                    "path": "/s/empty-cache-live-parent.jsonl",
+                    "id": "empty-cache-live-parent",
+                    "cwd": "/repo",
+                    "messageCount": 0,
+                    "firstMessage": "(no messages)",
+                    "modifiedAt": 450
+                }
+            ]
+        });
+
+        let parsed = parse_saved_sessions_from_value(&v);
+        let mut active_paths = HashSet::new();
+        active_paths.insert(norm_path_key("/s/live-child.jsonl"));
+        let active_parent_refs = vec![(
+            "/s/empty-cache-live-parent.jsonl".to_string(),
+            String::new(),
+        )];
+
+        let inactive = merge_inactive_saved_sessions_with_preserved_parents(
+            &parsed,
+            &active_paths,
+            &HashSet::new(),
+            &active_parent_refs,
+        );
+        let by_id: HashMap<&str, &SavedSessionItem> =
+            inactive.iter().map(|it| (it.id.as_str(), it)).collect();
+
+        assert!(!by_id.contains_key("abandoned-orphan"));
+        assert!(!by_id.contains_key("live-child"), "live child must not duplicate in inactive list");
+        assert!(by_id.contains_key("saved-leaf"));
+        assert!(by_id.contains_key("empty-parent"));
+        assert!(by_id.contains_key("empty-grandparent"));
+        assert!(by_id.contains_key("empty-live-parent"));
+        assert!(by_id.contains_key("empty-cache-live-parent"));
+
+        for ancestor_id in ["empty-grandparent", "empty-parent", "empty-live-parent", "empty-cache-live-parent"] {
+            let item = by_id[ancestor_id];
+            assert_eq!(
+                display_saved_session_title(&item.name, &item.summary),
+                "Empty session",
+                "retained empty ancestor {ancestor_id} must display clean fallback, never (no messages)"
+            );
+            assert_eq!(sanitize_preview_subtitle(&item.summary), "");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn live_subagent_in_bridge_cache_preserves_empty_saved_ancestor_in_flat_rows(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        clear_for_daemon_switch();
+        reset_for_reopen();
+        setup_test_gpui(cx);
+
+        let (app_entity, win_cx) = cx.add_window_view(|window, cx| PrimeAgentApp::new(window, cx));
+        let ctrl = std::sync::Arc::new(crate::bridge_state::BridgeController::new());
+
+        if let Ok(mut cache) = ctrl.session_list_cache.lock() {
+            cache.insert(
+                "act-sub".into(),
+                serde_json::json!({
+                    "activeSessionId": "act-sub",
+                    "sessionId": "sid-sub",
+                    "sessionFile": "/repo/.sessions/live-sub.jsonl",
+                    "parentSessionPath": "/repo/.sessions/empty-root.jsonl",
+                    "parentSessionId": "sid-empty-root",
+                    "cwd": "/repo",
+                    "runtimeKind": "subagent",
+                    "rlmDepth": 1
+                }),
+            );
+        }
+
+        let saved_json = serde_json::json!({
+            "sessions": [
+                {
+                    "path": "/repo/.sessions/empty-root.jsonl",
+                    "id": "sid-empty-root",
+                    "cwd": "/repo",
+                    "messageCount": 0,
+                    "firstMessage": "(no messages)",
+                    "modifiedAt": 200
+                },
+                {
+                    "path": "/repo/.sessions/abandoned-empty.jsonl",
+                    "id": "sid-abandoned",
+                    "cwd": "/abandoned-workspace",
+                    "messageCount": 0,
+                    "firstMessage": "(no messages)",
+                    "modifiedAt": 300
+                }
+            ]
+        });
+        let parsed = parse_saved_sessions_from_value(&saved_json);
+
+        win_cx.update(|_w, cx| {
+            app_entity.update(cx, |app, _cx| {
+                app.bridge = Some(ctrl.clone());
+                let mut live = crate::mock::AgentSessionData::new_pending("(no messages)", "/repo");
+                live.status = AgentStatus::Idle;
+                live.summary = "(no messages)".into();
+                app.sessions = vec![live];
+                app.session_id_to_index.insert("act-sub".into(), 0);
+                if let Ok(mut ids) = ctrl.session_ids.lock() {
+                    ids.insert(0, "act-sub".into());
+                }
+
+                let rows = build_flat_rows_with_saved(
+                    app,
+                    &HashMap::new(),
+                    "",
+                    &None,
+                    &HashSet::new(),
+                    &HashMap::new(),
+                    Some(&parsed),
+                );
+
+                let saved_ids: Vec<&str> = rows
+                    .iter()
+                    .filter_map(|r| match r {
+                        FlatRow::SavedChildRow { item, .. } => Some(item.id.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    saved_ids.contains(&"sid-empty-root"),
+                    "empty saved parent of live subagent must remain visible: {:?}",
+                    saved_ids
+                );
+                assert!(
+                    !saved_ids.contains(&"sid-abandoned"),
+                    "unrelated abandoned empty saved session must be hidden: {:?}",
+                    saved_ids
+                );
+
+                let project_keys: Vec<&str> = rows
+                    .iter()
+                    .filter_map(|r| match r {
+                        FlatRow::ProjectHeader { key, .. } => Some(key.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    !project_keys.iter().any(|k| k.contains("abandoned-workspace")),
+                    "abandoned empty saved session must not create a phantom workspace group: {:?}",
+                    project_keys
+                );
+
+                // Searching "no messages" must not match the live or saved placeholder rows.
+                assert!(!matches_query(app, 0, "no messages"));
+            });
+        });
+    }
+
+    #[test]
+    fn live_and_saved_title_and_tooltip_helpers_sanitize_placeholders() {
+        assert_eq!(display_live_session_title("", ""), "New session");
+        assert_eq!(display_live_session_title("   ", "(no messages)"), "New session");
+        assert_eq!(display_live_session_title("(no messages)", ""), "New session");
+        assert_eq!(display_live_session_title("  (NO MESSAGES) ", " (no messages) "), "New session");
+        assert_eq!(
+            display_live_session_title("(no messages)", "  Investigate   timeout  "),
+            "Investigate timeout"
+        );
+        assert_eq!(
+            display_live_session_title("Fix sidebar flicker", "(no messages)"),
+            "Fix sidebar flicker"
+        );
+
+        assert_eq!(display_saved_session_title("", ""), "Empty session");
+        assert_eq!(display_saved_session_title("(no messages)", "(no messages)"), "Empty session");
+        assert_eq!(
+            display_saved_session_title("", "  First prompt line  "),
+            "First prompt line"
+        );
+        assert_eq!(
+            display_saved_session_title("Saved work", "Summary"),
+            "Saved work"
+        );
+
+        assert_eq!(sanitize_preview_subtitle(""), "");
+        assert_eq!(sanitize_preview_subtitle("   "), "");
+        assert_eq!(sanitize_preview_subtitle("(no messages)"), "");
+        assert_eq!(sanitize_preview_subtitle("  (No Messages)
+"), "");
+        assert_eq!(sanitize_preview_subtitle("  hello   world
+again "), "hello world again");
+    }
+
+    #[test]
+    fn search_query_no_messages_does_not_match_placeholder_sessions() {
+        let mut raw_placeholder = mk_saved(
+            "/s/empty.jsonl",
+            "empty-1",
+            "(no messages)",
+            "/repo",
+            "",
+            100,
+            None,
+        );
+        raw_placeholder.summary = "(no messages)".to_string();
+        raw_placeholder.message_count = Some(0);
+        raw_placeholder.has_explicit_name = false;
+
+        let parsed_empty = &parse_saved_sessions_from_value(&serde_json::json!({
+            "sessions": [{
+                "path": "/s/parsed-empty.jsonl",
+                "id": "empty-2",
+                "cwd": "/repo",
+                "messageCount": 0,
+                "firstMessage": "(no messages)"
+            }]
+        }))[0];
+
+        let real_item = &parse_saved_sessions_from_value(&serde_json::json!({
+            "sessions": [{
+                "path": "/s/real.jsonl",
+                "id": "real-1",
+                "cwd": "/repo",
+                "messageCount": 2,
+                "firstMessage": "Debug no messages bug in sidebar"
+            }]
+        }))[0];
+
+        assert!(!saved_item_matches_query(&raw_placeholder, "no messages"));
+        assert!(!saved_item_matches_query(parsed_empty, "no messages"));
+        assert!(saved_item_matches_query(real_item, "no messages"));
+    }
 }
 
 #[cfg(all(test, feature = "test-support"))]
@@ -6713,6 +7499,10 @@ pub(crate) fn test_seed_saved_session_for_test(path: &str, name: &str) {
             message_count: Some(5),
             daemon_label: Some("Desktop".to_string()),
             daemon_socket: None,
+            has_explicit_name: !is_placeholder_session_text(name),
+            has_all_messages_text: false,
+            has_scheduled_jobs: false,
+            is_subagent: false,
         });
     });
 }
@@ -6730,11 +7520,17 @@ pub fn find_saved_item_json_for_test_pub(path: &str) -> Option<serde_json::Value
             "sessionPath": it.path,
             "id": it.id,
             "sessionId": it.id,
-            "name": it.name,
-            "sessionName": it.name,
+            "name": if it.has_explicit_name { it.name.as_str() } else { "" },
+            "sessionName": if it.has_explicit_name { it.name.as_str() } else { "" },
+            "summary": it.summary,
             "cwd": it.cwd,
             "model": it.model,
+            "parentSessionPath": it.parent_session_path,
+            "parentSessionId": it.parent_session_id,
+            "cost": it.cost,
             "messageCount": it.message_count,
+            "hasRegisteredHeartbeat": it.has_scheduled_jobs,
+            "runtimeKind": if it.is_subagent { serde_json::Value::String("subagent".into()) } else { serde_json::Value::Null },
             "daemonLabel": it.daemon_label,
         })
     })
