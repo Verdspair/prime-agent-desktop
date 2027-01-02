@@ -183,6 +183,8 @@ export interface ToolCall {
 	id: string;
 	name: string;
 	arguments: Record<string, any>;
+	/** Set when finalized tool call JSON was truncated or malformed and cannot be safely executed. */
+	argumentsError?: string;
 	thoughtSignature?: string; // Google-specific: opaque signature for reusing thought context
 }
 

@@ -74,20 +74,42 @@ export function classifyStreamFailure(providerErrorType?: string, status?: numbe
 		return "safety";
 	}
 	if (type.includes("overloaded") || status === 529) return "overloaded";
-	// usage_not_included is Codex's plan-entitlement rejection, not bad credentials.
-	if (/rate_limit|usage_limit|usage_not_included|throttl/.test(type) || status === 429) {
+	if (/rate_limit|usage_limit|resource_exhausted|throttl/.test(type) || status === 429) {
 		return "rate_limit";
 	}
-	// Permission/403 shapes are entitlement or policy denials, not bad credentials: never auth-stale.
-	if (/authentication|unauthorized/.test(type) || status === 401) return "auth";
-	if (/permission|forbidden|access.?denied/.test(type) || status === 403) return "permission";
-	if (type.includes("invalid_request") || type.includes("not_found_error") || status === 400 || status === 404) {
+	// Explicit credential/token failures (including AWS Bedrock exceptions that arrive with HTTP 400/403).
+	if (
+		/authentication|unauthenticated|unauthorized|unrecognizedclient|expiredtoken|invalidsignature|invalidclienttoken|missingauthenticationtoken/.test(
+			type,
+		) ||
+		status === 401
+	) {
+		return "auth";
+	}
+	// Permission/402/403 and plan-entitlement shapes (like Codex usage_not_included) are
+	// permanent denials, not bad credentials (never auth-stale) and not retryable rate limits.
+	if (/permission|forbidden|access.?denied|usage_not_included/.test(type) || status === 402 || status === 403) {
+		return "permission";
+	}
+	if (
+		type.includes("invalid_request") ||
+		type.includes("invalid_argument") ||
+		type.includes("not_found") ||
+		type.includes("resourcenotfound") ||
+		type.includes("validationexception") ||
+		status === 400 ||
+		status === 404 ||
+		status === 413 ||
+		status === 422
+	) {
 		return "invalid_request";
 	}
 	if (type.includes("malformed")) return "malformed_response";
 	if (
 		type.includes("api_error") ||
 		type.includes("server_error") ||
+		type.includes("internalserver") ||
+		type.includes("modelstreamerror") ||
 		type.includes("unavailable") ||
 		(status !== undefined && status >= 500)
 	) {
@@ -110,7 +132,6 @@ export function streamFailureFromStopReason(
 		providerErrorType: rawStopReason,
 		requestId: extra?.requestId,
 	};
-	if (info.kind === "unknown" && /malformed/i.test(rawStopReason ?? "")) info.kind = "malformed_response";
 	const message = rawStopReason
 		? streamFailureMessage(info)
 		: streamFailureMessage(info, "stream ended with an error and no stop reason");
@@ -121,6 +142,32 @@ const MAX_RAW_LENGTH = 2000;
 
 export function truncateRawPayload(raw: string): string {
 	return raw.length > MAX_RAW_LENGTH ? `${raw.slice(0, MAX_RAW_LENGTH)}…` : raw;
+}
+
+type ErrorBodyShape = { type?: unknown; code?: unknown; status?: unknown; message?: unknown; error?: unknown };
+
+function parseEmbeddedErrorBody(message: string): ErrorBodyShape | undefined {
+	const trimmed = message.trim();
+	if (!trimmed || !trimmed.endsWith("}")) return undefined;
+	const firstBrace = trimmed.indexOf("{");
+	if (firstBrace === -1) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(trimmed.slice(firstBrace));
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+		const obj = parsed as ErrorBodyShape;
+		if (
+			obj.error !== undefined ||
+			obj.message !== undefined ||
+			obj.type !== undefined ||
+			obj.code !== undefined ||
+			obj.status !== undefined
+		) {
+			return obj;
+		}
+		return undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 function extractStreamFailureParts(error: unknown): { info: StreamFailureInfo; detail?: string } {
@@ -136,22 +183,45 @@ function extractStreamFailureParts(error: unknown): { info: StreamFailureInfo; d
 		headers?: unknown;
 		error?: unknown;
 		retryAfterMs?: unknown;
-		$metadata?: { requestId?: unknown };
+		$metadata?: { requestId?: unknown; httpStatusCode?: unknown };
 	};
 
 	const status =
-		typeof err.status === "number" ? err.status : typeof err.statusCode === "number" ? err.statusCode : undefined;
+		typeof err.status === "number"
+			? err.status
+			: typeof err.statusCode === "number"
+				? err.statusCode
+				: typeof err.$metadata?.httpStatusCode === "number"
+					? err.$metadata.httpStatusCode
+					: undefined;
 
 	// Error bodies come nested differently per SDK: Anthropic/OpenAI expose
-	// `error.error = {type|code, message}` (sometimes doubly nested).
-	let body = err.error as { type?: unknown; code?: unknown; message?: unknown; error?: unknown } | undefined;
+	// `error.error = {type|code, message}` (sometimes doubly nested), while
+	// @google/genai ApiError and some proxies place a JSON error body or plain
+	// provider error text directly in `error.message` without `error.error`.
+	const hasStructuredErrorBody = Boolean(err.error && typeof err.error === "object");
+	let body = hasStructuredErrorBody
+		? (err.error as ErrorBodyShape)
+		: typeof error.message === "string"
+			? parseEmbeddedErrorBody(error.message)
+			: undefined;
 	if (body && typeof body === "object" && body.error && typeof body.error === "object") {
-		body = body.error as { type?: unknown; code?: unknown; message?: unknown };
+		body = body.error as ErrorBodyShape;
 	}
-	const bodyType = body && typeof body === "object" ? (body.type ?? body.code) : undefined;
+	const bodyType =
+		body && typeof body === "object"
+			? typeof body.type === "string"
+				? body.type
+				: typeof body.code === "string"
+					? body.code
+					: typeof body.status === "string"
+						? body.status
+						: undefined
+			: undefined;
 	const bodyMessage = body && typeof body === "object" ? body.message : undefined;
+	const allowEmbeddedBodyType = hasStructuredErrorBody || status !== undefined || err.name !== "Error";
 	const providerErrorType =
-		typeof bodyType === "string"
+		typeof bodyType === "string" && allowEmbeddedBodyType
 			? bodyType
 			: typeof err.code === "string"
 				? err.code
@@ -172,6 +242,14 @@ function extractStreamFailureParts(error: unknown): { info: StreamFailureInfo; d
 		kind = classifyStreamFailure(undefined, status);
 	}
 
+	const trimmedBodyMessage = typeof bodyMessage === "string" ? bodyMessage.trim() : "";
+	const trimmedErrorMessage = typeof error.message === "string" ? error.message.trim() : "";
+	const fallbackMessage =
+		trimmedErrorMessage.length > 0 && !parseEmbeddedErrorBody(trimmedErrorMessage)
+			? truncateRawPayload(trimmedErrorMessage)
+			: undefined;
+	const detail = trimmedBodyMessage.length > 0 ? trimmedBodyMessage : fallbackMessage;
+
 	return {
 		info: {
 			kind,
@@ -180,7 +258,7 @@ function extractStreamFailureParts(error: unknown): { info: StreamFailureInfo; d
 			requestId,
 			...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
 		},
-		detail: typeof bodyMessage === "string" ? bodyMessage : undefined,
+		detail,
 	};
 }
 

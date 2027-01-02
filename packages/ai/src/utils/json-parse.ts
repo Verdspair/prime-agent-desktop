@@ -122,3 +122,56 @@ export function parseStreamingJson<T = Record<string, unknown>>(partialJson: str
 		}
 	}
 }
+
+export interface ToolCallArgumentsParseResult<T = Record<string, unknown>> {
+	arguments: T;
+	/** Set when the finalized JSON was truncated or malformed and could not be parsed cleanly. */
+	error?: string;
+}
+
+/**
+ * Strictly parses finalized tool-call arguments without auto-closing truncated JSON.
+ * Empty/whitespace strings resolve to `{}` (valid for parameterless tools).
+ * Malformed or truncated JSON returns `{}` alongside an `error` message so callers
+ * never execute partially streamed tool arguments.
+ */
+export function parseToolCallArguments<T = Record<string, unknown>>(
+	rawJson: string | undefined,
+): ToolCallArgumentsParseResult<T> {
+	if (!rawJson || rawJson.trim() === "") {
+		return { arguments: {} as T };
+	}
+
+	try {
+		const parsed = parseJsonWithRepair<unknown>(rawJson);
+		if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+			return { arguments: parsed as T };
+		}
+		return {
+			arguments: {} as T,
+			error: "Tool call arguments must be a JSON object",
+		};
+	} catch (error) {
+		return {
+			arguments: {} as T,
+			error: `Incomplete or invalid tool call JSON: ${error instanceof Error ? error.message : String(error)}`,
+		};
+	}
+}
+
+/**
+ * Applies finalized tool-call argument parsing in place on a tool call block,
+ * recording `argumentsError` on truncated/malformed JSON and clearing it when valid.
+ */
+export function applyParsedToolCallArguments<T extends Record<string, any> = Record<string, unknown>>(
+	target: { arguments: T; argumentsError?: string },
+	rawJson: string | undefined,
+): void {
+	const parsed = parseToolCallArguments<T>(rawJson);
+	target.arguments = parsed.arguments;
+	if (parsed.error) {
+		target.argumentsError = parsed.error;
+	} else {
+		delete target.argumentsError;
+	}
+}

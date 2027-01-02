@@ -296,4 +296,198 @@ describe("Anthropic raw SSE parsing", () => {
 		expect(result.errorMessage).toBeUndefined();
 		expect(result.content).toEqual([{ type: "text", text: "Hello" }]);
 	});
+
+	it("handles CRLF line endings split across TCP/stream chunk boundaries without false blank lines (#11)", async () => {
+		const model = getFixtureModel<"anthropic-messages">("anthropic", "claude-haiku-4-5");
+		const context: Context = {
+			messages: [{ role: "user", content: "Say hello.", timestamp: Date.now() }],
+		};
+		const raw = minimalAnthropicEvents.map(({ event, data }) => `event: ${event}\r\ndata: ${data}\r\n\r\n`).join("");
+		const parts: string[] = [];
+		let start = 0;
+		for (let i = 0; i < raw.length; i++) {
+			if (raw[i] === "\r" && raw[i + 1] === "\n") {
+				parts.push(raw.slice(start, i + 1));
+				start = i + 1;
+			}
+		}
+		if (start < raw.length) parts.push(raw.slice(start));
+
+		const encoder = new TextEncoder();
+		const body = new ReadableStream<Uint8Array>({
+			start(controller) {
+				for (const part of parts) {
+					controller.enqueue(encoder.encode(part));
+				}
+				controller.close();
+			},
+		});
+		const response = new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+
+		const result = await streamAnthropic(model, context, {
+			client: createFakeAnthropicClient(response),
+		}).result();
+
+		expect(result.stopReason).toBe("stop");
+		expect(result.content).toEqual([{ type: "text", text: "Hello" }]);
+	});
+
+	it("preserves pre-populated content_block.input when proxies omit input_json_delta (#17)", async () => {
+		const model = getFixtureModel<"anthropic-messages">("anthropic", "claude-haiku-4-5");
+		const context: Context = {
+			messages: [{ role: "user", content: "Call tool.", timestamp: Date.now() }],
+			tools: [
+				{
+					name: "read",
+					description: "Read file",
+					parameters: Type.Object({ path: Type.String(), line: Type.Number() }),
+				},
+			],
+		};
+		const response = createSseResponse([
+			minimalAnthropicEvents[0],
+			{
+				event: "content_block_start",
+				data: JSON.stringify({
+					type: "content_block_start",
+					index: 0,
+					content_block: {
+						type: "tool_use",
+						id: "toolu_prepop",
+						name: "read",
+						input: { path: "src/index.ts", line: 42 },
+					},
+				}),
+			},
+			{ event: "content_block_stop", data: JSON.stringify({ type: "content_block_stop", index: 0 }) },
+			{
+				event: "message_delta",
+				data: JSON.stringify({
+					type: "message_delta",
+					delta: { stop_reason: "tool_use" },
+					usage: { input_tokens: 12, output_tokens: 10 },
+				}),
+			},
+			{ event: "message_stop", data: JSON.stringify({ type: "message_stop" }) },
+		]);
+
+		const result = await streamAnthropic(model, context, {
+			client: createFakeAnthropicClient(response),
+		}).result();
+
+		expect(result.stopReason).toBe("toolUse");
+		const toolCall = result.content.find((b): b is ToolCall => b.type === "toolCall");
+		expect(toolCall?.arguments).toEqual({ path: "src/index.ts", line: 42 });
+		expect(toolCall?.argumentsError).toBeUndefined();
+	});
+
+	it("fails with error when SSE stream is empty (missing message_start) (#3)", async () => {
+		const model = getFixtureModel<"anthropic-messages">("anthropic", "claude-haiku-4-5");
+		const context: Context = {
+			messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
+		};
+		const response = new Response("", { status: 200, headers: { "content-type": "text/event-stream" } });
+
+		const result = await streamAnthropic(model, context, {
+			client: createFakeAnthropicClient(response),
+		}).result();
+
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("message_start");
+	});
+
+	it("records argumentsError on truncated tool call JSON instead of executing repaired args (#2)", async () => {
+		const model = getFixtureModel<"anthropic-messages">("anthropic", "claude-haiku-4-5");
+		const context: Context = {
+			messages: [{ role: "user", content: "Call tool.", timestamp: Date.now() }],
+		};
+		const response = createSseResponse([
+			minimalAnthropicEvents[0],
+			{
+				event: "content_block_start",
+				data: JSON.stringify({
+					type: "content_block_start",
+					index: 0,
+					content_block: { type: "tool_use", id: "toolu_trunc", name: "write", input: {} },
+				}),
+			},
+			{
+				event: "content_block_delta",
+				data: JSON.stringify({
+					type: "content_block_delta",
+					index: 0,
+					delta: { type: "input_json_delta", partial_json: '{"path":"a.ts","content":"trunc' },
+				}),
+			},
+			{ event: "content_block_stop", data: JSON.stringify({ type: "content_block_stop", index: 0 }) },
+			{
+				event: "message_delta",
+				data: JSON.stringify({
+					type: "message_delta",
+					delta: { stop_reason: "max_tokens" },
+					usage: { input_tokens: 12, output_tokens: 10 },
+				}),
+			},
+			{ event: "message_stop", data: JSON.stringify({ type: "message_stop" }) },
+		]);
+
+		const result = await streamAnthropic(model, context, {
+			client: createFakeAnthropicClient(response),
+		}).result();
+
+		expect(result.stopReason).toBe("length");
+		const toolCall = result.content.find((b): b is ToolCall => b.type === "toolCall");
+		expect(toolCall?.arguments).toEqual({});
+		expect(toolCall?.argumentsError).toMatch(/Incomplete or invalid tool call JSON/);
+	});
+
+	it("preserves signed empty thinking blocks (thinkingDisplay: omitted) during message replay (#9)", async () => {
+		const model = getFixtureModel<"anthropic-messages">("anthropic", "claude-sonnet-4-5");
+		let capturedParams: Record<string, unknown> | undefined;
+		const client = {
+			messages: {
+				create: (params: Record<string, unknown>) => {
+					capturedParams = params;
+					return { asResponse: async () => createSseResponse(minimalAnthropicEvents) };
+				},
+			},
+		} as unknown as Anthropic;
+
+		const context: Context = {
+			messages: [
+				{ role: "user", content: "Think then act", timestamp: 1 },
+				{
+					role: "assistant",
+					content: [
+						{ type: "thinking", thinking: "", thinkingSignature: "sig_omitted_123" },
+						{ type: "thinking", thinking: "", thinkingSignature: "" },
+						{ type: "text", text: "Done." },
+					],
+					api: model.api,
+					provider: model.provider,
+					model: model.id,
+					usage: {
+						input: 1,
+						output: 1,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 2,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: 2,
+				},
+				{ role: "user", content: "Next", timestamp: 3 },
+			],
+		};
+
+		const result = await streamAnthropic(model, context, { client }).result();
+		expect(result.stopReason).toBe("stop");
+		const messages = capturedParams?.messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+		const assistantTurn = messages.find((m) => m.role === "assistant");
+		expect(assistantTurn?.content).toEqual([
+			{ type: "thinking", thinking: "", signature: "sig_omitted_123" },
+			{ type: "text", text: "Done." },
+		]);
+	});
 });

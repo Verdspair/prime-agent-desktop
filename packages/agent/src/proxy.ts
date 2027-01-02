@@ -1,6 +1,7 @@
 import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
+	applyParsedToolCallArguments,
 	type Context,
 	EventStream,
 	type Model,
@@ -185,6 +186,21 @@ export function streamProxy(model: Model<any>, context: Context, options: ProxyS
 			const decoder = new TextDecoder();
 			let buffer = "";
 
+			const processLine = (rawLine: string) => {
+				const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+				if (line.startsWith("data:")) {
+					const data = line.slice(5).trim();
+					if (data) {
+						const proxyEvent = JSON.parse(data) as ProxyAssistantMessageEvent;
+						const event = processProxyEvent(proxyEvent, partial);
+						if (event) {
+							sawTerminalEvent ||= event.type === "done" || event.type === "error";
+							stream.push(event);
+						}
+					}
+				}
+			};
+
 			while (true) {
 				const { done, value } = await reader.read();
 				if (done) break;
@@ -198,23 +214,22 @@ export function streamProxy(model: Model<any>, context: Context, options: ProxyS
 				buffer = lines.pop() || "";
 
 				for (const line of lines) {
-					if (line.startsWith("data: ")) {
-						const data = line.slice(6).trim();
-						if (data) {
-							const proxyEvent = JSON.parse(data) as ProxyAssistantMessageEvent;
-							const event = processProxyEvent(proxyEvent, partial);
-							if (event) {
-								sawTerminalEvent ||= event.type === "done" || event.type === "error";
-								stream.push(event);
-							}
-						}
-					}
+					processLine(line);
 				}
 			}
 
 			if (options.signal?.aborted) {
 				throw new Error("Request aborted by user");
 			}
+
+			// Flush remaining UTF-8 bytes and any trailing event at EOF without a final newline.
+			buffer += decoder.decode();
+			if (buffer.length > 0) {
+				for (const line of buffer.split("\n")) {
+					processLine(line);
+				}
+			}
+
 			if (!sawTerminalEvent) {
 				throw new Error("Proxy stream truncated before completion");
 			}
@@ -342,6 +357,7 @@ function processProxyEvent(
 		case "toolcall_end": {
 			const content = partial.content[proxyEvent.contentIndex];
 			if (content?.type === "toolCall") {
+				applyParsedToolCallArguments(content, (content as { partialJson?: string }).partialJson);
 				delete (content as any).partialJson;
 				return {
 					type: "toolcall_end",

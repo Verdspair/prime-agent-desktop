@@ -6,17 +6,31 @@
  */
 
 // NEVER convert to top-level imports - breaks browser/Vite builds
-let _randomBytes: typeof import("node:crypto").randomBytes | null = null;
-let _http: typeof import("node:http") | null = null;
-if (typeof process !== "undefined" && (process.versions?.node || process.versions?.bun)) {
-	import("node:crypto").then((m) => {
-		_randomBytes = m.randomBytes;
-	});
-	import("node:http").then((m) => {
-		_http = m;
-	});
+type NodeApis = {
+	randomBytes: typeof import("node:crypto").randomBytes;
+	http: typeof import("node:http");
+};
+
+let nodeApis: NodeApis | null = null;
+let nodeApisPromise: Promise<NodeApis> | null = null;
+
+async function getNodeApis(): Promise<NodeApis> {
+	if (nodeApis) return nodeApis;
+	if (!nodeApisPromise) {
+		if (typeof process === "undefined" || (!process.versions?.node && !process.versions?.bun)) {
+			throw new Error("OpenAI Codex OAuth is only available in Node.js environments");
+		}
+		nodeApisPromise = Promise.all([import("node:crypto"), import("node:http")]).then(([cryptoMod, httpMod]) => ({
+			randomBytes: cryptoMod.randomBytes,
+			http: httpMod,
+		}));
+	}
+	nodeApis = await nodeApisPromise;
+	return nodeApis;
 }
 
+import { decodeBase64Url } from "../base64url.js";
+import { createTimeoutAbortController, racePromiseWithSignal } from "../timeout.js";
 import { oauthErrorHtml, oauthSuccessHtml } from "./oauth-page.js";
 import { generatePKCE } from "./pkce.js";
 import type { OAuthCredentials, OAuthLoginCallbacks, OAuthPrompt, OAuthProviderInterface } from "./types.js";
@@ -40,11 +54,9 @@ type JwtPayload = {
 	[key: string]: unknown;
 };
 
-function createState(): string {
-	if (!_randomBytes) {
-		throw new Error("OpenAI Codex OAuth is only available in Node.js environments");
-	}
-	return _randomBytes(16).toString("hex");
+async function createState(): Promise<string> {
+	const { randomBytes } = await getNodeApis();
+	return randomBytes(16).toString("hex");
 }
 
 function parseAuthorizationInput(input: string): { code?: string; state?: string } {
@@ -82,10 +94,26 @@ function decodeJwt(token: string): JwtPayload | null {
 		const parts = token.split(".");
 		if (parts.length !== 3) return null;
 		const payload = parts[1] ?? "";
-		const decoded = atob(payload);
+		const decoded = decodeBase64Url(payload);
 		return JSON.parse(decoded) as JwtPayload;
 	} catch {
 		return null;
+	}
+}
+
+const OAUTH_HTTP_TIMEOUT_MS = 30_000;
+
+async function awaitWithOAuthAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+	if (!signal) {
+		return promise;
+	}
+	try {
+		return await racePromiseWithSignal(promise, signal);
+	} catch (error) {
+		if (signal.aborted) {
+			throw new Error("OAuth login aborted");
+		}
+		throw error;
 	}
 }
 
@@ -93,50 +121,66 @@ async function exchangeAuthorizationCode(
 	code: string,
 	verifier: string,
 	redirectUri: string = REDIRECT_URI,
+	signal?: AbortSignal,
 ): Promise<TokenResult> {
-	const response = await fetch(TOKEN_URL, {
-		method: "POST",
-		headers: { "Content-Type": "application/x-www-form-urlencoded" },
-		body: new URLSearchParams({
-			grant_type: "authorization_code",
-			client_id: CLIENT_ID,
-			code,
-			code_verifier: verifier,
-			redirect_uri: redirectUri,
-		}),
-	});
+	const timeout = createTimeoutAbortController(signal, OAUTH_HTTP_TIMEOUT_MS);
+	try {
+		const response = await fetch(TOKEN_URL, {
+			method: "POST",
+			headers: { "Content-Type": "application/x-www-form-urlencoded" },
+			body: new URLSearchParams({
+				grant_type: "authorization_code",
+				client_id: CLIENT_ID,
+				code,
+				code_verifier: verifier,
+				redirect_uri: redirectUri,
+			}),
+			signal: timeout.signal,
+		});
 
-	if (!response.ok) {
-		const text = await response.text().catch(() => "");
-		return {
-			type: "failed",
-			status: response.status,
-			message: `OpenAI Codex token exchange failed (${response.status}): ${text || response.statusText}`,
+		if (!response.ok) {
+			const text = await response.text().catch(() => "");
+			return {
+				type: "failed",
+				status: response.status,
+				message: `OpenAI Codex token exchange failed (${response.status}): ${text || response.statusText}`,
+			};
+		}
+
+		const json = (await response.json()) as {
+			access_token?: string;
+			refresh_token?: string;
+			expires_in?: number;
 		};
-	}
 
-	const json = (await response.json()) as {
-		access_token?: string;
-		refresh_token?: string;
-		expires_in?: number;
-	};
+		if (!json.access_token || !json.refresh_token || typeof json.expires_in !== "number") {
+			return {
+				type: "failed",
+				message: `OpenAI Codex token exchange response missing fields: ${JSON.stringify(json)}`,
+			};
+		}
 
-	if (!json.access_token || !json.refresh_token || typeof json.expires_in !== "number") {
 		return {
-			type: "failed",
-			message: `OpenAI Codex token exchange response missing fields: ${JSON.stringify(json)}`,
+			type: "success",
+			access: json.access_token,
+			refresh: json.refresh_token,
+			expires: Date.now() + json.expires_in * 1000,
 		};
+	} catch (error) {
+		if (timeout.didTimeout()) {
+			return {
+				type: "failed",
+				message: `OpenAI Codex token exchange error: ${timeout.timeoutError().message}`,
+			};
+		}
+		throw error;
+	} finally {
+		timeout.clear();
 	}
-
-	return {
-		type: "success",
-		access: json.access_token,
-		refresh: json.refresh_token,
-		expires: Date.now() + json.expires_in * 1000,
-	};
 }
 
 async function refreshAccessToken(refreshToken: string): Promise<TokenResult> {
+	const timeout = createTimeoutAbortController(undefined, OAUTH_HTTP_TIMEOUT_MS);
 	try {
 		const response = await fetch(TOKEN_URL, {
 			method: "POST",
@@ -146,6 +190,7 @@ async function refreshAccessToken(refreshToken: string): Promise<TokenResult> {
 				refresh_token: refreshToken,
 				client_id: CLIENT_ID,
 			}),
+			signal: timeout.signal,
 		});
 
 		if (!response.ok) {
@@ -177,10 +222,13 @@ async function refreshAccessToken(refreshToken: string): Promise<TokenResult> {
 			expires: Date.now() + json.expires_in * 1000,
 		};
 	} catch (error) {
+		const effectiveError = timeout.didTimeout() ? timeout.timeoutError() : error;
 		return {
 			type: "failed",
-			message: `OpenAI Codex token refresh error: ${error instanceof Error ? error.message : String(error)}`,
+			message: `OpenAI Codex token refresh error: ${effectiveError instanceof Error ? effectiveError.message : String(effectiveError)}`,
 		};
+	} finally {
+		timeout.clear();
 	}
 }
 
@@ -188,7 +236,7 @@ async function createAuthorizationFlow(
 	originator: string = "pi",
 ): Promise<{ verifier: string; state: string; url: string }> {
 	const { verifier, challenge } = await generatePKCE();
-	const state = createState();
+	const state = await createState();
 
 	const url = new URL(AUTHORIZE_URL);
 	url.searchParams.set("response_type", "code");
@@ -205,19 +253,19 @@ async function createAuthorizationFlow(
 	return { verifier, state, url: url.toString() };
 }
 
+type OAuthServerWaitResult = { code: string } | { error: string } | null;
+
 type OAuthServerInfo = {
 	close: () => void;
 	cancelWait: () => void;
-	waitForCode: () => Promise<{ code: string } | null>;
+	waitForCode: () => Promise<OAuthServerWaitResult>;
 };
 
-function startLocalOAuthServer(state: string): Promise<OAuthServerInfo> {
-	if (!_http) {
-		throw new Error("OpenAI Codex OAuth is only available in Node.js environments");
-	}
+async function startLocalOAuthServer(state: string): Promise<OAuthServerInfo> {
+	const { http } = await getNodeApis();
 
-	let settleWait: ((value: { code: string } | null) => void) | undefined;
-	const waitForCodePromise = new Promise<{ code: string } | null>((resolve) => {
+	let settleWait: ((value: OAuthServerWaitResult) => void) | undefined;
+	const waitForCodePromise = new Promise<OAuthServerWaitResult>((resolve) => {
 		let settled = false;
 		settleWait = (value) => {
 			if (settled) return;
@@ -226,7 +274,7 @@ function startLocalOAuthServer(state: string): Promise<OAuthServerInfo> {
 		};
 	});
 
-	const server = _http.createServer((req, res) => {
+	const server = http.createServer((req, res) => {
 		try {
 			const url = new URL(req.url || "", "http://localhost");
 			if (url.pathname !== "/auth/callback") {
@@ -235,10 +283,19 @@ function startLocalOAuthServer(state: string): Promise<OAuthServerInfo> {
 				res.end(oauthErrorHtml("Callback route not found."));
 				return;
 			}
+			const error = url.searchParams.get("error");
+			if (error) {
+				res.statusCode = 400;
+				res.setHeader("Content-Type", "text/html; charset=utf-8");
+				res.end(oauthErrorHtml("OpenAI authentication did not complete.", `Error: ${error}`));
+				settleWait?.({ error: `OpenAI authentication failed: ${error}` });
+				return;
+			}
 			if (url.searchParams.get("state") !== state) {
 				res.statusCode = 400;
 				res.setHeader("Content-Type", "text/html; charset=utf-8");
 				res.end(oauthErrorHtml("State mismatch."));
+				settleWait?.({ error: "State mismatch" });
 				return;
 			}
 			const code = url.searchParams.get("code");
@@ -246,6 +303,7 @@ function startLocalOAuthServer(state: string): Promise<OAuthServerInfo> {
 				res.statusCode = 400;
 				res.setHeader("Content-Type", "text/html; charset=utf-8");
 				res.end(oauthErrorHtml("Missing authorization code."));
+				settleWait?.({ error: "Missing authorization code" });
 				return;
 			}
 			res.statusCode = 200;
@@ -259,11 +317,20 @@ function startLocalOAuthServer(state: string): Promise<OAuthServerInfo> {
 		}
 	});
 
+	const closeServer = () => {
+		try {
+			server.close();
+			(server as { closeAllConnections?: () => void }).closeAllConnections?.();
+		} catch {
+			// ignore
+		}
+	};
+
 	return new Promise((resolve) => {
 		server
 			.listen(1455, CALLBACK_HOST, () => {
 				resolve({
-					close: () => server.close(),
+					close: closeServer,
 					cancelWait: () => {
 						settleWait?.(null);
 					},
@@ -273,13 +340,7 @@ function startLocalOAuthServer(state: string): Promise<OAuthServerInfo> {
 			.on("error", (_err: NodeJS.ErrnoException) => {
 				settleWait?.(null);
 				resolve({
-					close: () => {
-						try {
-							server.close();
-						} catch {
-							// ignore
-						}
-					},
+					close: closeServer,
 					cancelWait: () => {},
 					waitForCode: async () => null,
 				});
@@ -311,14 +372,25 @@ export async function loginOpenAICodex(options: {
 	onProgress?: (message: string) => void;
 	onManualCodeInput?: () => Promise<string>;
 	originator?: string;
+	signal?: AbortSignal;
 }): Promise<OAuthCredentials> {
+	if (options.signal?.aborted) {
+		throw new Error("OAuth login aborted");
+	}
+
 	const { verifier, state, url } = await createAuthorizationFlow(options.originator);
 	const server = await startLocalOAuthServer(state);
-
-	options.onAuth({ url, instructions: "A browser window should open. Complete login to finish." });
+	const onAbort = () => server.cancelWait();
+	options.signal?.addEventListener("abort", onAbort, { once: true });
 
 	let code: string | undefined;
 	try {
+		if (options.signal?.aborted) {
+			throw new Error("OAuth login aborted");
+		}
+
+		options.onAuth({ url, instructions: "A browser window should open. Complete login to finish." });
+
 		if (options.onManualCodeInput) {
 			// Race between browser callback and manual input
 			let manualCode: string | undefined;
@@ -336,9 +408,17 @@ export async function loginOpenAICodex(options: {
 
 			const result = await server.waitForCode();
 
+			if (options.signal?.aborted) {
+				throw new Error("OAuth login aborted");
+			}
+
 			// If manual input was cancelled, throw that error
 			if (manualError) {
 				throw manualError;
+			}
+
+			if (result && "error" in result) {
+				throw new Error(result.error);
 			}
 
 			if (result?.code) {
@@ -355,7 +435,10 @@ export async function loginOpenAICodex(options: {
 
 			// If still no code, wait for manual promise to complete and try that
 			if (!code) {
-				await manualPromise;
+				await awaitWithOAuthAbort(manualPromise, options.signal);
+				if (options.signal?.aborted) {
+					throw new Error("OAuth login aborted");
+				}
 				if (manualError) {
 					throw manualError;
 				}
@@ -370,6 +453,12 @@ export async function loginOpenAICodex(options: {
 		} else {
 			// Original flow: wait for callback, then prompt if needed
 			const result = await server.waitForCode();
+			if (options.signal?.aborted) {
+				throw new Error("OAuth login aborted");
+			}
+			if (result && "error" in result) {
+				throw new Error(result.error);
+			}
 			if (result?.code) {
 				code = result.code;
 			}
@@ -377,9 +466,18 @@ export async function loginOpenAICodex(options: {
 
 		// Fallback to onPrompt if still no code
 		if (!code) {
-			const input = await options.onPrompt({
-				message: "Paste the authorization code (or full redirect URL):",
-			});
+			if (options.signal?.aborted) {
+				throw new Error("OAuth login aborted");
+			}
+			const input = await awaitWithOAuthAbort(
+				options.onPrompt({
+					message: "Paste the authorization code (or full redirect URL):",
+				}),
+				options.signal,
+			);
+			if (options.signal?.aborted) {
+				throw new Error("OAuth login aborted");
+			}
 			const parsed = parseAuthorizationInput(input);
 			if (parsed.state && parsed.state !== state) {
 				throw new Error("State mismatch");
@@ -391,7 +489,7 @@ export async function loginOpenAICodex(options: {
 			throw new Error("Missing authorization code");
 		}
 
-		const tokenResult = await exchangeAuthorizationCode(code, verifier);
+		const tokenResult = await exchangeAuthorizationCode(code, verifier, REDIRECT_URI, options.signal);
 		if (tokenResult.type !== "success") {
 			throw new Error(tokenResult.message);
 		}
@@ -408,6 +506,7 @@ export async function loginOpenAICodex(options: {
 			accountId,
 		};
 	} finally {
+		options.signal?.removeEventListener("abort", onAbort);
 		server.close();
 	}
 }
@@ -445,6 +544,7 @@ export const openaiCodexOAuthProvider: OAuthProviderInterface = {
 			onPrompt: callbacks.onPrompt,
 			onProgress: callbacks.onProgress,
 			onManualCodeInput: callbacks.onManualCodeInput,
+			signal: callbacks.signal,
 		});
 	},
 

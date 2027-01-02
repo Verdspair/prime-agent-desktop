@@ -29,7 +29,7 @@ import type {
 } from "../types.js";
 import type { AssistantMessageEventStream } from "../utils/event-stream.js";
 import { shortHash } from "../utils/hash.js";
-import { parseStreamingJson } from "../utils/json-parse.js";
+import { applyParsedToolCallArguments, parseStreamingJson } from "../utils/json-parse.js";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.js";
 import { classifyStreamFailure, StreamFailureError } from "../utils/stream-failure.js";
 import { transformMessages } from "./transform-messages.js";
@@ -470,15 +470,13 @@ export async function processResponsesStream<TApi extends Api>(
 				});
 				currentBlock = null;
 			} else if (item.type === "function_call") {
-				const args = parseStreamingJson(
-					item.arguments || (currentBlock?.type === "toolCall" ? currentBlock.partialJson : "") || "{}",
-				);
+				const rawArgs = item.arguments || (currentBlock?.type === "toolCall" ? currentBlock.partialJson : "") || "";
 
 				let toolCall: ToolCall;
 				if (currentBlock?.type === "toolCall") {
 					// Finalize in-place and strip the scratch buffer so replay only
 					// carries parsed arguments.
-					currentBlock.arguments = args;
+					applyParsedToolCallArguments(currentBlock, rawArgs);
 					delete (currentBlock as { partialJson?: string }).partialJson;
 					toolCall = currentBlock;
 				} else {
@@ -486,8 +484,12 @@ export async function processResponsesStream<TApi extends Api>(
 						type: "toolCall",
 						id: `${item.call_id}|${item.id}`,
 						name: item.name,
-						arguments: args,
+						arguments: {},
 					};
+					applyParsedToolCallArguments(toolCall, rawArgs);
+					currentContentIndex = output.content.length;
+					output.content.push(toolCall);
+					stream.push({ type: "toolcall_start", contentIndex: blockIndex(), partial: output });
 				}
 
 				currentBlock = null;
@@ -530,12 +532,13 @@ export async function processResponsesStream<TApi extends Api>(
 					: (response?.service_tier ?? options.serviceTier);
 				options.applyServiceTierPricing(output.usage, serviceTier);
 			}
-			output.stopReason = mapStopReason(response?.status);
+			const incompleteReason = response?.incomplete_details?.reason;
+			output.stopReason = mapStopReason(response?.status, incompleteReason);
 			if (output.content.some((b) => b.type === "toolCall") && output.stopReason === "stop") {
 				output.stopReason = "toolUse";
 			}
-			if (output.stopReason === "error" && response?.status) {
-				output.stopReasonRaw = response.status;
+			if (output.stopReason === "error") {
+				output.stopReasonRaw = incompleteReason ?? response?.status;
 			}
 		} else if (event.type === "error") {
 			throw new StreamFailureError(`Error Code ${event.code}: ${event.message}`, {
@@ -557,18 +560,26 @@ export async function processResponsesStream<TApi extends Api>(
 			});
 		}
 	}
-	if (model.provider === "xai" && !sawTerminalResponse) {
-		throw new StreamFailureError("xAI Responses stream ended before a terminal response event", { kind: "unknown" });
+	if (!sawTerminalResponse) {
+		throw new StreamFailureError(
+			model.provider === "xai"
+				? "xAI Responses stream ended before a terminal response event"
+				: "Responses stream ended before a terminal response event",
+			{ kind: "unknown" },
+		);
 	}
 }
 
-function mapStopReason(status: OpenAI.Responses.ResponseStatus | undefined): StopReason {
+function mapStopReason(
+	status: OpenAI.Responses.ResponseStatus | undefined,
+	incompleteReason?: string | null,
+): StopReason {
 	if (!status) return "stop";
 	switch (status) {
 		case "completed":
 			return "stop";
 		case "incomplete":
-			return "length";
+			return incompleteReason === "content_filter" ? "error" : "length";
 		case "failed":
 		case "cancelled":
 			return "error";
