@@ -338,17 +338,21 @@ function findValidCutPoints(entries: SessionEntry[], startIndex: number, endInde
  * Returns -1 if no turn start found before the index.
  * BashExecutionMessage is treated like a user message for turn boundaries.
  */
+function isTurnStartEntry(entry: SessionEntry): boolean {
+	if (entry.type === "branch_summary" || entry.type === "custom_message") {
+		return true;
+	}
+	if (entry.type === "message") {
+		const role = entry.message.role;
+		return role === "user" || role === "bashExecution";
+	}
+	return false;
+}
+
 export function findTurnStartIndex(entries: SessionEntry[], entryIndex: number, startIndex: number): number {
 	for (let i = entryIndex; i >= startIndex; i--) {
-		const entry = entries[i];
-		if (entry.type === "branch_summary" || entry.type === "custom_message") {
+		if (isTurnStartEntry(entries[i])) {
 			return i;
-		}
-		if (entry.type === "message") {
-			const role = entry.message.role;
-			if (role === "user" || role === "bashExecution") {
-				return i;
-			}
 		}
 	}
 	return -1;
@@ -410,25 +414,31 @@ export function findCutPoint(
 			break;
 		}
 	}
+	const selectedCutIndex = cutIndex;
+	const selectedCutEntry = entries[selectedCutIndex];
 	while (cutIndex > startIndex) {
 		const prevEntry = entries[cutIndex - 1];
-		if (prevEntry.type === "compaction") {
-			break;
-		}
-		if (prevEntry.type === "message") {
+		if (
+			prevEntry.type === "compaction" ||
+			prevEntry.type === "message" ||
+			prevEntry.type === "branch_summary" ||
+			prevEntry.type === "custom_message"
+		) {
 			break;
 		}
 		cutIndex--;
 	}
-	const cutEntry = entries[cutIndex];
-	const isUserMessage = cutEntry.type === "message" && cutEntry.message.role === "user";
+	// Evaluate turn-boundary status on the message entry selected as the cut point,
+	// not on non-message metadata entries (model_change, thinking_level_change, etc.)
+	// included by the rewind above.
+	const isTurnBoundary = isTurnStartEntry(selectedCutEntry);
 	// A cut in a non-user turn requires a prefix summary.
-	const turnStartIndex = isUserMessage ? -1 : findTurnStartIndex(entries, cutIndex, startIndex);
+	const turnStartIndex = isTurnBoundary ? -1 : findTurnStartIndex(entries, selectedCutIndex, startIndex);
 
 	return {
 		firstKeptEntryIndex: cutIndex,
 		turnStartIndex,
-		isSplitTurn: !isUserMessage && turnStartIndex !== -1,
+		isSplitTurn: !isTurnBoundary && turnStartIndex !== -1,
 	};
 }
 const SUMMARIZATION_PROMPT = `The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.
@@ -518,6 +528,75 @@ export function buildSummarizationPrompt(customInstructions?: string, previousSu
 	return `${basePrompt}\n\n${KERNEL_PERSIST_SUMMARY_NOTE}`;
 }
 
+function createAbortError(message: string): Error {
+	const error = new Error(message);
+	error.name = "AbortError";
+	return error;
+}
+
+async function runSummaryCompletion(options: {
+	promptText: string;
+	maxTokens: number;
+	label: string;
+	model: Model<any>;
+	apiKey: string;
+	headers?: Record<string, string>;
+	signal?: AbortSignal;
+	thinkingLevel?: ThinkingLevel;
+	retry?: ProviderRetryPolicy;
+	sessionId?: string;
+	completeSimpleFn: typeof completeSimple;
+}): Promise<SummarySlice> {
+	const {
+		promptText,
+		maxTokens,
+		label,
+		model,
+		apiKey,
+		headers,
+		signal,
+		thinkingLevel,
+		retry,
+		sessionId,
+		completeSimpleFn,
+	} = options;
+	if (signal?.aborted) {
+		throw createAbortError(`${label} aborted`);
+	}
+	const summarizationMessages = [
+		{
+			role: "user" as const,
+			content: [{ type: "text" as const, text: promptText }],
+			timestamp: Date.now(),
+		},
+	];
+	const completionOptions =
+		model.reasoning && thinkingLevel && thinkingLevel !== "off"
+			? { maxTokens, signal, apiKey, headers, sessionId, reasoning: thinkingLevel }
+			: { maxTokens, signal, apiKey, headers, sessionId };
+
+	const response = await completeWithProviderRetry(
+		() =>
+			completeSimpleFn(
+				model,
+				{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: summarizationMessages },
+				completionOptions,
+			),
+		{ policy: retry, signal },
+	);
+	if (response.stopReason === "aborted" || signal?.aborted) {
+		throw createAbortError(response.errorMessage || `${label} aborted`);
+	}
+	if (response.stopReason === "error") {
+		throw new Error(`${label} failed: ${response.errorMessage || "Unknown error"}`);
+	}
+	const summary = response.content
+		.filter((c): c is { type: "text"; text: string } => c.type === "text")
+		.map((c) => c.text)
+		.join("\n");
+	return { summary, usage: response.usage };
+}
+
 /**
  * Generate a summary of the conversation using the LLM.
  * If previousSummary is provided, uses the update prompt to merge.
@@ -540,8 +619,6 @@ export async function generateSummary(
 	recentStateAnchor?: string,
 	completeSimpleFn: typeof completeSimple = completeSimple,
 ): Promise<SummarySlice> {
-	const maxTokens = historySummaryCompletionBudget(reserveTokens);
-
 	// Serialize before the LLM call so it summarizes rather than continues this conversation.
 	const conversationText = serializeConversation(convertToLlm(currentMessages));
 	const promptText = buildHistorySummaryPrompt(
@@ -550,40 +627,19 @@ export async function generateSummary(
 		recentStateAnchor,
 		customInstructions,
 	);
-
-	const summarizationMessages = [
-		{
-			role: "user" as const,
-			content: [{ type: "text" as const, text: promptText }],
-			timestamp: Date.now(),
-		},
-	];
-
-	const completionOptions =
-		model.reasoning && thinkingLevel && thinkingLevel !== "off"
-			? { maxTokens, signal, apiKey, headers, sessionId, reasoning: thinkingLevel }
-			: { maxTokens, signal, apiKey, headers, sessionId };
-
-	const response = await completeWithProviderRetry(
-		() =>
-			completeSimpleFn(
-				model,
-				{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: summarizationMessages },
-				completionOptions,
-			),
-		{ policy: retry, signal },
-	);
-
-	if (response.stopReason === "error") {
-		throw new Error(`Summarization failed: ${response.errorMessage || "Unknown error"}`);
-	}
-
-	const textContent = response.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map((c) => c.text)
-		.join("\n");
-
-	return { summary: textContent, usage: response.usage };
+	return runSummaryCompletion({
+		promptText,
+		maxTokens: historySummaryCompletionBudget(reserveTokens),
+		label: "Summarization",
+		model,
+		apiKey,
+		headers,
+		signal,
+		thinkingLevel,
+		retry,
+		sessionId,
+		completeSimpleFn,
+	});
 }
 export interface CompactionPreparation {
 	/** UUID of first entry to keep */
@@ -849,7 +905,9 @@ export async function compact(
 							completeSimpleFn,
 						),
 					)
-				: Promise.resolve<SummarySlice>({ summary: "No prior history." }),
+				: Promise.resolve<SummarySlice>({
+						summary: previousSummary && previousSummary.trim().length > 0 ? previousSummary : "No prior history.",
+					}),
 			summaryCall((callHeaders) =>
 				generateTurnPrefixSummary(
 					turnPrefixMessages,
@@ -925,41 +983,20 @@ async function generateTurnPrefixSummary(
 	sessionId?: string,
 	completeSimpleFn: typeof completeSimple = completeSimple,
 ): Promise<SummarySlice> {
-	const maxTokens = turnPrefixSummaryCompletionBudget(reserveTokens);
-	const llmMessages = convertToLlm(messages);
-	const conversationText = serializeConversation(llmMessages);
-	const promptText = buildTurnPrefixSummaryPrompt(conversationText);
-	const summarizationMessages = [
-		{
-			role: "user" as const,
-			content: [{ type: "text" as const, text: promptText }],
-			timestamp: Date.now(),
-		},
-	];
-
-	const response = await completeWithProviderRetry(
-		() =>
-			completeSimpleFn(
-				model,
-				{ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: summarizationMessages },
-				model.reasoning && thinkingLevel && thinkingLevel !== "off"
-					? { maxTokens, signal, apiKey, headers, sessionId, reasoning: thinkingLevel }
-					: { maxTokens, signal, apiKey, headers, sessionId },
-			),
-		{ policy: retry, signal },
-	);
-
-	if (response.stopReason === "error") {
-		throw new Error(`Turn prefix summarization failed: ${response.errorMessage || "Unknown error"}`);
-	}
-
-	return {
-		summary: response.content
-			.filter((c): c is { type: "text"; text: string } => c.type === "text")
-			.map((c) => c.text)
-			.join("\n"),
-		usage: response.usage,
-	};
+	const conversationText = serializeConversation(convertToLlm(messages));
+	return runSummaryCompletion({
+		promptText: buildTurnPrefixSummaryPrompt(conversationText),
+		maxTokens: turnPrefixSummaryCompletionBudget(reserveTokens),
+		label: "Turn prefix summarization",
+		model,
+		apiKey,
+		headers,
+		signal,
+		thinkingLevel,
+		retry,
+		sessionId,
+		completeSimpleFn,
+	});
 }
 
 /**
@@ -980,9 +1017,9 @@ export function estimateSummaryRequestTokens(preparation: CompactionPreparation,
 	const systemPromptTokens = Math.ceil(SUMMARIZATION_SYSTEM_PROMPT.length / 4);
 	let required = 0;
 	// compact() issues the history slice for every compaction except a split
-	// turn with a non-empty prefix and nothing to summarize ("No prior history"
-	// needs no wire call); a stale previousSummary alone never adds a request
-	// compact() skips.
+	// turn with a non-empty prefix and nothing new to summarize (it carries
+	// previousSummary forward directly, or uses "No prior history." when absent,
+	// without issuing a history wire call).
 	const issuesHistoryCall = messagesToSummarize.length > 0 || !(isSplitTurn && turnPrefixMessages.length > 0);
 	if (issuesHistoryCall) {
 		const promptText = buildHistorySummaryPrompt(

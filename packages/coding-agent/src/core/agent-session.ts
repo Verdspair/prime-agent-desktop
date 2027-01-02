@@ -1615,6 +1615,7 @@ export class AgentSession {
 	// owed continuation) from user-driven admissions.
 	private _rlmTerminalNoticeAdmissionCount = 0;
 
+	private _compactionStarting = false;
 	private _compactionAbortController: AbortController | undefined = undefined;
 	private _autoCompactionAbortController: AbortController | undefined = undefined;
 	private _compactionOperation: Promise<void> | undefined = undefined;
@@ -1642,6 +1643,7 @@ export class AgentSession {
 	 * a durable one-shot scheduled job) will resume the task automatically. While
 	 * parked the session itself makes no model calls.
 	 */
+	private _quotaParkGeneration = 0;
 	private _quotaPark:
 		| {
 				/** Parks consumed in this quota episode; bounded by waitForUsage.maxParks. */
@@ -1897,7 +1899,9 @@ export class AgentSession {
 		}
 		this._restoreLateIpythonSentAgentMessages();
 		// Cannot await in a constructor; a live wake job restores within a microtask, only a rebuilt job waits on the store.
-		void this._restoreQuotaPark();
+		void this._restoreQuotaPark().catch(() => {
+			// Best-effort durable quota-park restore must not produce an unhandled rejection.
+		});
 		if (this._goalState.status === "active") {
 			this._goalAccountingStartedAt = Date.now();
 		}
@@ -4993,6 +4997,11 @@ export class AgentSession {
 		}
 		const kernelSnapshot = options?.kernelSnapshot ?? true;
 		this._disposeAsyncPromise = (async () => {
+			// Abort active non-refinement operations (agent runs, retries, compactions,
+			// branch summaries, bash commands) so teardown never leaves orphaned work
+			// running, while still allowing _drainPendingRefinementForDisposal() to finish
+			// an already-triggered refinement before _disposing is set.
+			this._abortActiveOperationsForDisposal();
 			// Drain before marking _disposing so a refine triggered at the final
 			// agent_end completes instead of being aborted by dispose().
 			await this._drainPendingRefinementForDisposal();
@@ -5199,6 +5208,43 @@ export class AgentSession {
 		return this._disposeCallbacksPromise;
 	}
 
+	private _suspendSessionInputPump(forUpdateRestart = false): void {
+		this._sessionInputPumpRequested = false;
+		this._sessionInputPumpEpoch++;
+		this._sessionInputPumpSuspended = true;
+		this._sessionInputSuspendedForUpdateRestart = forUpdateRestart;
+	}
+
+	private _rollbackSelectedSessionActions(): void {
+		let rolledBackSelected = false;
+		for (const action of this._actionStore.activeActions()) {
+			if (action.lifecycle.state === "selected") {
+				this._actionStore.rollback(action);
+				rolledBackSelected = true;
+			}
+		}
+		if (rolledBackSelected) {
+			this._emitQueueUpdate();
+		}
+		this._notifySessionInputCheckpointChange();
+	}
+
+	private _abortNonRefinementOperations(): void {
+		this._cancelPostCompactionContinue();
+		this.abortRetry();
+		this.abortCompaction();
+		this.abortBranchSummary();
+		this.abortBash();
+		this.agent.abort();
+	}
+
+	private _abortActiveOperationsForDisposal(): void {
+		this._suspendSessionInputPump();
+		this._rollbackSelectedSessionActions();
+		this.abortUserPython();
+		this._abortNonRefinementOperations();
+	}
+
 	dispose(): void {
 		if (this._disposed) {
 			return;
@@ -5208,8 +5254,9 @@ export class AgentSession {
 		for (const controller of this._rlmQuiescenceWaitAborts) controller.abort();
 		this._sessionActionCommitDisposeAbortController.abort();
 		try {
-			// Invalidate scheduled timers and abort any in-flight review so a late
-			// resolution cannot write harness state or re-subscribe handlers.
+			// Invalidate scheduled timers and abort any in-flight review, agent run,
+			// retry, compaction, branch summary, or bash command so nothing keeps
+			// running, writing JSONL, or re-subscribing handlers after disposal.
 			this._autoRefineReviewAbort?.abort();
 			this._refineAbortController?.abort();
 			for (const timer of this._scheduledAutoRefineTimers) {
@@ -5219,6 +5266,7 @@ export class AgentSession {
 			this._disarmAutonomousSubagentKeepAlive();
 			// The in-process wake dies with the session; the durable one-shot job
 			// stays so a restart can still restore the session and resume the task.
+			this._quotaParkGeneration++;
 			if (this._quotaPark) {
 				if (this._quotaPark.timer) clearTimeout(this._quotaPark.timer);
 				this._quotaPark = undefined;
@@ -5228,6 +5276,7 @@ export class AgentSession {
 			this._pendingRequestedRefine = undefined;
 			this._discardPendingAutoRefine({ cancelPostCompactionContinue: true });
 			this._autoRefineBranchVersion++;
+			this._abortActiveOperationsForDisposal();
 			this._cancelActiveRlmChildRuns("Parent session disposed");
 			for (const unsubscribe of this._rlmChildUnsubscribes.values()) {
 				unsubscribe();
@@ -5249,6 +5298,7 @@ export class AgentSession {
 				if (outcome.completion) this._settleAgentMessage(agentMessageId, "completion", completionError);
 			}
 			this._cancelSessionActions(() => true, deliveryError);
+			this._notifySessionInputCheckpointChange();
 			this.agent.clearAllQueues();
 			this._extensionRunner.invalidate(
 				"This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().",
@@ -5346,6 +5396,10 @@ export class AgentSession {
 			this._compactionAbortController !== undefined ||
 			this._branchSummaryAbortController !== undefined
 		);
+	}
+
+	get isBranchSummarizing(): boolean {
+		return this._branchSummaryOperation !== undefined;
 	}
 
 	get messages(): AgentMessage[] {
@@ -5660,16 +5714,7 @@ export class AgentSession {
 	}
 
 	private _canStartSessionActionImmediately(): boolean {
-		return (
-			!this.isStreaming &&
-			!this.isCompacting &&
-			!this.isRetrying &&
-			!this.isBashRunning &&
-			!this._sessionInputPumpSuspended &&
-			this._queuedWorkPauses.size === 0 &&
-			!this._disposed &&
-			!this._disposing
-		);
+		return !this.isStreaming && !this._isBusyForSessionInput("pump");
 	}
 
 	/**
@@ -6000,7 +6045,7 @@ export class AgentSession {
 				queueVisible: visibleQueued,
 			});
 			const result = this._admitSessionInput(action, {
-				immediatelyEligible: !visibleQueued,
+				immediatelyEligible: !visibleQueued && this._canStartSessionActionImmediately(),
 			});
 			admissionFence.release();
 			if (!result.accepted || !result.ticket) {
@@ -6967,6 +7012,10 @@ export class AgentSession {
 					this._isSessionInputHandoffDeferred(epoch) ||
 					(!canSelectPreselectedTurn && !canSelectSessionAction(activity))
 				) {
+					if (preselected) {
+						this._actionStore.rollback(preselected);
+						this._emitQueueUpdate();
+					}
 					blocked = true;
 					this._notifySessionInputCheckpointChange();
 					return;
@@ -7001,6 +7050,8 @@ export class AgentSession {
 				}
 				if (epoch !== this._sessionInputPumpEpoch) {
 					for (const action of actions) this._actionStore.rollback(action);
+					this._notifySessionInputCheckpointChange();
+					this._emitQueueUpdate();
 					return;
 				}
 				for (const action of actions) transitionSessionAction(action, { state: "preparing" });
@@ -7725,7 +7776,9 @@ export class AgentSession {
 			this._rejectAgentMessage(item.agentMessageId, error);
 			this._cancelSessionActions((candidate) => candidate === item, error);
 			this._emitQueueUpdate();
-			this.resumeQueuedWork();
+			if (!this._sessionInputSuspendedForUpdateRestart) {
+				this.resumeQueuedWork();
+			}
 			return "applied";
 		}
 		if (mutation.type === "move") {
@@ -7772,7 +7825,9 @@ export class AgentSession {
 			item.wake = mutation.lane === "steering" ? "on_lower_boundary" : "external_resume";
 			this._actionStore.moveQueued(item, targetPolicy, this._actionStore.queuedActions(targetPolicy).length);
 		}
-		this.resumeQueuedWork();
+		if (!this._sessionInputSuspendedForUpdateRestart) {
+			this.resumeQueuedWork();
+		}
 		this._emitQueueUpdate();
 		return "applied";
 	}
@@ -7789,7 +7844,7 @@ export class AgentSession {
 		return this._sessionInputPumpSuspended;
 	}
 
-	get isSessionActive(): boolean {
+	private _hasActiveBackgroundWork(): boolean {
 		return (
 			this._ipythonKernelProvisioner?.manager?.hasBackgroundWork === true ||
 			this.isStreaming ||
@@ -7798,9 +7853,12 @@ export class AgentSession {
 			this.isBashRunning ||
 			this._refineInFlight !== undefined ||
 			this._branchSummaryOperation !== undefined ||
-			this._postCompactionContinuationSettlement !== undefined ||
-			this.unfinishedActionCount > 0
+			this._postCompactionContinuationSettlement !== undefined
 		);
+	}
+
+	get isSessionActive(): boolean {
+		return this._hasActiveBackgroundWork() || this.unfinishedActionCount > 0;
 	}
 
 	getSessionActionSnapshot(): SessionActionSnapshot {
@@ -8158,8 +8216,11 @@ export class AgentSession {
 		}
 	}
 
-	async waitForIdle(): Promise<void> {
-		await this._waitForIdleOrSettlement();
+	async waitForIdle(options?: { signal?: AbortSignal; ignoreSuspended?: boolean }): Promise<void> {
+		await this._waitForIdleOrSettlement(undefined, {
+			signal: options?.signal,
+			stopWhenSuspended: options?.ignoreSuspended === true,
+		});
 	}
 
 	/**
@@ -8168,38 +8229,60 @@ export class AgentSession {
 	 * waiter registered (a leaked waiter holds hasPendingAdmissionWaiters true and
 	 * blocks daemon passivation).
 	 */
-	private async _waitForIdleOrSettlement(settlement?: PostCompactionContinuationSettlement): Promise<void> {
-		while (settlement === undefined || this._postCompactionContinuationSettlement === settlement) {
-			if (this._actionStore.queuedActions().length > 0) {
-				// Park while the pump would refuse scheduling or selection: rescheduling
-				// a blocked pump completes on already-resolved promises, so looping here
-				// would spin on the microtask queue and starve the IO that ends the busy state.
-				if (this._isBusyForSessionInput("pump")) {
+	private async _waitForIdleOrSettlement(
+		settlement?: PostCompactionContinuationSettlement,
+		options?: { stopWhenSuspended?: boolean; signal?: AbortSignal },
+	): Promise<void> {
+		const signal = options?.signal;
+		const stopWhenSuspended = options?.stopWhenSuspended === true;
+		while (
+			!signal?.aborted &&
+			(settlement === undefined || this._postCompactionContinuationSettlement === settlement)
+		) {
+			if (this._hasSelectableSessionInput()) {
+				if (stopWhenSuspended && this._sessionInputPumpSuspended) {
+					// Headless/quiescence waiters do not park indefinitely on visible queued
+					// actions while the scheduler is suspended after abort; still drain any
+					// in-flight pump, agent run, event queue, or active actions below.
+				} else if (this._isBusyForSessionInput("pump")) {
+					// Park while the pump would refuse scheduling or selection: rescheduling
+					// a blocked pump completes on already-resolved promises, so looping here
+					// would spin on the microtask queue and starve the IO that ends the busy state.
 					let wake = () => {};
 					const changed = new Promise<void>((resolve) => {
 						wake = resolve;
 						this._sessionInputCheckpointWaiters.add(resolve);
 					});
+					const onAbort = () => wake();
+					signal?.addEventListener("abort", onAbort, { once: true });
 					try {
-						await (settlement ? Promise.race([changed, settlement.promise]) : changed);
+						if (!signal?.aborted) {
+							await (settlement ? Promise.race([changed, settlement.promise]) : changed);
+						}
 					} finally {
+						signal?.removeEventListener("abort", onAbort);
 						this._sessionInputCheckpointWaiters.delete(wake);
 					}
 					continue;
+				} else {
+					this._scheduleSessionInputPump();
 				}
-				this._scheduleSessionInputPump();
 			}
 			const pump = this._sessionInputPump;
 			await pump;
 			await this.agent.waitForIdle();
 			const agentEventQueue = this._agentEventQueue;
 			await agentEventQueue;
+			const settledActions =
+				this.unfinishedActionCount === 0 ||
+				(this._disposed && this._actionStore.activeActions().length === 0) ||
+				(stopWhenSuspended && this._sessionInputPumpSuspended && this._actionStore.activeActions().length === 0);
 			if (
 				pump === this._sessionInputPump &&
 				agentEventQueue === this._agentEventQueue &&
 				!this._sessionInputPumpRequested &&
 				!this.agent.state.isStreaming &&
-				this.unfinishedActionCount === 0
+				settledActions
 			) {
 				return;
 			}
@@ -8207,9 +8290,10 @@ export class AgentSession {
 	}
 
 	/** Waits out any owned post-compaction continuation and rejects when one cannot start; {@link waitForIdle} never rejects. */
-	async waitForHeadlessIdle(): Promise<void> {
-		while (true) {
-			await this.waitForIdle();
+	async waitForHeadlessIdle(signal?: AbortSignal): Promise<void> {
+		while (!signal?.aborted) {
+			await this._waitForIdleOrSettlement(undefined, { stopWhenSuspended: true, signal });
+			if (signal?.aborted) return;
 			const postCompactionContinuation = this._postCompactionContinuationSettlement?.promise;
 			if (!postCompactionContinuation) return;
 			await postCompactionContinuation;
@@ -8267,10 +8351,7 @@ export class AgentSession {
 			if (run.status === "cancelled") this._abandonRlmRunForQuiescence(run);
 		}
 		for (const controller of this._rlmQuiescenceWaitAborts) controller.abort();
-		this._sessionInputPumpRequested = false;
-		this._sessionInputPumpEpoch++;
-		this._sessionInputPumpSuspended = true;
-		this._sessionInputSuspendedForUpdateRestart = false;
+		this._suspendSessionInputPump(false);
 		this._demoteRlmTerminalNoticeActions();
 		this._cancelSessionActions(
 			(action) =>
@@ -8279,21 +8360,20 @@ export class AgentSession {
 				!this._durableRlmTerminalNoticeActionIds.has(action.id),
 			new Error("Prompt aborted before delivery."),
 		);
-		this._cancelPostCompactionContinue();
-		this.abortRetry();
-		this.abortCompaction();
-		this.abortBranchSummary();
-		this.abortBash();
+		// Roll back any surviving preselected action so suspended queues never leave
+		// an un-dispatched action stuck in "selected" state.
+		this._rollbackSelectedSessionActions();
 		this._pendingRequestedRefine = undefined;
 		this._autoRefineBranchVersion++;
 		this._autoRefineReviewAbort?.abort();
 		this._refineAbortController?.abort();
-		this.agent.abort();
+		this._abortNonRefinementOperations();
 	}
 
 	async abort(): Promise<void> {
 		const compactionOperation = this._compactionOperation;
 		const branchSummaryOperation = this._branchSummaryOperation;
+		const retryPromise = this._retryPromise;
 		this.requestAbort();
 		this._cancelActiveRlmChildRuns("Parent session aborted");
 		this._goalAbortInProgress = this._goalState.status === "active";
@@ -8303,6 +8383,7 @@ export class AgentSession {
 				this._agentEventQueue,
 				...(compactionOperation ? [compactionOperation] : []),
 				...(branchSummaryOperation ? [branchSummaryOperation] : []),
+				...(retryPromise ? [retryPromise] : []),
 			]);
 		} finally {
 			this._goalAbortInProgress = false;
@@ -8356,10 +8437,8 @@ export class AgentSession {
 	abortForUpdateRestart(): void {
 		// Cancel scheduled pumps and suspend new ones: queued inputs must survive
 		// into the restart manifest instead of starting a turn during teardown.
-		this._sessionInputPumpRequested = false;
-		this._sessionInputPumpEpoch++;
-		this._sessionInputPumpSuspended = true;
-		this._sessionInputSuspendedForUpdateRestart = true;
+		this._suspendSessionInputPump(true);
+		this._rollbackSelectedSessionActions();
 		this._cancelPostCompactionContinue();
 		this.abortRetry();
 		for (const controller of this._rlmQuiescenceWaitAborts) controller.abort();
@@ -8781,97 +8860,146 @@ export class AgentSession {
 		this.settingsManager.setFollowUpMode(mode);
 	}
 
+	private _hasInFlightCompaction(): boolean {
+		return (
+			this._compactionOperation !== undefined ||
+			this._compactionAbortController !== undefined ||
+			this._autoCompactionAbortController !== undefined
+		);
+	}
+
+	private _isCompactionCancelledError(error: unknown): boolean {
+		return error instanceof Error && (error.name === "AbortError" || error.message === "Compaction cancelled");
+	}
+
 	async compact(customInstructions?: string, options: { skipAbort?: boolean } = {}): Promise<CompactionResult> {
 		if (options.skipAbort && this.isStreaming) {
 			throw new Error("Cannot compact without aborting while the agent is running.");
 		}
+		if (this._disposed || this._disposing) {
+			throw new Error("Compaction cancelled");
+		}
+		if (this._compactionStarting || this._hasInFlightCompaction()) {
+			throw new Error("Compaction is already in progress.");
+		}
+		this._compactionStarting = true;
 		const hadPostCompactionContinue = this._postCompactionContinuationScheduled;
 		const continueAfterSessionInput = this._postCompactionContinuationSettlement?.continueAfterSessionInput ?? false;
-		this._disconnectFromAgent();
-		if (!options.skipAbort) await this.abort();
+		let disconnectedFromAgent = false;
 		let didCompact = false;
-		const compactionAbort = new AbortController();
-		this._compactionAbortController = compactionAbort;
+		let compactionAbort: AbortController | undefined;
+		let compactionOperation: Promise<void> | undefined;
 		let resolveCompactionOperation: () => void = () => {};
-		const compactionOperation = new Promise<void>((resolve) => {
-			resolveCompactionOperation = resolve;
-		});
-		this._compactionOperation = compactionOperation;
-		this._emit({
-			type: "compaction_start",
-			reason: "manual",
-			customInstructions,
-		});
 
 		try {
-			if (!this.model) {
-				throw new Error(formatNoModelSelectedMessage());
+			// Abort the active agent run BEFORE disconnecting from agent events so
+			// abort-path terminal events (tool_execution_end, message_end, turn_end,
+			// agent_end) still persist transcript entries and settle active actions.
+			if (!options.skipAbort) {
+				await this.abort();
 			}
-
-			const { apiKey, headers, requestModel } = await this._getRequiredRequestAuth(this.model);
-			const result = await this._performCompaction({
-				model: requestModel,
-				apiKey,
-				headers,
-				customInstructions,
-				signal: compactionAbort.signal,
+			if (this._disposed || this._disposing) {
+				throw new Error("Compaction cancelled");
+			}
+			if (this._hasInFlightCompaction()) {
+				throw new Error("Compaction is already in progress.");
+			}
+			this._disconnectFromAgent();
+			disconnectedFromAgent = true;
+			compactionAbort = new AbortController();
+			this._compactionAbortController = compactionAbort;
+			compactionOperation = new Promise<void>((resolve) => {
+				resolveCompactionOperation = resolve;
 			});
-
+			this._compactionOperation = compactionOperation;
 			this._emit({
-				type: "compaction_end",
+				type: "compaction_start",
 				reason: "manual",
-				result,
-				aborted: false,
-				willRetry: false,
 				customInstructions,
 			});
-			didCompact = true;
-			// A manual compaction satisfies any pending model request; on failure the
-			// request stays scheduled for the next turn boundary.
-			this._pendingRequestedCompaction = undefined;
-			return result;
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			const aborted = message === "Compaction cancelled" || (error instanceof Error && error.name === "AbortError");
-			const skipped = error instanceof CompactionSkippedError;
-			this._emit({
-				type: "compaction_end",
-				reason: "manual",
-				result: undefined,
-				aborted,
-				willRetry: false,
-				errorMessage: aborted ? undefined : skipped ? message : `Compaction failed: ${message}`,
-				errorSeverity: skipped ? "warning" : "error",
-				customInstructions,
-			});
-			throw error;
+
+			try {
+				if (!this.model) {
+					throw new Error(formatNoModelSelectedMessage());
+				}
+
+				const { apiKey, headers, requestModel } = await this._getRequiredRequestAuth(this.model);
+				if (compactionAbort.signal.aborted || this._disposed || this._disposing) {
+					throw new Error("Compaction cancelled");
+				}
+				const result = await this._performCompaction({
+					model: requestModel,
+					apiKey,
+					headers,
+					customInstructions,
+					signal: compactionAbort.signal,
+				});
+
+				this._emit({
+					type: "compaction_end",
+					reason: "manual",
+					result,
+					aborted: false,
+					willRetry: false,
+					customInstructions,
+				});
+				didCompact = true;
+				// A manual compaction satisfies any pending model request; on failure the
+				// request stays scheduled for the next turn boundary.
+				this._pendingRequestedCompaction = undefined;
+				return result;
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				const aborted = this._isCompactionCancelledError(error);
+				const skipped = error instanceof CompactionSkippedError;
+				this._emit({
+					type: "compaction_end",
+					reason: "manual",
+					result: undefined,
+					aborted,
+					willRetry: false,
+					errorMessage: aborted ? undefined : skipped ? message : `Compaction failed: ${message}`,
+					errorSeverity: skipped ? "warning" : "error",
+					customInstructions,
+				});
+				throw error;
+			}
 		} finally {
-			this._compactionAbortController = undefined;
-			this._reconnectToAgent();
-			if (this._compactionOperation === compactionOperation) {
+			this._compactionStarting = false;
+			if (compactionAbort && this._compactionAbortController === compactionAbort) {
+				this._compactionAbortController = undefined;
+			}
+			if (disconnectedFromAgent && !this._disposed && !this._disposing) {
+				this._reconnectToAgent();
+			}
+			if (compactionOperation && this._compactionOperation === compactionOperation) {
 				this._compactionOperation = undefined;
 			}
 			resolveCompactionOperation();
 			this._notifySessionInputCheckpointChange();
-			this._scheduleSessionInputPump();
-			if (didCompact) {
-				this._discardPendingAutoRefine({ cancelPostCompactionContinue: true });
-				if (this._goalState.status === "active" && !compactionAbort.signal.aborted) {
-					this._goalContinuationAwaitsRlmWork ||= !this.agent.hasQueuedMessages();
-					this.resumeQueuedWork();
-					if (this.agent.hasQueuedMessages()) this._schedulePostCompactionContinue();
+			if (!this._disposed && !this._disposing) {
+				this._scheduleSessionInputPump();
+				if (didCompact) {
+					this._discardPendingAutoRefine({ cancelPostCompactionContinue: true });
+					if (this._goalState.status === "active" && !compactionAbort?.signal.aborted) {
+						this._goalContinuationAwaitsRlmWork ||= !this.agent.hasQueuedMessages();
+						if (!this._sessionInputSuspendedForUpdateRestart) {
+							this.resumeQueuedWork();
+						}
+						if (this.agent.hasQueuedMessages()) this._schedulePostCompactionContinue();
+					}
+					if (hadPostCompactionContinue) {
+						this._schedulePostCompactionContinue(continueAfterSessionInput);
+					}
+					// Queued agent or session-owned inputs resume the loop; defer refine
+					// behind them instead of interleaving it before their turns.
+					this._scheduleAutoRefineAfterCompaction(
+						this._goalContinuationAwaitsRlmWork ||
+							hadPostCompactionContinue ||
+							this.agent.hasQueuedMessages() ||
+							this.unfinishedActionCount > 0,
+					);
 				}
-				if (hadPostCompactionContinue) {
-					this._schedulePostCompactionContinue(continueAfterSessionInput);
-				}
-				// Queued agent or session-owned inputs resume the loop; defer refine
-				// behind them instead of interleaving it before their turns.
-				this._scheduleAutoRefineAfterCompaction(
-					this._goalContinuationAwaitsRlmWork ||
-						hadPostCompactionContinue ||
-						this.agent.hasQueuedMessages() ||
-						this.unfinishedActionCount > 0,
-				);
 			}
 		}
 	}
@@ -8889,6 +9017,9 @@ export class AgentSession {
 		signal: AbortSignal;
 	}): Promise<CompactionResult> {
 		const { model, apiKey, headers, customInstructions, signal } = options;
+		if (signal.aborted || this._disposed || this._disposing) {
+			throw new Error("Compaction cancelled");
+		}
 		const pathEntries = this.sessionManager.getBranch();
 		const settings = this.settingsManager.getCompactionSettings();
 
@@ -8925,7 +9056,7 @@ export class AgentSession {
 					signal,
 				})) as SessionBeforeCompactResult | undefined;
 
-				if (result?.cancel) {
+				if (result?.cancel || signal.aborted || this._disposed || this._disposing) {
 					throw new Error("Compaction cancelled");
 				}
 
@@ -9001,7 +9132,7 @@ export class AgentSession {
 				));
 			}
 
-			if (signal.aborted) {
+			if (signal.aborted || this._disposed || this._disposing) {
 				throw new Error("Compaction cancelled");
 			}
 
@@ -9033,10 +9164,12 @@ export class AgentSession {
 			for (const requestId of uncommittedSlices.splice(0)) {
 				this._semanticEdges.failRequest(requestId);
 			}
+			const cancelled = signal.aborted || this._isCompactionCancelledError(error);
 			if (!compactionRecorded) {
-				const cancelled =
-					error instanceof Error && (error.name === "AbortError" || error.message === "Compaction cancelled");
 				this._semanticEdges.finishCompaction(semanticCompaction.compactionId, cancelled ? "cancelled" : "failed");
+			}
+			if (cancelled && !(error instanceof Error && error.message === "Compaction cancelled")) {
+				throw new Error("Compaction cancelled");
 			}
 			throw error;
 		}
@@ -9311,6 +9444,12 @@ export class AgentSession {
 					this._settlePostCompactionContinue(this._asError(error));
 				}
 				return;
+			} finally {
+				// Direct agent.continue() runs outside _pumpSessionInputs(), so follow-ups
+				// queued while the continuation turn streamed need an explicit pump wake.
+				if (!this._postCompactionContinuationScheduled && !this._disposed && !this._disposing) {
+					this._scheduleSessionInputPump();
+				}
 			}
 		}
 	}
@@ -10201,6 +10340,9 @@ export class AgentSession {
 		skipAbortedCheck = true,
 		queueAutonomousContinuation = true,
 	): Promise<boolean> {
+		if (this._compactionStarting || this._hasInFlightCompaction()) {
+			return false;
+		}
 		// An abort drops any compaction the model requested this turn, even on the
 		// pre-prompt path (skipAbortedCheck=false) which continues to threshold checks.
 		if (assistantMessage.stopReason === "aborted") {
@@ -10363,6 +10505,9 @@ export class AgentSession {
 		reason: "overflow" | "threshold" | "requested",
 		willRetry: boolean,
 	): Promise<boolean> {
+		if (this._disposed || this._disposing || this._compactionStarting || this._hasInFlightCompaction()) {
+			return false;
+		}
 		// Any compaction consumes a pending model request and honors its instructions
 		// (overflow recovery can fire first and take the request with it).
 		const pending = this._pendingRequestedCompaction;
@@ -10390,7 +10535,8 @@ export class AgentSession {
 		};
 
 		this._emit({ type: "compaction_start", reason, customInstructions });
-		this._autoCompactionAbortController = new AbortController();
+		const autoCompactionAbort = new AbortController();
+		this._autoCompactionAbortController = autoCompactionAbort;
 		let resolveCompactionOperation: () => void = () => {};
 		const compactionOperation = new Promise<void>((resolve) => {
 			resolveCompactionOperation = resolve;
@@ -10399,6 +10545,9 @@ export class AgentSession {
 
 		try {
 			const authResult = this.model ? await this._modelRegistry.getApiKeyAndHeaders(this.model) : undefined;
+			if (autoCompactionAbort.signal.aborted || this._disposed || this._disposing) {
+				throw new Error("Compaction cancelled");
+			}
 			if (!this.model || !authResult || !authResult.ok || !authResult.apiKey) {
 				const detail =
 					!this.model || !authResult
@@ -10420,7 +10569,7 @@ export class AgentSession {
 				apiKey: authResult.apiKey,
 				headers: authResult.headers,
 				customInstructions,
-				signal: this._autoCompactionAbortController.signal,
+				signal: autoCompactionAbort.signal,
 			});
 
 			this._emit({
@@ -10460,8 +10609,7 @@ export class AgentSession {
 				queuedAutonomousContinuationsForThisCompaction,
 			);
 			const errorMessage = error instanceof Error ? error.message : "compaction failed";
-			const aborted =
-				errorMessage === "Compaction cancelled" || (error instanceof Error && error.name === "AbortError");
+			const aborted = this._isCompactionCancelledError(error);
 			if (aborted) {
 				this._clearQueuedGoalContinuationAfterCancelledThresholdCompaction(queuedGoalContinuationForThisCompaction);
 				this._endCompactionUnsuccessfully(
@@ -10497,13 +10645,17 @@ export class AgentSession {
 			resumeAfterFailure();
 			return false;
 		} finally {
-			this._autoCompactionAbortController = undefined;
+			if (this._autoCompactionAbortController === autoCompactionAbort) {
+				this._autoCompactionAbortController = undefined;
+			}
 			if (this._compactionOperation === compactionOperation) {
 				this._compactionOperation = undefined;
 			}
 			resolveCompactionOperation();
 			this._notifySessionInputCheckpointChange();
-			this._scheduleSessionInputPump();
+			if (!this._disposed && !this._disposing) {
+				this._scheduleSessionInputPump();
+			}
 		}
 	}
 
@@ -12409,11 +12561,20 @@ export class AgentSession {
 		return [...sessions];
 	}
 
+	private _isActiveForRlmQuiescence(): boolean {
+		return (
+			this._hasActiveBackgroundWork() ||
+			(this._sessionInputPumpSuspended
+				? this._actionStore.activeActions().length > 0
+				: this.unfinishedActionCount > 0)
+		);
+	}
+
 	private _hasUnsettledRlmQuiescenceWork(): boolean {
 		if (this._hasDeferredRlmTerminalNotices()) return true;
 		if ([...this._unsettledRlmChildRuns].some((run) => !run.settled)) return true;
 		return this._rlmChildSessionSnapshot().some(
-			(child) => child.isSessionActive || child._hasUnsettledRlmQuiescenceWork(),
+			(child) => child._isActiveForRlmQuiescence() || child._hasUnsettledRlmQuiescenceWork(),
 		);
 	}
 
@@ -12438,9 +12599,9 @@ export class AgentSession {
 		const wait = <T>(operation: Promise<T>): Promise<T> => Promise.race([operation, cancelled]);
 		try {
 			while (true) {
-				await wait(this.waitForHeadlessIdle());
+				await wait(this.waitForHeadlessIdle(cancellation.signal));
 				// Strong RLM quiescence also owns work that interactive waitForIdle ignores.
-				if (this.isSessionActive || this._hasDeferredRlmTerminalNotices()) {
+				if (this._isActiveForRlmQuiescence() || this._hasDeferredRlmTerminalNotices()) {
 					await wait(this._waitForSessionActivityChange(cancellation.signal));
 					continue;
 				}
@@ -13513,6 +13674,10 @@ export class AgentSession {
 		emitStart: Extract<AgentSessionEvent, { type: "auto_retry_start" }>,
 		delayMs: number,
 	): Promise<boolean> {
+		if (this._disposed || this._disposing) {
+			this._finalizeCancelledRetry(this._retryAttempt);
+			return false;
+		}
 		// Park now: the retry re-issues the failed call and must reuse its Idempotency-Key.
 		// Payload hooks mutate the wire body after the hash point, so reuse is forfeited.
 		if (!this._extensionRunner.hasHandlers("before_provider_request")) {
@@ -13526,34 +13691,34 @@ export class AgentSession {
 			this.agent.state.messages = messages.slice(0, -1);
 		}
 
-		this._retryAbortController = new AbortController();
+		const retryAbortController = new AbortController();
+		this._retryAbortController = retryAbortController;
 		try {
-			await sleep(delayMs, this._retryAbortController.signal);
+			await sleep(delayMs, retryAbortController.signal);
 		} catch {
 			const attempt = this._retryAttempt;
-			this._markProviderAuthStaleForRetryFailure(message, options);
-			this._retryAttempt = 0;
-			this._retryAbortController = undefined;
-			this._providerWait = undefined;
-			const restoredModel = this._restorePrimaryModelAfterBackup();
-			this._emit({
-				type: "auto_retry_end",
-				success: false,
-				attempt,
-				finalError: "Retry cancelled",
-				...(restoredModel ? { restoredModel } : {}),
-			});
-			this._resolveRetry();
-			this._retryAuthFailureSources = [];
+			if (!this._disposed && !this._disposing) {
+				this._markProviderAuthStaleForRetryFailure(message, options);
+			}
+			if (this._retryAbortController === retryAbortController) {
+				this._retryAbortController = undefined;
+			}
+			this._finalizeCancelledRetry(attempt);
 			return false;
 		}
-		this._retryAbortController = undefined;
+		if (this._retryAbortController === retryAbortController) {
+			this._retryAbortController = undefined;
+		}
+		if (this._disposed || this._disposing) {
+			this._finalizeCancelledRetry(this._retryAttempt);
+			return false;
+		}
 
 		const retryGeneration = this._retryGeneration;
 		setTimeout(() => {
-			// A retry aborted between the sleep and this scheduled start must not
+			// A retry aborted or disposed between the sleep and this scheduled start must not
 			// re-issue the turn (e.g. onto a quota-blocked primary after a restore).
-			if (this._retryGeneration !== retryGeneration || !this.isRetrying) return;
+			if (this._disposed || this._disposing || this._retryGeneration !== retryGeneration || !this.isRetrying) return;
 			this.agent.continue().catch((error: unknown) => {
 				// A continue that never starts must still resolve the retry (else isRetrying
 				// sticks forever) — unless a newer retry owns the state by now.
@@ -13836,9 +14001,13 @@ export class AgentSession {
 
 	/** In-process wake for live sessions; unref'd so a parked session never holds the process open. */
 	private _scheduleQuotaResumeTimer(resumeAtMs: number): ReturnType<typeof setTimeout> | undefined {
+		if (this._disposed || this._disposing) {
+			return undefined;
+		}
 		const delayMs = Math.min(Math.max(resumeAtMs - Date.now(), 0), MAX_TIMER_DELAY_MS);
 		const timer = setTimeout(() => {
-			void this._resumeFromQuotaPark();
+			if (this._disposed || this._disposing) return;
+			void this._resumeFromQuotaPark().catch(() => {});
 		}, delayMs);
 		timer.unref();
 		return timer;
@@ -13908,12 +14077,18 @@ export class AgentSession {
 	 * job's prompt is the same marker text, so both paths read identically.
 	 */
 	private async _resumeFromQuotaPark(): Promise<void> {
+		if (this._disposed || this._disposing) {
+			return;
+		}
 		const park = this._quotaPark;
 		if (!park || park.waking || park.resumeAtMs > Date.now()) {
 			return;
 		}
 		if (park.jobId !== undefined) {
 			const resolved = await this._resolveQuotaResumeJob(park.jobId);
+			if (this._disposed || this._disposing || this._quotaPark !== park) {
+				return;
+			}
 			if (resolved === "delivered") {
 				// The daemon dispatched the durable wake; its prompt drives the resume.
 				park.waking = true;
@@ -13989,6 +14164,9 @@ export class AgentSession {
 	 * resume.
 	 */
 	private async _recoverQuotaParkWake(outcome: "wake-failed" | "wake-aborted" | "wake-error"): Promise<void> {
+		if (this._disposed || this._disposing) {
+			return;
+		}
 		const park = this._quotaPark;
 		if (!park || park.waking || park.resumeAtMs > Date.now()) {
 			return;
@@ -13996,6 +14174,9 @@ export class AgentSession {
 		const retries = (park.wakeRetries ?? 0) + 1;
 		if (retries > QUOTA_WAKE_MAX_RETRIES) {
 			await this._cancelQuotaParkWake(park);
+			if (this._disposed || this._disposing || this._quotaPark !== park) {
+				return;
+			}
 			this._quotaPark = undefined;
 			this.sessionManager.appendCustomEntry(QUOTA_RESUME_CUSTOM_ENTRY_TYPE, { outcome });
 			return;
@@ -14003,6 +14184,9 @@ export class AgentSession {
 		park.wakeRetries = retries;
 		park.resumeAtMs = Date.now() + QUOTA_WAKE_RETRY_DELAY_MS;
 		park.jobId = await this._createQuotaResumeJob(park.resumeAtMs);
+		if (this._disposed || this._disposing || this._quotaPark !== park) {
+			return;
+		}
 		park.timer = this._scheduleQuotaResumeTimer(park.resumeAtMs);
 		// Record the replacement wake, or a restart reads the spent park entry,
 		// drops the park, and leaves this retry job armed with no owner to cancel.
@@ -14056,6 +14240,7 @@ export class AgentSession {
 	 * resume its task on the selected branch.
 	 */
 	private async _reloadQuotaParkFromBranch(): Promise<void> {
+		this._quotaParkGeneration++;
 		const previous = this._quotaPark;
 		this._quotaPark = undefined;
 		if (previous?.timer) {
@@ -14081,6 +14266,10 @@ export class AgentSession {
 	 * in-process timer wakes it at once.
 	 */
 	private async _restoreQuotaPark(): Promise<void> {
+		if (this._disposed || this._disposing) {
+			return;
+		}
+		const generation = this._quotaParkGeneration;
 		const branch = this.sessionManager.getBranch();
 		for (let index = branch.length - 1; index >= 0; index -= 1) {
 			const entry = branch[index];
@@ -14098,6 +14287,9 @@ export class AgentSession {
 				return;
 			}
 			const jobId = await this._restoreQuotaWakeJob(entry.data.jobId, resumeAtMs);
+			if (this._disposed || this._disposing || this._quotaParkGeneration !== generation) {
+				return;
+			}
 			if (jobId === "user-cancelled") {
 				return;
 			}
@@ -14180,6 +14372,24 @@ export class AgentSession {
 		return `${backup.primary.provider}/${backup.primary.id}`;
 	}
 
+	private _finalizeCancelledRetry(attempt: number): void {
+		const disposed = this._disposed || this._disposing;
+		const restoredModel = disposed ? undefined : this._restorePrimaryModelAfterBackup();
+		this._retryAttempt = 0;
+		this._providerWait = undefined;
+		if (!disposed) {
+			this._emit({
+				type: "auto_retry_end",
+				success: false,
+				attempt,
+				finalError: "Retry cancelled",
+				...(restoredModel ? { restoredModel } : {}),
+			});
+		}
+		this._retryAuthFailureSources = [];
+		this._resolveRetry();
+	}
+
 	abortRetry(): void {
 		if (this._retryAbortController) {
 			this._retryAbortController.abort();
@@ -14188,16 +14398,8 @@ export class AgentSession {
 		if (this._retryAttempt > 0) {
 			this._autoCompactionAbortController?.abort();
 			this._cancelPostCompactionContinue();
-			const restoredModel = this._restorePrimaryModelAfterBackup();
-			this._emit({
-				type: "auto_retry_end",
-				success: false,
-				attempt: this._retryAttempt,
-				finalError: "Retry cancelled",
-				...(restoredModel ? { restoredModel } : {}),
-			});
-			this._retryAttempt = 0;
-			this._providerWait = undefined;
+			this._finalizeCancelledRetry(this._retryAttempt);
+			return;
 		}
 		this._retryAuthFailureSources = [];
 		this._resolveRetry();
@@ -14283,6 +14485,9 @@ export class AgentSession {
 		} finally {
 			this._bashAbortControllers.delete(abortController);
 			this._notifySessionInputCheckpointChange();
+			if (!this.isBashRunning) {
+				this._scheduleSessionInputPump();
+			}
 		}
 	}
 
@@ -14672,6 +14877,7 @@ export class AgentSession {
 	}
 
 	recordBashResult(command: string, result: BashResult, options?: { excludeFromContext?: boolean }): void {
+		if (this._disposed) return;
 		const bashMessage: BashExecutionMessage = {
 			role: "bashExecution",
 			command,
@@ -14904,7 +15110,8 @@ export class AgentSession {
 			label,
 		};
 
-		this._branchSummaryAbortController = new AbortController();
+		const branchSummaryAbort = new AbortController();
+		this._branchSummaryAbortController = branchSummaryAbort;
 		let resolveBranchSummaryOperation: () => void = () => {};
 		const branchSummaryOperation = new Promise<void>((resolve) => {
 			resolveBranchSummaryOperation = resolve;
@@ -14946,7 +15153,13 @@ export class AgentSession {
 			let summaryDetails: unknown;
 			let summaryUsage: Usage | undefined;
 			if (options.summarize && entriesToSummarize.length > 0 && !extensionSummary) {
+				if (branchSummaryAbort.signal.aborted || this._disposed || this._disposing) {
+					return { cancelled: true, aborted: true };
+				}
 				const { apiKey, headers, requestModel: model } = await this._getRequiredRequestAuth(this.model!);
+				if (branchSummaryAbort.signal.aborted || this._disposed || this._disposing) {
+					return { cancelled: true, aborted: true };
+				}
 				const branchSummarySettings = this.settingsManager.getBranchSummarySettings();
 				// Branch summary fires at a tree-navigation context boundary, and the
 				// summarizer runs with its own prompt prefix (SUMMARIZATION_SYSTEM_PROMPT
@@ -15067,7 +15280,9 @@ export class AgentSession {
 
 			return { editorText, cancelled: false, summaryEntry };
 		} finally {
-			this._branchSummaryAbortController = undefined;
+			if (this._branchSummaryAbortController === branchSummaryAbort) {
+				this._branchSummaryAbortController = undefined;
+			}
 			if (this._branchSummaryOperation === branchSummaryOperation) {
 				this._branchSummaryOperation = undefined;
 			}

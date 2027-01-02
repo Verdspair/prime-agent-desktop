@@ -235,7 +235,25 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 		return { cancelled: result?.cancel === true };
 	}
 
+	private async abortCurrentForTeardown(): Promise<void> {
+		const session = this.session;
+		if (
+			session.isStreaming ||
+			session.isCompacting ||
+			session.isRetrying ||
+			session.isBashRunning ||
+			session.isBranchSummarizing
+		) {
+			if (typeof session.abort === "function") {
+				await session.abort();
+			} else {
+				session.requestAbort?.();
+			}
+		}
+	}
+
 	private async teardownCurrent(reason: SessionShutdownEvent["reason"], targetSessionFile?: string): Promise<void> {
+		await this.abortCurrentForTeardown();
 		await emitSessionShutdownEvent(this.session.extensionRunner, {
 			type: "session_shutdown",
 			reason,
@@ -702,6 +720,11 @@ export class AgentSessionRuntime implements SubagentRuntimeHost {
 
 	private async disposeOnce(options: AgentSessionRuntimeDisposeOptions): Promise<void> {
 		let disposeError: unknown;
+		try {
+			await this.abortCurrentForTeardown();
+		} catch (error) {
+			disposeError ??= error;
+		}
 		try {
 			await emitSessionShutdownEvent(this.session.extensionRunner, {
 				type: "session_shutdown",
