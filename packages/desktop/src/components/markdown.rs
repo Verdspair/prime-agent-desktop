@@ -225,6 +225,7 @@ fn render_markdown_impl(
             col = col.child(apply_block_spacing(el, node, is_first, is_last));
         }
     }
+    crate::components::path_pills::flush_pending_bg_probes(cx);
     if crate::components::path_pills::path_pill_context_menu_is_open() {
         if let Some(menu_el) = crate::components::path_pills::render_path_pill_context_menu(p) {
             return div().w_full().min_w_0().child(col).child(menu_el).into_any_element();
@@ -1478,6 +1479,7 @@ fn render_inline_element(inline: InlineBuffer, ctx: &RenderCtx<'_>, align: TextA
     let dbg_id = format!("md-body-{}-{}", ctx.id_prefix, MD_SEG_SEQ.with(|c| c.get()));
     let body = build_inline_or_path_pills(&inline, ctx, align);
     let block_key = ctx.id_prefix.clone();
+    let leaf_ctx = crate::components::chat_interaction::extract_leaf_id_from_block_key(&block_key).to_string();
     let text_ctx = chat_history_cache::shared_block_text(&inline.text);
     div()
         .debug_selector(move || dbg_id)
@@ -1496,7 +1498,7 @@ fn render_inline_element(inline: InlineBuffer, ctx: &RenderCtx<'_>, align: TextA
                 return;
             }
             crate::components::chat_interaction::open_context_menu_for_block(
-                &block_key,
+                &leaf_ctx,
                 &block_key,
                 text_ctx.as_ref(),
                 f32::from(ev.position.x),
@@ -1631,7 +1633,7 @@ fn build_inline_mixed_pills(
         }
         // Use running byte cursor over segment pieces.
         let mut off = 0usize;
-        for pseg in crate::components::path_pills::split_inline_text_into_path_segments(txt) {
+        for pseg in crate::components::path_pills::split_inline_text_into_path_segments_nonblocking(txt) {
             match pseg {
                 crate::components::path_pills::PathTextSegment::Text(t) => off += t.len(),
                 crate::components::path_pills::PathTextSegment::Path { full_path, display, is_dir } => {
@@ -1856,7 +1858,7 @@ fn build_styled_or_interactive(inline: &InlineBuffer, ctx: &RenderCtx<'_>) -> An
     let ord = next_md_seg_ord();
     let seg_id = format!("{}-seg-{}", ctx.id_prefix, ord);
     let block_key = ctx.id_prefix.clone();
-    let leaf_id = ctx.id_prefix.clone();
+    let leaf_id = crate::components::chat_interaction::extract_leaf_id_from_block_key(&block_key).to_string();
     let sel_bg = ctx.p.c(&ctx.p.accent).alpha(0.38);
     let group_key = ctx.id_prefix.clone();
     let sel = SelectableText::new(&inline.text, &block_key, &leaf_id, 0, None, sel_bg, highlights)
@@ -1868,6 +1870,7 @@ fn build_styled_or_interactive(inline: &InlineBuffer, ctx: &RenderCtx<'_>) -> An
         .min_w_0()
         .cursor_text()
         .on_mouse_down(MouseButton::Right, {
+            let leaf_ctx = leaf_id.clone();
             let key_ctx = block_key.clone();
             let text_ctx = inline.text.clone();
             move |ev: &gpui_kit::MouseDownEvent, _w, cx| {
@@ -1876,7 +1879,7 @@ fn build_styled_or_interactive(inline: &InlineBuffer, ctx: &RenderCtx<'_>) -> An
                 {
                     return;
                 }
-                crate::components::chat_interaction::open_context_menu_for_block(&key_ctx, &key_ctx, &text_ctx, f32::from(ev.position.x), f32::from(ev.position.y), 0, None);
+                crate::components::chat_interaction::open_context_menu_for_block(&leaf_ctx, &key_ctx, &text_ctx, f32::from(ev.position.x), f32::from(ev.position.y), 0, None);
                 cx.stop_propagation();
             }
         })

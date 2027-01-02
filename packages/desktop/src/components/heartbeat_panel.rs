@@ -120,30 +120,13 @@ fn tip(label: String) -> impl Fn(&mut gpui_kit::Window, &mut gpui_kit::App) -> g
     move |window, cx| Tooltip::new(label.clone()).build(window, cx)
 }
 
-fn clear_input(ent: &Entity<InputState>, cx: &mut Context<PrimeAgentApp>) {
-    for h in cx.windows() {
-        let e2 = ent.clone();
-        if h.update(cx, |_v, window, app_cx| {
-            e2.update(app_cx, |s, cx| s.set_value("", window, cx));
-        })
-        .is_ok()
-        {
-            break;
-        }
-    }
-}
-
-fn reset_label_to_default(ent: &Entity<InputState>, cx: &mut Context<PrimeAgentApp>) {
-    for h in cx.windows() {
-        let e2 = ent.clone();
-        if h.update(cx, |_v, window, app_cx| {
-            e2.update(app_cx, |s, cx| s.set_value("5", window, cx));
-        })
-        .is_ok()
-        {
-            break;
-        }
-    }
+/// Drop cached window-bound heartbeat form inputs/focus (e.g. on macOS Dock reopen).
+pub fn clear_window_input_caches() {
+    HB_UI.with(|u| {
+        u.borrow_mut().inputs = None;
+    });
+    HB_FOCUS.with(|f| *f.borrow_mut() = None);
+    HB_FORM_FOCUS_PENDING.with(|f| f.set(false));
 }
 
 fn ensure_inputs_with_window(
@@ -165,9 +148,9 @@ fn ensure_inputs_with_window(
     for ent in [&label_ent, &interval_ent] {
         let l_ent = label_ent.clone();
         let i_ent = interval_ent.clone();
-        cx.subscribe(ent, move |this, _emitter, event: &InputEvent, cx| {
+        cx.subscribe_in(ent, window, move |this, _emitter, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
-                submit_create_form(&l_ent, &i_ent, this, cx);
+                submit_create_form(&l_ent, &i_ent, window, this, cx);
             }
         })
         .detach();
@@ -176,39 +159,28 @@ fn ensure_inputs_with_window(
     (label_ent, interval_ent)
 }
 
-fn ensure_inputs(cx: &mut Context<PrimeAgentApp>) -> Option<(Entity<InputState>, Entity<InputState>)> {
-    if let Some(existing) = HB_UI.with(|u| u.borrow().inputs.clone()) {
-        return Some(existing);
+fn ensure_inputs_deferred(cx: &mut Context<PrimeAgentApp>) {
+    if HB_UI.with(|u| u.borrow().inputs.is_some()) {
+        return;
     }
-    for h in cx.windows() {
-        let created = h.update(cx, |_v, window, cx_app| {
-            let label = cx_app.new(|cx| {
-                InputState::new(window, cx).placeholder(crate::i18n::tr("heartbeat.placeholder"))
-            });
-            let interval = cx_app.new(|cx| {
-                let mut s = InputState::new(window, cx)
-                    .placeholder(crate::i18n::tr("heartbeat.minutes_placeholder"));
-                s.set_value("5", window, cx);
-                s
-            });
-            (label, interval)
-        });
-        if let Ok((label_ent, interval_ent)) = created {
-            for ent in [&label_ent, &interval_ent] {
-                let l_ent = label_ent.clone();
-                let i_ent = interval_ent.clone();
-                cx.subscribe(ent, move |this, _emitter, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) {
-                        submit_create_form(&l_ent, &i_ent, this, cx);
-                    }
-                })
-                .detach();
-            }
-            HB_UI.with(|u| u.borrow_mut().inputs = Some((label_ent.clone(), interval_ent.clone())));
-            return Some((label_ent, interval_ent));
+    let view = cx.entity().downgrade();
+    cx.defer(move |app_cx: &mut App| {
+        if HB_UI.with(|u| u.borrow().inputs.is_some()) {
+            return;
         }
-    }
-    None
+        for h in app_cx.windows() {
+            if h.update(app_cx, |_v, window, inner_app| {
+                let _ = view.update(inner_app, |_this, c| {
+                    let _ = ensure_inputs_with_window(window, c);
+                    c.notify();
+                });
+            })
+            .is_ok()
+            {
+                break;
+            }
+        }
+    });
 }
 
 fn parse_interval_minutes(raw: &str) -> Option<u64> {
@@ -237,6 +209,7 @@ fn parse_interval_minutes(raw: &str) -> Option<u64> {
 fn submit_create_form(
     label_ent: &Entity<InputState>,
     interval_ent: &Entity<InputState>,
+    window: &mut Window,
     _this: &mut PrimeAgentApp,
     cx: &mut Context<PrimeAgentApp>,
 ) {
@@ -250,8 +223,8 @@ fn submit_create_form(
             label,
             interval_secs: secs,
         });
-        clear_input(label_ent, cx);
-        reset_label_to_default(interval_ent, cx);
+        label_ent.update(cx, |s, c| s.set_value("", window, c));
+        interval_ent.update(cx, |s, c| s.set_value("5", window, c));
         HB_UI.with(|u| u.borrow_mut().form_open = false);
         cx.notify();
     }
@@ -485,7 +458,7 @@ pub fn render_heartbeat_panel(
     p: &ThemePalette,
     cx: &mut Context<PrimeAgentApp>,
 ) -> AnyElement {
-    let _ = ensure_inputs(cx);
+    ensure_inputs_deferred(cx);
     let inputs = HB_UI.with(|u| u.borrow().inputs.clone());
     let form_open = HB_UI.with(|u| u.borrow().form_open);
 
@@ -608,9 +581,9 @@ pub fn render_heartbeat_panel(
                 .justify_center()
                 .gap(px(4.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
-                    submit_create_form(&label_for_btn, &interval_for_btn, this, cx);
+                    submit_create_form(&label_for_btn, &interval_for_btn, window, this, cx);
                 }))
                 .tooltip(crate::i18n_gpui::tr_tooltip("heartbeat.create"))
                 .child(icon("check", 12., p.c(&p.bg_base)));

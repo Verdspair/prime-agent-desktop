@@ -608,16 +608,17 @@ mod tests {
             wcx.update(|w, acx| crate::test_redraw(w, acx));
             wcx.run_until_parked();
         }
-        // `key` in layout is `<leaf_id>:0` and header selector is `refinement-header-<key>`.
-        let hdr_sel = format!("refinement-header-{}:0", leaf);
-        set_refinement_card_open(&format!("{}:0", leaf), true);
+        // `key` in layout is `<session_key>:<leaf_id>:0` and header selector is `refinement-header-<key>`.
+        let rkey = crate::layout::block_ui_state_key("s0", leaf, 0);
+        let hdr_sel = format!("refinement-header-{}", rkey);
+        set_refinement_card_open(&rkey, true);
         wcx.update(|w, acx| crate::test_redraw(w, acx));
         wcx.run_until_parked();
         assert!(wcx.debug_bounds(Box::leak(hdr_sel.clone().into_boxed_str())).is_some(), "expected header {} in layout::render_conversation_blocks", hdr_sel);
         let hb = wcx.debug_bounds(Box::leak(hdr_sel.clone().into_boxed_str())).unwrap();
         wcx.simulate_click(hb.center(), gpui_kit::Modifiers::default());
         wcx.run_until_parked();
-        assert!(!refinement_card_is_open(&format!("{}:0", leaf)));
+        assert!(!refinement_card_is_open(&rkey));
     }
 }
 

@@ -47,6 +47,8 @@ thread_local! {
     static CANON_CACHE: RefCell<HashMap<String, (PathBuf, Instant)>> = RefCell::new(HashMap::new());
     static REL_DISPLAY_CACHE: RefCell<HashMap<String, (String, Instant)>> = RefCell::new(HashMap::new());
     static SEG_SPLIT_CACHE: RefCell<HashMap<String, (Vec<PathTextSegment>, Instant)>> = RefCell::new(HashMap::new());
+    static PENDING_BG_PROBES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static IN_FLIGHT_BG_PROBES: RefCell<std::collections::HashSet<String>> = RefCell::new(std::collections::HashSet::new());
     static WORKSPACE_ROOT_HINT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
     static PILL_MENU: RefCell<Option<PillContextMenuState>> = const { RefCell::new(None) };
     static ESC_SUB_INSTALLED: Cell<bool> = const { Cell::new(false) };
@@ -392,18 +394,89 @@ fn insert_exist_entry(key: String, ok: bool, is_dir: bool, now: Instant) {
     });
 }
 
+/// Paths on remote network / cloud / FUSE filesystems that may stall even background threads.
+fn is_strictly_remote_mount(p: &str) -> bool {
+    if p.starts_with("\\\\") && !p.to_ascii_lowercase().starts_with("\\\\localhost\\") {
+        return true;
+    }
+    const REMOTE_PREFIXES: &[&str] = &["/Network/", "/net/", "/afs/", "/gvfs/"];
+    if REMOTE_PREFIXES.iter().any(|pref| p.starts_with(pref)) {
+        return true;
+    }
+    p.contains("/Library/CloudStorage/")
+        || p.contains("/Library/Mobile Documents/")
+        || p.contains("/gvfs/")
+}
+
+/// Reject paths on potentially slow network / FUSE / cloud / WSL / external mounts from
+/// synchronous `std::fs::metadata` probing so the UI thread can never stall for seconds.
+pub(crate) fn is_potentially_slow_remote_mount(p: &str) -> bool {
+    is_strictly_remote_mount(p) || p.starts_with("/Volumes/") || p.starts_with("/mnt/")
+}
+
+/// Queue `p` for off-UI-thread probing. Returns `true` if `p` is queued or already in-flight.
+fn queue_bg_probe(p: &str) -> bool {
+    if is_strictly_remote_mount(p) {
+        return false;
+    }
+    IN_FLIGHT_BG_PROBES.with(|inflight| {
+        let mut set = inflight.borrow_mut();
+        if set.contains(p) {
+            return true;
+        }
+        if set.len() >= 512 {
+            return false;
+        }
+        let queued = PENDING_BG_PROBES.with(|q| {
+            let mut v = q.borrow_mut();
+            if v.len() >= 128 {
+                return false;
+            }
+            v.push(p.to_string());
+            true
+        });
+        if queued {
+            set.insert(p.to_string());
+        }
+        queued
+    })
+}
+
 /// Return (exists, is_dir, performed_disk_stat).
+/// When `allow_sync_stat` is `false` (GPUI render path), never executes synchronous
+/// `std::fs::metadata` on the UI thread; instead queues uncached candidates for background probing.
+#[cfg(test)]
 fn probe_path_cached(p: &str, budget: &mut usize, now: Instant) -> (bool, bool, bool) {
+    let mut pending = false;
+    probe_path_cached_mode(p, budget, now, true, &mut pending)
+}
+
+fn probe_path_cached_mode(
+    p: &str,
+    budget: &mut usize,
+    now: Instant,
+    allow_sync_stat: bool,
+    saw_pending_probe: &mut bool,
+) -> (bool, bool, bool) {
     if let Some((ok, is_dir)) = cached_exist_entry(p, now) {
         return (ok, is_dir, false);
     }
     if *budget == 0 || !has_path_prefix_shape(p) {
         return (false, false, false);
     }
-    // Offline SMB shares can block for seconds on Windows `stat`. Only probe UNC
-    // paths pointing at localhost (local shares); cache handles other UNC paths if pre-populated.
-    if p.starts_with("\\\\") && !p.to_ascii_lowercase().starts_with("\\\\localhost\\") {
+    if allow_sync_stat {
+        if is_potentially_slow_remote_mount(p) {
+            insert_exist_entry(p.to_string(), false, false, now);
+            return (false, false, false);
+        }
+    } else if is_strictly_remote_mount(p) {
         insert_exist_entry(p.to_string(), false, false, now);
+        return (false, false, false);
+    } else {
+        *budget -= 1;
+        if queue_bg_probe(p) {
+            *saw_pending_probe = true;
+        }
         return (false, false, false);
     }
     *budget -= 1;
@@ -417,6 +490,51 @@ fn probe_path_cached(p: &str, budget: &mut usize, now: Instant) -> (bool, bool, 
     (ok, is_dir, true)
 }
 
+/// Flush any path candidates queued during render onto GPUI's background executor so
+/// `std::fs::metadata` runs completely off the UI thread. When any path resolves as existing,
+/// invalidates the segment cache and triggers `cx.notify()` so path pills appear on the next frame.
+pub fn flush_pending_bg_probes(cx: &mut gpui_kit::Context<crate::state::PrimeAgentApp>) {
+    let batch: Vec<String> = PENDING_BG_PROBES.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    if batch.is_empty() {
+        return;
+    }
+    cx.spawn(async move |this, async_cx: &mut gpui_kit::AsyncApp| {
+        let results: Vec<(String, bool, bool)> = async_cx
+            .background_executor()
+            .spawn(async move {
+                batch
+                    .into_iter()
+                    .map(|p| {
+                        let (ok, is_dir) = match std::fs::metadata(&p) {
+                            Ok(md) => (true, md.is_dir()),
+                            Err(_) => (false, false),
+                        };
+                        (p, ok, is_dir)
+                    })
+                    .collect()
+            })
+            .await;
+
+        let now = Instant::now();
+        let mut any_positive = false;
+        IN_FLIGHT_BG_PROBES.with(|inflight| {
+            let mut set = inflight.borrow_mut();
+            for (p, ok, is_dir) in results {
+                set.remove(&p);
+                if ok {
+                    any_positive = true;
+                }
+                insert_exist_entry(p, ok, is_dir, now);
+            }
+        });
+        if any_positive {
+            SEG_SPLIT_CACHE.with(|c| c.borrow_mut().clear());
+            let _ = this.update(async_cx, |_app, cx| cx.notify());
+        }
+    })
+    .detach();
+}
+
 struct CandidateHit {
     byte_start: usize,
     byte_end: usize,
@@ -424,7 +542,7 @@ struct CandidateHit {
     is_dir: bool,
 }
 
-fn collect_existing_candidates(text: &str) -> Vec<CandidateHit> {
+fn collect_existing_candidates(text: &str, allow_sync_stat: bool, saw_pending_probe: &mut bool) -> Vec<CandidateHit> {
     // Fast reject: a path candidate must start with drive letter, `\\`, or `/`.
     if !text.as_bytes().iter().any(|b| matches!(b, b'/' | b'\\')) {
         return Vec::new();
@@ -475,7 +593,7 @@ fn collect_existing_candidates(text: &str) -> Vec<CandidateHit> {
                 continue;
             }
             variants_checked += 1;
-            let (ok, is_dir, did_stat) = probe_path_cached(cand, &mut disk_budget, now);
+            let (ok, is_dir, did_stat) = probe_path_cached_mode(cand, &mut disk_budget, now, allow_sync_stat, saw_pending_probe);
             if ok {
                 let byte_end = start.saturating_add(cand.len());
                 if text.get(start..byte_end).map(|s| s == cand).unwrap_or(false) {
@@ -529,7 +647,19 @@ fn compute_display_label(cand: &str, is_dir: bool) -> String {
     base.to_string()
 }
 
+#[allow(dead_code)]
 pub fn split_inline_text_into_path_segments(text: &str) -> Vec<PathTextSegment> {
+    split_inline_text_into_path_segments_mode(text, true)
+}
+
+/// Non-blocking variant for GPUI `render()`: returns cached path pills immediately and queues
+/// uncached candidates for background probing via `flush_pending_bg_probes` without calling
+/// synchronous `std::fs::metadata` on the UI thread.
+pub fn split_inline_text_into_path_segments_nonblocking(text: &str) -> Vec<PathTextSegment> {
+    split_inline_text_into_path_segments_mode(text, false)
+}
+
+fn split_inline_text_into_path_segments_mode(text: &str, allow_sync_stat: bool) -> Vec<PathTextSegment> {
     let now = Instant::now();
     let ttl = Duration::from_secs(EXIST_POSITIVE_TTL_SECS);
     if let Some(cached) = SEG_SPLIT_CACHE.with(|c| {
@@ -539,25 +669,33 @@ pub fn split_inline_text_into_path_segments(text: &str) -> Vec<PathTextSegment> 
     }) {
         return cached;
     }
-    let out = split_inline_text_into_path_segments_uncached(text);
-    SEG_SPLIT_CACHE.with(|c| {
-        let mut m = c.borrow_mut();
-        // Previous cache held only 32 entries and cleared all of them at 32, so 500+ history blocks
-        // (~5,000 paragraphs per frame) never hit on warm renders. Keep 2048 entries and evict old half in batches.
-        if m.len() >= 2048 {
-            let cutoff = now.checked_sub(Duration::from_secs(EXIST_POSITIVE_TTL_SECS)).unwrap_or(now);
-            m.retain(|_, (_, at)| *at >= cutoff);
+    let mut saw_pending_probe = false;
+    let out = split_inline_text_into_path_segments_uncached(text, allow_sync_stat, &mut saw_pending_probe);
+    // When non-blocking mode encountered queued or in-flight probes, avoid caching the provisional
+    // plain-text result until those background probes finish and populate `EXISTS_CACHE`.
+    if allow_sync_stat || !saw_pending_probe {
+        SEG_SPLIT_CACHE.with(|c| {
+            let mut m = c.borrow_mut();
+            // Keep 2048 entries and evict expired entries in batches.
             if m.len() >= 2048 {
-                m.clear();
+                let cutoff = now.checked_sub(Duration::from_secs(EXIST_POSITIVE_TTL_SECS)).unwrap_or(now);
+                m.retain(|_, (_, at)| *at >= cutoff);
+                if m.len() >= 2048 {
+                    m.clear();
+                }
             }
-        }
-        m.insert(text.to_string(), (out.clone(), now));
-    });
+            m.insert(text.to_string(), (out.clone(), now));
+        });
+    }
     out
 }
 
-fn split_inline_text_into_path_segments_uncached(text: &str) -> Vec<PathTextSegment> {
-    let hits = collect_existing_candidates(text);
+fn split_inline_text_into_path_segments_uncached(
+    text: &str,
+    allow_sync_stat: bool,
+    saw_pending_probe: &mut bool,
+) -> Vec<PathTextSegment> {
+    let hits = collect_existing_candidates(text, allow_sync_stat, saw_pending_probe);
     if hits.is_empty() {
         return vec![PathTextSegment::Text(text.to_string())];
     }
@@ -1433,7 +1571,8 @@ mod perf_stress_tests {
             text16.push_str(&format!("Z:\\unique_missing_{}_{}_dir\\f_{}.rs ", i, std::process::id(), i));
         }
         DISK_STAT_COUNT.with(|c| c.set(0));
-        let _ = collect_existing_candidates(&text16);
+        let mut _pending = false;
+        let _ = collect_existing_candidates(&text16, true, &mut _pending);
         assert!(DISK_STAT_COUNT.with(|c| c.get()) <= 16);
 
         let _ = std::fs::remove_dir_all(&root);
@@ -1595,6 +1734,38 @@ mod open_path_reentry_tests {
         assert_eq!(entries, vec!["gui-desktop-prefs.json".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nonblocking_path_split_never_runs_sync_stat_and_caps_bg_queue_without_leak() {
+        PENDING_BG_PROBES.with(|q| q.borrow_mut().clear());
+        IN_FLIGHT_BG_PROBES.with(|s| s.borrow_mut().clear());
+        SEG_SPLIT_CACHE.with(|c| c.borrow_mut().clear());
+        DISK_STAT_COUNT.with(|c| c.set(0));
+
+        assert!(is_potentially_slow_remote_mount(r"\\fileserver\share\a.txt"));
+        assert!(is_potentially_slow_remote_mount("/Volumes/External/foo.rs"));
+        assert!(is_potentially_slow_remote_mount("/mnt/c/Users/dev/app.rs"));
+        assert!(is_potentially_slow_remote_mount("/Users/x/Library/CloudStorage/iCloud/doc.md"));
+        assert!(!is_potentially_slow_remote_mount("/tmp/local_file.rs"));
+
+        let sample = format!("Check /tmp/pa_nonblocking_probe_{}_sample.rs now", std::process::id());
+        let _ = split_inline_text_into_path_segments_nonblocking(&sample);
+        assert_eq!(DISK_STAT_COUNT.with(|c| c.get()), 0, "nonblocking render split must perform zero sync fs::metadata");
+
+        // Overflow the 128-item pending queue and verify IN_FLIGHT_BG_PROBES never leaks beyond queued entries.
+        PENDING_BG_PROBES.with(|q| q.borrow_mut().clear());
+        IN_FLIGHT_BG_PROBES.with(|s| s.borrow_mut().clear());
+        for i in 0..160 {
+            let _ = queue_bg_probe(&format!("/tmp/pa_cap_probe_{}", i));
+        }
+        let queued = PENDING_BG_PROBES.with(|q| q.borrow().len());
+        let inflight = IN_FLIGHT_BG_PROBES.with(|s| s.borrow().len());
+        assert_eq!(queued, 128);
+        assert_eq!(inflight, queued, "IN_FLIGHT_BG_PROBES must never record entries rejected by queue cap");
+
+        PENDING_BG_PROBES.with(|q| q.borrow_mut().clear());
+        IN_FLIGHT_BG_PROBES.with(|s| s.borrow_mut().clear());
     }
 
 }

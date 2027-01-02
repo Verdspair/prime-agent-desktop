@@ -808,7 +808,9 @@ fn run_command(app: &mut PrimeAgentApp, cmd: GuiCommand, params: &Value, actor: 
             let new_leaf_id = format!("split-{}-{}", if horizontal { "r" } else { "d" }, new_id("l").replace('-', ""));
             let new_leaf = TileNode::Leaf { id: new_leaf_id.clone(), pane_type: PaneType::Conversation, agent_idx };
 
-            let tree_mut = app.bundle.trees.get_mut(app.preset_idx).unwrap();
+            let Some(tree_mut) = app.bundle.trees.get_mut(app.preset_idx) else {
+                return Err(GuiCommandError::new("layout_unavailable", "No active layout tree"));
+            };
             // `split_leaf_with` appends as second child; for left/up, insert into anchor then swap leaf positions to order correctly.
             if !crate::tile_ops::split_leaf_with(tree_mut, &anchor, horizontal, new_leaf) {
                 return Err(GuiCommandError::new("pane_not_found", format!("Anchor pane {anchor:?} not found")));

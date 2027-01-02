@@ -314,8 +314,11 @@ pub fn normalize_locale_tag(raw: &str) -> Option<String> {
 }
 
 /// Detect the user's OS UI language (Windows `GetUserDefaultLocaleName`, Unix `LC_ALL`/`LC_MESSAGES`/`LANG`).
+/// Cached once per process via `OnceLock` so render paths (e.g. Settings language selector) never
+/// repeatedly query the OS or spawn `defaults` on the UI thread.
 pub fn system_locale() -> &'static str {
-    intern_dedup(&detect_system_locale_raw())
+    static CACHED_SYSTEM_LOCALE: OnceLock<&'static str> = OnceLock::new();
+    *CACHED_SYSTEM_LOCALE.get_or_init(|| intern_dedup(&detect_system_locale_raw()))
 }
 
 fn detect_system_locale_raw() -> String {
@@ -721,4 +724,18 @@ pub fn slash_description<'a>(command_name: &'a str, default_description: &'a str
 /// Eagerly initialize the module (loads embedded dictionaries and applies `gui-desktop-prefs.json` language setting).
 pub fn init() {
     let _ = global_state();
+}
+
+#[cfg(test)]
+mod system_locale_cache_tests {
+    use super::*;
+
+    #[test]
+    fn system_locale_returns_stable_cached_pointer() {
+        let a = system_locale();
+        let b = system_locale();
+        assert!(!a.is_empty());
+        assert_eq!(a, b);
+        assert_eq!(a.as_ptr(), b.as_ptr(), "system_locale() must be cached via OnceLock");
+    }
 }

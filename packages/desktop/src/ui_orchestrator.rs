@@ -519,37 +519,49 @@ fn start_fork_entry(app: &PrimeAgentApp, entry_id: String) {
 
 fn apply_composer_text_via_window(text: String, cx: &mut Context<PrimeAgentApp>) {
     let view = cx.entity().downgrade();
-    if let Some(h) = cx.windows().into_iter().next() {
-        let _ = h.update(cx, |_v, window, cx_app| {
-            window.defer(cx_app, move |window, app_inner| {
-                let _ = view.update(app_inner, |this, c| {
-                    this.composer.set_input_text(&text, window, c);
-                    this.composer.input.update(c, |st, sc| st.focus(window, sc));
-                    c.notify();
-                });
-            });
-        });
-    }
-}
-
-fn submit_text_via_window(text: String, cx: &mut Context<PrimeAgentApp>) {
-    let view = cx.entity().downgrade();
-    if let Some(h) = cx.windows().into_iter().next() {
-        let _ = h.update(cx, |_v, window, cx_app| {
-            window.defer(cx_app, move |window, app_inner| {
-                let _ = view.update(app_inner, |this, c| {
-                    if text.trim() == "/py" {
-                        this.py_mode = !this.py_mode;
-                        push_toast(this, format!("Python mode {}", if this.py_mode { "on" } else { "off" }), "info");
-                    } else {
-                        this.submit_composer_text(&text, window, c);
-                        this.composer.set_input_text("", window, c);
+    // Defer so `h.update` executes in `flush_effects()` after GPUI returns the active `Window`
+    // back into `cx.windows` (calling `h.update` synchronously inside `render()` fails with
+    // "window not found").
+    cx.defer(move |app_cx: &mut App| {
+        if let Some(h) = app_cx.active_window().or_else(|| app_cx.windows().into_iter().next()) {
+            let _ = h.update(app_cx, |_v, window, inner_app| {
+                let _ = view.update(inner_app, |this, c| {
+                    let leaf = this.active_conversation_leaf_id();
+                    let ent = this.ensure_composer_input_for_leaf(&leaf, window, c);
+                    ent.update(c, |st, sc| {
+                        st.set_value(text.clone(), window, sc);
+                        st.focus(window, sc);
+                    });
+                    if !leaf.is_empty() {
+                        this.composer_drafts.insert(leaf, text.clone());
                     }
                     c.notify();
                 });
             });
-        });
-    }
+        }
+    });
+}
+
+fn submit_text_via_window(text: String, cx: &mut Context<PrimeAgentApp>) {
+    let view = cx.entity().downgrade();
+    // Defer so `h.update` executes in `flush_effects()` after GPUI returns the active `Window`.
+    cx.defer(move |app_cx: &mut App| {
+        if let Some(h) = app_cx.active_window().or_else(|| app_cx.windows().into_iter().next()) {
+            let _ = h.update(app_cx, |_v, window, inner_app| {
+                let _ = view.update(inner_app, |this, c| {
+                    if text.trim() == "/py" {
+                        this.py_mode = !this.py_mode;
+                        push_toast(this, format!("Python mode {}", if this.py_mode { "on" } else { "off" }), "info");
+                    } else {
+                        let leaf = this.active_conversation_leaf_id();
+                        let target_idx = this.active_target_agent_idx();
+                        this.submit_composer_text_for_leaf(&text, &leaf, target_idx, window, c);
+                    }
+                    c.notify();
+                });
+            });
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -999,8 +1011,10 @@ fn handle_workspace_actions(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgent
                     std::thread::Builder::new()
                         .name("pa-orch-git-clone".into())
                         .spawn(move || {
-                            let out = std::process::Command::new("git")
-                                .args(["clone", &url_t])
+                            let mut cmd = std::process::Command::new("git");
+                            crate::platform::apply_no_window(&mut cmd);
+                            let out = cmd
+                                .args(build_git_clone_args(&url_t))
                                 .current_dir(&parent)
                                 .output();
                             let result = match out {
@@ -1662,8 +1676,13 @@ pub fn tick_ui_orchestrator(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgent
     let pal_open = command_palette::command_palette_is_open();
     let pal_was_open = PALETTE_WAS_OPEN.with(|c| c.replace(pal_open));
     if pal_open && !pal_was_open {
-        PALETTE_PENDING_FOCUS.with(|c| c.set(true));
-        clear_palette_input_via_window(cx);
+        if PALETTE_INPUT.with(|s| s.borrow().is_some()) {
+            // `clear_palette_input_via_window` clears AND focuses in a single deferred pass.
+            PALETTE_PENDING_FOCUS.with(|c| c.set(false));
+            clear_palette_input_via_window(cx);
+        } else {
+            PALETTE_PENDING_FOCUS.with(|c| c.set(true));
+        }
     }
 
     if PALETTE_PENDING_FOCUS.with(|c| c.get()) && pal_open {
@@ -1683,14 +1702,17 @@ pub fn tick_ui_orchestrator(app: &mut PrimeAgentApp, cx: &mut Context<PrimeAgent
     }
 }
 
+pub(crate) fn build_git_clone_args(url: &str) -> [&str; 3] {
+    ["clone", "--", url]
+}
+
 fn ensure_palette_input_entity(cx: &mut Context<PrimeAgentApp>) {
     if PALETTE_INPUT.with(|s| s.borrow().is_some()) {
         return;
     }
-    let handles = cx.windows();
     let view = cx.entity().downgrade();
     cx.defer(move |app_inner: &mut App| {
-        if let Some(h) = handles.into_iter().next() {
+        if let Some(h) = app_inner.windows().into_iter().next() {
             let _ = h.update(app_inner, |_v, window, inner_app| {
                 let existing = PALETTE_INPUT.with(|s| s.borrow().clone());
                 if existing.is_none() {
@@ -1709,9 +1731,9 @@ fn ensure_palette_input_entity(cx: &mut Context<PrimeAgentApp>) {
 
 fn clear_palette_input_via_window(cx: &mut Context<PrimeAgentApp>) {
     let Some(ent) = PALETTE_INPUT.with(|s| s.borrow().clone()) else { return };
-    if let Some(h) = cx.windows().into_iter().next() {
-        let _ = h.update(cx, |_v, window, cx_app| {
-            window.defer(cx_app, move |window, app_inner| {
+    cx.defer(move |app_cx: &mut App| {
+        if let Some(h) = app_cx.active_window().or_else(|| app_cx.windows().into_iter().next()) {
+            let _ = h.update(app_cx, |_v, window, app_inner| {
                 if command_palette::command_palette_is_open() {
                     ent.update(app_inner, |st, c| {
                         st.set_value(String::new(), window, c);
@@ -1719,8 +1741,8 @@ fn clear_palette_input_via_window(cx: &mut Context<PrimeAgentApp>) {
                     });
                 }
             });
-        });
-    }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2084,7 +2106,7 @@ pub fn render_ui_orchestrator_overlays(
 pub fn handle_tui_keybindings(
     app: &mut PrimeAgentApp,
     ev: &KeyDownEvent,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<PrimeAgentApp>,
 ) -> bool {
     let ks = &ev.keystroke;
@@ -2141,10 +2163,17 @@ pub fn handle_tui_keybindings(
     if ctrl && shift && key.eq_ignore_ascii_case("p") {
         command_palette::toggle_command_palette(cx);
         if command_palette::command_palette_is_open() {
-            clear_palette_input_via_window(cx);
+            ensure_palette_input_in_window(window, cx);
             if let Some(ent) = PALETTE_INPUT.with(|s| s.borrow().clone()) {
-                command_palette::focus_command_palette_input(&ent, cx);
+                ent.update(cx, |st, c| {
+                    st.set_value(String::new(), window, c);
+                    st.focus(window, c);
+                });
+                PALETTE_WAS_OPEN.with(|c| c.set(true));
+                PALETTE_PENDING_FOCUS.with(|c| c.set(false));
             }
+        } else {
+            PALETTE_WAS_OPEN.with(|c| c.set(false));
         }
         cx.stop_propagation();
         cx.notify();
@@ -2298,4 +2327,21 @@ pub fn ensure_palette_input_in_window(window: &mut Window, cx: &mut Context<Prim
     let ent = cx.new(|cx| InputState::new(window, cx).placeholder("Search commands, sessions, models..."));
     PALETTE_INPUT.with(|s| *s.borrow_mut() = Some(ent));
     PALETTE_INPUT_WINDOW_ID.with(|w| w.set(Some(win_id)));
+}
+
+#[cfg(test)]
+mod git_clone_args_unit_tests {
+    use super::*;
+
+    #[test]
+    fn git_clone_args_always_separates_url_with_double_dash() {
+        let injected = "--upload-pack=touch /tmp/pwned";
+        let args = build_git_clone_args(injected);
+        assert_eq!(args, ["clone", "--", injected]);
+        assert_eq!(build_git_clone_args("https://github.com/org/repo.git"), [
+            "clone",
+            "--",
+            "https://github.com/org/repo.git"
+        ]);
+    }
 }

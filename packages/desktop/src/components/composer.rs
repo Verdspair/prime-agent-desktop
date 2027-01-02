@@ -200,8 +200,63 @@ pub fn bind_leaf_id_to_input(entity: &Entity<TextareaState>, leaf_id: &str) {
     LEAF_ID_FOR_INPUT.with(|m| { m.borrow_mut().insert(entity.entity_id(), leaf_id.to_string()); });
 }
 
+pub fn bound_leaf_id_for_input(entity: &Entity<TextareaState>) -> String {
+    LEAF_ID_FOR_INPUT.with(|m| m.borrow().get(&entity.entity_id()).cloned()).unwrap_or_default()
+}
+
 pub fn mark_leaf_input_subscribed(entity: &Entity<TextareaState>) {
     LEAF_INPUT_SUBSCRIPTIONS.with(|set| { set.borrow_mut().insert(entity.entity_id()); });
+}
+
+/// Remove a specific leaf from non-primary composer caches (e.g. when promoted to primary).
+pub fn detach_non_primary_leaf_cache(leaf_id: &str) {
+    LEAF_INPUTS.with(|m| m.borrow_mut().retain(|(_, lid), _| lid != leaf_id));
+    PREBUILT_NON_PRIMARY_IDS.with(|ids| { ids.borrow_mut().remove(leaf_id); });
+}
+
+/// Prune closed split panes from composer caches so `PREBUILT_NON_PRIMARY_IDS`, `LEAF_INPUTS`,
+/// `LEAF_ID_FOR_INPUT`, and `LEAF_INPUT_SUBSCRIPTIONS` remain bounded to live panes.
+pub fn prune_closed_leaf_caches(
+    live_leaves: &std::collections::HashSet<String>,
+    primary_input_id: &gpui_kit::EntityId,
+) {
+    let mut removed_entity_ids: Vec<gpui_kit::EntityId> = Vec::new();
+    LEAF_INPUTS.with(|m| {
+        let mut map = m.borrow_mut();
+        map.retain(|(_, lid), ent| {
+            let keep = live_leaves.contains(lid);
+            if !keep && ent.entity_id() != *primary_input_id {
+                removed_entity_ids.push(ent.entity_id());
+            }
+            keep
+        });
+    });
+    PREBUILT_NON_PRIMARY_IDS.with(|ids| {
+        let mut map = ids.borrow_mut();
+        map.retain(|lid, eid| {
+            let keep = live_leaves.contains(lid);
+            if !keep && eid != primary_input_id {
+                removed_entity_ids.push(*eid);
+            }
+            keep
+        });
+    });
+    LEAF_ID_FOR_INPUT.with(|m| {
+        let mut map = m.borrow_mut();
+        map.retain(|eid, lid| {
+            eid == primary_input_id || lid.is_empty() || live_leaves.contains(lid)
+        });
+    });
+    if !removed_entity_ids.is_empty() {
+        LEAF_INPUT_SUBSCRIPTIONS.with(|set| {
+            let mut s = set.borrow_mut();
+            for eid in &removed_entity_ids {
+                if eid != primary_input_id {
+                    s.remove(eid);
+                }
+            }
+        });
+    }
 }
 
 #[allow(dead_code)]
@@ -376,7 +431,7 @@ pub fn input_entity_for_leaf(
     leaf_id: &str,
     _props_agent_idx: usize,
     state: &ComposerState,
-    _cx: &mut gpui_kit::App,
+    cx: &mut gpui_kit::App,
 ) -> Entity<TextareaState> {
     let hint = primary_leaf_hint();
     let is_primary = leaf_id.is_empty() || hint.as_deref() == Some(leaf_id);
@@ -384,19 +439,25 @@ pub fn input_entity_for_leaf(
         LEAF_ID_FOR_INPUT.with(|m| { m.borrow_mut().insert(state.input.entity_id(), leaf_id.to_string()); });
         return state.input.clone();
     }
-    // NEVER call `cx.windows()` during render and NEVER fall back to shared `state.input`!
+    // NEVER call `cx.windows()` during render and NEVER overwrite primary `state.input`'s leaf binding!
     if let Some(ent) = crate::state::leaf_input_from_cache(leaf_id).filter(|e| e != &state.input) {
         PREBUILT_NON_PRIMARY_IDS.with(|ids| { ids.borrow_mut().insert(leaf_id.to_string(), ent.entity_id()); });
         LEAF_ID_FOR_INPUT.with(|m| { m.borrow_mut().insert(ent.entity_id(), leaf_id.to_string()); });
         return ent;
     }
-    // Borrow an unclaimed prewarmed spare so two brand-new leaves never share a draft entity.
+    // Claim and REMOVE an unclaimed spare from `SPARE_LEAF_INPUTS` so `prewarm_conversation_leaf_inputs`
+    // replenishes the pool on the next frame and >4 split panes never exhaust spares.
     let spare = crate::state::SPARE_LEAF_INPUTS.with(|s| {
-        let s_ref = s.borrow();
-        s_ref.iter().find(|cand| {
-            if *cand == &state.input { return false; }
-            !PREBUILT_NON_PRIMARY_IDS.with(|ids| ids.borrow().values().any(|existing| *existing == cand.entity_id()))
-        }).cloned()
+        let mut s_mut = s.borrow_mut();
+        let pos = s_mut.iter().position(|cand| {
+            if *cand == state.input {
+                return false;
+            }
+            !PREBUILT_NON_PRIMARY_IDS.with(|ids| {
+                ids.borrow().values().any(|existing| *existing == cand.entity_id())
+            })
+        });
+        pos.map(|idx| s_mut.remove(idx))
     });
     if let Some(spare) = spare {
         PREBUILT_NON_PRIMARY_IDS.with(|ids| { ids.borrow_mut().insert(leaf_id.to_string(), spare.entity_id()); });
@@ -404,8 +465,26 @@ pub fn input_entity_for_leaf(
         LEAF_ID_FOR_INPUT.with(|m| { m.borrow_mut().insert(spare.entity_id(), leaf_id.to_string()); });
         return spare;
     }
-    PREBUILT_NON_PRIMARY_IDS.with(|ids| { ids.borrow_mut().insert(leaf_id.to_string(), state.input.entity_id()); });
-    LEAF_ID_FOR_INPUT.with(|m| { m.borrow_mut().insert(state.input.entity_id(), leaf_id.to_string()); });
+    // If more than the spare pool size of panes were created inside a single frame before prewarm ran,
+    // schedule immediate deferred allocation of a dedicated entity for `leaf_id` without corrupting
+    // `LEAF_ID_FOR_INPUT[state.input.entity_id()]` or `PREBUILT_NON_PRIMARY_IDS`.
+    let lid_defer = leaf_id.to_string();
+    cx.defer(move |app_cx: &mut gpui_kit::App| {
+        if crate::state::leaf_input_from_cache(&lid_defer).is_some() {
+            return;
+        }
+        let Some(app_ent) = crate::MAIN_APP.with(|m| m.borrow().as_ref().and_then(|w| w.upgrade())) else {
+            return;
+        };
+        if let Some(h) = app_cx.active_window().or_else(|| app_cx.windows().into_iter().next()) {
+            let _ = h.update(app_cx, |_root, window, wcx| {
+                app_ent.update(wcx, |app, c| {
+                    let _ = app.ensure_composer_input_for_leaf(&lid_defer, window, c);
+                    c.notify();
+                });
+            });
+        }
+    });
     state.input.clone()
 }
 
@@ -771,6 +850,36 @@ fn choose_slash_command_on(
     cx.notify();
 }
 
+/// Split `name` into `(matched_prefix, remainder)` matching `query` case-insensitively at
+/// valid UTF-8 character boundaries of `name` (never panicking on chars whose `.to_lowercase()`
+/// changes UTF-8 byte length such as Turkish `İ` U+0130 or Kelvin `K` U+212A).
+pub(crate) fn split_case_insensitive_prefix(name: &str, query: &str) -> (String, String) {
+    let q_low = query.to_lowercase();
+    if q_low.is_empty() {
+        return (String::new(), name.to_string());
+    }
+    let mut lowered_acc = String::new();
+    for (byte_idx, ch) in name.char_indices() {
+        for lc in ch.to_lowercase() {
+            lowered_acc.push(lc);
+        }
+        let end = byte_idx + ch.len_utf8();
+        if lowered_acc == q_low {
+            return (name[..end].to_string(), name[end..].to_string());
+        }
+        if lowered_acc.len() > q_low.len() {
+            if lowered_acc.starts_with(&q_low) {
+                return (name[..end].to_string(), name[end..].to_string());
+            }
+            return (String::new(), name.to_string());
+        }
+        if !q_low.starts_with(&lowered_acc) {
+            return (String::new(), name.to_string());
+        }
+    }
+    (String::new(), name.to_string())
+}
+
 fn command_label_row(
     p: &ThemePalette,
     query: &str,
@@ -789,13 +898,7 @@ fn command_label_row(
     let hover_bg = p.c(&p.bg_hover);
     let chevron_color = p.c(&p.border_strong);
     let name = entry.name.clone();
-    let prefix_len = if query.is_empty() || name.to_lowercase().starts_with(query) {
-        query.len().min(name.len())
-    } else {
-        0
-    };
-    let prefix_part = name[..prefix_len].to_string();
-    let rest_part = name[prefix_len..].to_string();
+    let (prefix_part, rest_part) = split_case_insensitive_prefix(&name, query);
     let primary = p.c(&p.text_primary);
     let accent = p.c(&p.accent);
     let muted = p.c(&p.text_muted);
@@ -1393,7 +1496,6 @@ pub fn render_composer(
 
     let send_leaf_c = props.leaf_id.clone();
     let stop_leaf_c = props.leaf_id.clone();
-    let send_agent_c = props.agent_idx;
     let stop_agent_c = props.agent_idx;
     let accent = p.c(&p.accent);
     let send_btn = div()
@@ -1410,7 +1512,7 @@ pub fn render_composer(
         .items_center()
         .justify_center()
         .on_click(cx.listener(move |this, _, window, cx| {
-            let leaf_input = input_entity_for_leaf(&send_leaf_c, send_agent_c, &this.composer, cx);
+            let leaf_input = this.ensure_composer_input_for_leaf(&send_leaf_c, window, cx);
             submit_leaf_input(this, &leaf_input, &send_leaf_c, window, cx);
             if this.last_prompt_send_accepted {
                 this.clear_attachments_for_leaf(&send_leaf_c);
@@ -1827,6 +1929,30 @@ mod delivery_mode_tests {
         let long_cjk = "门户服务错误".repeat(25);
         let (_, truncated_ui) = format_file_picker_error_notice(&long_cjk);
         assert!(truncated_ui.contains("..."));
+    }
+
+    #[test]
+    fn split_case_insensitive_prefix_safe_on_unicode_length_changes() {
+        use super::split_case_insensitive_prefix;
+        let (p1, r1) = split_case_insensitive_prefix("İstanbul", "i\u{307}st");
+        assert_eq!(p1, "İst");
+        assert_eq!(r1, "anbul");
+
+        let (p2, r2) = split_case_insensitive_prefix("Kelvin", "kel");
+        assert_eq!(p2, "Kel");
+        assert_eq!(r2, "vin");
+
+        let (p3, r3) = split_case_insensitive_prefix("Ⱦest", "ⱦe");
+        assert_eq!(p3, "Ⱦe");
+        assert_eq!(r3, "st");
+
+        let (p4, r4) = split_case_insensitive_prefix("compact", "COM");
+        assert_eq!(p4, "com");
+        assert_eq!(r4, "pact");
+
+        let (p5, r5) = split_case_insensitive_prefix("İstanbul", "xyz");
+        assert_eq!(p5, "");
+        assert_eq!(r5, "İstanbul");
     }
 }
 

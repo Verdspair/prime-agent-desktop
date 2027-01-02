@@ -20,7 +20,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::Sizable;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
-    div, prelude::*, px, Context, Entity, FontWeight, MouseButton, SharedString,
+    div, prelude::*, px, App, Context, Entity, FontWeight, Hsla, MouseButton, SharedString,
+    WeakEntity, Window,
 };
 
 use crate::icons::icon;
@@ -490,55 +491,81 @@ thread_local! {
     static PROFILE_NAME_INPUT: RefCell<Option<Entity<InputState>>> = const { RefCell::new(None) };
 }
 
-fn clear_input(ent: &Entity<InputState>, cx: &mut Context<crate::state::PrimeAgentApp>) {
-    for h in cx.windows() {
-        let e2 = ent.clone();
-        if h.update(cx, |_v, window, app_cx| {
-            e2.update(app_cx, |s, cx| s.set_value("", window, cx));
-        })
-        .is_ok()
-        {
-            break;
-        }
-    }
+/// Drop cached window-bound profile name input (e.g. on macOS Dock reopen).
+pub fn clear_window_input_caches() {
+    PROFILE_NAME_INPUT.with(|i| *i.borrow_mut() = None);
 }
 
 fn submit_profile_save(
     input: &Entity<InputState>,
-    this: &mut crate::state::PrimeAgentApp,
-    cx: &mut Context<crate::state::PrimeAgentApp>,
-) {
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
     let name = input.read(cx).value().to_string().trim().to_string();
     if name.is_empty() {
-        return;
+        return false;
     }
-    let _ = this;
     push_action(ProfileAction::SaveAs(name));
-    clear_input(input, cx);
-    cx.notify();
+    input.update(cx, |s, c| s.set_value("", window, c));
+    true
 }
 
-fn ensure_name_input(cx: &mut Context<crate::state::PrimeAgentApp>) -> Option<Entity<InputState>> {
+fn ensure_name_input_in_window(
+    window: &mut Window,
+    view: WeakEntity<crate::state::PrimeAgentApp>,
+    cx: &mut App,
+) -> Entity<InputState> {
     if let Some(ent) = PROFILE_NAME_INPUT.with(|i| i.borrow().clone()) {
-        return Some(ent);
+        return ent;
     }
-    for h in cx.windows() {
-        let created = h.update(cx, |_v, window, cx_app| {
-            cx_app.new(|cx| InputState::new(window, cx).placeholder("Profile name..."))
-        });
-        if let Ok(ent) = created {
-            let sub_ent = ent.clone();
-            cx.subscribe(&ent, move |this, _emitter, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    submit_profile_save(&sub_ent, this, cx);
-                }
-            })
-            .detach();
-            PROFILE_NAME_INPUT.with(|i| *i.borrow_mut() = Some(ent.clone()));
-            return Some(ent);
-        }
+    let ent = cx.new(|c| InputState::new(window, c).placeholder("Profile name..."));
+    let sub_ent = ent.clone();
+    window
+        .subscribe(&ent, cx, move |_emitter, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. })
+                && submit_profile_save(&sub_ent, window, cx)
+            {
+                let _ = view.update(cx, |_this, c| c.notify());
+            }
+        })
+        .detach();
+    PROFILE_NAME_INPUT.with(|i| *i.borrow_mut() = Some(ent.clone()));
+    ent
+}
+
+/// RenderOnce host that creates and renders the profile name `InputState` with the real
+/// `&mut Window` during element render (never `cx.windows()` inside `render()`).
+#[derive(gpui_kit::IntoElement)]
+struct ProfileNameInputHost {
+    bg_input: Hsla,
+    border_subtle: Hsla,
+    text_primary: Hsla,
+    view: WeakEntity<crate::state::PrimeAgentApp>,
+}
+
+impl gpui_kit::RenderOnce for ProfileNameInputHost {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let ent = ensure_name_input_in_window(window, self.view, cx);
+        div()
+            .debug_selector(|| "lp-save-input-wrap".to_string())
+            .flex_1()
+            .min_w_0()
+            .h(px(28.))
+            .child(
+                Input::new(&ent)
+                    .small()
+                    .w_full()
+                    .h(px(28.))
+                    .appearance(true)
+                    .bordered(true)
+                    .focus_bordered(true)
+                    .cleanable(true)
+                    .bg(self.bg_input)
+                    .border_color(self.border_subtle)
+                    .text_size(px(12.))
+                    .text_color(self.text_primary),
+            )
     }
-    None
 }
 
 /// Settings section body (`gpui_kit::Div` so it composes with settings.rs flex
@@ -548,7 +575,7 @@ pub fn render_profiles_section(
     p: &ThemePalette,
     cx: &mut Context<crate::state::PrimeAgentApp>,
 ) -> gpui_kit::Div {
-    let input_ent = ensure_name_input(cx);
+    let view_weak = cx.entity().downgrade();
     let profiles = load_profiles();
 
     let text_primary = p.c(&p.text_primary);
@@ -577,10 +604,12 @@ pub fn render_profiles_section(
         .hover(move |s| s.bg(bg_active))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .tooltip(tip("Save current layout as profile".to_string()))
-        .on_click(cx.listener(|this, _, _, cx| {
+        .on_click(cx.listener(|_this, _, window, cx| {
             cx.stop_propagation();
             if let Some(ent) = PROFILE_NAME_INPUT.with(|i| i.borrow().clone()) {
-                submit_profile_save(&ent, this, cx);
+                if submit_profile_save(&ent, window, cx) {
+                    cx.notify();
+                }
             }
         }))
         .child(icon("check", 13., accent));
@@ -606,41 +635,11 @@ pub fn render_profiles_section(
                 .tooltip(tip("Save current layout as profile".to_string()))
                 .child(icon("plus", 13., text_muted)),
         );
-    let input_box = if let Some(ent) = input_ent {
-        div()
-            .debug_selector(|| "lp-save-input-wrap".to_string())
-            .flex_1()
-            .min_w_0()
-            .h(px(28.))
-            .child(
-            Input::new(&ent)
-                .small()
-                .w_full()
-                .h(px(28.))
-                .appearance(true)
-                .bordered(true)
-                .focus_bordered(true)
-                .cleanable(true)
-                .bg(p.c(&p.bg_input))
-                .border_color(border_subtle)
-                .text_size(px(12.))
-                .text_color(text_primary),
-        )
-    } else {
-        div()
-            .flex_1()
-            .min_w_0()
-            .h(px(28.))
-            .px_2()
-            .rounded(px(4.))
-            .border_1()
-            .border_color(border_subtle)
-            .bg(p.c(&p.bg_input))
-            .flex()
-            .items_center()
-            .text_size(px(12.))
-            .text_color(text_muted)
-            .child("Profile name...")
+    let input_box = ProfileNameInputHost {
+        bg_input: p.c(&p.bg_input),
+        border_subtle,
+        text_primary,
+        view: view_weak,
     };
     save_row = save_row.child(input_box).child(confirm_btn);
 

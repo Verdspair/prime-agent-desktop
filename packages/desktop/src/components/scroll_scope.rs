@@ -596,30 +596,30 @@ mod gpui_tests {
             cx,
             blocks,
             tree,
-            &["conv-single:0", "conv-single:1"],
+            &["s0:conv-single:0", "s0:conv-single:1"],
         );
 
         let scroll_a = wcx
-            .debug_bounds("code-stdout-scroll-0-conv-single:0")
+            .debug_bounds("code-stdout-scroll-0-s0:conv-single:0")
             .expect("cell A stdout viewport bounds");
         let scroll_b = wcx
-            .debug_bounds("code-stdout-scroll-0-conv-single:1")
+            .debug_bounds("code-stdout-scroll-0-s0:conv-single:1")
             .expect("cell B stdout viewport bounds");
         let a0 = wcx
-            .debug_bounds("code-stdout-content-conv-single:0")
+            .debug_bounds("code-stdout-content-s0:conv-single:0")
             .expect("cell A content bounds");
         let b0 = wcx
-            .debug_bounds("code-stdout-content-conv-single:1")
+            .debug_bounds("code-stdout-content-s0:conv-single:1")
             .expect("cell B content bounds");
 
         // Scroll cell A output down; cell B output must NOT move.
         send_scroll_at(wcx, scroll_a.center(), 0., -120.);
 
         let a1 = wcx
-            .debug_bounds("code-stdout-content-conv-single:0")
+            .debug_bounds("code-stdout-content-s0:conv-single:0")
             .expect("cell A content bounds after scroll A");
         let b1 = wcx
-            .debug_bounds("code-stdout-content-conv-single:1")
+            .debug_bounds("code-stdout-content-s0:conv-single:1")
             .expect("cell B content bounds after scroll A");
 
         assert!(
@@ -639,10 +639,10 @@ mod gpui_tests {
         send_scroll_at(wcx, scroll_b.center(), 0., -80.);
 
         let a2 = wcx
-            .debug_bounds("code-stdout-content-conv-single:0")
+            .debug_bounds("code-stdout-content-s0:conv-single:0")
             .expect("cell A content bounds after scroll B");
         let b2 = wcx
-            .debug_bounds("code-stdout-content-conv-single:1")
+            .debug_bounds("code-stdout-content-s0:conv-single:1")
             .expect("cell B content bounds after scroll B");
 
         assert!(
@@ -685,26 +685,26 @@ mod gpui_tests {
             cx,
             blocks,
             tree,
-            &["leaf-left:0", "leaf-right:0"],
+            &["s0:leaf-left:0", "s0:leaf-right:0"],
         );
 
         let left_vp = wcx
-            .debug_bounds("code-stdout-scroll-0-leaf-left:0")
+            .debug_bounds("code-stdout-scroll-0-s0:leaf-left:0")
             .expect("left pane stdout viewport");
         let l0 = wcx
-            .debug_bounds("code-stdout-content-leaf-left:0")
+            .debug_bounds("code-stdout-content-s0:leaf-left:0")
             .expect("left content");
         let r0 = wcx
-            .debug_bounds("code-stdout-content-leaf-right:0")
+            .debug_bounds("code-stdout-content-s0:leaf-right:0")
             .expect("right content");
 
         send_scroll_at(wcx, left_vp.center(), 0., -120.);
 
         let l1 = wcx
-            .debug_bounds("code-stdout-content-leaf-left:0")
+            .debug_bounds("code-stdout-content-s0:leaf-left:0")
             .expect("left content after scroll");
         let r1 = wcx
-            .debug_bounds("code-stdout-content-leaf-right:0")
+            .debug_bounds("code-stdout-content-s0:leaf-right:0")
             .expect("right content after scroll");
 
         assert!(l1.top() < l0.top() - px(40.));
@@ -745,22 +745,22 @@ mod gpui_tests {
         let (_app, wcx) = mount_app_with_blocks(cx, blocks, tree, &[]);
 
         let vp0 = wcx
-            .debug_bounds("diff-scroll-vp-diff-leaf:0")
+            .debug_bounds("diff-scroll-vp-s0:diff-leaf:0")
             .expect("diff 0 viewport");
         let c0_before = wcx
-            .debug_bounds("diff-scroll-content-diff-leaf:0")
+            .debug_bounds("diff-scroll-content-s0:diff-leaf:0")
             .expect("diff 0 content");
         let c1_before = wcx
-            .debug_bounds("diff-scroll-content-diff-leaf:1")
+            .debug_bounds("diff-scroll-content-s0:diff-leaf:1")
             .expect("diff 1 content");
 
         send_scroll_at(wcx, vp0.center(), -100., 0.);
 
         let c0_after = wcx
-            .debug_bounds("diff-scroll-content-diff-leaf:0")
+            .debug_bounds("diff-scroll-content-s0:diff-leaf:0")
             .expect("diff 0 content after");
         let c1_after = wcx
-            .debug_bounds("diff-scroll-content-diff-leaf:1")
+            .debug_bounds("diff-scroll-content-s0:diff-leaf:1")
             .expect("diff 1 content after");
 
         assert!(

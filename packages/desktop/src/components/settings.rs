@@ -2722,28 +2722,45 @@ fn settings_modal_occludes_background_cursor_and_clicks(cx: &mut TestAppContext)
 
 
 
-fn backdrop_for_theme(p: &ThemePalette) -> gpui_kit::Hsla {
+fn parse_hex_channel(hex: &str, start: usize) -> u32 {
+    hex.get(start..start + 2)
+        .and_then(|s| u32::from_str_radix(s, 16).ok())
+        .unwrap_or(0)
+}
 
-    let bg = p.bg_base.trim_start_matches('#');
+fn parse_hex_nibble(hex: &str, idx: usize) -> u32 {
+    hex.get(idx..idx + 1)
+        .and_then(|s| u32::from_str_radix(s, 16).ok())
+        .map(|n| n * 17)
+        .unwrap_or(0)
+}
 
-    let r = u32::from_str_radix(&bg[0..2], 16).unwrap_or(0) as f32;
-
-    let luma = r;
-
-    let mut c: gpui_kit::Hsla = if luma > 140.0 {
-
-        p.c(&p.accent) // Soft accent-tinted frosted veil in light mode
-
+fn backdrop_for_bg(bg_base: &str, accent: gpui_kit::Hsla) -> gpui_kit::Hsla {
+    let bg = bg_base.trim().trim_start_matches('#');
+    let luma = if bg.is_ascii() && bg.len() >= 6 {
+        let r = parse_hex_channel(bg, 0) as f32;
+        let g = parse_hex_channel(bg, 2) as f32;
+        let b = parse_hex_channel(bg, 4) as f32;
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    } else if bg.is_ascii() && (bg.len() == 3 || bg.len() == 4) {
+        let r = parse_hex_nibble(bg, 0) as f32;
+        let g = parse_hex_nibble(bg, 1) as f32;
+        let b = parse_hex_nibble(bg, 2) as f32;
+        0.2126 * r + 0.7152 * g + 0.0722 * b
     } else {
-
-        gpui_kit::rgb(0x000000).into()
-
+        parse_hex_channel(bg, 0) as f32
     };
-
+    let mut c: gpui_kit::Hsla = if luma > 140.0 {
+        accent // Soft accent-tinted frosted veil in light mode
+    } else {
+        gpui_kit::rgb(0x000000).into()
+    };
     c.a = 0.55;
-
     c
+}
 
+fn backdrop_for_theme(p: &ThemePalette) -> gpui_kit::Hsla {
+    backdrop_for_bg(&p.bg_base, p.c(&p.accent))
 }
 
 
@@ -2914,5 +2931,26 @@ mod i18n_catalog_tests {
         assert_eq!(fmt_shortcut_combo_for("Esc", TargetOs::MacOs), "Esc");
     }
 
+}
+
+#[cfg(test)]
+mod backdrop_hex_unit_tests {
+    use super::*;
+
+    #[test]
+    fn backdrop_for_bg_handles_short_malformed_and_unicode_without_panic() {
+        let accent: gpui_kit::Hsla = gpui_kit::rgb(0x3b82f6).into();
+        for bad in ["", "#", "#a", "#fff", "#000", "#日本語", "not-a-color", "#000000", "#ffffff"] {
+            let c = backdrop_for_bg(bad, accent);
+            assert!((c.a - 0.55).abs() < 0.001, "alpha must be 0.55 for {bad:?}");
+        }
+        let light_6 = backdrop_for_bg("#ffffff", accent);
+        let light_3 = backdrop_for_bg("#fff", accent);
+        let dark_6 = backdrop_for_bg("#0a0a0a", accent);
+        let dark_3 = backdrop_for_bg("#000", accent);
+        assert_eq!(light_6, light_3, "3-char light hex must match 6-char light hex");
+        assert_eq!(dark_6, dark_3, "3-char dark hex must match 6-char dark hex");
+        assert_ne!(light_6, dark_6, "light and dark backdrops should differ");
+    }
 }
 

@@ -213,33 +213,88 @@ fn is_str_leaf_expanded(state: &RichViewState, path: &str) -> bool {
 // Thread-local instance store (never touches PrimeAgentApp fields or bridge_state.rs)
 // ---------------------------------------------------------------------------
 
+pub(crate) const MAX_INSTANCE_STATES: usize = 256;
+const IMAGE_EXISTS_TTL_SECS: u64 = 30;
+const MAX_IMAGE_EXISTS_CACHE: usize = 512;
+
 thread_local! {
-    static INSTANCE_STATES: RefCell<HashMap<String, RichViewState>> = RefCell::new(HashMap::new());
+    static INSTANCE_STATES: RefCell<HashMap<String, (u64, RichViewState)>> = RefCell::new(HashMap::new());
+    static INSTANCE_ACCESS_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static IMAGE_EXISTS_CACHE: RefCell<HashMap<String, (bool, std::time::Instant)>> = RefCell::new(HashMap::new());
+    static IMAGE_EXISTS_IN_FLIGHT: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+fn next_instance_seq() -> u64 {
+    INSTANCE_ACCESS_SEQ.with(|c| {
+        let n = c.get().wrapping_add(1);
+        c.set(n);
+        n
+    })
+}
+
+fn evict_instance_states_if_full(map: &mut HashMap<String, (u64, RichViewState)>, incoming: &str) {
+    if map.len() < MAX_INSTANCE_STATES || map.contains_key(incoming) {
+        return;
+    }
+    // Evict the oldest 25% of untouched instances (LRU) so memory stays strictly bounded
+    // without thrashing on every single insert.
+    let target_evict = (MAX_INSTANCE_STATES / 4).max(1);
+    let mut order: Vec<(u64, String)> = map.iter().map(|(k, (seq, _))| (*seq, k.clone())).collect();
+    order.sort_by_key(|(seq, _)| *seq);
+    for (_, k) in order.into_iter().take(target_evict) {
+        map.remove(&k);
+        SEARCH_SUBSCRIPTIONS.with(|subs| { subs.borrow_mut().remove(&k); });
+    }
+}
+
+/// Drop cached window-bound `InputState` entities and subscriptions (e.g. on macOS Dock reopen).
+pub fn clear_window_input_caches() {
+    INSTANCE_STATES.with(|s| {
+        for (_, (_, st)) in s.borrow_mut().iter_mut() {
+            st.search_input = None;
+        }
+    });
+    SEARCH_SUBSCRIPTIONS.with(|subs| subs.borrow_mut().clear());
+}
+
+#[cfg(test)]
+pub(crate) fn instance_states_len_for_test() -> usize {
+    INSTANCE_STATES.with(|s| s.borrow().len())
 }
 
 fn ensure_instance(instance_id: &str, initial: &RichViewState) {
+    let seq = next_instance_seq();
     INSTANCE_STATES.with(|s| {
         let mut m = s.borrow_mut();
-        m.entry(instance_id.to_string()).or_insert_with(|| {
-            let mut c = initial.clone();
-            c.instance_id = instance_id.to_string();
-            c
-        });
+        evict_instance_states_if_full(&mut m, instance_id);
+        match m.get_mut(instance_id) {
+            Some((last_seq, _)) => *last_seq = seq,
+            None => {
+                let mut c = initial.clone();
+                c.instance_id = instance_id.to_string();
+                m.insert(instance_id.to_string(), (seq, c));
+            }
+        }
     });
 }
 
 pub(crate) fn with_instance<R>(instance_id: &str, f: impl FnOnce(&mut RichViewState) -> R) -> R {
+    let seq = next_instance_seq();
     INSTANCE_STATES.with(|s| {
         let mut m = s.borrow_mut();
-        let entry = m.entry(instance_id.to_string()).or_insert_with(|| RichViewState::new(instance_id));
-        f(entry)
+        evict_instance_states_if_full(&mut m, instance_id);
+        let entry = m
+            .entry(instance_id.to_string())
+            .or_insert_with(|| (seq, RichViewState::new(instance_id)));
+        entry.0 = seq;
+        f(&mut entry.1)
     })
 }
 
 fn is_expanded_in_store(instance_id: &str, path: &str) -> bool {
     INSTANCE_STATES.with(|s| {
         let m = s.borrow();
-        m.get(instance_id).map(|st| is_node_expanded(st, path))
+        m.get(instance_id).map(|(_, st)| is_node_expanded(st, path))
             .unwrap_or_else(|| default_expanded_for_path(path))
     })
 }
@@ -247,7 +302,7 @@ fn is_expanded_in_store(instance_id: &str, path: &str) -> bool {
 /// Read active explorer mode for tests or host integration.
 #[allow(dead_code)]
 pub fn explorer_mode_for_instance(instance_id: &str) -> RichViewMode {
-    INSTANCE_STATES.with(|s| s.borrow().get(instance_id).map(|st| st.mode).unwrap_or(RichViewMode::Tree))
+    INSTANCE_STATES.with(|s| s.borrow().get(instance_id).map(|(_, st)| st.mode).unwrap_or(RichViewMode::Tree))
 }
 
 #[derive(gpui_kit::IntoElement)]
@@ -275,7 +330,7 @@ impl gpui_kit::RenderOnce for RichSearchHost {
 }
 
 thread_local! {
-    static SEARCH_SUBSCRIPTIONS: RefCell<Vec<gpui_kit::Subscription>> = RefCell::new(Vec::new());
+    static SEARCH_SUBSCRIPTIONS: RefCell<HashMap<String, gpui_kit::Subscription>> = RefCell::new(HashMap::new());
 }
 
 fn ensure_search_input_in_host(
@@ -300,7 +355,7 @@ fn ensure_search_input_in_host(
             cx.refresh_windows();
         }
     });
-    SEARCH_SUBSCRIPTIONS.with(|subs| subs.borrow_mut().push(sub));
+    SEARCH_SUBSCRIPTIONS.with(|subs| { subs.borrow_mut().insert(instance_id.to_string(), sub); });
     with_instance(instance_id, |st| st.search_input = Some(ent.clone()));
     ent
 }
@@ -990,16 +1045,67 @@ fn render_raw_block_for_node(
 }
 
 
+fn cached_image_exists_nonblocking(pb: &std::path::Path, cx: &mut Context<PrimeAgentApp>) -> bool {
+    let key = pb.to_string_lossy().to_string();
+    let now = std::time::Instant::now();
+    let ttl = std::time::Duration::from_secs(IMAGE_EXISTS_TTL_SECS);
+    if let Some(ok) = IMAGE_EXISTS_CACHE.with(|c| {
+        c.borrow()
+            .get(&key)
+            .and_then(|(ok, at)| if now.duration_since(*at) < ttl { Some(*ok) } else { None })
+    }) {
+        return ok;
+    }
+    let should_probe = IMAGE_EXISTS_IN_FLIGHT.with(|f| {
+        let mut set = f.borrow_mut();
+        set.len() < 128 && set.insert(key.clone())
+    });
+    if should_probe {
+        let pb_bg = pb.to_path_buf();
+        let key_bg = key.clone();
+        cx.spawn(async move |this, async_cx: &mut gpui_kit::AsyncApp| {
+            let exists = async_cx
+                .background_executor()
+                .spawn(async move { pb_bg.exists() })
+                .await;
+            let done_at = std::time::Instant::now();
+            IMAGE_EXISTS_IN_FLIGHT.with(|f| { f.borrow_mut().remove(&key_bg); });
+            IMAGE_EXISTS_CACHE.with(|c| {
+                let mut m = c.borrow_mut();
+                if m.len() >= MAX_IMAGE_EXISTS_CACHE && !m.contains_key(&key_bg) {
+                    m.clear();
+                }
+                m.insert(key_bg, (exists, done_at));
+            });
+            if exists {
+                let _ = this.update(async_cx, |_app, cx| cx.notify());
+            }
+        })
+        .detach();
+    }
+    false
+}
+
 fn render_image_node(v: &RichValue, p: &ThemePalette, card_key: &str, cx: &mut Context<PrimeAgentApp>) -> AnyElement {
+    let mut just_materialized = false;
     let path_opt: Option<std::path::PathBuf> = v.image_path.as_ref().map(std::path::PathBuf::from)
         .or_else(|| {
             v.image_base64.as_ref().and_then(|b64| {
-                materialize_base64_image(v.image_mime.as_deref().unwrap_or("image/png"), b64)
+                let pb = materialize_base64_image(v.image_mime.as_deref().unwrap_or("image/png"), b64)?;
+                just_materialized = true;
+                IMAGE_EXISTS_CACHE.with(|c| {
+                    let mut m = c.borrow_mut();
+                    if m.len() >= MAX_IMAGE_EXISTS_CACHE {
+                        m.clear();
+                    }
+                    m.insert(pb.to_string_lossy().to_string(), (true, std::time::Instant::now()));
+                });
+                Some(pb)
             })
         });
 
     match path_opt {
-        Some(pb) if pb.exists() => {
+        Some(pb) if just_materialized || cached_image_exists_nonblocking(&pb, cx) => {
             let ps = pb.to_string_lossy().to_string();
             crate::components::image_view::image_preview_card(
                 p, &format!("rich-{}", sanitize_id(card_key)), &ps, &v.type_name, &v.preview, false, cx,
@@ -1387,7 +1493,7 @@ fn render_node_rows(
         let expandable_str = str_ref.map(|s| s.len() > 90 || s.contains('\n')).unwrap_or(false);
         let path = v.path.clone();
         let expanded = expandable_str && INSTANCE_STATES.with(|s| {
-            s.borrow().get(instance_id).map(|st| is_str_leaf_expanded(st, &path)).unwrap_or(false)
+            s.borrow().get(instance_id).map(|(_, st)| is_str_leaf_expanded(st, &path)).unwrap_or(false)
         });
 
         let chevron_icon = if expandable_str {
@@ -1654,6 +1760,22 @@ mod rich_context_menu_tests {
         cache_root_for_menu("same-len-cache-test", &v2);
         let root = RV_LAST_ROOTS.with(|m| m.borrow().get("same-len-cache-test").cloned()).unwrap();
         assert!(find_node_by_path(&root, "$.b").is_some());
+    }
+
+    #[test]
+    fn instance_states_evicts_lru_and_stays_bounded() {
+        for i in 0..(MAX_INSTANCE_STATES + 120) {
+            let id = format!("bounded-rv-inst-{}", i);
+            with_instance(&id, |st| {
+                st.mode = RichViewMode::Raw;
+            });
+        }
+        assert!(
+            instance_states_len_for_test() <= MAX_INSTANCE_STATES,
+            "INSTANCE_STATES exceeded cap: {} > {}",
+            instance_states_len_for_test(),
+            MAX_INSTANCE_STATES
+        );
     }
 }
 

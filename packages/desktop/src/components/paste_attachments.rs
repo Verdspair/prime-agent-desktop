@@ -281,10 +281,11 @@ pub fn save_image_payload_to_dir(payload: &ClipboardImagePayload, dir: &Path) ->
     std::fs::create_dir_all(dir)?;
     let target = dir.join(next_paste_filename());
 
+    // `validate_image_dimensions` already verified the PNG header/dimensions without decoding
+    // every pixel; write valid PNG bytes directly without burning UI/CPU time on full decode.
     if payload.format == ImageFormat::Png
         && payload.bytes.len() > 8
         && payload.bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-        && image::load_from_memory(&payload.bytes).is_ok()
     {
         std::fs::write(&target, &payload.bytes)?;
         return Ok(target);
@@ -358,21 +359,42 @@ pub fn handle_textarea_paste(leaf_id: &str, item: &ClipboardItem, cx: &mut App) 
             true
         }
         PasteClassification::Images(payloads) => {
-            // Decode and write to disk synchronously (small bitmaps, fast), then defer
-            // the entity mutation so the returned bool accurately reflects success.
-            let mut saved = Vec::new();
-            for p in payloads {
-                if let Ok(path) = save_image_payload_as_png(&p) {
-                    saved.push(path);
-                }
-            }
-            if saved.is_empty() {
+            // Fast header-only validation on the UI thread (~microseconds); offload heavy
+            // PNG/JPEG decode + transcode + disk write onto GPUI's background executor so
+            // pasting 4K/5K Retina screenshots never freezes the UI thread.
+            let valid_payloads: Vec<ClipboardImagePayload> = payloads
+                .into_iter()
+                .filter(|p| {
+                    !p.bytes.is_empty()
+                        && p.bytes.len() <= MAX_PASTE_IMAGE_BYTES
+                        && validate_image_dimensions(&p.bytes).is_ok()
+                })
+                .collect();
+            if valid_payloads.is_empty() {
                 return false;
             }
             let leaf = leaf_id.to_string();
-            cx.defer(move |app_cx: &mut App| {
-                apply_paths_to_main_app(&leaf, saved, app_cx);
-            });
+            cx.spawn(async move |async_cx: &mut gpui_kit::AsyncApp| {
+                let saved: Vec<PathBuf> = async_cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut out = Vec::with_capacity(valid_payloads.len());
+                        for p in valid_payloads {
+                            if let Ok(path) = save_image_payload_as_png(&p) {
+                                out.push(path);
+                            }
+                        }
+                        out
+                    })
+                    .await;
+                if saved.is_empty() {
+                    return;
+                }
+                let _ = async_cx.update(|app_cx: &mut App| {
+                    apply_paths_to_main_app(&leaf, saved, app_cx);
+                });
+            })
+            .detach();
             true
         }
     }
